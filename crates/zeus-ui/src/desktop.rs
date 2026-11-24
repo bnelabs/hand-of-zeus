@@ -8,7 +8,7 @@ impl Zeus {
     pub(super) fn command_bar(&mut self, ctx: &Context, document: &Document) {
         egui::TopBottomPanel::top("menu")
             .exact_height(50.0)
-            .frame(bar_frame(BAR, 7))
+            .frame(bar_frame(palette().bar, 7))
             .show(ctx, |ui| self.main_menu(ui, ctx));
         let document_height = if !document.image_only() && document.analysis.layout.slices.len() > 1
         {
@@ -18,11 +18,11 @@ impl Zeus {
         };
         egui::TopBottomPanel::top("document")
             .exact_height(document_height)
-            .frame(bar_frame(HEADER, 10))
+            .frame(bar_frame(palette().header, 10))
             .show(ctx, |ui| self.document_bar(ui, ctx, document));
         egui::TopBottomPanel::top("workspace-tabs")
             .exact_height(42.0)
-            .frame(bar_frame(BAR, 6))
+            .frame(bar_frame(palette().bar, 6))
             .show(ctx, |ui| self.workspace_tabs(ui, ctx, document));
     }
 
@@ -35,6 +35,13 @@ impl Zeus {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| self.file_menu(ui, ctx));
                 ui.menu_button("Edit", |ui| {
+                    if menu_action(ui, "Undo", "Ctrl/⌘+Z", self.undo_stack.can_undo()) {
+                        self.undo();
+                    }
+                    if menu_action(ui, "Redo", "Ctrl/⌘+Shift+Z", self.undo_stack.can_redo()) {
+                        self.redo();
+                    }
+                    ui.separator();
                     if let Some(address) = self.selected_address() {
                         self.location_actions(ui, address);
                     } else {
@@ -119,7 +126,8 @@ impl Zeus {
                         document.title.clone()
                     };
                     ui.add(
-                        Label::new(RichText::new(title).size(25.0).strong().color(FG)).truncate(),
+                        Label::new(RichText::new(title).size(25.0).strong().color(palette().fg))
+                            .truncate(),
                     )
                     .on_hover_text(document.path.as_deref().map_or_else(
                         || "Built-in sample".into(),
@@ -433,7 +441,7 @@ impl Zeus {
     pub(super) fn status_bar(&mut self, ctx: &Context, analysis: &Analysis) {
         egui::TopBottomPanel::bottom("status")
             .exact_height(32.0)
-            .frame(bar_frame(BAR, 3))
+            .frame(bar_frame(palette().bar, 3))
             .show(ctx, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -444,14 +452,22 @@ impl Zeus {
                         self.show_output = !self.show_output;
                     }
                     if self.view == View::Hex {
-                        mono(ui, format!("File offset 0x{:X}", self.hex_offset), ACCENT);
+                        mono(
+                            ui,
+                            format!("File offset 0x{:X}", self.hex_offset),
+                            palette().accent,
+                        );
                     } else if self.view != View::Overview
                         && self.view != View::Firmware
                         && self.document.image_only()
                     {
-                        mono(ui, format!("File offset 0x{:X}", self.address), ACCENT);
+                        mono(
+                            ui,
+                            format!("File offset 0x{:X}", self.address),
+                            palette().accent,
+                        );
                     } else if self.view != View::Overview && self.view != View::Firmware {
-                        mono(ui, address_text(self.address), ACCENT);
+                        mono(ui, address_text(self.address), palette().accent);
                         if let Some(section) = analysis.layout.section(self.address) {
                             small(ui, &section.name);
                         }
@@ -469,7 +485,7 @@ impl Zeus {
                                         stage_name(pending.stage),
                                         pending.title
                                     ))
-                                    .color(MUTED)
+                                    .color(palette().muted)
                                     .size(12.0),
                                 )
                                 .truncate(),
@@ -478,20 +494,22 @@ impl Zeus {
                             ui.spinner();
                             small(ui, "Saving region…");
                         } else if self.dirty {
-                            status_indicator(ui, "Unsaved changes", WARM);
+                            status_indicator(ui, "Unsaved changes", palette().warm);
                         } else if let Some((message, true)) = self.output.back() {
                             ui.add(
-                                Label::new(RichText::new(message).size(12.0).color(WARM))
+                                Label::new(RichText::new(message).size(12.0).color(palette().warm))
                                     .truncate(),
                             )
                             .on_hover_text(message);
                         } else {
-                            status_indicator(ui, "Ready", TEAL);
+                            status_indicator(ui, "Ready", palette().teal);
                             if let Some((message, false)) = self.output.back() {
                                 ui.separator();
                                 ui.add(
-                                    Label::new(RichText::new(message).size(12.0).color(MUTED))
-                                        .truncate(),
+                                    Label::new(
+                                        RichText::new(message).size(12.0).color(palette().muted),
+                                    )
+                                    .truncate(),
                                 )
                                 .on_hover_text(message);
                             }
@@ -509,7 +527,7 @@ impl Zeus {
             .resizable(true)
             .default_height(105.0)
             .height_range(70.0..=300.0)
-            .frame(surface(NAV))
+            .frame(surface(palette().nav))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Activity").strong());
@@ -532,7 +550,15 @@ impl Zeus {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for (line, error) in &self.output {
-                            mono(ui, line, if *error { WARM } else { SOFT });
+                            mono(
+                                ui,
+                                line,
+                                if *error {
+                                    palette().warm
+                                } else {
+                                    palette().soft
+                                },
+                            );
                         }
                     });
             });
@@ -541,7 +567,12 @@ impl Zeus {
 
 fn wordmark(ui: &mut Ui, icon: &egui::TextureHandle) {
     ui.image((icon.id(), vec2(33.0, 33.0)));
-    ui.label(RichText::new(APP_NAME).size(18.0).strong().color(FG));
+    ui.label(
+        RichText::new(APP_NAME)
+            .size(18.0)
+            .strong()
+            .color(palette().fg),
+    );
 }
 
 pub(super) fn menu_action(ui: &mut Ui, label: &str, keys: &str, enabled: bool) -> bool {
@@ -565,9 +596,9 @@ fn bar_frame(fill: Color32, vertical: i8) -> Frame {
 fn document_badge(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(45.0, 45.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 10, SELECTED);
+    p.rect_filled(rect, 10, palette().selected);
     let point = |x, y| rect.min + vec2(x, y);
-    let stroke = Stroke::new(1.5_f32, ACCENT);
+    let stroke = Stroke::new(1.5_f32, palette().accent);
     p.add(Shape::closed_line(
         vec![
             point(14.0, 11.0),
@@ -601,9 +632,9 @@ fn history_button(ui: &mut Ui, forward: bool, enabled: bool) -> egui::Response {
     let stroke = Stroke::new(
         1.4_f32,
         if enabled {
-            FG
+            palette().fg
         } else {
-            MUTED.gamma_multiply(0.48)
+            palette().muted.gamma_multiply(0.48)
         },
     );
     p.line_segment([center - vec2(direction * 5.0, 0.0), tip], stroke);
@@ -622,7 +653,7 @@ fn search_button(ui: &mut Ui, width: f32) -> egui::Response {
     let rect = response.rect;
     let p = ui.painter_at(rect);
     let lens = pos2(rect.left() + 18.0, rect.center().y - 1.0);
-    let stroke = Stroke::new(1.4_f32, ACCENT);
+    let stroke = Stroke::new(1.4_f32, palette().accent);
     p.circle_stroke(lens, 4.5, stroke);
     p.line_segment([lens + vec2(3.4, 3.4), lens + vec2(6.9, 6.9)], stroke);
     p.text(
@@ -630,10 +661,10 @@ fn search_button(ui: &mut Ui, width: f32) -> egui::Response {
         Align2::LEFT_CENTER,
         "Search workspace",
         egui::FontId::proportional(13.0),
-        SOFT,
+        palette().soft,
     );
     let keys = Rect::from_center_size(pos2(rect.right() - 31.0, rect.center().y), vec2(44.0, 21.0));
-    p.rect_filled(keys, 5, NAV);
+    p.rect_filled(keys, 5, palette().nav);
     p.text(
         keys.center(),
         Align2::CENTER_CENTER,
@@ -643,7 +674,7 @@ fn search_button(ui: &mut Ui, width: f32) -> egui::Response {
             "Ctrl K"
         },
         code_font(10.5),
-        MUTED,
+        palette().muted,
     );
     response
 }

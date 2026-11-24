@@ -63,14 +63,14 @@ impl Zeus {
         let id = Id::new("workspace-search");
         let modal = Modal::new(id)
             .area(Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0.0, 79.0)))
-            .frame(card_frame(CARD, 16))
+            .frame(card_frame(palette().card, 16))
             .show(ctx, |ui| {
                 ui.set_width(590.0);
                 ui.label(
                     RichText::new("Search workspace")
                         .size(20.0)
                         .strong()
-                        .color(FG),
+                        .color(palette().fg),
                 );
                 let input = ui.add(
                     TextEdit::singleline(&mut search.query)
@@ -455,7 +455,11 @@ fn result_row(ui: &mut Ui, item: &Match, selected: bool) -> egui::Response {
         Align2::LEFT_CENTER,
         &item.title,
         FontId::proportional(14.0),
-        if selected { ACCENT } else { FG },
+        if selected {
+            palette().accent
+        } else {
+            palette().fg
+        },
     );
     if !item.detail.is_empty() {
         text.text(
@@ -463,7 +467,7 @@ fn result_row(ui: &mut Ui, item: &Match, selected: bool) -> egui::Response {
             Align2::LEFT_CENTER,
             &item.detail,
             code_font(10.5),
-            MUTED,
+            palette().muted,
         );
     }
     painter.text(
@@ -471,7 +475,11 @@ fn result_row(ui: &mut Ui, item: &Match, selected: bool) -> egui::Response {
         Align2::RIGHT_CENTER,
         item.kind,
         FontId::proportional(11.0),
-        if selected { ACCENT } else { MUTED },
+        if selected {
+            palette().accent
+        } else {
+            palette().muted
+        },
     );
     response.on_hover_text(format!("{}\n{}", item.title, item.detail))
 }

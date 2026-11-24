@@ -52,7 +52,12 @@ impl Zeus {
                     .inner_margin(Margin::symmetric(24, 20))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("File overview").size(26.0).strong().color(FG));
+                        ui.label(
+                            RichText::new("File overview")
+                                .size(26.0)
+                                .strong()
+                                .color(palette().fg),
+                        );
                         if let Some(artifact) = &document.artifact {
                             small(ui, artifact.format);
                         } else if document.image_only() {
@@ -75,10 +80,13 @@ impl Zeus {
                         ui.add_space(11.0);
                         ui.columns(stats.len(), |columns| {
                             for ((title, value), col) in stats.into_iter().zip(columns) {
-                                card_frame(CARD, 13).show(col, |ui| {
+                                card_frame(palette().card, 13).show(col, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(
-                                        RichText::new(value).size(21.0).strong().color(ACCENT),
+                                        RichText::new(value)
+                                            .size(21.0)
+                                            .strong()
+                                            .color(palette().accent),
                                     );
                                     small(ui, title);
                                 });
@@ -110,11 +118,14 @@ impl Zeus {
                         });
                         if !document.image_only() && !layout.sections.is_empty() {
                             ui.add_space(12.0);
-                            card_frame(CARD, 15).show(ui, |ui| {
+                            card_frame(palette().card, 15).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Memory map").size(16.0).strong().color(FG),
+                                        RichText::new("Memory map")
+                                            .size(16.0)
+                                            .strong()
+                                            .color(palette().fg),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui.button("Browse segments").clicked() {
@@ -126,9 +137,9 @@ impl Zeus {
                                 self.section_map(ui, analysis);
                                 ui.horizontal_wrapped(|ui| {
                                     for (label, color) in [
-                                        ("Executable", ACCENT),
-                                        ("Writable", WARM),
-                                        ("Read-only", BLUE),
+                                        ("Executable", palette().accent),
+                                        ("Writable", palette().warm),
+                                        ("Read-only", palette().blue),
                                     ] {
                                         ui.label(RichText::new(label).color(color).size(12.0));
                                     }
@@ -136,9 +147,14 @@ impl Zeus {
                             });
                         }
                         ui.add_space(12.0);
-                        card_frame(CARD, 15).show(ui, |ui| {
+                        card_frame(palette().card, 15).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new("File identity").size(16.0).strong().color(FG));
+                            ui.label(
+                                RichText::new("File identity")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(palette().fg),
+                            );
                             section_label(ui, "Source");
                             if let Some(path) = &document.path {
                                 let path = path.display().to_string();
@@ -148,8 +164,12 @@ impl Zeus {
                             }
                             section_label(ui, "SHA-256");
                             ui.add(
-                                Label::new(RichText::new(&analysis.hash).monospace().color(SOFT))
-                                    .wrap(),
+                                Label::new(
+                                    RichText::new(&analysis.hash)
+                                        .monospace()
+                                        .color(palette().soft),
+                                )
+                                .wrap(),
                             );
                             if ui.button("Copy fingerprint").clicked() {
                                 ui.ctx().copy_text(analysis.hash.clone());
@@ -191,17 +211,19 @@ impl Zeus {
                     body_size(section.size)
                 ));
             let color = if section.executable {
-                ACCENT
+                palette().accent
             } else if section.writable {
-                WARM
+                palette().warm
             } else {
-                BLUE
+                palette().blue
             };
             let segment = rect.shrink2(vec2(0.8_f32.min(width / 4.0), 0.0));
             painter.rect_filled(
                 segment,
                 4,
-                CARD.lerp_to_gamma(color, if response.hovered() { 0.24 } else { 0.13 }),
+                palette()
+                    .card
+                    .lerp_to_gamma(color, if response.hovered() { 0.24 } else { 0.13 }),
             );
             if width >= 56.0 {
                 painter.with_clip_rect(segment).text(

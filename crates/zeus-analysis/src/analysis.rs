@@ -104,19 +104,23 @@ impl Analysis {
             if let Err(error) = Decoder::new(layout.architecture, layout.endian) {
                 warnings.push(error);
             } else {
-                let per_section_cap = (MAX_INSTRUCTIONS / exec_sections.len().max(1)).max(65_536);
+                let total_exec_bytes: usize = exec_sections
+                    .iter()
+                    .map(|section| section.bytes(payload).len())
+                    .sum::<usize>()
+                    .max(1);
                 let decoded_sections: Vec<(String, bool, Vec<Instruction>)> = exec_sections
                     .par_iter()
                     .map(|section| {
+                        let sec_bytes = section.bytes(payload);
+                        let proportional = ((MAX_INSTRUCTIONS as u128 * sec_bytes.len() as u128)
+                            / total_exec_bytes as u128)
+                            as usize;
+                        let per_section_cap = proportional.clamp(4_096, MAX_INSTRUCTIONS);
                         let mut local = Vec::new();
                         let complete = Decoder::new(layout.architecture, layout.endian)
                             .map(|mut dec| {
-                                dec.section(
-                                    section.bytes(payload),
-                                    section.address,
-                                    per_section_cap,
-                                    &mut local,
-                                )
+                                dec.section(sec_bytes, section.address, per_section_cap, &mut local)
                             })
                             .unwrap_or(false);
                         (section.name.clone(), complete, local)

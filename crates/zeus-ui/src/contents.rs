@@ -18,7 +18,12 @@ impl Zeus {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(report.format).size(25.0).strong().color(FG));
+                    ui.label(
+                        RichText::new(report.format)
+                            .size(25.0)
+                            .strong()
+                            .color(palette().fg),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Copy report").clicked() {
                             copy_json(
@@ -199,7 +204,7 @@ impl Zeus {
 }
 
 fn entry_label(ui: &mut Ui, entry: &Entry) {
-    ui.add(Label::new(RichText::new(&entry.name).strong().color(FG)).truncate())
+    ui.add(Label::new(RichText::new(&entry.name).strong().color(palette().fg)).truncate())
         .on_hover_text(&entry.name);
     let mut detail = entry.kind.to_owned();
     if let Some(size) = entry.size {
@@ -208,7 +213,7 @@ fn entry_label(ui: &mut Ui, entry: &Entry) {
     if !entry.detail.is_empty() {
         detail.push_str(&format!(" · {}", entry.detail));
     }
-    ui.add(Label::new(RichText::new(&detail).size(12.0).color(SOFT)).truncate())
+    ui.add(Label::new(RichText::new(&detail).size(12.0).color(palette().soft)).truncate())
         .on_hover_text(detail);
 }
 

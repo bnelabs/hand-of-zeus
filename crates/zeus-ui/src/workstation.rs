@@ -56,7 +56,7 @@ impl Zeus {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Target:").strong());
-                    mono(ui, address_text(selected_addr), ACCENT);
+                    mono(ui, address_text(selected_addr), palette().accent);
                     small(ui, arch.label());
                     if let Some(off) = file_off {
                         small(ui, format!("file offset 0x{off:X}"));
@@ -121,6 +121,10 @@ impl Zeus {
                             "nop",
                         )
                     {
+                        if let Some(patch) = self.patches.patches().last().cloned() {
+                            self.undo_stack
+                                .push(zeus_core::undo::UndoAction::AddPatch { patch });
+                        }
                         self.dirty = true;
                         self.workstation.patch_feedback = Some(format!("Added NOP patch #{id}."));
                     }
@@ -178,7 +182,7 @@ impl Zeus {
                                     .address
                                     .map(address_text)
                                     .unwrap_or_else(|| format!("0x{:X}", patch.file_offset)),
-                                ACCENT,
+                                palette().accent,
                             );
                             ui.label(&patch.description);
                             small(ui, format!("{} B", patch.len()));
@@ -189,10 +193,19 @@ impl Zeus {
                     }
                     if let Some((id, en)) = toggle_id {
                         self.patches.set_enabled(id, en);
+                        self.undo_stack
+                            .push(zeus_core::undo::UndoAction::TogglePatch {
+                                id,
+                                before: !en,
+                                after: en,
+                            });
                         self.dirty = true;
                     }
-                    if let Some(id) = remove_id {
-                        self.patches.remove(id);
+                    if let Some(id) = remove_id
+                        && let Some(patch) = self.patches.remove(id)
+                    {
+                        self.undo_stack
+                            .push(zeus_core::undo::UndoAction::RemovePatch { patch });
                         self.dirty = true;
                     }
                 });
@@ -275,9 +288,9 @@ impl Zeus {
                         for x in 0..map.side {
                             let color = match map.cells[y * map.side + x] {
                                 ByteClass::Zero => Color32::from_rgb(20, 22, 34),
-                                ByteClass::AsciiText => TEAL,
-                                ByteClass::LowBinary => BLUE,
-                                ByteClass::HighEntropyOrBinary => WARM,
+                                ByteClass::AsciiText => palette().teal,
+                                ByteClass::LowBinary => palette().blue,
+                                ByteClass::HighEntropyOrBinary => palette().warm,
                                 ByteClass::PaddingFF => Color32::from_rgb(235, 235, 242),
                             };
                             let min = pos2(rect.left() + x as f32 * cell_px, rect.top() + y as f32 * cell_px);
@@ -300,7 +313,7 @@ impl Zeus {
                             ));
                         }
                     } else if let Some(Err(e)) = &self.workstation.yara_hits {
-                        ui.label(RichText::new(e).color(WARM));
+                        ui.label(RichText::new(e).color(palette().warm));
                     }
 
                     if let Some(sigs) = &self.workstation.sig_hits {
@@ -356,6 +369,7 @@ impl Zeus {
                             Ok(n) => {
                                 self.workstation.type_feedback =
                                     Some(format!("Loaded {n} type/function definitions."));
+                                self.dirty = true;
                                 self.decompile_result.clear();
                             }
                             Err(e) => self.workstation.type_feedback = Some(e),

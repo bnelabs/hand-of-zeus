@@ -86,7 +86,7 @@ impl Zeus {
                 match &dialog.result {
                     Some(Ok(path)) => self.show_call_path(ui, analysis, path),
                     Some(Err(message)) => {
-                        ui.colored_label(WARM, *message);
+                        ui.colored_label(palette().warm, *message);
                     }
                     None => {}
                 }
@@ -152,7 +152,7 @@ impl Zeus {
         let label = self.name_at(analysis, address).unwrap_or(&location);
         if ui
             .add(
-                egui::Button::new(RichText::new(label).monospace().color(ACCENT))
+                egui::Button::new(RichText::new(label).monospace().color(palette().accent))
                     .truncate()
                     .frame(false),
             )

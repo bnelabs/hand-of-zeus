@@ -25,14 +25,14 @@ impl Zeus {
             .exact_height(20.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(NAV)
+                    .fill(palette().nav)
                     .inner_margin(egui::Margin::symmetric(14, 3)),
             )
             .show(ctx, |ui| {
                 let (rect, response) = ui
                     .allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::click_and_drag());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, CornerRadius::same(3), FAINT);
+                painter.rect_filled(rect, CornerRadius::same(3), palette().faint);
 
                 let addr_to_x = |addr: u64| -> f32 {
                     let t = (addr.saturating_sub(min_addr) as f64 / span).clamp(0.0, 1.0);
@@ -44,11 +44,11 @@ impl Zeus {
                     let x0 = addr_to_x(sec.address);
                     let x1 = addr_to_x(sec.address.saturating_add(sec.size)).max(x0 + 1.5);
                     let color = if sec.executable {
-                        BLUE
+                        palette().blue
                     } else if sec.writable {
-                        WARM.gamma_multiply(0.65)
+                        palette().warm.gamma_multiply(0.65)
                     } else {
-                        TEAL.gamma_multiply(0.7)
+                        palette().teal.gamma_multiply(0.7)
                     };
                     painter.rect_filled(
                         Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom())),
@@ -67,7 +67,7 @@ impl Zeus {
                             pos2(x1, rect.bottom() - 2.0),
                         ),
                         0,
-                        ACCENT,
+                        palette().accent,
                     );
                 }
 

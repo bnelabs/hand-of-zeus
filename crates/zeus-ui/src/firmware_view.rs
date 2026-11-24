@@ -224,7 +224,7 @@ impl Zeus {
                 });
             });
             if report.limited {
-                ui.colored_label(WARM, "The scan reached its region limit.");
+                ui.colored_label(palette().warm, "The scan reached its region limit.");
             }
             ui.add_space(4.0);
             let query = self.subview_filter.trim().to_ascii_lowercase();
@@ -303,25 +303,29 @@ impl Zeus {
             .num_columns(2)
             .show(ui, |ui| {
                 small(ui, "File offset");
-                mono(ui, address_text(region.offset as u64), FG);
+                mono(ui, address_text(region.offset as u64), palette().fg);
                 ui.end_row();
                 if let Some(range) = region.sized_range() {
                     small(ui, "Region size");
-                    mono(ui, body_size(range.len() as u64), FG);
+                    mono(ui, body_size(range.len() as u64), palette().fg);
                     ui.end_row();
                 }
                 if let Kind::CortexM(hint) = region.kind {
                     small(ui, "Suggested load address");
-                    mono(ui, address_text(hint.base), FG);
+                    mono(ui, address_text(hint.base), palette().fg);
                     ui.end_row();
                     small(ui, "Reset handler");
-                    mono(ui, address_text(hint.base + hint.reset as u64), FG);
+                    mono(
+                        ui,
+                        address_text(hint.base + hint.reset as u64),
+                        palette().fg,
+                    );
                     ui.end_row();
                     small(ui, "Initial stack pointer");
-                    mono(ui, address_text(u64::from(hint.stack)), FG);
+                    mono(ui, address_text(u64::from(hint.stack)), palette().fg);
                     ui.end_row();
                     small(ui, "Matching handler entries");
-                    mono(ui, hint.handlers.to_string(), FG);
+                    mono(ui, hint.handlers.to_string(), palette().fg);
                     ui.end_row();
                 }
             });
@@ -460,7 +464,7 @@ impl Zeus {
                     }
                 });
             if let Some(error) = &dialog.error {
-                ui.colored_label(WARM, error);
+                ui.colored_label(palette().warm, error);
             }
             ui.add_space(11.0);
             ui.horizontal(|ui| {
@@ -555,8 +559,8 @@ impl Zeus {
 
 fn card(ui: &mut Ui, inner: impl FnOnce(&mut Ui)) {
     Frame::NONE
-        .fill(NAV)
-        .stroke(Stroke::new(1.0_f32, RULE))
+        .fill(palette().nav)
+        .stroke(Stroke::new(1.0_f32, palette().rule))
         .corner_radius(9)
         .inner_margin(Margin::same(13))
         .show(ui, |ui| {
@@ -600,10 +604,10 @@ fn inspection_report(document: &Document, report: &Report) -> String {
 
 fn region_color(kind: Kind) -> Color32 {
     match kind {
-        Kind::UBoot | Kind::Uefi => BLUE,
-        Kind::DeviceTree | Kind::SquashFs | Kind::Filesystem(_) => TEAL,
-        Kind::Gzip | Kind::Compressed(_) => WARM,
-        Kind::Executable(_) | Kind::CortexM(_) => ACCENT,
+        Kind::UBoot | Kind::Uefi => palette().blue,
+        Kind::DeviceTree | Kind::SquashFs | Kind::Filesystem(_) => palette().teal,
+        Kind::Gzip | Kind::Compressed(_) => palette().warm,
+        Kind::Executable(_) | Kind::CortexM(_) => palette().accent,
     }
 }
 
@@ -637,7 +641,7 @@ fn region_row(ui: &mut Ui, region: &Region, active: bool) -> bool {
             Align2::LEFT_TOP,
             region.kind.label(),
             FontId::proportional(14.0),
-            FG,
+            palette().fg,
         );
     painter.text(
         pos2(row.left() + 24.0, row.bottom() - 6.0),
@@ -651,7 +655,7 @@ fn region_row(ui: &mut Ui, region: &Region, active: bool) -> bool {
         Align2::RIGHT_CENTER,
         address_text(region.offset as u64),
         code_font(12.0),
-        SOFT,
+        palette().soft,
     );
     response.clicked()
 }
@@ -672,15 +676,19 @@ fn entropy_plot(
         plot.left() + (offset as f64 / report.scanned_bytes as f64) as f32 * plot.width()
     };
     let y = |value: f32| plot.bottom() - value.clamp(0.0, 8.0) * plot.height() / 8.0;
-    p.rect_filled(plot, 3, CANVAS);
+    p.rect_filled(plot, 3, palette().canvas);
     for value in [0.0, 4.0, 8.0] {
-        p.hline(plot.x_range(), y(value), Stroke::new(1.0_f32, RULE));
+        p.hline(
+            plot.x_range(),
+            y(value),
+            Stroke::new(1.0_f32, palette().rule),
+        );
         p.text(
             pos2(plot.left() - 7.0, y(value)),
             Align2::RIGHT_CENTER,
             format!("{value:.0}"),
             code_font(10.5),
-            MUTED,
+            palette().muted,
         );
     }
     let trace = p.with_clip_rect(plot);
@@ -691,15 +699,15 @@ fn entropy_plot(
         trace.rect_filled(
             Rect::from_min_max(pos2(start, top), pos2(end, plot.bottom())),
             0,
-            CARD.lerp_to_gamma(ACCENT, 0.18),
+            palette().card.lerp_to_gamma(palette().accent, 0.18),
         );
-        trace.hline(start..=end, top, Stroke::new(1.4_f32, ACCENT));
+        trace.hline(start..=end, top, Stroke::new(1.4_f32, palette().accent));
     }
     let band = Rect::from_min_max(
         pos2(plot.left(), plot.bottom() + 8.0),
         pos2(plot.right(), plot.bottom() + 21.0),
     );
-    p.rect_filled(band, 3, CARD);
+    p.rect_filled(band, 3, palette().card);
     let bands = p.with_clip_rect(band);
     for (index, region) in report.regions.iter().enumerate() {
         let start = x(region.offset);
@@ -712,7 +720,9 @@ fn entropy_plot(
         bands.rect_filled(
             rect,
             2,
-            CARD.lerp_to_gamma(color, if active == Some(index) { 0.44 } else { 0.25 }),
+            palette()
+                .card
+                .lerp_to_gamma(color, if active == Some(index) { 0.44 } else { 0.25 }),
         );
         if active == Some(index) {
             bands.rect_stroke(rect, 2, Stroke::new(1.0_f32, color), StrokeKind::Inside);
@@ -724,21 +734,21 @@ fn entropy_plot(
         Align2::LEFT_BOTTOM,
         "0x00000000",
         code_font(10.5),
-        MUTED,
+        palette().muted,
     );
     p.text(
         pos2(plot.right(), area.bottom() - 2.0),
         Align2::RIGHT_BOTTOM,
         address_text(report.scanned_bytes as u64),
         code_font(10.5),
-        MUTED,
+        palette().muted,
     );
     p.text(
         pos2(plot.center().x, area.bottom() - 2.0),
         Align2::CENTER_BOTTOM,
         "File offset",
         FontId::proportional(11.0),
-        MUTED,
+        palette().muted,
     );
 
     let clicked = response.clicked();

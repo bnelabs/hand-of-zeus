@@ -48,7 +48,12 @@ impl Zeus {
             })
             .collect();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Functions").strong().size(17.0).color(FG));
+            ui.label(
+                RichText::new("Functions")
+                    .strong()
+                    .size(17.0)
+                    .color(palette().fg),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 small(
                     ui,
@@ -128,14 +133,18 @@ impl Zeus {
                         Align2::LEFT_CENTER,
                         label,
                         code_font(12.0),
-                        if selected { ACCENT } else { FG },
+                        if selected {
+                            palette().accent
+                        } else {
+                            palette().fg
+                        },
                     );
                     painter.text(
                         pos2(rect.left() + 11.0, rect.bottom() - 12.0),
                         Align2::LEFT_CENTER,
                         address,
                         code_font(10.5),
-                        MUTED,
+                        palette().muted,
                     );
                     if response.clicked() {
                         target = Some(function.start);
@@ -186,13 +195,19 @@ impl Zeus {
             .unwrap_or("Code")
             .to_owned();
         Frame::NONE
-            .fill(NAV)
+            .fill(palette().nav)
             .inner_margin(Margin::symmetric(13, 5))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.add(
-                        Label::new(RichText::new(title).monospace().strong().color(FG)).truncate(),
+                        Label::new(
+                            RichText::new(title)
+                                .monospace()
+                                .strong()
+                                .color(palette().fg),
+                        )
+                        .truncate(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if tab(ui, "Linear", self.view == View::Disassembly)
@@ -220,7 +235,7 @@ impl Zeus {
         let view = self.view;
         let mut enter = false;
         Frame::NONE
-            .fill(NAV)
+            .fill(palette().nav)
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -364,14 +379,14 @@ impl Zeus {
         };
         let (header, _) = ui.allocate_exact_size(vec2(width, 27.0), Sense::hover());
         let p = ui.painter_at(header);
-        p.rect_filled(header, 0, CARD);
+        p.rect_filled(header, 0, palette().card);
         for (x, label) in [14.0, 142.0, detail_x].into_iter().zip(columns) {
             p.text(
                 pos2(header.left() + x, header.center().y),
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(12.0),
-                MUTED,
+                palette().muted,
             );
         }
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -390,7 +405,11 @@ impl Zeus {
                         Align2::LEFT_CENTER,
                         address_text(address),
                         code_font(12.0),
-                        if active { ACCENT } else { MUTED },
+                        if active {
+                            palette().accent
+                        } else {
+                            palette().muted
+                        },
                     );
                     let label = visible_text(label);
                     let label = if view == View::Notes
@@ -412,7 +431,7 @@ impl Zeus {
                         Align2::LEFT_CENTER,
                         &label,
                         code_font(12.5),
-                        FG,
+                        palette().fg,
                     );
                     let metadata = length.map(|length| format!("{detail} · {length} chars"));
                     p.with_clip_rect(rect).text(
@@ -420,7 +439,7 @@ impl Zeus {
                         Align2::LEFT_CENTER,
                         metadata.as_deref().unwrap_or(detail),
                         code_font(11.5),
-                        SOFT,
+                        palette().soft,
                     );
                     if response.clicked() {
                         target = Some(address);
@@ -491,11 +510,11 @@ impl Zeus {
                 let width = ui.available_width();
                 let (header, _) = ui.allocate_exact_size(vec2(width, 27.0), Sense::hover());
                 let p = ui.painter();
-                p.rect_filled(header, 0, CARD);
+                p.rect_filled(header, 0, palette().card);
                 p.hline(
                     header.x_range(),
                     header.bottom(),
-                    Stroke::new(1.0_f32, RULE),
+                    Stroke::new(1.0_f32, palette().rule),
                 );
                 for (x, label) in [
                     (23.0, "Address"),
@@ -507,7 +526,7 @@ impl Zeus {
                         Align2::LEFT_CENTER,
                         label,
                         FontId::proportional(12.0),
-                        MUTED,
+                        palette().muted,
                     );
                 }
                 if has_bytes {
@@ -516,7 +535,7 @@ impl Zeus {
                         Align2::LEFT_CENTER,
                         "Bytes",
                         FontId::proportional(12.0),
-                        MUTED,
+                        palette().muted,
                     );
                 }
 
@@ -536,20 +555,20 @@ impl Zeus {
                         let active = self.address >= instruction.address
                             && self.address - instruction.address < u64::from(instruction.size);
                         let background = if active {
-                            SELECTED
+                            palette().selected
                         } else if response.hovered() {
-                            HOVER
+                            palette().hover
                         } else if row % 2 == 0 {
-                            CANVAS
+                            palette().canvas
                         } else {
-                            BAR
+                            palette().bar
                         };
                         painter.rect_filled(rect, 0, background);
                         if active {
                             painter.rect_filled(
                                 Rect::from_min_size(rect.min, vec2(2.5, row_height)),
                                 0,
-                                ACCENT,
+                                palette().accent,
                             );
                         }
                         painter.text(
@@ -557,7 +576,11 @@ impl Zeus {
                             Align2::LEFT_CENTER,
                             address_text(instruction.address),
                             code_font(12.5),
-                            if active { ACCENT } else { MUTED },
+                            if active {
+                                palette().accent
+                            } else {
+                                palette().muted
+                            },
                         );
                         if has_bytes {
                             let bytes = analysis
@@ -576,13 +599,13 @@ impl Zeus {
                                 Align2::LEFT_CENTER,
                                 data,
                                 code_font(11.5),
-                                MUTED,
+                                palette().muted,
                             );
                         }
                         let color = match instruction.flow {
-                            Flow::Call => WARM,
-                            Flow::Conditional | Flow::Jump | Flow::Return => BLUE,
-                            Flow::Linear => ACCENT,
+                            Flow::Call => palette().warm,
+                            Flow::Conditional | Flow::Jump | Flow::Return => palette().blue,
+                            Flow::Linear => palette().accent,
                         };
                         painter.text(
                             pos2(rect.left() + op_x, rect.center().y),
@@ -619,7 +642,7 @@ impl Zeus {
                             Align2::LEFT_CENTER,
                             operands,
                             code_font(13.0),
-                            FG,
+                            palette().fg,
                         );
                         if response.double_clicked() && target.is_some() {
                             self.select_row(instruction.address);
@@ -676,15 +699,19 @@ impl Zeus {
             }
         };
         Frame::NONE
-            .fill(NAV)
+            .fill(palette().nav)
             .inner_margin(Margin::symmetric(13, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     small(ui, format!("{} basic blocks", graph.nodes.len()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Jump").size(11.0).color(MUTED));
-                        ui.label(RichText::new("Fallthrough").size(11.0).color(BLUE));
-                        ui.label(RichText::new("Taken").size(11.0).color(ACCENT));
+                        ui.label(RichText::new("Jump").size(11.0).color(palette().muted));
+                        ui.label(
+                            RichText::new("Fallthrough")
+                                .size(11.0)
+                                .color(palette().blue),
+                        );
+                        ui.label(RichText::new("Taken").size(11.0).color(palette().accent));
                     });
                 });
             });
@@ -760,13 +787,13 @@ impl Zeus {
                     rect,
                     0,
                     if target {
-                        SELECTED
+                        palette().selected
                     } else if response.hovered() {
-                        HOVER
+                        palette().hover
                     } else if row % 2 == 0 {
-                        CANVAS
+                        palette().canvas
                     } else {
-                        BAR
+                        palette().bar
                     },
                 );
                 p.text(
@@ -774,7 +801,11 @@ impl Zeus {
                     Align2::LEFT_CENTER,
                     format!("{offset:08X}"),
                     code_font(13.0),
-                    if target { ACCENT } else { MUTED },
+                    if target {
+                        palette().accent
+                    } else {
+                        palette().muted
+                    },
                 );
                 for (index, &byte) in bytes.iter().enumerate() {
                     let x = rect.left()
@@ -786,14 +817,23 @@ impl Zeus {
                             pos2(x + 5.0, rect.center().y),
                             vec2(20.0, row_height - 4.0),
                         );
-                        p.rect_stroke(cell, 3, Stroke::new(1.0_f32, ACCENT), StrokeKind::Inside);
+                        p.rect_stroke(
+                            cell,
+                            3,
+                            Stroke::new(1.0_f32, palette().accent),
+                            StrokeKind::Inside,
+                        );
                     }
                     p.text(
                         pos2(x, rect.center().y),
                         Align2::LEFT_CENTER,
                         format!("{byte:02X}"),
                         code_font(12.5),
-                        if byte == 0 { MUTED } else { FG },
+                        if byte == 0 {
+                            palette().muted
+                        } else {
+                            palette().fg
+                        },
                     );
                 }
                 let ascii: String = bytes
@@ -811,7 +851,7 @@ impl Zeus {
                     Align2::LEFT_CENTER,
                     ascii,
                     code_font(12.5),
-                    SOFT,
+                    palette().soft,
                 );
                 if response.clicked() {
                     let index = response
@@ -882,7 +922,7 @@ impl Zeus {
                                         RichText::new(&analysis.hash)
                                             .monospace()
                                             .size(10.5)
-                                            .color(SOFT),
+                                            .color(palette().soft),
                                     )
                                     .sense(Sense::click()),
                                 )
@@ -895,7 +935,7 @@ impl Zeus {
                         });
                     if !analysis.warnings.is_empty() {
                         for warning in &analysis.warnings {
-                            ui.colored_label(WARM, warning);
+                            ui.colored_label(palette().warm, warning);
                         }
                     }
                     ui.add_space(14.0);
@@ -918,7 +958,7 @@ impl Zeus {
                                 if ui.link(label).clicked() {
                                     target = Some(section.address);
                                 }
-                                mono(ui, address_text(section.address), SOFT);
+                                mono(ui, address_text(section.address), palette().soft);
                                 mono(
                                     ui,
                                     if section.file_size != 0 {
@@ -926,7 +966,7 @@ impl Zeus {
                                     } else {
                                         "—".into()
                                     },
-                                    MUTED,
+                                    palette().muted,
                                 );
                                 small(ui, body_size(section.size));
                                 let access = if section.executable {
@@ -944,7 +984,7 @@ impl Zeus {
                     if !layout.libraries.is_empty() {
                         ui.collapsing(format!("Libraries ({})", layout.libraries.len()), |ui| {
                             for library in &layout.libraries {
-                                mono(ui, library, SOFT);
+                                mono(ui, library, palette().soft);
                             }
                         });
                     }
@@ -969,7 +1009,7 @@ impl Zeus {
                                                 target = Some(address);
                                             }
                                         } else {
-                                            mono(ui, &import.name, SOFT);
+                                            mono(ui, &import.name, palette().soft);
                                         }
                                     }
                                 });
@@ -998,13 +1038,21 @@ pub(super) fn filter_match(query: &str, label: &str, address: u64) -> bool {
 
 fn paint_table_row(painter: &egui::Painter, rect: Rect, response: &egui::Response, active: bool) {
     if active || response.hovered() {
-        painter.rect_filled(rect, 0, if active { SELECTED } else { HOVER });
+        painter.rect_filled(
+            rect,
+            0,
+            if active {
+                palette().selected
+            } else {
+                palette().hover
+            },
+        );
     }
     if active {
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
             0,
-            ACCENT,
+            palette().accent,
         );
     }
 }
@@ -1067,9 +1115,9 @@ fn draw_graph(
         let from = nodes[edge.from];
         let to = nodes[edge.to];
         let color = match edge.kind {
-            EdgeKind::Taken => ACCENT,
-            EdgeKind::Fallthrough => BLUE,
-            EdgeKind::Jump => MUTED,
+            EdgeKind::Taken => palette().accent,
+            EdgeKind::Fallthrough => palette().blue,
+            EdgeKind::Jump => palette().muted,
         };
         let (points, tip, arrow) = if from.top() >= to.top() {
             let start = from.right_center();
@@ -1125,11 +1173,18 @@ fn draw_graph(
             continue;
         }
         let active = active_row.is_some();
-        painter.rect_filled(rect, CornerRadius::same(6), CARD);
+        painter.rect_filled(rect, CornerRadius::same(6), palette().card);
         painter.rect_stroke(
             rect,
             6,
-            Stroke::new(1.0_f32, if active { ACCENT } else { RULE }),
+            Stroke::new(
+                1.0_f32,
+                if active {
+                    palette().accent
+                } else {
+                    palette().rule
+                },
+            ),
             StrokeKind::Inside,
         );
         let inside = painter.with_clip_rect(rect.shrink(1.0).intersect(ui.clip_rect()));
@@ -1138,12 +1193,16 @@ fn draw_graph(
             Align2::LEFT_TOP,
             address_text(node.address),
             code_font(11.5),
-            if active { ACCENT } else { SOFT },
+            if active {
+                palette().accent
+            } else {
+                palette().soft
+            },
         );
         inside.hline(
             (rect.left() + 1.0)..=(rect.right() - 1.0),
             rect.top() + header_height - 2.0,
-            Stroke::new(1.0_f32, RULE),
+            Stroke::new(1.0_f32, palette().rule),
         );
         let header = Rect::from_min_size(rect.min, vec2(node_width, header_height));
         if ui
@@ -1176,9 +1235,9 @@ fn draw_graph(
                 &instruction.mnemonic,
                 code_font(11.5),
                 match instruction.flow {
-                    Flow::Call => WARM,
-                    Flow::Conditional | Flow::Jump | Flow::Return => BLUE,
-                    Flow::Linear => ACCENT,
+                    Flow::Call => palette().warm,
+                    Flow::Conditional | Flow::Jump | Flow::Return => palette().blue,
+                    Flow::Linear => palette().accent,
                 },
             );
             let mut operands = instruction.operands.clone();
@@ -1198,7 +1257,7 @@ fn draw_graph(
                 Align2::LEFT_CENTER,
                 &operands,
                 code_font(11.5),
-                FG,
+                palette().fg,
             );
             if response.double_clicked() && target.is_some() {
                 clicked = Some((instruction.address, true));

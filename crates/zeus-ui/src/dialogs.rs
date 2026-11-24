@@ -260,7 +260,7 @@ impl Zeus {
             ui.set_width(535.0);
             ui.heading("Cross-references");
             ui.horizontal(|ui| {
-                mono(ui, address_text(address), ACCENT);
+                mono(ui, address_text(address), palette().accent);
                 if let Some(label) = label {
                     ui.add(Label::new(RichText::new(label).strong()).truncate());
                 }
@@ -369,7 +369,7 @@ impl Zeus {
         let modal = Modal::new(Id::new("annotation-dialog")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.heading(field.title());
-            mono(ui, address_text(address), ACCENT);
+            mono(ui, address_text(address), palette().accent);
             let edit = match field {
                 AnnotationField::Name => TextEdit::singleline(text)
                     .font(TextStyle::Monospace)
@@ -392,13 +392,29 @@ impl Zeus {
             .inner
         });
         if modal.inner {
-            let value = field.value(self.annotations.entry(address).or_default());
+            let before = self
+                .annotations
+                .get(&address)
+                .filter(|entry| !entry.is_empty())
+                .cloned();
+            let entry = self.annotations.entry(address).or_default();
             let new_text = match field {
-                AnnotationField::Name => text.trim(),
-                AnnotationField::Comment => text.as_str(),
+                AnnotationField::Name => text.trim().to_owned(),
+                AnnotationField::Comment => text.clone(),
             };
-            if *value != new_text {
-                *value = new_text.to_owned();
+            let current = field.value(entry);
+            if *current != new_text {
+                *current = new_text;
+                if entry.is_empty() {
+                    self.annotations.remove(&address);
+                }
+                let after = self.annotations.get(&address).cloned();
+                self.undo_stack
+                    .push(zeus_core::undo::UndoAction::SetAnnotation {
+                        address,
+                        before,
+                        after,
+                    });
                 self.dirty = true;
             }
             true

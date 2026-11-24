@@ -8,7 +8,12 @@ impl Zeus {
     }
 
     pub(super) fn inspector(&mut self, ui: &mut Ui, analysis: &Analysis) {
-        ui.label(RichText::new("Inspector").size(17.0).strong().color(FG));
+        ui.label(
+            RichText::new("Inspector")
+                .size(17.0)
+                .strong()
+                .color(palette().fg),
+        );
         ui.separator();
         ScrollArea::vertical()
             .id_salt("selection-inspector")
@@ -19,7 +24,7 @@ impl Zeus {
     fn inspect_location(&mut self, ui: &mut Ui, analysis: &Analysis) {
         let Some(address) = self.selected_address() else {
             section_label(ui, "File offset");
-            mono(ui, format!("0x{:X}", self.hex_offset), ACCENT);
+            mono(ui, format!("0x{:X}", self.hex_offset), palette().accent);
             ui.label("This offset has no mapped address.");
             return;
         };
@@ -33,7 +38,7 @@ impl Zeus {
             },
         );
         ui.horizontal(|ui| {
-            mono(ui, address_text(address), ACCENT);
+            mono(ui, address_text(address), palette().accent);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .small_button("Copy")
@@ -46,7 +51,7 @@ impl Zeus {
             });
         });
         if let Some(name) = self.name_at(analysis, address) {
-            ui.add(Label::new(RichText::new(name).monospace().color(FG)).wrap());
+            ui.add(Label::new(RichText::new(name).monospace().color(palette().fg)).wrap());
         }
         if !self.document.image_only() {
             ui.horizontal_wrapped(|ui| {
@@ -68,17 +73,27 @@ impl Zeus {
             ui.add_space(8.0);
             section_label(ui, "Assembly instruction");
             let row = &analysis.instructions[index];
-            card_frame(CARD, 9).show(ui, |ui| {
+            card_frame(palette().card, 9).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let asm = format!("{} {}", row.mnemonic, row.operands);
-                ui.add(Label::new(RichText::new(asm.trim()).monospace().color(FG)).wrap());
+                ui.add(
+                    Label::new(RichText::new(asm.trim()).monospace().color(palette().fg)).wrap(),
+                );
                 let bytes = analysis
                     .bytes_at(row.address, usize::from(row.size))
                     .iter()
                     .map(|byte| format!("{byte:02X}"))
                     .collect::<Vec<_>>()
                     .join(" ");
-                ui.add(Label::new(RichText::new(bytes).monospace().size(11.0).color(MUTED)).wrap());
+                ui.add(
+                    Label::new(
+                        RichText::new(bytes)
+                            .monospace()
+                            .size(11.0)
+                            .color(palette().muted),
+                    )
+                    .wrap(),
+                );
             });
         }
         if !self.document.image_only() {

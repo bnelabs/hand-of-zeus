@@ -51,7 +51,7 @@ impl Zeus {
                                 .truncate(),
                         );
                         ui.horizontal(|ui| {
-                            mono(ui, address_text(address), ACCENT);
+                            mono(ui, address_text(address), palette().accent);
                             small(ui, function.source);
                         });
                     });
@@ -80,7 +80,8 @@ impl Zeus {
                             ui.separator();
                             if ui
                                 .link(
-                                    RichText::new(format!("{} to review", code.review)).color(WARM),
+                                    RichText::new(format!("{} to review", code.review))
+                                        .color(palette().warm),
                                 )
                                 .on_hover_text(
                                     "Go to the next unsupported instruction or indirect target",
@@ -106,7 +107,7 @@ impl Zeus {
                         action = Some(Action::Select(selected));
                     }
                 } else {
-                    card_frame(CARD, 12).show(ui, |ui| {
+                    card_frame(palette().card, 12).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if let Some(Err(error)) = result
                             && !self
@@ -114,7 +115,7 @@ impl Zeus {
                                 .as_ref()
                                 .is_some_and(|(running, _)| *running == address)
                         {
-                            ui.colored_label(WARM, *error);
+                            ui.colored_label(palette().warm, *error);
                             if ui.button("Retry").clicked() {
                                 action = Some(Action::Retry);
                             }
@@ -158,8 +159,8 @@ fn editor(
         )),
         |ui| {
             Frame::NONE
-                .fill(CANVAS)
-                .stroke(Stroke::new(1.0_f32, RULE))
+                .fill(palette().canvas)
+                .stroke(Stroke::new(1.0_f32, palette().rule))
                 .corner_radius(9)
                 .show(ui, |ui| {
                     ui.set_min_size(vec2((rect.width() - 2.0).max(0.0), (height - 2.0).max(0.0)));
@@ -175,24 +176,24 @@ fn editor(
                             ne: 8,
                             ..Default::default()
                         },
-                        HEADER,
+                        palette().header,
                     );
                     painter.hline(
                         heading.x_range(),
                         heading.bottom(),
-                        Stroke::new(1.0_f32, RULE),
+                        Stroke::new(1.0_f32, palette().rule),
                     );
                     painter.vline(
                         heading.left() + 48.0,
                         heading.y_range(),
-                        Stroke::new(1.0_f32, FAINT),
+                        Stroke::new(1.0_f32, palette().faint),
                     );
                     painter.text(
                         pos2(heading.left() + 37.0, heading.center().y),
                         Align2::RIGHT_CENTER,
                         "1",
                         code_font(11.0),
-                        MUTED,
+                        palette().muted,
                     );
                     paint_code(
                         &painter,
@@ -240,11 +241,11 @@ fn editor(
                                 || index % 2 == 0
                             {
                                 let fill = if current {
-                                    SELECTED
+                                    palette().selected
                                 } else if response.hovered() || response.has_focus() {
-                                    HOVER
+                                    palette().hover
                                 } else {
-                                    CARD
+                                    palette().card
                                 };
                                 painter.rect_filled(rect, 0, fill);
                             }
@@ -252,22 +253,34 @@ fn editor(
                             painter.rect_filled(
                                 egui::Rect::from_min_max(rect.min, pos2(gutter, rect.bottom())),
                                 0,
-                                if current { SELECTED } else { HEADER },
+                                if current {
+                                    palette().selected
+                                } else {
+                                    palette().header
+                                },
                             );
                             if current {
                                 painter.vline(
                                     rect.left() + 1.0,
                                     rect.y_range(),
-                                    Stroke::new(2.0_f32, ACCENT),
+                                    Stroke::new(2.0_f32, palette().accent),
                                 );
                             }
-                            painter.vline(gutter, rect.y_range(), Stroke::new(1.0_f32, FAINT));
+                            painter.vline(
+                                gutter,
+                                rect.y_range(),
+                                Stroke::new(1.0_f32, palette().faint),
+                            );
                             painter.text(
                                 pos2(gutter - 11.0, rect.center().y),
                                 Align2::RIGHT_CENTER,
                                 index + 2,
                                 code_font(11.0),
-                                if current { ACCENT } else { MUTED },
+                                if current {
+                                    palette().accent
+                                } else {
+                                    palette().muted
+                                },
                             );
                             let (text, indent, kind) = line
                                 .map_or(("}", 0, LineKind::Control), |line| {
@@ -318,9 +331,9 @@ fn paint_code(painter: &egui::Painter, position: egui::Pos2, code: &str, kind: L
             code,
             font,
             if kind == LineKind::Review {
-                WARM
+                palette().warm
             } else {
-                MUTED
+                palette().muted
             },
         );
         return;
@@ -330,19 +343,21 @@ fn paint_code(painter: &egui::Painter, position: egui::Pos2, code: &str, kind: L
     for token in code.split_inclusive(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
         let word = token.trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
         let color = match word {
-            "function" | "if" | "goto" | "do" | "while" | "return" | "jump" | "call" => BLUE,
-            "entry_sp" => SOFT,
-            _ if word.starts_with("block_") => ACCENT,
-            _ if word.starts_with("load") || word.starts_with("store") => TEAL,
-            _ if word.starts_with(|ch: char| ch.is_ascii_digit()) => WARM,
-            _ => FG,
+            "function" | "if" | "goto" | "do" | "while" | "return" | "jump" | "call" => {
+                palette().blue
+            }
+            "entry_sp" => palette().soft,
+            _ if word.starts_with("block_") => palette().accent,
+            _ if word.starts_with("load") || word.starts_with("store") => palette().teal,
+            _ if word.starts_with(|ch: char| ch.is_ascii_digit()) => palette().warm,
+            _ => palette().fg,
         };
         job.append(word, 0.0, TextFormat::simple(font.clone(), color));
         job.append(
             &token[word.len()..],
             0.0,
-            TextFormat::simple(font.clone(), SOFT),
+            TextFormat::simple(font.clone(), palette().soft),
         );
     }
-    painter.galley(position, painter.layout_job(job), FG);
+    painter.galley(position, painter.layout_job(job), palette().fg);
 }

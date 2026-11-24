@@ -40,9 +40,10 @@ use zeus_analysis::{
 use zeus_core::{
     APP_NAME,
     arch::{Architecture, RawOptions},
+    db::ZeusDb,
     patch::PatchLayer,
     project::{self, Annotation, Project},
-    undo::UndoStack,
+    undo::{UndoAction, UndoStack},
 };
 use zeus_decompiler as decompiler;
 use zeus_firmware::{self as firmware, Mapping as FirmwareMapping};
@@ -312,7 +313,21 @@ impl Zeus {
         self.assistant_setup = None;
         self.search = None;
         self.firmware_ui.reset(&self.document);
+        let loaded_path = self.project_path.clone();
         self.patches = PatchLayer::default();
+        self.workstation.type_library = zeus_types::TypeLibrary::default();
+        if let Some(path) = loaded_path.as_deref().filter(|p| project::is_zeusdb(p))
+            && let Ok(db) = ZeusDb::open(path)
+        {
+            if let Ok(patches) = db.load_patches() {
+                self.patches = patches;
+            }
+            if let Ok(Some(raw_types)) = db.get_kv("type_library")
+                && let Ok(lib) = serde_json::from_str(&raw_types)
+            {
+                self.workstation.type_library = lib;
+            }
+        }
         self.undo_stack.clear();
         self.workstation.reset_document_caches();
         self.decompile_result.clear();
@@ -438,15 +453,108 @@ impl Zeus {
         if self.pending.is_some() || self.document.analysis.layout.section(address).is_none() {
             return;
         }
+        let before = self
+            .annotations
+            .get(&address)
+            .filter(|entry| !entry.is_empty())
+            .cloned();
         let annotation = self.annotations.entry(address).or_default();
         annotation.bookmarked = !annotation.bookmarked;
-        let action = if annotation.bookmarked {
+        let bookmarked = annotation.bookmarked;
+        if annotation.is_empty() {
+            self.annotations.remove(&address);
+        }
+        let after = self.annotations.get(&address).cloned();
+        self.undo_stack.push(UndoAction::SetAnnotation {
+            address,
+            before,
+            after,
+        });
+        let action = if bookmarked {
             "Bookmarked"
         } else {
             "Removed bookmark at"
         };
         self.dirty = true;
         self.notify(format!("{action} {}", address_text(address)), false);
+    }
+
+    fn undo(&mut self) {
+        if let Some(action) = self.undo_stack.undo() {
+            self.apply_undo(action, false);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(action) = self.undo_stack.redo() {
+            self.apply_undo(action, true);
+        }
+    }
+
+    fn apply_undo(&mut self, action: UndoAction, redo: bool) {
+        match action {
+            UndoAction::SetAnnotation {
+                address,
+                before,
+                after,
+            } => {
+                match if redo { after } else { before } {
+                    Some(entry) if !entry.is_empty() => {
+                        self.annotations.insert(address, entry);
+                    }
+                    _ => {
+                        self.annotations.remove(&address);
+                    }
+                }
+                self.dirty = true;
+            }
+            UndoAction::AddPatch { patch } => {
+                if redo {
+                    self.patches.insert_existing(patch);
+                } else {
+                    self.patches.remove(patch.id);
+                }
+                self.dirty = true;
+            }
+            UndoAction::RemovePatch { patch } => {
+                if redo {
+                    self.patches.remove(patch.id);
+                } else {
+                    self.patches.insert_existing(patch);
+                }
+                self.dirty = true;
+            }
+            UndoAction::TogglePatch { id, before, after } => {
+                self.patches
+                    .set_enabled(id, if redo { after } else { before });
+                self.dirty = true;
+            }
+            UndoAction::SetType {
+                name,
+                before,
+                after,
+            } => {
+                match if redo { after } else { before } {
+                    Some(header) => {
+                        let _ = self.workstation.type_library.load_c_header(&header);
+                    }
+                    None => {
+                        self.workstation.type_library.definitions.remove(&name);
+                        self.workstation.type_library.functions.remove(&name);
+                    }
+                }
+                self.decompile_result.clear();
+                self.dirty = true;
+            }
+        }
+        self.notify(
+            if redo {
+                "Redid action."
+            } else {
+                "Undid action."
+            },
+            false,
+        );
     }
 
     fn jump(&mut self, address: u64, view: Option<View>) {
@@ -776,6 +884,25 @@ impl Zeus {
         project.binary = binary;
         match project::save(&path, &project) {
             Ok(()) => {
+                if project::is_zeusdb(&path)
+                    && let Ok(db) = ZeusDb::open_or_create(&path)
+                {
+                    if let Err(err) = db.save_patches(&self.patches) {
+                        self.notify(err, true);
+                        return false;
+                    }
+                    if let Ok(encoded) = serde_json::to_string(&self.workstation.type_library)
+                        && let Err(err) = db.set_kv("type_library", Some(&encoded))
+                    {
+                        self.notify(err, true);
+                        return false;
+                    }
+                    for (name, ty) in &self.workstation.type_library.definitions {
+                        if let Ok(def_json) = serde_json::to_string(ty) {
+                            let _ = db.set_type_def(name, Some(&def_json));
+                        }
+                    }
+                }
                 self.dirty = false;
                 self.project_path = Some(path);
                 self.notify("Project saved.", false);
@@ -932,7 +1059,7 @@ impl Zeus {
                     );
                 });
                 if let Some(error) = &dialog.error {
-                    ui.colored_label(WARM, error);
+                    ui.colored_label(palette().warm, error);
                 }
                 ui.add_space(8.0);
                 if primary(ui, "Analyze file").clicked() {
@@ -1006,6 +1133,15 @@ impl Zeus {
             self.choose_firmware(ctx);
         } else if command(Key::O) {
             self.choose_binary(ctx, false);
+        }
+        if !ctx.wants_keyboard_input() {
+            if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) {
+                self.redo();
+                return;
+            } else if command(Key::Z) {
+                self.undo();
+                return;
+            }
         }
         if command(Key::S) {
             self.save_project(false);
@@ -1148,18 +1284,18 @@ impl Zeus {
             egui::SidePanel::left("functions")
                 .default_width(235.0)
                 .width_range(205.0..=340.0)
-                .frame(surface(NAV))
+                .frame(surface(palette().nav))
                 .show(ctx, |ui| self.functions(ui, &document.analysis));
         }
         if self.view.has_inspector() && self.inspector_visible(ctx) {
             egui::SidePanel::right("inspector")
                 .default_width(254.0)
                 .width_range(220.0..=350.0)
-                .frame(surface(HEADER))
+                .frame(surface(palette().header))
                 .show(ctx, |ui| self.inspector(ui, &document.analysis));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(CANVAS))
+            .frame(egui::Frame::NONE.fill(palette().canvas))
             .show(ctx, |ui| {
                 if self.workstation.split_view
                     && !document.image_only()
@@ -1201,7 +1337,7 @@ impl Zeus {
 
 impl eframe::App for Zeus {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        CANVAS.to_normalized_gamma_f32()
+        palette().canvas.to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -1811,5 +1947,95 @@ mod tests {
         assert_eq!(app.view, View::Firmware);
         app.browse_history(true);
         assert_eq!(app.hex_offset, 0x8000);
+    }
+
+    #[test]
+    fn zeusdb_persists_patches_and_types_across_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("workspace.zeusdb");
+        let context = Context::default();
+        let document = Document::sample().unwrap();
+        let main_addr = document.analysis.by_name("_main").unwrap();
+        let main_off = document.analysis.layout.file_offset(main_addr).unwrap();
+        let mut app = Zeus::new(
+            &context,
+            Opened {
+                document,
+                project: None,
+            },
+            None,
+        );
+        app.patches
+            .record(
+                &app.document.analysis.bytes,
+                main_off,
+                Some(main_addr),
+                vec![0x1f, 0x20, 0x03, 0xd5],
+                "nop main",
+            )
+            .unwrap();
+        app.workstation
+            .type_library
+            .load_c_header("struct Frame { uint32_t tag; uint64_t val; };")
+            .unwrap();
+        app.project_path = Some(db_path.clone());
+        assert!(app.save_project(false));
+        assert!(!app.dirty);
+
+        let reopened = open_project(db_path, &mut |_| {}).unwrap();
+        let restored = Zeus::new(&context, reopened, None);
+        assert_eq!(restored.patches.active_count(), 1);
+        assert_eq!(restored.patches.patches()[0].description, "nop main");
+        assert!(restored.workstation.type_library.get("Frame").is_some());
+    }
+
+    #[test]
+    fn undo_redo_restores_annotations_and_patches() {
+        let context = Context::default();
+        let document = Document::sample().unwrap();
+        let main_addr = document.analysis.by_name("_main").unwrap();
+        let main_off = document.analysis.layout.file_offset(main_addr).unwrap();
+        let mut app = Zeus::new(
+            &context,
+            Opened {
+                document,
+                project: None,
+            },
+            None,
+        );
+        app.toggle_bookmark(main_addr);
+        assert!(app.annotations[&main_addr].bookmarked);
+        app.undo();
+        assert!(!app.annotations.contains_key(&main_addr));
+        app.redo();
+        assert!(app.annotations[&main_addr].bookmarked);
+
+        app.patches
+            .record(
+                &app.document.analysis.bytes,
+                main_off,
+                Some(main_addr),
+                vec![0x1f, 0x20, 0x03, 0xd5],
+                "nop",
+            )
+            .unwrap();
+        let patch = app.patches.patches()[0].clone();
+        app.undo_stack.push(UndoAction::AddPatch { patch });
+        assert_eq!(app.patches.active_count(), 1);
+        app.undo();
+        assert_eq!(app.patches.active_count(), 0);
+        app.redo();
+        assert_eq!(app.patches.active_count(), 1);
+    }
+
+    #[test]
+    fn dark_theme_switches_palette_colors() {
+        let context = Context::default();
+        configure_theme(&context, false);
+        assert_eq!(palette().canvas, LIGHT.canvas);
+        configure_theme(&context, true);
+        assert_eq!(palette().canvas, DARK.canvas);
+        assert_ne!(DARK.canvas, LIGHT.canvas);
+        configure_theme(&context, false);
     }
 }

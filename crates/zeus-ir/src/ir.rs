@@ -1,0 +1,206 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use zeus_core::arch::Architecture;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum Space {
+    Register,
+    Ram,
+    Stack,
+    Constant,
+    Temp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct VarNode {
+    pub space: Space,
+    pub offset: u64,
+    pub size: u16,
+    pub name: Option<String>,
+    /// SSA version subscript (0 = pre-SSA / initial entry value).
+    #[serde(default)]
+    pub version: u32,
+}
+
+impl VarNode {
+    pub fn reg(name: impl Into<String>, size: u16) -> Self {
+        let name = name.into();
+        let offset = fnv1a_64(name.as_bytes());
+        Self {
+            space: Space::Register,
+            offset,
+            size,
+            name: Some(name),
+            version: 0,
+        }
+    }
+
+    pub fn temp(id: u64, size: u16) -> Self {
+        Self {
+            space: Space::Temp,
+            offset: id,
+            size,
+            name: Some(format!("t{id}")),
+            version: 0,
+        }
+    }
+
+    pub fn constant(value: u64, size: u16) -> Self {
+        Self {
+            space: Space::Constant,
+            offset: value,
+            size,
+            name: None,
+            version: 0,
+        }
+    }
+
+    pub fn stack(offset: i64, size: u16) -> Self {
+        let name = if offset < 0 {
+            format!("local_{:x}", offset.unsigned_abs())
+        } else {
+            format!("arg_stack_{:x}", offset as u64)
+        };
+        Self {
+            space: Space::Stack,
+            offset: offset as u64,
+            size,
+            name: Some(name),
+            version: 0,
+        }
+    }
+
+    pub fn base_key(&self) -> (Space, u64) {
+        (self.space, self.offset)
+    }
+
+    pub fn is_ssa_trackable(&self) -> bool {
+        matches!(self.space, Space::Register | Space::Temp | Space::Stack)
+    }
+
+    pub fn with_version(&self, version: u32) -> Self {
+        let mut copy = self.clone();
+        copy.version = version;
+        copy
+    }
+}
+
+impl fmt::Display for VarNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.space {
+            Space::Constant => {
+                if self.offset <= 9 {
+                    write!(f, "{}", self.offset)
+                } else {
+                    write!(f, "0x{:X}", self.offset)
+                }
+            }
+            _ => {
+                let base = self.name.as_deref().unwrap_or("v");
+                if self.version > 0 {
+                    write!(f, "{base}_{}", self.version)
+                } else {
+                    write!(f, "{base}")
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum Op {
+    Copy,
+    Load,
+    Store,
+    Add,
+    Sub,
+    Mul,
+    UDiv,
+    SDiv,
+    URem,
+    SRem,
+    And,
+    Or,
+    Xor,
+    Not,
+    Neg,
+    Shl,
+    LShr,
+    AShr,
+    ZExt,
+    SExt,
+    Trunc,
+    Eq,
+    Ne,
+    ULt,
+    ULe,
+    SLt,
+    SLe,
+    Branch,
+    CBranch,
+    BranchInd,
+    Call,
+    CallInd,
+    Return,
+    Phi,
+    Nop,
+    Unimplemented,
+}
+
+impl Op {
+    pub fn has_side_effects(self) -> bool {
+        matches!(
+            self,
+            Self::Store
+                | Self::Branch
+                | Self::CBranch
+                | Self::BranchInd
+                | Self::Call
+                | Self::CallInd
+                | Self::Return
+                | Self::Unimplemented
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ZirInsn {
+    pub address: u64,
+    pub op: Op,
+    pub output: Option<VarNode>,
+    pub inputs: Vec<VarNode>,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ZirBlock {
+    pub id: usize,
+    pub start_address: u64,
+    pub insns: Vec<ZirInsn>,
+    pub predecessors: Vec<usize>,
+    pub successors: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ZirFunction {
+    pub name: String,
+    pub architecture: Architecture,
+    pub entry: usize,
+    pub blocks: Vec<ZirBlock>,
+    pub is_ssa: bool,
+}
+
+impl ZirFunction {
+    pub fn instruction_count(&self) -> usize {
+        self.blocks.iter().map(|b| b.insns.len()).sum()
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}

@@ -1,5 +1,8 @@
 mod frame;
 mod lift;
+pub mod ssa_decompile;
+
+pub use ssa_decompile::{SsaDecompileResult, decompile_ssa};
 
 use frame::Frame;
 use lift::{condition, lower};
@@ -8,7 +11,7 @@ use zeus_analysis::analysis::{Analysis, EdgeKind, Graph};
 use zeus_arch::decode::{Flow, Instruction};
 use zeus_core::arch::Architecture;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
     Statement,
     Control,
@@ -16,6 +19,7 @@ pub enum LineKind {
     Review,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub address: u64,
     pub indent: usize,
@@ -23,6 +27,7 @@ pub struct Line {
     pub kind: LineKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pseudocode {
     pub lines: Vec<Line>,
     pub instructions: usize,

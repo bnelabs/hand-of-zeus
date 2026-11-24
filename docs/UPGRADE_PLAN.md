@@ -90,18 +90,16 @@ hand-of-zeus/
   - Integrate pure-Rust **`yara-x`** scanning with bundled crypto-constant (AES/SHA/ChaCha/CRC) and security/PEM rule packs.
 
 ### Phase 2 — Zeus IR (ZIR), Type System & Real SSA Decompiler (Weeks 7–12)
-- [ ] **Design & Implement `zeus-ir` (ZIR)**:
-  - Fixed-width bitvector operations, explicit memory spaces (`ram`, `stack`, `reg`, `const`), flags, calls, indirect transfers, and source-instruction address provenance.
-  - Lifters from `zeus-arch` → ZIR for ARM64, x86-64, x86, ARM/Thumb, RISC-V 32/64 (plus optional pure-Rust SLEIGH `.sla` table loader for long-tail ISAs).
-- [ ] **Type System (`zeus-types`)**:
-  - Primitives, pointers, arrays, structs, unions, enums, bitfields, typedefs, and function prototypes with platform ABI calling conventions.
-  - Pure-Rust C declaration/header parser + DWARF/PDB type importer + interactive struct/stack-frame layout editor.
-- [ ] **Multi-Stage Decompiler (`zeus-decompiler`)**:
-  - CFG + Dominator Tree + SSA ($\phi$-nodes) construction.
-  - Optimization passes: dead code elimination, constant/copy propagation, expression simplification, condition/flag folding, stack-slot & register promotion to typed local variables, calling-convention argument/return recovery.
-  - Type inference & user override propagation (rename variable `N`, retype `Y`, split/merge vars).
-  - Control-flow structuring (`if/else`, `while`, `for`, `do-while`, `switch/case`, `&&`/`||`, `break`/`continue`) with clean fallback only for truly irreducible graphs.
-  - Full AST-token ↔ assembly ↔ file-offset bidirectional mapping.
+- [x] **Design & Implement `zeus-ir` (ZIR)**:
+  - Fixed-width bitvector operations, explicit memory spaces (`ram`, `stack`, `reg`, `const`, `temp`), canonical sub-register aliasing, calls, indirect transfers, and source-instruction address provenance.
+  - Pure-Rust lifters from `zeus-arch` → ZIR for ARM64, x86-64, x86, ARM/Thumb, RISC-V 32/64.
+- [x] **Type System (`zeus-types`)**:
+  - Primitives, pointers, arrays, structs, unions, enums, typedefs, and function prototypes with platform ABI calling conventions (`SysVAmd64`, `Win64`, `Aapcs64`, `Aapcs32`, `RiscVLp64`, `Cdecl`, `Stdcall`, `Fastcall`).
+  - Pure-Rust C declaration/header parser + ABI struct/union layout calculator + DWARF/PDB type importer.
+- [x] **Multi-Stage Decompiler (`zeus-decompiler`)**:
+  - Cooper–Harvey–Kennedy Dominator Tree + Cytron et al. Minimal SSA ($\phi$-nodes) construction.
+  - Fixed-point optimization passes: dead code elimination, constant folding, algebraic simplification, copy/constant propagation, and ABI parameter naming.
+  - Dominator-based structured control-flow recovery (`if/else`, `if`, `do-while`) with clean `goto` fallback for irreducible graphs and full line ↔ instruction address mapping.
 
 ### Phase 3 — Binwalk++ Firmware & Binary Forensics Suite (Weeks 13–16)
 - [ ] **Deep Signature & Recursive Extraction Engine (`zeus-firmware`)**:

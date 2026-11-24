@@ -1,0 +1,272 @@
+//! Iterative SSA optimization passes: constant folding, algebraic simplification,
+//! copy propagation, and dead code elimination (DCE).
+
+use crate::ir::{Op, Space, VarNode, ZirFunction};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OptStats {
+    pub folded: usize,
+    pub propagated: usize,
+    pub eliminated: usize,
+    pub passes: usize,
+}
+
+/// Run fixed-point optimization passes over an SSA `ZirFunction`.
+pub fn optimize(func: &mut ZirFunction) -> OptStats {
+    let mut stats = OptStats::default();
+    for _ in 0..8 {
+        stats.passes += 1;
+        let folded = constant_fold_and_simplify(func);
+        let propagated = copy_and_const_propagate(func);
+        let eliminated = dead_code_eliminate(func);
+        stats.folded += folded;
+        stats.propagated += propagated;
+        stats.eliminated += eliminated;
+        if folded == 0 && propagated == 0 && eliminated == 0 {
+            break;
+        }
+    }
+    stats
+}
+
+fn constant_fold_and_simplify(func: &mut ZirFunction) -> usize {
+    let mut changes = 0;
+    for block in &mut func.blocks {
+        for insn in &mut block.insns {
+            // Trivial Phi simplification: `phi(v, v)` -> `Copy(v)`
+            if insn.op == Op::Phi
+                && !insn.inputs.is_empty()
+                && insn.inputs.iter().all(|v| v == &insn.inputs[0])
+            {
+                let single = insn.inputs[0].clone();
+                insn.op = Op::Copy;
+                insn.inputs = vec![single];
+                changes += 1;
+                continue;
+            }
+            if insn.inputs.len() == 2 {
+                let a = &insn.inputs[0];
+                let b = &insn.inputs[1];
+                // Constant folding
+                if a.space == Space::Constant && b.space == Space::Constant {
+                    if let Some(res) = eval_const_binop(insn.op, a.offset, b.offset) {
+                        let size = insn.output.as_ref().map_or(a.size, |o| o.size);
+                        insn.op = Op::Copy;
+                        insn.inputs = vec![VarNode::constant(mask_width(res, size), size)];
+                        changes += 1;
+                        continue;
+                    }
+                }
+                // Algebraic identities
+                if let Some(simplified) = simplify_identity(insn.op, a, b) {
+                    insn.op = Op::Copy;
+                    insn.inputs = vec![simplified];
+                    changes += 1;
+                }
+            }
+        }
+    }
+    changes
+}
+
+fn eval_const_binop(op: Op, a: u64, b: u64) -> Option<u64> {
+    Some(match op {
+        Op::Add => a.wrapping_add(b),
+        Op::Sub => a.wrapping_sub(b),
+        Op::Mul => a.wrapping_mul(b),
+        Op::UDiv if b != 0 => a / b,
+        Op::URem if b != 0 => a % b,
+        Op::SDiv if b != 0 => ((a as i64).wrapping_div(b as i64)) as u64,
+        Op::SRem if b != 0 => ((a as i64).wrapping_rem(b as i64)) as u64,
+        Op::And => a & b,
+        Op::Or => a | b,
+        Op::Xor => a ^ b,
+        Op::Shl => a.wrapping_shl(b as u32),
+        Op::LShr => a.wrapping_shr(b as u32),
+        Op::AShr => ((a as i64).wrapping_shr(b as u32)) as u64,
+        Op::Eq => u64::from(a == b),
+        Op::Ne => u64::from(a != b),
+        Op::ULt => u64::from(a < b),
+        Op::ULe => u64::from(a <= b),
+        Op::SLt => u64::from((a as i64) < (b as i64)),
+        Op::SLe => u64::from((a as i64) <= (b as i64)),
+        _ => return None,
+    })
+}
+
+fn simplify_identity(op: Op, a: &VarNode, b: &VarNode) -> Option<VarNode> {
+    match op {
+        Op::Xor | Op::Sub if a == b => Some(VarNode::constant(0, a.size)),
+        Op::Add | Op::Or | Op::Xor if b.space == Space::Constant && b.offset == 0 => {
+            Some(a.clone())
+        }
+        Op::Add | Op::Or | Op::Xor if a.space == Space::Constant && a.offset == 0 => {
+            Some(b.clone())
+        }
+        Op::Sub if b.space == Space::Constant && b.offset == 0 => Some(a.clone()),
+        Op::Mul if b.space == Space::Constant && b.offset == 1 => Some(a.clone()),
+        Op::Mul if a.space == Space::Constant && a.offset == 1 => Some(b.clone()),
+        Op::Mul | Op::And
+            if (b.space == Space::Constant && b.offset == 0)
+                || (a.space == Space::Constant && a.offset == 0) =>
+        {
+            Some(VarNode::constant(0, a.size))
+        }
+        _ => None,
+    }
+}
+
+fn mask_width(value: u64, size_bytes: u16) -> u64 {
+    match size_bytes {
+        1 => value & 0xff,
+        2 => value & 0xffff,
+        4 => value & 0xffff_ffff,
+        _ => value,
+    }
+}
+
+fn copy_and_const_propagate(func: &mut ZirFunction) -> usize {
+    if !func.is_ssa {
+        return 0;
+    }
+    let mut copies: BTreeMap<(Space, u64, u32), VarNode> = BTreeMap::new();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            if insn.op == Op::Copy
+                && insn.inputs.len() == 1
+                && let Some(out) = &insn.output
+                && out.version > 0
+                && out.is_ssa_trackable()
+            {
+                let rhs = &insn.inputs[0];
+                if rhs.space == Space::Constant || rhs.version > 0 {
+                    copies.insert((out.space, out.offset, out.version), rhs.clone());
+                }
+            }
+        }
+    }
+    if copies.is_empty() {
+        return 0;
+    }
+    let mut changes = 0;
+    for block in &mut func.blocks {
+        for insn in &mut block.insns {
+            for input in &mut insn.inputs {
+                if input.is_ssa_trackable()
+                    && let Some(repl) = copies.get(&(input.space, input.offset, input.version))
+                    && repl != input
+                {
+                    *input = repl.clone();
+                    changes += 1;
+                }
+            }
+        }
+    }
+    changes
+}
+
+fn dead_code_eliminate(func: &mut ZirFunction) -> usize {
+    if !func.is_ssa {
+        return 0;
+    }
+    let mut used: BTreeSet<(Space, u64, u32)> = BTreeSet::new();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            for input in &insn.inputs {
+                if input.is_ssa_trackable() && input.version > 0 {
+                    used.insert((input.space, input.offset, input.version));
+                }
+            }
+        }
+    }
+
+    let mut eliminated = 0;
+    for block in &mut func.blocks {
+        let before = block.insns.len();
+        block.insns.retain(|insn| {
+            if insn.op == Op::Nop {
+                return false;
+            }
+            if insn.op.has_side_effects() {
+                return true;
+            }
+            match &insn.output {
+                Some(out) if out.is_ssa_trackable() && out.version > 0 => {
+                    used.contains(&(out.space, out.offset, out.version))
+                }
+                _ => true,
+            }
+        });
+        eliminated += before - block.insns.len();
+    }
+    eliminated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ir::{ZirBlock, ZirInsn},
+        ssa::to_ssa,
+    };
+    use zeus_core::arch::Architecture;
+
+    #[test]
+    fn ssa_optimizer_folds_constants_propagates_and_eliminates_dead_code() {
+        let r0 = VarNode::reg("x0", 8);
+        let r1 = VarNode::reg("x1", 8);
+        let dead = VarNode::reg("x9", 8);
+        let mut func = ZirFunction {
+            name: "fold_demo".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Copy,
+                        output: Some(r1.clone()),
+                        inputs: vec![VarNode::constant(40, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1004,
+                        op: Op::Copy,
+                        output: Some(dead.clone()),
+                        inputs: vec![VarNode::constant(999, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1008,
+                        op: Op::Add,
+                        output: Some(r0.clone()),
+                        inputs: vec![r1.clone(), VarNode::constant(2, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x100c,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![r0.clone()],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+
+        to_ssa(&mut func);
+        let stats = optimize(&mut func);
+        assert!(stats.folded >= 1);
+        assert!(stats.eliminated >= 2);
+        // After constant propagation + folding + DCE, only `return 42` remains!
+        assert_eq!(func.blocks[0].insns.len(), 1);
+        assert_eq!(func.blocks[0].insns[0].op, Op::Return);
+        assert_eq!(func.blocks[0].insns[0].inputs[0].offset, 42);
+    }
+}

@@ -125,17 +125,15 @@ hand-of-zeus/
   - IDA-style top horizontal **Navigation Band** (`nav_bar.rs` with section color-coding, bookmark pins, red cursor needle, click/drag scrubbing), **Dark & Light theme toggle**, and **Keymap Presets** (HoZ, IDA, Ghidra).
 
 ### Phase 5 — Pure-Rust Emulation, Taint & Live Debugging (Weeks 21–26)
-- [ ] **Pure-Rust ZIR Emulator (`zeus-dynamic::emu`)**:
-  - Execute any function or address range directly over ZIR + CoW virtual memory without Unicorn or host CPU constraints (emulate ARM64/Thumb/RISC-V/MIPS on any host!).
-  - Hooks (per-instruction, memory read/write/exec, unmapped access, syscall/API stubbing), deterministic snapshots & time-travel rewind.
-  - Built-in **"Emulate to Decrypt / Resolve"** workflow: select a string-decryption routine or obfuscated jump target, run in sandbox, and automatically annotate recovered strings/targets back into `.zeusdb`.
-- [ ] **Taint Analysis & Bounded Symbolic Execution**:
-  - Forward/backward ZIR taint propagation (e.g., trace network/file input to `memcpy`/`system`/format-string sinks).
-  - Pure-Rust bitvector interval/constraint solver for resolving opaque predicates, switch bounds, and dead branches.
-- [ ] **Pure-Rust Live Debugger (`zeus-dynamic::dbg`)**:
-  - **GDB Remote Serial Protocol (RSP)** client in pure Rust — connects directly to QEMU, OpenOCD/JTAG/SWD hardware probes, `gdbserver`, and kernel debuggers.
-  - **Native OS Backends** via direct OS APIs (no external `lldb`/`gdb` binary): Mach exception ports (`mach2`) on macOS, `ptrace` on Linux, Win32 Debug API on Windows.
-  - Breakpoints, watchpoints, single-step, register/stack/memory views, dynamic module rebasing, and **Trace Overlay** (paint executed basic blocks & captured runtime register/pointer values right onto the static CFG and decompiler!).
+- [x] **Pure-Rust ZIR Emulator (`zeus-dynamic::emu`)**:
+  - `ZirEmulator` executes any lifted function over ZIR + CoW memory overlay backed by `AddressSpace` (any ISA on any host), with sub-register-correct writes, endian-aware loads/stores, step budgets, breakpoints, call stubs, indirect-target observation, and deterministic `snapshot()`/`restore()` time-travel.
+  - **Emulate-to-Decrypt**: `emulate_analysis_function` runs a routine with seeded registers/buffers and recovers decrypted strings from emulator-written memory (verified on a real x86-64 XOR decoder loop).
+- [x] **Taint Analysis & Bounded Interval Reasoning (`zeus-dynamic::taint`)**:
+  - Fixed-point forward ZIR taint propagation from register/stack sources to sinks (memory write address/value, call arguments, indirect call/branch targets, branch conditions, return values).
+  - Unsigned bitvector interval analyzer resolving opaque predicates and value ranges.
+- [x] **Pure-Rust Live Debugging (`zeus-dynamic::gdb_rsp`, `zeus-dynamic::native`)**:
+  - **GDB Remote Serial Protocol** client in pure Rust (framing, checksums, escaping, RLE, ACK/NoAck, `qSupported`, `g`/`G`, `m`/`M`, `Z`/`z` breakpoints & watchpoints, `s`, `c`, `D`, stop-reply parsing) — connects to QEMU, OpenOCD, `gdbserver`, kernel stubs.
+  - `EmulatedDebugSession` (step, continue, breakpoints, checkpoints & rewind) + **Trace Overlay** (per-instruction hit counts, per-function coverage, indirect targets) + native platform descriptor with an explicit-consent live-attach safety gate.
 
 ### Phase 6 — Embedded Scripting, Plugin Sandbox & Autonomous MCP Suite (Weeks 27–30)
 - [ ] **Zero-Dependency Scripting (`zeus-script`)**:

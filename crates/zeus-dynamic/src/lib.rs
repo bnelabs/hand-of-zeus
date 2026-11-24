@@ -1,7 +1,23 @@
-//! Dynamic analysis primitives: emulation state, breakpoints, and trace records.
-//!
-//! Phase 5 implements the pure-Rust ZIR virtual machine, taint/symbolic engine,
-//! GDB Remote Serial Protocol (RSP) client, and direct OS debuggers.
+//! Dynamic analysis, emulation, taint/interval reasoning, and pure-Rust live debugging.
+
+pub mod emu;
+pub mod gdb_rsp;
+pub mod native;
+pub mod taint;
+
+pub use emu::{
+    EmuResult, EmuSnapshot, EmuStopReason, ZirEmulator, emulate_analysis_function,
+    lift_analysis_function,
+};
+pub use gdb_rsp::{GdbRspClient, StopReply};
+pub use native::{
+    EmulatedDebugSession, NativePlatformInfo, TraceOverlay, native_platform_info,
+    validate_live_attach_consent,
+};
+pub use taint::{
+    Interval, IntervalReport, OpaquePredicate, TaintReport, TaintSinkHit, TaintSinkKind,
+    TaintSource, analyze_intervals, analyze_taint, analyze_taint_on_analysis,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -362,7 +362,12 @@ fn lift_instruction(
             });
         }
         "ldr" | "ldrb" | "ldrh" | "ldur" | "lw" | "ld" | "lwu" | "lh" | "lb" if ops.len() >= 2 => {
-            let dst = parse_atom(arch, ops[0]);
+            let mut dst = parse_atom(arch, ops[0]);
+            if matches!(mnem, "ldrb" | "lb") {
+                dst.size = 1;
+            } else if matches!(mnem, "ldrh" | "lh") {
+                dst.size = 2;
+            }
             let addr_node = mem_expr(arch, ops[1], insn.data_target);
             out.push(ZirInsn {
                 address: addr,
@@ -373,7 +378,12 @@ fn lift_instruction(
             });
         }
         "str" | "strb" | "strh" | "stur" | "sw" | "sd" | "sh" | "sb" if ops.len() >= 2 => {
-            let val = parse_atom(arch, ops[0]);
+            let mut val = parse_atom(arch, ops[0]);
+            if matches!(mnem, "strb" | "sb") {
+                val.size = 1;
+            } else if matches!(mnem, "strh" | "sh") {
+                val.size = 2;
+            }
             let addr_node = mem_expr(arch, ops[1], insn.data_target);
             out.push(ZirInsn {
                 address: addr,
@@ -452,6 +462,18 @@ fn lift_instruction(
             if matches!(mnem, "adds" | "ands" | "orrs" | "eors" | "sub" | "xor") {
                 *last_cmp = Some((dst, VarNode::constant(0, w)));
             }
+        }
+        "inc" | "dec" if !ops.is_empty() => {
+            let dst = parse_atom(arch, ops[0]);
+            let op = if mnem == "inc" { Op::Add } else { Op::Sub };
+            out.push(ZirInsn {
+                address: addr,
+                op,
+                output: Some(dst.clone()),
+                inputs: vec![dst.clone(), VarNode::constant(1, dst.size)],
+                note: None,
+            });
+            *last_cmp = Some((dst, VarNode::constant(0, w)));
         }
         "neg" | "negs" | "not" | "mvn" if !ops.is_empty() => {
             let dst = parse_atom(arch, ops[0]);

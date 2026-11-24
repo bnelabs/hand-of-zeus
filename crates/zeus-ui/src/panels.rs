@@ -10,7 +10,7 @@ use zeus_dynamic::{
     analyze_taint_on_analysis, emulate_analysis_function, lift_analysis_function,
 };
 use zeus_firmware::{ExtractionNode, decompile_dtb_to_dts, extract_recursive, parse_cmsis_svd};
-use zeus_script::{DEFAULT_FUEL, WasmPlugin, ZeusScript};
+use zeus_script::{DEFAULT_FUEL, ScriptMutation, WasmPlugin, ZeusScript};
 
 impl Zeus {
     pub(super) fn emulation_taint_window(&mut self, ctx: &Context) {
@@ -324,20 +324,29 @@ impl Zeus {
                     if primary(ui, "Run Rhai Script").clicked() {
                         let types = Arc::new(self.workstation.type_library.clone());
                         let mut engine = ZeusScript::with_types(Arc::clone(&self.document), types);
-                        self.workstation.script_output = Some(
-                            engine
-                                .run(&self.workstation.script_source)
-                                .map(|r| {
-                                    let mut out = r.stdout;
-                                    if let Some(ret) = r.return_value {
-                                        if !out.is_empty() && !out.ends_with('\n') {
-                                            out.push('\n');
-                                        }
-                                        out.push_str(&format!("=> {ret}"));
+                        let res = engine.run(&self.workstation.script_source);
+                        self.workstation.script_output = Some(match res {
+                            Ok(r) => {
+                                let applied = self.apply_script_mutations(r.mutations);
+                                let mut out = r.stdout;
+                                if applied > 0 {
+                                    if !out.is_empty() && !out.ends_with('\n') {
+                                        out.push('\n');
                                     }
-                                    out
-                                }),
-                        );
+                                    out.push_str(&format!(
+                                        "Applied {applied} workspace mutation(s)."
+                                    ));
+                                }
+                                if let Some(ret) = r.return_value {
+                                    if !out.is_empty() && !out.ends_with('\n') {
+                                        out.push('\n');
+                                    }
+                                    out.push_str(&format!("=> {ret}"));
+                                }
+                                Ok(out)
+                            }
+                            Err(err) => Err(err),
+                        });
                     }
                     if ui.button("Load & Run .wat/.wasm Plugin…").clicked()
                         && let Some(path) = rfd::FileDialog::new()
@@ -594,6 +603,156 @@ impl Zeus {
                 });
             });
         self.workstation.show_firmware_forensics_panel = open;
+    }
+
+    pub(super) fn apply_script_mutations(&mut self, mutations: Vec<ScriptMutation>) -> usize {
+        if mutations.is_empty() {
+            return 0;
+        }
+        let mut applied = 0_usize;
+        let mut sync_patches = false;
+        let mut clear_decompile = false;
+        let arch = self.document.analysis.layout.architecture;
+        for mutation in mutations {
+            match mutation {
+                ScriptMutation::Rename { address, name } => {
+                    let before = self
+                        .annotations
+                        .get(&address)
+                        .filter(|e| !e.is_empty())
+                        .cloned();
+                    let entry = self.annotations.entry(address).or_default();
+                    entry.label = name;
+                    if entry.is_empty() {
+                        self.annotations.remove(&address);
+                    }
+                    let after = self.annotations.get(&address).cloned();
+                    self.undo_stack.push(UndoAction::SetAnnotation {
+                        address,
+                        before,
+                        after,
+                    });
+                    applied += 1;
+                }
+                ScriptMutation::SetComment { address, note } => {
+                    let before = self
+                        .annotations
+                        .get(&address)
+                        .filter(|e| !e.is_empty())
+                        .cloned();
+                    let entry = self.annotations.entry(address).or_default();
+                    entry.note = note;
+                    if entry.is_empty() {
+                        self.annotations.remove(&address);
+                    }
+                    let after = self.annotations.get(&address).cloned();
+                    self.undo_stack.push(UndoAction::SetAnnotation {
+                        address,
+                        before,
+                        after,
+                    });
+                    applied += 1;
+                }
+                ScriptMutation::SetBookmark {
+                    address,
+                    bookmarked,
+                } => {
+                    let before = self
+                        .annotations
+                        .get(&address)
+                        .filter(|e| !e.is_empty())
+                        .cloned();
+                    let entry = self.annotations.entry(address).or_default();
+                    entry.bookmarked = bookmarked;
+                    if entry.is_empty() {
+                        self.annotations.remove(&address);
+                    }
+                    let after = self.annotations.get(&address).cloned();
+                    self.undo_stack.push(UndoAction::SetAnnotation {
+                        address,
+                        before,
+                        after,
+                    });
+                    applied += 1;
+                }
+                ScriptMutation::PatchBytes {
+                    file_offset,
+                    address,
+                    bytes,
+                    description,
+                } => {
+                    if self
+                        .patches
+                        .record(
+                            &self.original_bytes,
+                            file_offset,
+                            address,
+                            bytes,
+                            description,
+                        )
+                        .is_ok()
+                    {
+                        if let Some(patch) = self.patches.patches().last().cloned() {
+                            self.undo_stack.push(UndoAction::AddPatch { patch });
+                        }
+                        sync_patches = true;
+                        applied += 1;
+                    }
+                }
+                ScriptMutation::PatchAsm { address, asm } => {
+                    if let Ok(bytes) = zeus_arch::assemble_line(arch, address, &asm)
+                        && let Some(off) = self.document.analysis.layout.file_offset(address)
+                        && self
+                            .patches
+                            .record(
+                                &self.original_bytes,
+                                off,
+                                Some(address),
+                                bytes,
+                                format!("script asm: {asm}"),
+                            )
+                            .is_ok()
+                    {
+                        if let Some(patch) = self.patches.patches().last().cloned() {
+                            self.undo_stack.push(UndoAction::AddPatch { patch });
+                        }
+                        sync_patches = true;
+                        applied += 1;
+                    }
+                }
+                ScriptMutation::DefineTypes { c_header } => {
+                    if self
+                        .workstation
+                        .type_library
+                        .load_c_header(&c_header)
+                        .is_ok()
+                    {
+                        clear_decompile = true;
+                        applied += 1;
+                    }
+                }
+                ScriptMutation::CreateFunction { address, name } => {
+                    if Arc::make_mut(&mut self.document)
+                        .analysis
+                        .define_code(address, 512, name)
+                    {
+                        self.graph = None;
+                        clear_decompile = true;
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        if sync_patches {
+            self.sync_live_patches();
+        } else if clear_decompile {
+            self.decompile_result.clear();
+            self.decompile_job = None;
+        }
+        if applied > 0 {
+            self.dirty = true;
+        }
+        applied
     }
 }
 

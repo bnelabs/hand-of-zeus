@@ -112,6 +112,24 @@ impl PatchLayer {
         bytes
     }
 
+    /// File-offset ranges currently modified by active patches.
+    pub fn active_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        self.patches
+            .iter()
+            .filter(|patch| patch.enabled && !patch.replacement.is_empty())
+            .map(|patch| patch.file_offset..patch.file_offset + patch.replacement.len())
+            .collect()
+    }
+
+    /// Return whether a specific file offset is covered by any enabled patch.
+    pub fn is_offset_patched(&self, file_offset: usize) -> bool {
+        self.patches.iter().any(|patch| {
+            patch.enabled
+                && file_offset >= patch.file_offset
+                && file_offset < patch.file_offset.saturating_add(patch.replacement.len())
+        })
+    }
+
     /// Read a range of bytes with active patches overlaid without copying the whole binary.
     pub fn read_range(&self, source: &[u8], file_offset: usize, length: usize) -> Option<Vec<u8>> {
         let end = file_offset.checked_add(length)?;

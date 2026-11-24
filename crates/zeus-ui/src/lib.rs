@@ -200,6 +200,8 @@ struct Zeus {
     graph: Option<(u64, Result<Graph, &'static str>)>,
     decompile_result: BTreeMap<u64, DecompileResult>,
     decompile_job: Option<(u64, mpsc::Receiver<DecompileResult>)>,
+    original_bytes: Arc<[u8]>,
+    live_patched_ranges: Vec<std::ops::Range<usize>>,
     patches: PatchLayer,
     undo_stack: UndoStack,
     keymap: KeymapPreset,
@@ -210,6 +212,7 @@ struct Zeus {
 impl Zeus {
     fn new(ctx: &Context, opened: Opened, capture: Option<Capture>) -> Self {
         configure(ctx);
+        let original_bytes = Arc::clone(&opened.document.analysis.bytes);
         let mut zeus = Self {
             icon: icon::toolbar(ctx),
             address: 0,
@@ -245,6 +248,8 @@ impl Zeus {
             graph: None,
             decompile_result: BTreeMap::new(),
             decompile_job: None,
+            original_bytes,
+            live_patched_ranges: Vec::new(),
             patches: PatchLayer::new(),
             undo_stack: UndoStack::default(),
             keymap: KeymapPreset::default(),
@@ -316,6 +321,8 @@ impl Zeus {
         self.search = None;
         self.firmware_ui.reset(&self.document);
         let loaded_path = self.project_path.clone();
+        self.original_bytes = Arc::clone(&self.document.analysis.bytes);
+        self.live_patched_ranges.clear();
         self.patches = PatchLayer::default();
         self.workstation.type_library = zeus_types::TypeLibrary::default();
         if let Some(path) = loaded_path.as_deref().filter(|p| project::is_zeusdb(p))
@@ -329,6 +336,18 @@ impl Zeus {
             {
                 self.workstation.type_library = lib;
             }
+            if let Ok(Some(raw_overrides)) = db.get_kv("data_overrides")
+                && let Ok(overrides) = serde_json::from_str::<BTreeMap<u64, u8>>(&raw_overrides)
+                && !overrides.is_empty()
+            {
+                let doc = Arc::make_mut(&mut self.document);
+                for (addr, width) in overrides {
+                    let _ = doc.analysis.define_data(addr, width);
+                }
+            }
+        }
+        if self.patches.active_count() > 0 {
+            self.sync_live_patches();
         }
         self.undo_stack.clear();
         self.workstation.reset_document_caches();
@@ -517,6 +536,7 @@ impl Zeus {
                     self.patches.remove(patch.id);
                 }
                 self.dirty = true;
+                self.sync_live_patches();
             }
             UndoAction::RemovePatch { patch } => {
                 if redo {
@@ -525,11 +545,13 @@ impl Zeus {
                     self.patches.insert_existing(patch);
                 }
                 self.dirty = true;
+                self.sync_live_patches();
             }
             UndoAction::TogglePatch { id, before, after } => {
                 self.patches
                     .set_enabled(id, if redo { after } else { before });
                 self.dirty = true;
+                self.sync_live_patches();
             }
             UndoAction::SetType {
                 name,
@@ -559,15 +581,124 @@ impl Zeus {
         );
     }
 
+    pub(crate) fn sync_live_patches(&mut self) {
+        let new_ranges = self.patches.active_ranges();
+        let mut changed_ranges = self.live_patched_ranges.clone();
+        changed_ranges.extend(new_ranges.iter().cloned());
+        if changed_ranges.is_empty()
+            && Arc::ptr_eq(&self.document.analysis.bytes, &self.original_bytes)
+        {
+            return;
+        }
+        let patched_bytes: Arc<[u8]> = if new_ranges.is_empty() {
+            Arc::clone(&self.original_bytes)
+        } else {
+            Arc::from(self.patches.apply_to(&self.original_bytes))
+        };
+        let document = Arc::make_mut(&mut self.document);
+        document
+            .analysis
+            .redecode_patched(patched_bytes, &changed_ranges);
+        self.live_patched_ranges = new_ranges;
+        self.graph = None;
+        self.decompile_result.clear();
+        self.decompile_job = None;
+    }
+
+    pub(crate) fn apply_hex_patch_at(&mut self, offset: usize, bytes: Vec<u8>) {
+        let addr = self.document.analysis.layout.address_at(offset);
+        let desc = format!(
+            "hex: {}",
+            bytes
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        match self
+            .patches
+            .record(&self.original_bytes, offset, addr, bytes, desc)
+        {
+            Ok(id) => {
+                if let Some(patch) = self.patches.patches().last().cloned() {
+                    self.undo_stack.push(UndoAction::AddPatch { patch });
+                }
+                self.dirty = true;
+                self.sync_live_patches();
+                self.workstation.patch_feedback =
+                    Some(format!("Applied hex patch #{id} at 0x{offset:X}."));
+                self.notify(format!("Applied hex patch #{id} at 0x{offset:X}."), false);
+            }
+            Err(err) => {
+                self.workstation.patch_feedback = Some(err.clone());
+                self.notify(err, true);
+            }
+        }
+    }
+
+    pub(crate) fn load_pdb_dialog(&mut self) {
+        let Some(pdb_path) = rfd::FileDialog::new()
+            .set_title("Load Windows PDB Symbols")
+            .add_filter("Program Database (.pdb)", &["pdb"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok(pdb_bytes) = zeus_core::read_bounded_file(&pdb_path).map_err(|e| {
+            self.notify(e, true);
+        }) else {
+            return;
+        };
+        let doc = Arc::make_mut(&mut self.document);
+        match zeus_formats::debuginfo::apply_pdb_to_layout(&mut doc.analysis.layout, &pdb_bytes) {
+            Ok(info) => {
+                doc.analysis.sync_symbols_from_layout();
+                let types_added =
+                    zeus_types::import_debug_info(&info, &mut self.workstation.type_library);
+                self.graph = None;
+                self.decompile_result.clear();
+                self.decompile_job = None;
+                self.dirty = true;
+                self.notify(
+                    format!(
+                        "Loaded {} symbols and {} types from {}.",
+                        info.functions.len(),
+                        types_added,
+                        pdb_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("PDB"),
+                    ),
+                    false,
+                );
+            }
+            Err(err) => self.notify(err, true),
+        }
+    }
+
     fn jump(&mut self, address: u64, view: Option<View>) {
-        let analysis = &self.document.analysis;
-        if analysis.layout.section(address).is_none() {
+        if self.document.analysis.layout.section(address).is_none() {
             self.notify(
                 format!("Address 0x{address:X} is outside the mapped file."),
                 true,
             );
             return;
         }
+        if self.document.analysis.instruction_index(address).is_none()
+            && self
+                .document
+                .analysis
+                .layout
+                .section(address)
+                .is_some_and(|s| s.executable)
+            && Arc::make_mut(&mut self.document)
+                .analysis
+                .ensure_decoded_at(address, 4_096)
+        {
+            self.graph = None;
+            self.decompile_result.clear();
+        }
+        let analysis = &self.document.analysis;
         let view = view.unwrap_or_else(|| {
             if analysis.instruction_index(address).is_some() {
                 match self.view {
@@ -904,6 +1035,13 @@ impl Zeus {
                             let _ = db.set_type_def(name, Some(&def_json));
                         }
                     }
+                    if let Ok(encoded_overrides) =
+                        serde_json::to_string(&self.document.analysis.data_overrides)
+                        && let Err(err) = db.set_kv("data_overrides", Some(&encoded_overrides))
+                    {
+                        self.notify(err, true);
+                        return false;
+                    }
                 }
                 self.dirty = false;
                 self.project_path = Some(path);
@@ -1192,6 +1330,48 @@ impl Zeus {
                 let name = func.name.clone();
                 self.open_prototype_editor(name);
             }
+        } else if self.view.is_code() && code && plain(Key::C) {
+            let addr = self.address;
+            if Arc::make_mut(&mut self.document)
+                .analysis
+                .define_code(addr, 512, None)
+            {
+                self.graph = None;
+                self.decompile_result.clear();
+                self.decompile_job = None;
+                self.dirty = true;
+                self.notify(format!("Defined code at {}", address_text(addr)), false);
+            }
+        } else if self.view.is_code() && code && plain(Key::D) {
+            let addr = self.address;
+            let next_width = match self.document.analysis.data_overrides.get(&addr).copied() {
+                Some(1) => 2,
+                Some(2) => 4,
+                Some(4) => 8,
+                _ => 1,
+            };
+            if Arc::make_mut(&mut self.document)
+                .analysis
+                .define_data(addr, next_width)
+            {
+                self.graph = None;
+                self.decompile_result.clear();
+                self.decompile_job = None;
+                self.dirty = true;
+                self.notify(
+                    format!("Defined {next_width}-byte data at {}", address_text(addr)),
+                    false,
+                );
+            }
+        } else if self.view.is_code() && code && plain(Key::U) {
+            let addr = self.address;
+            if Arc::make_mut(&mut self.document).analysis.undefine_at(addr) {
+                self.graph = None;
+                self.decompile_result.clear();
+                self.decompile_job = None;
+                self.dirty = true;
+                self.notify(format!("Undefined item at {}", address_text(addr)), false);
+            }
         } else if alt(Key::M) {
             if let Some(address) = self.selected_address() {
                 self.toggle_bookmark(address);
@@ -1369,6 +1549,10 @@ impl eframe::App for Zeus {
         }
 
         self.draw_desktop(ctx);
+        if let Some((offset, bytes)) = self.workstation.pending_hex_patch.take() {
+            self.apply_hex_patch_at(offset, bytes);
+            ctx.request_repaint();
+        }
         self.tick_capture(ctx);
     }
 }

@@ -17,6 +17,7 @@ pub const MAX_FILE_BYTES: usize = zeus_core::MAX_FILE_BYTES;
 const MAX_INSTRUCTIONS: usize = 4_000_000;
 const MAX_STRINGS: usize = 100_000;
 
+#[derive(Clone)]
 pub struct Function {
     pub start: u64,
     pub end: u64,
@@ -24,6 +25,7 @@ pub struct Function {
     pub source: &'static str,
 }
 
+#[derive(Clone)]
 pub struct TextString {
     pub address: u64,
     pub text: String,
@@ -55,6 +57,7 @@ pub struct Reference {
     pub kind: ReferenceKind,
 }
 
+#[derive(Clone)]
 pub struct Analysis {
     pub bytes: Arc<[u8]>,
     pub layout: Layout,
@@ -66,6 +69,7 @@ pub struct Analysis {
     pub fingerprint: BinaryFingerprint,
     pub noreturn_functions: BTreeSet<u64>,
     pub demangled_names: BTreeMap<u64, String>,
+    pub data_overrides: BTreeMap<u64, u8>,
     incoming: BTreeMap<u64, Vec<Reference>>,
     outgoing: Vec<Reference>,
     names: BTreeMap<u64, String>,
@@ -196,6 +200,7 @@ impl Analysis {
             fingerprint,
             noreturn_functions,
             demangled_names,
+            data_overrides: BTreeMap::new(),
             incoming,
             outgoing,
             names,
@@ -229,6 +234,384 @@ impl Analysis {
 
     pub fn scan_yara_custom(&self, source: &str) -> Result<Vec<YaraHit>, String> {
         yara::scan_custom(&self.bytes, Some(&self.layout), source)
+    }
+
+    /// Synchronize symbol names, demangled names, and noreturn markers from `self.layout.symbols`.
+    pub fn sync_symbols_from_layout(&mut self) {
+        for symbol in &self.layout.symbols {
+            if let Some(address) = symbol.address {
+                self.names
+                    .entry(address)
+                    .or_insert_with(|| symbol.name.clone());
+                if let Some(pretty) = demangle::demangle(&symbol.name) {
+                    self.demangled_names.entry(address).or_insert(pretty);
+                }
+                if is_noreturn_symbol(&symbol.name) {
+                    self.noreturn_functions.insert(address);
+                }
+            }
+        }
+        self.refresh_graph_and_refs();
+    }
+
+    pub fn refresh_graph_and_refs(&mut self) {
+        let user_functions: Vec<Function> = self
+            .functions
+            .iter()
+            .filter(|f| f.source == "User")
+            .cloned()
+            .collect();
+        let mut functions = collect_functions(&self.instructions, &self.layout);
+        for uf in user_functions {
+            functions.retain(|f| f.start != uf.start);
+            functions.push(uf);
+        }
+        functions.sort_by_key(|f| f.start);
+        self.functions = functions;
+        self.function_index = self
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(index, function)| (function.start, index))
+            .collect();
+        let mut outgoing = collect_references(&self.instructions, &self.layout);
+        if let Some(payload) = self.bytes.get(self.layout.slice.clone()) {
+            outgoing.extend(discover_jump_tables(
+                &self.instructions,
+                &self.layout,
+                payload,
+            ));
+        }
+        outgoing.sort_unstable();
+        outgoing.dedup();
+        let mut incoming = BTreeMap::<u64, Vec<_>>::new();
+        for &reference in &outgoing {
+            incoming.entry(reference.to).or_default().push(reference);
+        }
+        self.outgoing = outgoing;
+        self.incoming = incoming;
+    }
+
+    /// Re-decode executable sections overlapping `changed_offsets` against `patched_bytes`
+    /// and refresh functions, CFG/call references, and jump tables.
+    pub fn redecode_patched(&mut self, patched_bytes: Arc<[u8]>, changed_offsets: &[Range<usize>]) {
+        self.bytes = patched_bytes;
+        if changed_offsets.is_empty() {
+            return;
+        }
+        let Some(payload) = self.bytes.get(self.layout.slice.clone()) else {
+            return;
+        };
+        let Ok(mut decoder) = Decoder::new(self.layout.architecture, self.layout.endian) else {
+            return;
+        };
+        let exec_sections: Vec<_> = self
+            .layout
+            .sections
+            .iter()
+            .filter(|s| s.executable && s.file_size != 0)
+            .cloned()
+            .collect();
+        let total_exec_bytes: usize = exec_sections
+            .iter()
+            .map(|s| s.bytes(payload).len())
+            .sum::<usize>()
+            .max(1);
+        let mut touched_addr_ranges: Vec<Range<u64>> = Vec::new();
+        let mut replacement_insns = Vec::new();
+        for section in exec_sections {
+            let sec_file_start = self.layout.slice.start + section.offset;
+            let sec_file_end = sec_file_start.saturating_add(section.file_size);
+            let overlapping: Vec<&Range<usize>> = changed_offsets
+                .iter()
+                .filter(|r| r.start < sec_file_end && r.end > sec_file_start)
+                .collect();
+            if overlapping.is_empty() {
+                continue;
+            }
+            let sec_bytes = section.bytes(payload);
+            let proportional = ((MAX_INSTRUCTIONS as u128 * sec_bytes.len() as u128)
+                / total_exec_bytes as u128) as usize;
+            let existing_start = self
+                .instructions
+                .partition_point(|ins| ins.address < section.address);
+            let existing_end = self
+                .instructions
+                .partition_point(|ins| ins.address < section.address + section.file_size as u64);
+            let cap = proportional
+                .clamp(4_096, MAX_INSTRUCTIONS)
+                .max(existing_end.saturating_sub(existing_start));
+            let mut local = Vec::new();
+            let complete = decoder.section(sec_bytes, section.address, cap, &mut local);
+            let covered_end = if complete {
+                section.address + section.file_size as u64
+            } else {
+                local
+                    .last()
+                    .map(|ins| ins.address.saturating_add(u64::from(ins.size)))
+                    .unwrap_or(section.address)
+            };
+            touched_addr_ranges.push(section.address..covered_end);
+            replacement_insns.extend(local);
+
+            for patch_range in overlapping {
+                let local_off = patch_range.start.saturating_sub(sec_file_start);
+                let patch_addr = section.address + local_off as u64;
+                if patch_addr >= covered_end
+                    && let Some(tail) = sec_bytes.get(local_off..)
+                {
+                    let mut extra = Vec::new();
+                    let _ = decoder.section(tail, patch_addr, 4_096, &mut extra);
+                    let extra_end = extra
+                        .last()
+                        .map(|ins| ins.address.saturating_add(u64::from(ins.size)))
+                        .unwrap_or(patch_addr);
+                    if extra_end > patch_addr {
+                        touched_addr_ranges.push(patch_addr..extra_end);
+                        replacement_insns.extend(extra);
+                    }
+                }
+            }
+        }
+        if !touched_addr_ranges.is_empty() {
+            self.instructions.retain(|ins| {
+                !touched_addr_ranges
+                    .iter()
+                    .any(|range| range.contains(&ins.address))
+            });
+            self.instructions.extend(replacement_insns);
+            self.instructions.sort_by_key(|ins| ins.address);
+            self.instructions.dedup_by_key(|ins| ins.address);
+            let saved_overrides = self.data_overrides.clone();
+            for (addr, width) in saved_overrides {
+                self.define_data_inner(addr, width);
+            }
+            self.refresh_graph_and_refs();
+        }
+    }
+
+    /// Decode instructions on demand at an executable address missed by initial limits.
+    pub fn ensure_decoded_at(&mut self, address: u64, window_insns: usize) -> bool {
+        if self.instruction_index(address).is_some() {
+            return false;
+        }
+        let Some(section) = self
+            .layout
+            .section(address)
+            .filter(|s| s.executable && s.contains_file_address(address))
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(payload) = self.bytes.get(self.layout.slice.clone()) else {
+            return false;
+        };
+        let Ok(mut decoder) = Decoder::new(self.layout.architecture, self.layout.endian) else {
+            return false;
+        };
+        let local = (address - section.address) as usize;
+        let sec_bytes = section.bytes(payload);
+        let next_existing = self
+            .instructions
+            .get(
+                self.instructions
+                    .partition_point(|ins| ins.address < address),
+            )
+            .map(|ins| ins.address)
+            .unwrap_or(section.address + section.file_size as u64);
+        let limit_len =
+            usize::try_from(next_existing.saturating_sub(address)).unwrap_or(usize::MAX);
+        let Some(tail) = sec_bytes.get(local..) else {
+            return false;
+        };
+        let slice = &tail[..tail.len().min(limit_len)];
+        let mut extra = Vec::new();
+        let _ = decoder.section(slice, address, window_insns.max(1), &mut extra);
+        if extra.is_empty() {
+            return false;
+        }
+        self.instructions.extend(extra);
+        self.instructions.sort_by_key(|ins| ins.address);
+        self.instructions.dedup_by_key(|ins| ins.address);
+        self.refresh_graph_and_refs();
+        true
+    }
+
+    /// Force code decoding starting at `address` and optionally declare/name a user function.
+    pub fn define_code(
+        &mut self,
+        address: u64,
+        window_insns: usize,
+        create_fn_name: Option<String>,
+    ) -> bool {
+        let Some(section) = self
+            .layout
+            .section(address)
+            .filter(|s| s.contains_file_address(address))
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(payload) = self.bytes.get(self.layout.slice.clone()) else {
+            return false;
+        };
+        let Ok(mut decoder) = Decoder::new(self.layout.architecture, self.layout.endian) else {
+            return false;
+        };
+        let local = (address - section.address) as usize;
+        let Some(tail) = section.bytes(payload).get(local..) else {
+            return false;
+        };
+        let mut decoded = Vec::new();
+        let _ = decoder.section(tail, address, window_insns.clamp(1, 4_096), &mut decoded);
+        if decoded.is_empty() {
+            return false;
+        }
+        let decoded_end = decoded
+            .last()
+            .map(|ins| ins.address.saturating_add(u64::from(ins.size)))
+            .unwrap_or(address);
+        let stale_overrides: Vec<u64> = self
+            .data_overrides
+            .range(address..decoded_end)
+            .map(|(&a, _)| a)
+            .collect();
+        for a in stale_overrides {
+            self.data_overrides.remove(&a);
+        }
+        self.instructions.retain(|ins| {
+            let end = ins.address.saturating_add(u64::from(ins.size));
+            end <= address || ins.address >= decoded_end
+        });
+        self.instructions.extend(decoded);
+        self.instructions.sort_by_key(|ins| ins.address);
+        self.instructions.dedup_by_key(|ins| ins.address);
+
+        if create_fn_name.is_some() || self.function(address).is_none() {
+            let name = create_fn_name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("sub_{address:X}"));
+            if let Some(explicit) = create_fn_name.filter(|n| !n.trim().is_empty()) {
+                self.names.insert(address, explicit);
+            }
+            self.functions.retain(|f| f.start != address);
+            self.functions.push(Function {
+                start: address,
+                end: decoded_end,
+                name,
+                source: "User",
+            });
+        }
+        self.refresh_graph_and_refs();
+        true
+    }
+
+    fn define_data_inner(&mut self, address: u64, width: u8) -> bool {
+        let width = match width {
+            1 | 2 | 4 | 8 => width,
+            _ => 1,
+        };
+        let bytes = self.bytes_at(address, usize::from(width)).to_vec();
+        if bytes.is_empty() {
+            return false;
+        }
+        let big = self.layout.endian == binary::Endian::Big;
+        let (mnemonic, len, operands) = match (width, bytes.len()) {
+            (8, 8) => {
+                let arr: [u8; 8] = bytes.try_into().unwrap();
+                let val = if big {
+                    u64::from_be_bytes(arr)
+                } else {
+                    u64::from_le_bytes(arr)
+                };
+                ("dq", 8_u8, format!("0x{val:016X}"))
+            }
+            (4, 4..) => {
+                let arr: [u8; 4] = bytes[..4].try_into().unwrap();
+                let val = if big {
+                    u32::from_be_bytes(arr)
+                } else {
+                    u32::from_le_bytes(arr)
+                };
+                ("dd", 4_u8, format!("0x{val:08X}"))
+            }
+            (2, 2..) => {
+                let arr: [u8; 2] = bytes[..2].try_into().unwrap();
+                let val = if big {
+                    u16::from_be_bytes(arr)
+                } else {
+                    u16::from_le_bytes(arr)
+                };
+                ("dw", 2_u8, format!("0x{val:04X}"))
+            }
+            _ => ("db", 1_u8, format!("0x{:02X}", bytes[0])),
+        };
+        let end_addr = address.saturating_add(u64::from(len));
+        let overlapping: Vec<u64> = self
+            .data_overrides
+            .range(address..end_addr)
+            .map(|(&a, _)| a)
+            .collect();
+        for a in overlapping {
+            self.data_overrides.remove(&a);
+        }
+        self.data_overrides.insert(address, len);
+        self.instructions.retain(|ins| {
+            let ins_end = ins.address.saturating_add(u64::from(ins.size));
+            ins_end <= address || ins.address >= end_addr
+        });
+        self.instructions.push(Instruction {
+            address,
+            size: len,
+            mnemonic: mnemonic.into(),
+            operands,
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+        });
+        self.instructions.sort_by_key(|ins| ins.address);
+        self.instructions.dedup_by_key(|ins| ins.address);
+        true
+    }
+
+    /// Mark an address as data of width 1, 2, 4, or 8 bytes.
+    pub fn define_data(&mut self, address: u64, width: u8) -> bool {
+        if !self.define_data_inner(address, width) {
+            return false;
+        }
+        self.refresh_graph_and_refs();
+        true
+    }
+
+    /// Clear code or data definition at `address` back to raw `.byte` rows.
+    pub fn undefine_at(&mut self, address: u64) -> bool {
+        let had_override = self.data_overrides.remove(&address).is_some();
+        self.functions
+            .retain(|f| !(f.source == "User" && f.start == address));
+        let Some(idx) = self.instruction_index(address) else {
+            if had_override {
+                self.refresh_graph_and_refs();
+            }
+            return had_override;
+        };
+        let ins = self.instructions.remove(idx);
+        let bytes = self.bytes_at(ins.address, usize::from(ins.size)).to_vec();
+        for (offset, b) in bytes.into_iter().enumerate() {
+            self.instructions.push(Instruction {
+                address: ins.address.saturating_add(offset as u64),
+                size: 1,
+                mnemonic: ".byte".into(),
+                operands: format!("0x{b:02X}"),
+                flow: Flow::Linear,
+                target: None,
+                data_target: None,
+            });
+        }
+        self.instructions.sort_by_key(|row| row.address);
+        self.instructions.dedup_by_key(|row| row.address);
+        self.refresh_graph_and_refs();
+        true
     }
 
     pub fn default_address(&self) -> u64 {
@@ -956,11 +1339,11 @@ pub struct Graph {
 
 impl Graph {
     pub fn build(analysis: &Analysis, function: &Function) -> Result<Self, &'static str> {
-        Self::collect(analysis, function, 4_000, 350)
+        Self::collect(analysis, function, 8_000, 600)
     }
 
     pub fn for_pseudocode(analysis: &Analysis, function: &Function) -> Result<Self, &'static str> {
-        Self::collect(analysis, function, 12_000, 2_000)
+        Self::collect(analysis, function, 24_000, 3_000)
     }
 
     fn collect(
@@ -1526,5 +1909,93 @@ mod tests {
             .map(|e| graph.nodes[e.to].address)
             .collect();
         assert_eq!(edge_addrs, vec![0x10020, 0x10028, 0x10030]);
+    }
+
+    #[test]
+    fn redecode_patched_updates_disassembly_and_reverts_cleanly() {
+        use zeus_core::patch::PatchLayer;
+
+        // Raw ARM64: mov x0, #1; ret (two 4-byte instructions at 0x10000)
+        let original: Arc<[u8]> = Arc::from([
+            0x20, 0x00, 0x80, 0xD2, // mov x0, #1
+            0xC0, 0x03, 0x5F, 0xD6, // ret
+        ]);
+        let mut analysis = Analysis::analyze(
+            Arc::clone(&original),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Arm64,
+                base: 0x10000,
+            }),
+        )
+        .unwrap();
+        assert_eq!(analysis.instructions[0].mnemonic, "mov");
+
+        let mut layer = PatchLayer::new();
+        layer
+            .record(
+                &original,
+                0,
+                Some(0x10000),
+                vec![0x1F, 0x20, 0x03, 0xD5],
+                "nop first insn",
+            )
+            .unwrap();
+        let patched: Arc<[u8]> = Arc::from(layer.apply_to(&original));
+        let changed = layer.active_ranges();
+        analysis.redecode_patched(patched, &changed);
+        assert_eq!(analysis.instructions[0].mnemonic, "nop");
+        assert_eq!(analysis.bytes_at(0x10000, 4), &[0x1F, 0x20, 0x03, 0xD5]);
+
+        // Reverting back to original bytes re-decodes back to `mov`.
+        analysis.redecode_patched(Arc::clone(&original), &changed);
+        assert_eq!(analysis.instructions[0].mnemonic, "mov");
+    }
+
+    #[test]
+    fn code_and_data_typing_and_on_demand_decoding_work() {
+        let mut raw = vec![
+            0x20, 0x00, 0x80, 0xD2, // 0x10000: mov x0, #1
+            0xC0, 0x03, 0x5F, 0xD6, // 0x10004: ret
+            0x78, 0x56, 0x34, 0x12, // 0x10008: data word 0x12345678
+        ];
+        raw.extend_from_slice(&[0x1F, 0x20, 0x03, 0xD5]); // 0x1000C: nop
+        let mut analysis = Analysis::analyze(
+            raw.into(),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Arm64,
+                base: 0x10000,
+            }),
+        )
+        .unwrap();
+
+        assert!(analysis.define_data(0x10008, 4));
+        let idx = analysis.instruction_index(0x10008).unwrap();
+        assert_eq!(analysis.instructions[idx].mnemonic, "dd");
+        assert_eq!(analysis.instructions[idx].operands, "0x12345678");
+        assert_eq!(analysis.data_overrides.get(&0x10008), Some(&4));
+
+        assert!(analysis.undefine_at(0x10008));
+        assert!(analysis.data_overrides.is_empty());
+        let idx = analysis.instruction_index(0x10008).unwrap();
+        assert_eq!(analysis.instructions[idx].mnemonic, ".byte");
+
+        assert!(analysis.define_code(0x10000, 4, Some("entry_user".into())));
+        assert_eq!(
+            analysis.function(0x10000).map(|f| f.name.as_str()),
+            Some("entry_user")
+        );
+
+        // Simulate clearing trailing decoded instructions, then ensure_decoded_at restores them.
+        analysis.instructions.retain(|ins| ins.address < 0x1000C);
+        assert!(analysis.instruction_index(0x1000C).is_none());
+        assert!(analysis.ensure_decoded_at(0x1000C, 16));
+        assert_eq!(
+            analysis
+                .instruction_index(0x1000C)
+                .map(|i| analysis.instructions[i].mnemonic.as_str()),
+            Some("nop")
+        );
     }
 }

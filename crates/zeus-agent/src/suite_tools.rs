@@ -524,7 +524,8 @@ pub(crate) fn run_script(
             Ok(json!({
                 "language": "rhai",
                 "stdout": res.stdout,
-                "return_value": res.return_value
+                "return_value": res.return_value,
+                "mutations": res.mutations
             }))
         }
         "wat" => {

@@ -27,6 +27,8 @@ pub(super) struct WorkstationState {
     pub show_firmware_forensics_panel: bool,
     pub asm_input: String,
     pub patch_feedback: Option<String>,
+    pub hex_patch_input: String,
+    pub pending_hex_patch: Option<(usize, Vec<u8>)>,
     pub yara_custom_rule: String,
     pub yara_hits: Option<Result<Vec<YaraHit>, String>>,
     pub sig_hits: Option<Vec<SignatureHit>>,
@@ -81,6 +83,8 @@ impl Default for WorkstationState {
             show_firmware_forensics_panel: false,
             asm_input: String::new(),
             patch_feedback: None,
+            hex_patch_input: String::new(),
+            pending_hex_patch: None,
             yara_custom_rule: String::new(),
             yara_hits: None,
             sig_hits: None,
@@ -121,6 +125,8 @@ impl Default for WorkstationState {
 impl WorkstationState {
     pub(super) fn reset_document_caches(&mut self) {
         self.patch_feedback = None;
+        self.hex_patch_input.clear();
+        self.pending_hex_patch = None;
         self.yara_hits = None;
         self.sig_hits = None;
         self.triage_hits = None;
@@ -184,7 +190,7 @@ impl Zeus {
                                     let desc =
                                         format!("asm: {}", self.workstation.asm_input.trim());
                                     match self.patches.record(
-                                        &self.document.analysis.bytes,
+                                        &self.original_bytes,
                                         off,
                                         Some(selected_addr),
                                         bytes,
@@ -199,6 +205,7 @@ impl Zeus {
                                                 );
                                             }
                                             self.dirty = true;
+                                            self.sync_live_patches();
                                             self.workstation.patch_feedback = Some(format!(
                                                 "Recorded patch #{id} at {}.",
                                                 address_text(selected_addr)
@@ -218,7 +225,7 @@ impl Zeus {
                         && let Some(off) = file_off
                         && let Some(nop) = zeus_arch::encode::nop_bytes(arch)
                         && let Ok(id) = self.patches.record(
-                            &self.document.analysis.bytes,
+                            &self.original_bytes,
                             off,
                             Some(selected_addr),
                             nop.to_vec(),
@@ -230,6 +237,7 @@ impl Zeus {
                                 .push(zeus_core::undo::UndoAction::AddPatch { patch });
                         }
                         self.dirty = true;
+                        self.sync_live_patches();
                         self.workstation.patch_feedback = Some(format!("Added NOP patch #{id}."));
                     }
                 });
@@ -256,7 +264,7 @@ impl Zeus {
                         {
                             match patch_export::export_patched_file(
                                 &dest,
-                                &self.document.analysis.bytes,
+                                &self.original_bytes,
                                 &self.patches,
                             ) {
                                 Ok(report) => {
@@ -304,6 +312,7 @@ impl Zeus {
                                 after: en,
                             });
                         self.dirty = true;
+                        self.sync_live_patches();
                     }
                     if let Some(id) = remove_id
                         && let Some(patch) = self.patches.remove(id)
@@ -311,6 +320,7 @@ impl Zeus {
                         self.undo_stack
                             .push(zeus_core::undo::UndoAction::RemovePatch { patch });
                         self.dirty = true;
+                        self.sync_live_patches();
                     }
                 });
             });

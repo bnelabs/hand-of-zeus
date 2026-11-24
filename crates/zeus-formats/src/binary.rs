@@ -391,7 +391,43 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
             }
         }
     }
+    harvest_eh_frame_and_dwarf(data, &mut layout);
     Ok(layout)
+}
+
+fn harvest_eh_frame_and_dwarf(payload: &[u8], layout: &mut Layout) {
+    let addr_size = if layout.bits >= 64 { 8 } else { 4 };
+    let mut eh_starts = Vec::new();
+    for section in &layout.sections {
+        if section.name == ".eh_frame" || section.name == "__eh_frame" {
+            eh_starts.extend(crate::debuginfo::parse_eh_frame_starts(
+                section.bytes(payload),
+                section.address,
+                layout.endian,
+                addr_size,
+            ));
+        }
+    }
+    for addr in eh_starts {
+        if layout.section(addr).is_some_and(|s| s.executable) {
+            layout.function_starts.push(addr);
+        }
+    }
+    if let Some(dwarf) = crate::debuginfo::parse_dwarf_from_payload(payload, layout) {
+        for func in dwarf.functions {
+            if layout.section(func.low_pc).is_some_and(|s| s.executable) {
+                layout.function_starts.push(func.low_pc);
+                layout.symbols.push(Symbol {
+                    name: func.demangled.unwrap_or(func.name),
+                    address: Some(func.low_pc),
+                    size: func.high_pc.map_or(0, |hi| hi.saturating_sub(func.low_pc)),
+                    kind: SymbolKind::Function,
+                });
+            }
+        }
+    }
+    layout.function_starts.sort_unstable();
+    layout.function_starts.dedup();
 }
 
 fn elf(data: &[u8]) -> Result<Layout, String> {
@@ -646,37 +682,7 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
             }
         }
     }
-    // Harvest stripped function starts from `.eh_frame` (pure-Rust gimli) and embedded DWARF.
-    let mut eh_starts = Vec::new();
-    for section in &layout.sections {
-        if section.name == ".eh_frame" {
-            let bytes = section.bytes(data);
-            eh_starts.extend(crate::debuginfo::parse_eh_frame_starts(
-                bytes,
-                section.address,
-                endian,
-                if wide { 8 } else { 4 },
-            ));
-        }
-    }
-    for addr in eh_starts {
-        if layout.section(addr).is_some_and(|s| s.executable) {
-            layout.function_starts.push(addr);
-        }
-    }
-    if let Some(dwarf) = crate::debuginfo::parse_dwarf_from_layout(data, &layout) {
-        for func in dwarf.functions {
-            if layout.section(func.low_pc).is_some_and(|s| s.executable) {
-                layout.function_starts.push(func.low_pc);
-                layout.symbols.push(Symbol {
-                    name: func.demangled.unwrap_or(func.name),
-                    address: Some(func.low_pc),
-                    size: func.high_pc.map_or(0, |hi| hi.saturating_sub(func.low_pc)),
-                    kind: SymbolKind::Function,
-                });
-            }
-        }
-    }
+    harvest_eh_frame_and_dwarf(data, &mut layout);
     Ok(layout)
 }
 
@@ -724,6 +730,7 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
         Endian::Little,
         if wide { 64 } else { 32 },
     );
+    layout.image_base = Some(base);
     let entry = optional.u32(16).ok_or("Missing PE entry point.")?;
     layout.entry = (entry != 0)
         .then(|| base.checked_add(entry.into()))
@@ -877,32 +884,50 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
             }
         }
     }
-    // Harvest stripped Win64 function starts from Exception Directory (`.pdata`, index 3).
-    if wide && directory_count > 3 {
-        let pdata_rva = optional.u32(directories + 24).unwrap_or(0);
-        let pdata_size = optional.u32(directories + 28).unwrap_or(0) as usize;
-        if pdata_rva != 0
-            && pdata_size >= 12
-            && let Some(offset) = rva_offset(pdata_rva, &layout.sections)
-        {
-            let count = (pdata_size / 12).min(500_000);
-            for idx in 0..count {
-                let Some(entry) = file.record(offset + idx * 12, 12) else {
-                    break;
-                };
-                let begin_rva = entry.u32(0).unwrap();
-                let end_rva = entry.u32(4).unwrap();
-                if begin_rva == 0 || end_rva <= begin_rva {
-                    continue;
-                }
-                if let Some(addr) = base.checked_add(u64::from(begin_rva))
-                    && layout.section(addr).is_some_and(|s| s.executable)
-                {
-                    layout.function_starts.push(addr);
-                }
+    // Harvest stripped Win64 function starts from Exception Directory (`.pdata`, index 3) or `.pdata` section.
+    let pdata_regions: Vec<(usize, usize)> = if wide {
+        let from_dir = (directory_count > 3)
+            .then(|| {
+                let pdata_rva = optional.u32(directories + 24).unwrap_or(0);
+                let pdata_size = optional.u32(directories + 28).unwrap_or(0) as usize;
+                (pdata_rva != 0 && pdata_size >= 12)
+                    .then(|| rva_offset(pdata_rva, &layout.sections).map(|off| (off, pdata_size)))
+                    .flatten()
+            })
+            .flatten();
+        if let Some(region) = from_dir {
+            vec![region]
+        } else {
+            layout
+                .sections
+                .iter()
+                .filter(|s| s.name == ".pdata" && s.file_size >= 12)
+                .map(|s| (s.offset, s.file_size))
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
+    for (offset, byte_len) in pdata_regions {
+        let count = (byte_len / 12).min(500_000);
+        for idx in 0..count {
+            let Some(entry) = file.record(offset + idx * 12, 12) else {
+                break;
+            };
+            let begin_rva = entry.u32(0).unwrap();
+            let end_rva = entry.u32(4).unwrap();
+            if begin_rva == 0 || end_rva <= begin_rva {
+                continue;
+            }
+            if let Some(addr) = base.checked_add(u64::from(begin_rva))
+                && layout.section(addr).is_some_and(|s| s.executable)
+            {
+                layout.function_starts.push(addr);
             }
         }
     }
+    layout.function_starts.sort_unstable();
+    layout.function_starts.dedup();
     // Harvest TLS callback addresses (Directory index 9) so pre-entry callbacks are never missed.
     if directory_count > 9 {
         let tls_rva = optional.u32(directories + 72).unwrap_or(0);
@@ -939,4 +964,57 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
         }
     }
     Ok(layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pe_extracts_image_base_and_pdata_runtime_functions() {
+        let mut pe = vec![0u8; 0x600];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes()); // x86-64
+        pe[0x86..0x88].copy_from_slice(&2_u16.to_le_bytes()); // 2 sections
+        pe[0x94..0x96].copy_from_slice(&0xf0_u16.to_le_bytes()); // opt header size
+        pe[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes()); // PE32+
+        pe[0xa8..0xac].copy_from_slice(&0x1000_u32.to_le_bytes()); // entry RVA
+        pe[0xb0..0xb8].copy_from_slice(&0x140000000_u64.to_le_bytes()); // image base
+        pe[0x104..0x108].copy_from_slice(&4_u32.to_le_bytes()); // directory count
+        pe[0x120..0x124].copy_from_slice(&0x2000_u32.to_le_bytes()); // Exception Dir (idx 3) RVA
+        pe[0x124..0x128].copy_from_slice(&24_u32.to_le_bytes()); // 2 RUNTIME_FUNCTION entries
+
+        // Section 0: .text at RVA 0x1000, raw 0x200
+        pe[0x188..0x190].copy_from_slice(b".text\0\0\0");
+        pe[0x190..0x194].copy_from_slice(&0x20_u32.to_le_bytes());
+        pe[0x194..0x198].copy_from_slice(&0x1000_u32.to_le_bytes());
+        pe[0x198..0x19c].copy_from_slice(&0x200_u32.to_le_bytes());
+        pe[0x19c..0x1a0].copy_from_slice(&0x200_u32.to_le_bytes());
+        pe[0x1ac..0x1b0].copy_from_slice(&0x6000_0020_u32.to_le_bytes());
+
+        // Section 1: .pdata at RVA 0x2000, raw 0x400
+        let s1 = 0x188 + 40;
+        pe[s1..s1 + 8].copy_from_slice(b".pdata\0\0");
+        pe[s1 + 8..s1 + 12].copy_from_slice(&24_u32.to_le_bytes());
+        pe[s1 + 12..s1 + 16].copy_from_slice(&0x2000_u32.to_le_bytes());
+        pe[s1 + 16..s1 + 20].copy_from_slice(&0x200_u32.to_le_bytes());
+        pe[s1 + 20..s1 + 24].copy_from_slice(&0x400_u32.to_le_bytes());
+        pe[s1 + 36..s1 + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+
+        pe[0x200..0x202].copy_from_slice(&[0x90, 0xc3]);
+        pe[0x210..0x212].copy_from_slice(&[0x90, 0xc3]);
+
+        // RUNTIME_FUNCTION[0]: [0x1000..0x1002], RUNTIME_FUNCTION[1]: [0x1010..0x1012]
+        pe[0x400..0x404].copy_from_slice(&0x1000_u32.to_le_bytes());
+        pe[0x404..0x408].copy_from_slice(&0x1002_u32.to_le_bytes());
+        pe[0x40c..0x410].copy_from_slice(&0x1010_u32.to_le_bytes());
+        pe[0x410..0x414].copy_from_slice(&0x1012_u32.to_le_bytes());
+
+        let layout = parse(&pe, None, None).unwrap();
+        assert_eq!(layout.image_base, Some(0x140000000));
+        assert!(layout.function_starts.contains(&0x140001000));
+        assert!(layout.function_starts.contains(&0x140001010));
+    }
 }

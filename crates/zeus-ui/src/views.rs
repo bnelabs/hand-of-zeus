@@ -546,9 +546,17 @@ impl Zeus {
                 if let Some(first) = first {
                     scroll = scroll.vertical_scroll_offset(first as f32 * row_height);
                 }
+                let active_patches = self.patches.active_ranges();
                 scroll.show_rows(ui, row_height, range.len(), |ui, rows| {
                     for row in rows {
                         let instruction = &analysis.instructions[range.start + row];
+                        let patched_ins = analysis
+                            .layout
+                            .file_offset(instruction.address)
+                            .is_some_and(|off| {
+                                let end = off.saturating_add(usize::from(instruction.size));
+                                active_patches.iter().any(|r| r.start < end && r.end > off)
+                            });
                         let (rect, response) =
                             ui.allocate_exact_size(vec2(width, row_height), Sense::click());
                         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -594,6 +602,12 @@ impl Zeus {
                                 0,
                                 palette().accent,
                             );
+                        } else if patched_ins {
+                            painter.rect_filled(
+                                Rect::from_min_size(rect.min, vec2(2.5, row_height)),
+                                0,
+                                palette().warm,
+                            );
                         }
                         if is_bp {
                             painter.circle_filled(
@@ -617,6 +631,8 @@ impl Zeus {
                             code_font(12.5),
                             if active {
                                 palette().accent
+                            } else if patched_ins {
+                                palette().warm
                             } else {
                                 palette().muted
                             },
@@ -675,6 +691,9 @@ impl Zeus {
                         }
                         if let Some(note) = row_note {
                             operands.push_str(&format!("   ; {note}"));
+                        }
+                        if patched_ins {
+                            operands.push_str("   [PATCHED]");
                         }
                         painter.text(
                             pos2(rect.left() + arg_x + 7.0, rect.center().y),
@@ -828,6 +847,29 @@ impl Zeus {
                         }
                     });
                 });
+                ui.horizontal(|ui| {
+                    small(ui, "Edit bytes at cursor:");
+                    let edit = ui.add(
+                        TextEdit::singleline(&mut self.workstation.hex_patch_input)
+                            .hint_text("e.g. 90 90 or C0035FD6")
+                            .desired_width(200.0),
+                    );
+                    let submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.small_button("Patch bytes").clicked() || submit {
+                        match parse_hex_patch_bytes(&self.workstation.hex_patch_input) {
+                            Ok(bytes) => {
+                                self.workstation.pending_hex_patch = Some((self.hex_offset, bytes));
+                                self.workstation.patch_feedback = None;
+                            }
+                            Err(err) => {
+                                self.workstation.patch_feedback = Some(err);
+                            }
+                        }
+                    }
+                    if let Some(msg) = &self.workstation.patch_feedback {
+                        small(ui, msg);
+                    }
+                });
             });
         let mut scroll = ScrollArea::both()
             .auto_shrink([false, false])
@@ -839,6 +881,7 @@ impl Zeus {
             self.scroll_hex = false;
         }
         let mut selected = None;
+        let active_patches = self.patches.active_ranges();
         let width = ui.available_width().max(661.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         scroll.show_rows(ui, row_height, total.div_ceil(bytes_per_row), |ui, rows| {
@@ -874,11 +917,13 @@ impl Zeus {
                     },
                 );
                 for (index, &byte) in bytes.iter().enumerate() {
+                    let byte_off = offset + index;
+                    let byte_patched = active_patches.iter().any(|r| r.contains(&byte_off));
                     let x = rect.left()
                         + 115.0
                         + index as f32 * 23.0
                         + if index >= 8 { 12.0 } else { 0.0 };
-                    if target && offset + index == self.hex_offset {
+                    if target && byte_off == self.hex_offset {
                         let cell = Rect::from_center_size(
                             pos2(x + 5.0, rect.center().y),
                             vec2(20.0, row_height - 4.0),
@@ -895,7 +940,9 @@ impl Zeus {
                         Align2::LEFT_CENTER,
                         format!("{byte:02X}"),
                         code_font(12.5),
-                        if byte == 0 {
+                        if byte_patched {
+                            palette().warm
+                        } else if byte == 0 {
                             palette().muted
                         } else {
                             palette().fg
@@ -1366,6 +1413,33 @@ fn draw_graph(
         }
     }
     clicked
+}
+
+fn parse_hex_patch_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter hex bytes (for example: 90 90 or C0035FD6).".into());
+    }
+    let cleaned: String = trimmed
+        .split_whitespace()
+        .flat_map(|tok| {
+            tok.strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or(tok)
+                .chars()
+        })
+        .filter(|ch| !ch.is_whitespace() && *ch != '_' && *ch != ',')
+        .collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(2) {
+        return Err("Hex bytes must contain pairs of hex digits.".into());
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for i in (0..cleaned.len()).step_by(2) {
+        let byte = u8::from_str_radix(&cleaned[i..i + 2], 16)
+            .map_err(|_| format!("Invalid hex byte `{}`.", &cleaned[i..i + 2]))?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 fn empty_work_area(ui: &mut Ui, title: &str, description: &str) {

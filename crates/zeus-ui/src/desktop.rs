@@ -267,6 +267,14 @@ impl Zeus {
         if menu_action(ui, "Open project…", "", available) {
             self.choose_project(ctx);
         }
+        if menu_action(
+            ui,
+            "Load PDB Symbols…",
+            "",
+            available && !self.document.image_only(),
+        ) {
+            self.load_pdb_dialog();
+        }
         ui.separator();
         if menu_action(ui, "Save project", "Ctrl/⌘+S", available) {
             self.save_project(false);

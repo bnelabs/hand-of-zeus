@@ -21,6 +21,7 @@ pub struct Selection {
     pub firmware: Option<Mapping>,
 }
 
+#[derive(Clone)]
 pub struct Document {
     pub title: String,
     pub path: Option<PathBuf>,
@@ -30,6 +31,7 @@ pub struct Document {
     pub artifact: Option<Arc<artifact::Report>>,
 }
 
+#[derive(Clone)]
 pub struct FirmwareDocument {
     pub report: Arc<Report>,
     pub mapping: Mapping,
@@ -212,7 +214,19 @@ impl Document {
                 let format = artifact.as_ref().expect("artifact was indexed").format;
                 (binary::Layout::file_bytes(format, bytes.len()), None)
             }
-            None => (binary::parse(&bytes, selection.slice, selection.raw)?, None),
+            None => {
+                let mut layout = binary::parse(&bytes, selection.slice, selection.raw)?;
+                if layout.format == "PE"
+                    && let Some(bin_path) = path.as_deref()
+                {
+                    let pdb_path = bin_path.with_extension("pdb");
+                    if let Ok(pdb_bytes) = std::fs::read(&pdb_path) {
+                        let _ =
+                            zeus_formats::debuginfo::apply_pdb_to_layout(&mut layout, &pdb_bytes);
+                    }
+                }
+                (layout, None)
+            }
         };
         Ok(Self {
             title,

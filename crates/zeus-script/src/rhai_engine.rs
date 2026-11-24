@@ -1,6 +1,6 @@
 //! Embedded pure-Rust Rhai automation engine exposing a `zeus` reverse-engineering API.
 
-use crate::ScriptResult;
+use crate::{ScriptMutation, ScriptResult};
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, INT, Map, Scope};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,7 @@ fn map(entries: impl IntoIterator<Item = (&'static str, Dynamic)>) -> Dynamic {
 pub struct ZeusScript {
     engine: Engine,
     output: Arc<Mutex<String>>,
+    mutations: Arc<Mutex<Vec<ScriptMutation>>>,
 }
 
 impl ZeusScript {
@@ -52,6 +53,7 @@ impl ZeusScript {
         engine.set_max_expr_depths(128, 64);
 
         let output = Arc::new(Mutex::new(String::new()));
+        let mutations = Arc::new(Mutex::new(Vec::new()));
         {
             let out = Arc::clone(&output);
             engine.on_print(move |text| {
@@ -72,8 +74,12 @@ impl ZeusScript {
             });
         }
 
-        register_api(&mut engine, document, types);
-        Self { engine, output }
+        register_api(&mut engine, document, types, Arc::clone(&mutations));
+        Self {
+            engine,
+            output,
+            mutations,
+        }
     }
 
     pub fn set_max_operations(&mut self, ops: u64) {
@@ -84,13 +90,18 @@ impl ZeusScript {
         if let Ok(mut buf) = self.output.lock() {
             buf.clear();
         }
+        if let Ok(mut muts) = self.mutations.lock() {
+            muts.clear();
+        }
         let mut scope = Scope::new();
         let result = self.engine.eval_with_scope::<Dynamic>(&mut scope, source);
         let stdout = self.output.lock().map(|b| b.clone()).unwrap_or_default();
+        let mutations = self.mutations.lock().map(|m| m.clone()).unwrap_or_default();
         match result {
             Ok(value) => Ok(ScriptResult {
                 stdout,
                 return_value: (!value.is_unit()).then(|| value.to_string()),
+                mutations,
             }),
             Err(error) => Err(if stdout.is_empty() {
                 format!("Script error: {error}")
@@ -111,7 +122,12 @@ impl crate::ScriptEngine for ZeusScript {
     }
 }
 
-fn register_api(engine: &mut Engine, doc: Arc<Document>, types: Arc<TypeLibrary>) {
+fn register_api(
+    engine: &mut Engine,
+    doc: Arc<Document>,
+    types: Arc<TypeLibrary>,
+    mutations: Arc<Mutex<Vec<ScriptMutation>>>,
+) {
     engine.register_fn("hex", |v: INT| format!("0x{:X}", v as u64));
 
     let d = Arc::clone(&doc);
@@ -350,6 +366,160 @@ fn register_api(engine: &mut Engine, doc: Arc<Document>, types: Arc<TypeLibrary>
             emulate(&d, addr(a), regs, max_steps.max(1) as u64)
         },
     );
+
+    let m = Arc::clone(&mutations);
+    engine.register_fn("rename", move |a: INT, name: &str| {
+        if let Ok(mut list) = m.lock() {
+            list.push(ScriptMutation::Rename {
+                address: addr(a),
+                name: name.to_owned(),
+            });
+        }
+    });
+
+    let m = Arc::clone(&mutations);
+    engine.register_fn("set_comment", move |a: INT, note: &str| {
+        if let Ok(mut list) = m.lock() {
+            list.push(ScriptMutation::SetComment {
+                address: addr(a),
+                note: note.to_owned(),
+            });
+        }
+    });
+
+    let m = Arc::clone(&mutations);
+    engine.register_fn("set_bookmark", move |a: INT, bookmarked: bool| {
+        if let Ok(mut list) = m.lock() {
+            list.push(ScriptMutation::SetBookmark {
+                address: addr(a),
+                bookmarked,
+            });
+        }
+    });
+
+    let d = Arc::clone(&doc);
+    let m = Arc::clone(&mutations);
+    engine.register_fn(
+        "patch_bytes",
+        move |a: INT, hex_str: &str| -> RhaiResult<bool> {
+            let address = addr(a);
+            let Some(file_offset) = d.analysis.layout.file_offset(address) else {
+                return err(format!("Address 0x{address:X} is not file-backed."));
+            };
+            let bytes = parse_hex_bytes(hex_str)?;
+            if file_offset
+                .checked_add(bytes.len())
+                .is_none_or(|end| end > d.analysis.bytes.len())
+            {
+                return err("Patch range exceeds file bounds.");
+            }
+            if let Ok(mut list) = m.lock() {
+                list.push(ScriptMutation::PatchBytes {
+                    file_offset,
+                    address: Some(address),
+                    bytes,
+                    description: format!("script hex: {}", hex_str.trim()),
+                });
+            }
+            Ok(true)
+        },
+    );
+
+    let d = Arc::clone(&doc);
+    let m = Arc::clone(&mutations);
+    engine.register_fn("patch_asm", move |a: INT, asm: &str| -> RhaiResult<bool> {
+        let address = addr(a);
+        let Some(file_offset) = d.analysis.layout.file_offset(address) else {
+            return err(format!("Address 0x{address:X} is not file-backed."));
+        };
+        let bytes = zeus_arch::assemble_line(d.analysis.layout.architecture, address, asm)
+            .map_err(|e| -> Box<EvalAltResult> { e.into() })?;
+        if file_offset
+            .checked_add(bytes.len())
+            .is_none_or(|end| end > d.analysis.bytes.len())
+        {
+            return err("Assembled patch exceeds file bounds.");
+        }
+        if let Ok(mut list) = m.lock() {
+            list.push(ScriptMutation::PatchAsm {
+                address,
+                asm: asm.trim().to_owned(),
+            });
+        }
+        Ok(true)
+    });
+
+    let m = Arc::clone(&mutations);
+    engine.register_fn("define_types", move |c_header: &str| -> RhaiResult<usize> {
+        let mut scratch = TypeLibrary::default();
+        let added = scratch
+            .load_c_header(c_header)
+            .map_err(|e| -> Box<EvalAltResult> { e.into() })?;
+        if let Ok(mut list) = m.lock() {
+            list.push(ScriptMutation::DefineTypes {
+                c_header: c_header.to_owned(),
+            });
+        }
+        Ok(added)
+    });
+
+    let d = Arc::clone(&doc);
+    let m = Arc::clone(&mutations);
+    engine.register_fn("create_function", move |a: INT| -> RhaiResult<bool> {
+        let address = addr(a);
+        if d.analysis.layout.section(address).is_none() {
+            return err(format!("Address 0x{address:X} is outside mapped sections."));
+        }
+        if let Ok(mut list) = m.lock() {
+            list.push(ScriptMutation::CreateFunction {
+                address,
+                name: None,
+            });
+        }
+        Ok(true)
+    });
+
+    let d = Arc::clone(&doc);
+    let m = Arc::clone(&mutations);
+    engine.register_fn(
+        "create_function",
+        move |a: INT, name: &str| -> RhaiResult<bool> {
+            let address = addr(a);
+            if d.analysis.layout.section(address).is_none() {
+                return err(format!("Address 0x{address:X} is outside mapped sections."));
+            }
+            if let Ok(mut list) = m.lock() {
+                list.push(ScriptMutation::CreateFunction {
+                    address,
+                    name: (!name.trim().is_empty()).then(|| name.trim().to_owned()),
+                });
+            }
+            Ok(true)
+        },
+    );
+}
+
+fn parse_hex_bytes(input: &str) -> RhaiResult<Vec<u8>> {
+    let cleaned: String = input
+        .split_whitespace()
+        .flat_map(|tok| {
+            tok.strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or(tok)
+                .chars()
+        })
+        .filter(|ch| !ch.is_whitespace() && *ch != '_' && *ch != ',')
+        .collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(2) {
+        return err("Hex bytes must contain pairs of hex digits.");
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for i in (0..cleaned.len()).step_by(2) {
+        let byte = u8::from_str_radix(&cleaned[i..i + 2], 16)
+            .map_err(|_| format!("Invalid hex byte `{}`.", &cleaned[i..i + 2]))?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 fn yara_hits(hits: Vec<zeus_analysis::YaraHit>) -> Array {
@@ -446,5 +616,38 @@ mod tests {
         assert!(error.contains("operations"), "{error}");
         let error = script.run("decompile(0)").unwrap_err();
         assert!(error.contains("No recognized function"), "{error}");
+    }
+
+    #[test]
+    fn rhai_scripts_record_workspace_mutations_and_validate_errors() {
+        let doc = sample();
+        let mut script = ZeusScript::new(Arc::clone(&doc));
+        let main = doc.analysis.by_name("_main").unwrap();
+        let res = script
+            .run(&format!(
+                r#"
+                let a = {main};
+                rename(a, "custom_main");
+                set_comment(a, "checked");
+                set_bookmark(a, true);
+                patch_bytes(a, "1F 20 03 D5");
+                patch_asm(a, "nop");
+                define_types("int helper(int x);");
+                create_function(a, "custom_main");
+                42
+                "#
+            ))
+            .unwrap();
+        assert_eq!(res.return_value.as_deref(), Some("42"));
+        assert_eq!(res.mutations.len(), 7);
+        assert!(matches!(
+            &res.mutations[0],
+            ScriptMutation::Rename { name, .. } if name == "custom_main"
+        ));
+        assert!(matches!(
+            &res.mutations[3],
+            ScriptMutation::PatchBytes { bytes, .. } if bytes == &[0x1F, 0x20, 0x03, 0xD5]
+        ));
+        assert!(script.run("patch_asm(0, \"not_an_instruction\")").is_err());
     }
 }

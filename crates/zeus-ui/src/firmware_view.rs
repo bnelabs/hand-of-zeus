@@ -350,22 +350,21 @@ impl Zeus {
                         );
                     }
                 }
-                Kind::Gzip => {
+                Kind::Gzip
                     if ui
                         .add_enabled_ui(!self.firmware_ui.exporting(), |ui| {
                             primary(ui, "Expand and save…")
                         })
                         .inner
-                        .clicked()
-                    {
-                        self.save_firmware_region(
-                            ui.ctx(),
-                            document,
-                            region,
-                            report.gzip_source(region.offset),
-                            true,
-                        );
-                    }
+                        .clicked() =>
+                {
+                    self.save_firmware_region(
+                        ui.ctx(),
+                        document,
+                        region,
+                        report.gzip_source(region.offset),
+                        true,
+                    );
                 }
                 _ => {}
             }

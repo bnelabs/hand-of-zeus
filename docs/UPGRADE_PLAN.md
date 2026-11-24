@@ -136,13 +136,13 @@ hand-of-zeus/
   - `EmulatedDebugSession` (step, continue, breakpoints, checkpoints & rewind) + **Trace Overlay** (per-instruction hit counts, per-function coverage, indirect targets) + native platform descriptor with an explicit-consent live-attach safety gate.
 
 ### Phase 6 — Embedded Scripting, Plugin Sandbox & Autonomous MCP Suite (Weeks 27–30)
-- [ ] **Zero-Dependency Scripting (`zeus-script`)**:
-  - Embed pure-Rust **Rhai** (fast native automation) and **RustPython** (pure-Rust Python 3 compatibility — no system Python needed!) with a clean `zeus` RE API.
-  - Embed pure-Rust **Wasm (`wasmi`)** plugin host for safe, portable community loaders, architectures, and analysis passes.
-  - In-app interactive REPL/Script Editor + headless `zeus run <script>` batch execution.
-- [ ] **Expanded MCP & Headless Automation (`zeus-agent`)**:
-  - Expand MCP tools to cover the full suite: `zeus_types`, `zeus_retype`, `zeus_yara`, `zeus_signatures`, `zeus_diff`, `zeus_firmware_extract`, `zeus_emulate`, `zeus_taint`, `zeus_patch`, `zeus_script`, and `zeus_debug_*` (with explicit user-gated safety controls for live process attachment and binary export).
-  - Add batch SARIF / JSON / Markdown report generation for automated triage pipelines.
+- [x] **Zero-Dependency Scripting (`zeus-script`)**:
+  - Embedded pure-Rust **Rhai** engine (`ZeusScript`) exposing `functions`, `strings`, `instructions`, `xrefs_to`/`xrefs_from`, `read_bytes`, `decompile`, `decompile_ssa`, `yara_scan`, `signatures`, `fingerprint`, `triage`, `assemble`, and `emulate` with operation/recursion/memory caps.
+  - Embedded pure-Rust **WebAssembly (`wasmi`)** plugin host (`WasmPlugin`) supporting `.wasm` binaries and WAT source with linear-memory `alloc`, `env.zeus_log`, and fuel-bounded isolation.
+  - Headless `zeus run <script.rhai|plugin.wat|plugin.wasm> [--func NAME]` execution.
+- [x] **Expanded MCP & Headless Automation (`zeus-agent`)**:
+  - Expanded MCP suite from 11 to 21 tools adding `zeus_yara`, `zeus_signatures`, `zeus_types`, `zeus_decompile_ssa`, `zeus_diff`, `zeus_firmware_extract`, `zeus_emulate`, `zeus_taint`, `zeus_patch`, and `zeus_script` (with non-destructive in-memory patching and no unconsented live process attachment).
+  - Batch **SARIF v2.1.0** (`zeus report --format sarif`) and **Markdown** (`zeus report --format markdown`) automated triage report generator (`zeus-agent::report`).
 
 ---
 
@@ -154,12 +154,12 @@ hand-of-zeus/
 | Parallelism | `rayon` | Work-stealing analysis & scanning |
 | Binary Formats | Custom + `goblin` / `object`, `gimli` (DWARF), `pdb` (PDB) | Retain strict bounds checks & exact file-offset maps |
 | Demangling | `cpp_demangle`, `rustc-demangle`, `msvc-demangler`, custom Swift | Zero C++ ABI dependency |
-| Disasm / Asm | `iced-x86` (x86/64); pure-Rust ARM64/ARM/Thumb/RISC-V/MIPS/WASM/Dalvik | Replaces external `libcapstone.a` |
-| Pattern / YARA | `yara-x` (pure Rust), `aho-corasick`, `memchr` | Fast multi-pattern + YARA compatibility |
-| Firmware / FS | `backhand` (SquashFS), `lzma-rs`, `ruzstd`, `flate2`, `bzip2-rs`, `lz4_flex`, `fatfs`, `fdt` | Pure Rust recursive unpacking |
-| UI & Docking | `eframe`, `egui`, `egui_dock`, `egui_extras` | Builds on existing HoZ UI investment |
-| Scripting / Plugins | `rhai`, `rustpython-vm`, `wasmi` | 100% pure Rust, no external runtime |
-| Native Debug | Pure-Rust GDB RSP + OS crates (`mach2` / `nix` / `windows-sys`) | Zero external `gdb`/`lldb` binary |
+| Disasm / Asm | Pure-Rust: `iced-x86`, `disarm64`, `yaxpeax-arm`, `yaxpeax-mips`, `yaxpeax-avr`, `raki`, `encode.rs` | Zero external `libcapstone.a` |
+| Pattern / YARA | `yara-x` (pure Rust), masked `.zsig`, `aho-corasick`, `memchr` | Crypto/PEM rules + BinDiff |
+| Firmware / FS | `backhand` (pure-Rust SquashFS), `lzma-rs`, `ruzstd`, `flate2`, `bzip2-rs`, `lz4_flex`, pure-Rust DTB/CPIO/TAR/GPT/MBR, `roxmltree` SVD | Recursive extraction + 2D Hilbert map |
+| UI & Workstation | `eframe`, `egui`, split view, navigation band, dark/light themes, HoZ/IDA/Ghidra keymaps, Patch Manager, YARA/Hilbert & Types panels | Pure-Rust GUI |
+| Scripting / Plugins | `rhai` (`ZeusScript`), `wasmi` + `wat` (`WasmPlugin`) | Bounded & fuel-metered, zero external interpreter |
+| Native & Dynamic | ZIR VM (`ZirEmulator`), ZIR Taint & Intervals, Pure-Rust TCP GDB RSP client (`GdbRspClient`), Trace Overlay | Consent-gated live attach |
 
 ---
 

@@ -1,6 +1,8 @@
 mod evidence;
 mod mcp;
+mod report;
 mod session;
+mod suite_tools;
 
 use serde_json::{Value, json};
 use std::{
@@ -13,6 +15,7 @@ use zeus_analysis::{
     document::{file_title, is_project},
 };
 use zeus_formats::artifact::Comparison;
+use zeus_script::{DEFAULT_FUEL, WasmPlugin, ZeusScript};
 
 pub const USAGE: &str =
     "       zeus --mcp [--file | --project | --firmware] [--output-dir DIRECTORY] [--] [INPUT]";
@@ -20,7 +23,9 @@ pub const CLI_USAGE: &str = "\
        zeus inspect [--file | --project | --firmware] [--] [INPUT]
        zeus compare BEFORE AFTER
        zeus tools
-       zeus tool TOOL [--args JSON] [--file | --project | --firmware] [--] [INPUT]";
+       zeus tool TOOL [--args JSON] [--file | --project | --firmware] [--] [INPUT]
+       zeus run SCRIPT [--func NAME] [--file | --project | --firmware] [--] [INPUT]
+       zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]";
 
 #[derive(Debug, Default)]
 struct Launch {
@@ -147,13 +152,32 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+enum CliOutput {
+    Json(Value),
+    Text(String),
+}
+
 pub fn cli(command: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
     use std::io::Write;
 
-    let result = cli_result(command, args).and_then(|result| {
+    let result = cli_result(command, args).and_then(|output| {
         let mut stdout = std::io::stdout().lock();
-        serde_json::to_writer_pretty(&mut stdout, &result).map_err(|error| error.to_string())?;
-        writeln!(stdout).map_err(|error| error.to_string())
+        match output {
+            CliOutput::Json(value) => {
+                serde_json::to_writer_pretty(&mut stdout, &value)
+                    .map_err(|error| error.to_string())?;
+                writeln!(stdout).map_err(|error| error.to_string())
+            }
+            CliOutput::Text(text) => {
+                stdout
+                    .write_all(text.as_bytes())
+                    .map_err(|error| error.to_string())?;
+                if !text.ends_with('\n') {
+                    writeln!(stdout).map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            }
+        }
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -164,15 +188,42 @@ pub fn cli(command: &str, args: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Value, String> {
+fn extract_flag_value(
+    args: impl Iterator<Item = OsString>,
+    flag: &str,
+) -> Result<(Option<String>, Vec<OsString>), String> {
+    let mut found = None;
+    let mut rest = Vec::new();
+    let mut options = true;
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        if options && arg == "--" {
+            options = false;
+            rest.push(arg);
+        } else if options && arg == flag && found.is_none() {
+            let val = iter
+                .next()
+                .ok_or_else(|| format!("Supply a value after {flag}."))?;
+            let text = val
+                .into_string()
+                .map_err(|_| format!("Expected UTF-8 text after {flag}."))?;
+            found = Some(text);
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((found, rest))
+}
+
+fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<CliOutput, String> {
     let mut args = args.peekable();
     match command {
-        "inspect" => session::Session::new(Launch::parse(args)?).call(
-            "zeus_overview",
-            json!({}),
-            &mut |_| {},
-        ),
-        "tools" if args.next().is_none() => Ok(json!({ "tools": tools_list(false) })),
+        "inspect" => session::Session::new(Launch::parse(args)?)
+            .call("zeus_overview", json!({}), &mut |_| {})
+            .map(CliOutput::Json),
+        "tools" if args.next().is_none() => {
+            Ok(CliOutput::Json(json!({ "tools": tools_list(false) })))
+        }
         "tool" => {
             let name = args.next().ok_or("Choose a tool from zeus tools.")?;
             let name = name
@@ -192,7 +243,9 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Val
             } else {
                 json!({})
             };
-            session::Session::new(Launch::parse(args)?).call(name, arguments, &mut |_| {})
+            session::Session::new(Launch::parse(args)?)
+                .call(name, arguments, &mut |_| {})
+                .map(CliOutput::Json)
         }
         "compare" => {
             let [Some(before), Some(after), None] = [args.next(), args.next(), args.next()] else {
@@ -201,7 +254,58 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Val
             let before = Path::new(&before);
             let bytes = Analysis::read(before)?;
             let result = Comparison::against(file_title(before), &bytes, None, Path::new(&after))?;
-            serde_json::to_value(result).map_err(|error| error.to_string())
+            serde_json::to_value(result)
+                .map(CliOutput::Json)
+                .map_err(|error| error.to_string())
+        }
+        "run" => {
+            let script_path = args
+                .next()
+                .ok_or("Usage: zeus run SCRIPT [--func NAME] [--file | --project | --firmware] [--] [INPUT]")?;
+            let script_path = PathBuf::from(script_path);
+            let (func_name, launch_args) = extract_flag_value(args, "--func")?;
+            let launch = Launch::parse(launch_args.into_iter())?;
+            let doc = session::Session::new(launch).open_document(&mut |_| {})?;
+            let raw = std::fs::read(&script_path)
+                .map_err(|e| format!("Could not read script {}: {e}", script_path.display()))?;
+            let is_wasm = script_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wasm") || e.eq_ignore_ascii_case("wat"))
+                || raw.starts_with(b"\0asm");
+            if is_wasm {
+                let func = func_name.as_deref().unwrap_or("analyze");
+                let mut plugin = WasmPlugin::load(&raw, DEFAULT_FUEL)?;
+                let result = plugin.analyze_bytes(func, &doc.analysis.bytes)?;
+                Ok(CliOutput::Json(json!({
+                    "language": "wasm",
+                    "func": func,
+                    "result": result,
+                    "logs": plugin.logs(),
+                    "fuel_consumed": plugin.fuel_consumed()
+                })))
+            } else {
+                let source = String::from_utf8(raw)
+                    .map_err(|_| "Rhai scripts must be valid UTF-8 text.".to_owned())?;
+                let res = ZeusScript::new(doc).run(&source)?;
+                Ok(CliOutput::Json(json!({
+                    "language": "rhai",
+                    "stdout": res.stdout,
+                    "return_value": res.return_value
+                })))
+            }
+        }
+        "report" => {
+            let (format, launch_args) = extract_flag_value(args, "--format")?;
+            let launch = Launch::parse(launch_args.into_iter())?;
+            let doc = session::Session::new(launch).open_document(&mut |_| {})?;
+            match format.as_deref().unwrap_or("sarif") {
+                "sarif" => Ok(CliOutput::Json(report::generate_sarif(&doc))),
+                "markdown" | "md" => Ok(CliOutput::Text(report::generate_markdown(&doc))),
+                other => Err(format!(
+                    "Unsupported report format '{other}'. Use 'sarif' or 'markdown'."
+                )),
+            }
         }
         _ => Err(CLI_USAGE.into()),
     }
@@ -219,6 +323,16 @@ const TOOLS: &[&str] = &[
     "zeus_remap",
     "zeus_note",
     "zeus_save_findings",
+    "zeus_yara",
+    "zeus_signatures",
+    "zeus_types",
+    "zeus_decompile_ssa",
+    "zeus_diff",
+    "zeus_firmware_extract",
+    "zeus_emulate",
+    "zeus_taint",
+    "zeus_patch",
+    "zeus_script",
 ];
 
 fn tools_list(can_save: bool) -> Vec<Value> {
@@ -377,6 +491,139 @@ fn tools_list(can_save: bool) -> Vec<Value> {
             }),
             &["revision", "location"],
             false,
+        ),
+        tool(
+            "zeus_yara",
+            "Scan the open binary or firmware using built-in YARA-X rules (crypto, PEM, patterns) or a custom YARA-X rule string.",
+            json!({
+                "rule": {"type": "string", "description": "Optional custom YARA-X rule source text."}
+            }),
+            &[],
+            true,
+        ),
+        tool(
+            "zeus_signatures",
+            "Match masked byte signatures (.zsig) and return language/compiler/packer/mitigation fingerprints.",
+            json!({
+                "pattern": {"type": "string", "description": "Optional masked hex signature such as '55 48 89 E5 ?? ??'."},
+                "name": {"type": "string"},
+                "max_hits": {"type": "integer", "minimum": 1, "maximum": 2048}
+            }),
+            &[],
+            true,
+        ),
+        tool(
+            "zeus_types",
+            "Load C header declarations, list loaded types/prototypes, or compute ABI struct layouts for the target architecture.",
+            json!({
+                "action": {"enum": ["load", "list", "layout"]},
+                "header": {"type": "string", "description": "C struct/union/enum/typedef/prototype declarations for action='load'."},
+                "type_name": {"type": "string", "description": "Type name for action='layout'."}
+            }),
+            &["action"],
+            false,
+        ),
+        tool(
+            "zeus_decompile_ssa",
+            "Decompile a recognized function through ZIR -> minimal SSA -> constant folding/DCE -> structured C output using loaded types.",
+            json!({
+                "location": location
+            }),
+            &["location"],
+            true,
+        ),
+        tool(
+            "zeus_diff",
+            "Perform structural BinDiff function and instruction matching against another binary file.",
+            json!({
+                "other_path": {"type": "string", "description": "Path to the second binary file to compare against."},
+                "max_functions": {"type": "integer", "minimum": 1, "maximum": 2000}
+            }),
+            &["other_path"],
+            true,
+        ),
+        tool(
+            "zeus_firmware_extract",
+            "Run bounded recursive Matryoshka extraction (U-Boot, gzip/xz/zstd/bzip2/lz4, CPIO, TAR, SquashFS), secret triage, chi-square, and optional DTB->DTS decompilation.",
+            json!({
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 8},
+                "max_bytes": {"type": "integer", "minimum": 4096},
+                "dtb_offset": {"type": "integer", "minimum": 0, "description": "Optional file offset of a Flattened Device Tree to decompile to DTS."}
+            }),
+            &[],
+            true,
+        ),
+        tool(
+            "zeus_emulate",
+            "Execute a function inside the pure-Rust ZIR virtual machine with optional register/memory seeds and recover written strings.",
+            json!({
+                "location": location,
+                "registers": {"type": "object", "additionalProperties": true},
+                "memory": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "address": {"type": "string"},
+                            "hex": {"type": "string"}
+                        },
+                        "required": ["address", "hex"],
+                        "additionalProperties": false
+                    }
+                },
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": 2000000}
+            }),
+            &["location"],
+            true,
+        ),
+        tool(
+            "zeus_taint",
+            "Run forward ZIR taint propagation and interval opaque-predicate detection over a recognized function.",
+            json!({
+                "location": location,
+                "sources": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "location": {"type": "string"},
+                            "label": {"type": "string"}
+                        },
+                        "required": ["location", "label"],
+                        "additionalProperties": false
+                    }
+                }
+            }),
+            &["location", "sources"],
+            true,
+        ),
+        tool(
+            "zeus_patch",
+            "Non-destructively draft, assemble, NOP, toggle, remove, or preview binary patches in memory.",
+            json!({
+                "action": {"enum": ["list", "assemble", "nop", "hex", "toggle", "remove", "preview"]},
+                "location": location,
+                "file_offset": {"type": "integer", "minimum": 0},
+                "assembly": {"type": "string"},
+                "hex": {"type": "string"},
+                "id": {"type": "integer", "minimum": 1},
+                "enabled": {"type": "boolean"},
+                "description": {"type": "string"}
+            }),
+            &["action"],
+            false,
+        ),
+        tool(
+            "zeus_script",
+            "Execute a bounded pure-Rust Rhai automation script or WAT/Wasm analysis plugin against the open binary.",
+            json!({
+                "language": {"enum": ["rhai", "wat"], "default": "rhai"},
+                "source": {"type": "string"},
+                "func": {"type": "string"},
+                "max_operations": {"type": "integer", "minimum": 1}
+            }),
+            &["source"],
+            true,
         ),
     ];
     if can_save {

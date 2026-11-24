@@ -1,9 +1,14 @@
-//! Embedded scripting and plugin abstractions.
+//! Embedded pure-Rust scripting (Rhai) and sandboxed WebAssembly (`wasmi`) plugins.
 //!
-//! Phase 6 embeds pure-Rust Rhai, RustPython, and sandboxed WebAssembly (`wasmi`)
-//! runtimes with zero external interpreter dependencies.
+//! No external interpreter, runtime, or C library is required.
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub mod rhai_engine;
+pub mod wasm_host;
+
+pub use rhai_engine::ZeusScript;
+pub use wasm_host::{DEFAULT_FUEL, WasmPlugin};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScriptResult {
     pub stdout: String,
     pub return_value: Option<String>,

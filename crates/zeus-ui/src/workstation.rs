@@ -113,18 +113,16 @@ impl Zeus {
                     if ui.button("NOP").clicked()
                         && let Some(off) = file_off
                         && let Some(nop) = zeus_arch::encode::nop_bytes(arch)
-                    {
-                        if let Ok(id) = self.patches.record(
+                        && let Ok(id) = self.patches.record(
                             &self.document.analysis.bytes,
                             off,
                             Some(selected_addr),
                             nop.to_vec(),
                             "nop",
-                        ) {
-                            self.dirty = true;
-                            self.workstation.patch_feedback =
-                                Some(format!("Added NOP patch #{id}."));
-                        }
+                        )
+                    {
+                        self.dirty = true;
+                        self.workstation.patch_feedback = Some(format!("Added NOP patch #{id}."));
                     }
                 });
                 if let Some(msg) = &self.workstation.patch_feedback {

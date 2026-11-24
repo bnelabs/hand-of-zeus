@@ -1,0 +1,338 @@
+use serde_json::{Value, json};
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+};
+
+fn run_raw(args: &[&OsStr]) -> (String, String) {
+    let result = Command::new(env!("CARGO_BIN_EXE_zeus"))
+        .env_clear()
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert!(
+        result.status.success(),
+        "zeus exited with {:?}: stderr={stderr}",
+        result.status
+    );
+    (stdout, stderr)
+}
+
+fn run_json(args: &[&OsStr]) -> Value {
+    let (stdout, _) = run_raw(args);
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("Invalid JSON: {e}\n{stdout}"))
+}
+
+#[test]
+fn cli_tools_exposes_all_suite_tools() {
+    let catalog = run_json(&[OsStr::new("tools")]);
+    let tools = catalog["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for expected in [
+        "zeus_overview",
+        "zeus_status",
+        "zeus_list",
+        "zeus_artifact",
+        "zeus_function",
+        "zeus_bytes",
+        "zeus_references",
+        "zeus_call_path",
+        "zeus_remap",
+        "zeus_note",
+        "zeus_yara",
+        "zeus_signatures",
+        "zeus_types",
+        "zeus_decompile_ssa",
+        "zeus_diff",
+        "zeus_firmware_extract",
+        "zeus_emulate",
+        "zeus_taint",
+        "zeus_patch",
+        "zeus_script",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+    assert!(!names.contains(&"zeus_save_findings"));
+    assert_eq!(names.len(), 20);
+}
+
+#[test]
+fn cli_suite_tools_work_end_to_end() {
+    let ssa = run_json(&[
+        OsStr::new("tool"),
+        OsStr::new("zeus_decompile_ssa"),
+        OsStr::new("--args"),
+        OsStr::new(r#"{"location":"_main"}"#),
+    ]);
+    assert!(ssa["signature"].as_str().unwrap().contains("_main"));
+    assert!(!ssa["lines"].as_array().unwrap().is_empty());
+
+    let sigs = run_json(&[OsStr::new("tool"), OsStr::new("zeus_signatures")]);
+    assert!(sigs["fingerprint"]["mitigations"].is_array());
+
+    let yara = run_json(&[
+        OsStr::new("tool"),
+        OsStr::new("zeus_yara"),
+        OsStr::new("--args"),
+        OsStr::new(r#"{"rule":"rule has_macho { strings: $m = { CF FA ED FE } condition: $m }"}"#),
+    ]);
+    assert_eq!(yara["mode"], "custom");
+    assert_eq!(yara["hit_count"], 1);
+
+    let taint = run_json(&[
+        OsStr::new("tool"),
+        OsStr::new("zeus_taint"),
+        OsStr::new("--args"),
+        OsStr::new(r#"{"location":"_main","sources":[{"location":"x0","label":"sensor_ptr"}]}"#),
+    ]);
+    assert!(taint["taint"]["tainted_locations"].is_object());
+
+    let emu = run_json(&[
+        OsStr::new("tool"),
+        OsStr::new("zeus_emulate"),
+        OsStr::new("--args"),
+        OsStr::new(r#"{"location":"_main","registers":{"x0":"0x1000"},"max_steps":250}"#),
+    ]);
+    assert!(emu["steps_executed"].as_u64().unwrap() > 0);
+
+    let patch = run_json(&[
+        OsStr::new("tool"),
+        OsStr::new("zeus_patch"),
+        OsStr::new("--args"),
+        OsStr::new(r#"{"action":"nop","location":"_main"}"#),
+    ]);
+    assert_eq!(patch["action"], "nop");
+    assert_eq!(patch["bytes"].as_array().unwrap().len(), 4);
+
+    let script = run_json(&[
+        OsStr::new("tool"),
+        OsStr::new("zeus_script"),
+        OsStr::new("--args"),
+        OsStr::new(r#"{"source":"arch() + \":\" + functions().len()"}"#),
+    ]);
+    assert_eq!(script["language"], "rhai");
+    assert!(
+        script["return_value"]
+            .as_str()
+            .unwrap()
+            .starts_with("ARM64:")
+    );
+
+    let fw = run_json(&[
+        OsStr::new("tool"),
+        OsStr::new("zeus_firmware_extract"),
+        OsStr::new("--args"),
+        OsStr::new(r#"{"max_depth":2}"#),
+        OsStr::new("--firmware"),
+    ]);
+    assert!(fw["extraction_tree"]["total_nodes"].as_u64().unwrap() >= 1);
+    assert!(fw["chi_square"].as_f64().is_some());
+
+    // Diff the built-in sample against a copy on disk
+    let dir = tempfile::tempdir().unwrap();
+    let other_bin = dir.path().join("other-signal-survey");
+    fs::write(&other_bin, include_bytes!("../../../demo/signal-survey")).unwrap();
+    let diff_args = serde_json::json!({ "other_path": other_bin }).to_string();
+    let diff = run_json(&[
+        OsStr::new("tool"),
+        OsStr::new("zeus_diff"),
+        OsStr::new("--args"),
+        OsStr::new(&diff_args),
+    ]);
+    assert!(diff["identical"].as_u64().unwrap() >= 1);
+    assert_eq!(diff["modified"], 0);
+}
+
+#[test]
+fn cli_run_executes_rhai_and_wat_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let rhai_path = dir.path().join("inspect.rhai");
+    fs::write(
+        &rhai_path,
+        r#"
+        let f = functions();
+        print(`count=${f.len()}`);
+        hex(find("_main"))
+        "#,
+    )
+    .unwrap();
+    let rhai_out = run_json(&[OsStr::new("run"), rhai_path.as_os_str()]);
+    assert_eq!(rhai_out["language"], "rhai");
+    assert!(rhai_out["stdout"].as_str().unwrap().contains("count="));
+    assert!(rhai_out["return_value"].as_str().unwrap().starts_with("0x"));
+
+    let wat_path = dir.path().join("plugin.wat");
+    fs::write(
+        &wat_path,
+        r#"(module
+          (import "env" "zeus_log" (func $log (param i32 i32)))
+          (memory (export "memory") 4)
+          (global $heap (mut i32) (i32.const 1024))
+          (data (i32.const 0) "ok")
+          (func (export "alloc") (param $n i32) (result i32)
+            global.get $heap)
+          (func (export "count_len") (param $p i32) (param $len i32) (result i32)
+            i32.const 0 i32.const 2 call $log
+            local.get $len))
+        "#,
+    )
+    .unwrap();
+    let wat_out = run_json(&[
+        OsStr::new("run"),
+        wat_path.as_os_str(),
+        OsStr::new("--func"),
+        OsStr::new("count_len"),
+    ]);
+    assert_eq!(wat_out["language"], "wasm");
+    assert!(wat_out["result"].as_i64().unwrap() > 1000);
+    assert_eq!(wat_out["logs"], serde_json::json!(["ok"]));
+}
+
+#[test]
+fn cli_report_generates_sarif_and_markdown() {
+    let sarif = run_json(&[
+        OsStr::new("report"),
+        OsStr::new("--format"),
+        OsStr::new("sarif"),
+    ]);
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(
+        sarif["runs"][0]["artifacts"][0]["hashes"]["sha-256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+
+    let (md, _) = run_raw(&[
+        OsStr::new("report"),
+        OsStr::new("--format"),
+        OsStr::new("markdown"),
+        OsStr::new("--firmware"),
+    ]);
+    assert!(md.contains("# Hand of Zeus (HoZ) Triage Report"));
+    assert!(md.contains("## Binary Summary"));
+}
+
+#[test]
+fn mcp_session_persists_types_into_ssa_decompiler_and_manages_patches() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zeus"))
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut id = 0u64;
+
+    let mut send_msg = |msg: Value| {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut read_reply = |target_id: u64| -> Value {
+        loop {
+            let mut line = String::new();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == target_id {
+                return msg;
+            }
+        }
+    };
+
+    id += 1;
+    send_msg(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "suite", "version": "1"}}
+    }));
+    let init = read_reply(id);
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    send_msg(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let mut rpc = |method: &str, params: Value| -> Value {
+        id += 1;
+        send_msg(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        read_reply(id)
+    };
+
+    let load = rpc(
+        "tools/call",
+        json!({
+            "name": "zeus_types",
+            "arguments": {
+                "action": "load",
+                "header": "struct sample_pkt { uint32_t tag; uint64_t payload; }; int normalize_sample(int sensor_reading);"
+            }
+        }),
+    );
+    let load_val = &load["result"]["structuredContent"];
+    assert_eq!(load_val["loaded_count"], 2);
+
+    let layout = rpc(
+        "tools/call",
+        json!({
+            "name": "zeus_types",
+            "arguments": {"action": "layout", "type_name": "sample_pkt"}
+        }),
+    );
+    assert_eq!(layout["result"]["structuredContent"]["layout"]["size"], 16);
+
+    let ssa = rpc(
+        "tools/call",
+        json!({
+            "name": "zeus_decompile_ssa",
+            "arguments": {"location": "_normalize_sample"}
+        }),
+    );
+    let ssa_val = &ssa["result"]["structuredContent"];
+    assert!(
+        ssa_val["signature"]
+            .as_str()
+            .unwrap()
+            .contains("sensor_reading"),
+        "{ssa_val}"
+    );
+
+    let nop = rpc(
+        "tools/call",
+        json!({
+            "name": "zeus_patch",
+            "arguments": {"action": "nop", "location": "_main"}
+        }),
+    );
+    let patch_id = nop["result"]["structuredContent"]["id"].as_u64().unwrap();
+
+    let preview = rpc(
+        "tools/call",
+        json!({"name": "zeus_patch", "arguments": {"action": "preview"}}),
+    );
+    assert_eq!(
+        preview["result"]["structuredContent"]["report"]["patches_applied"],
+        1
+    );
+
+    let toggle = rpc(
+        "tools/call",
+        json!({"name": "zeus_patch", "arguments": {"action": "toggle", "id": patch_id, "enabled": false}}),
+    );
+    assert_eq!(toggle["result"]["structuredContent"]["updated"], true);
+
+    let remove = rpc(
+        "tools/call",
+        json!({"name": "zeus_patch", "arguments": {"action": "remove", "id": patch_id}}),
+    );
+    assert_eq!(remove["result"]["structuredContent"]["removed"], true);
+
+    drop(rpc);
+    drop(send_msg);
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

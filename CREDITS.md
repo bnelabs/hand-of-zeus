@@ -1,37 +1,17 @@
 # Credits
 
-Hand of Zeus (HoZ) includes a signal-survey demonstration compiled from the accompanying C source and a synthetic firmware sample. The Rust desktop interface uses eframe, egui, winit, and rfd. Firmware scanning and export use memchr, crc32fast, and flate2. The built-in Rust decompiler uses instructions decoded by Capstone.
+Hand of Zeus (HoZ) is released under the [MIT License](LICENSE) and built from a 100% pure-Rust stack with zero external runtime binaries or C disassembly libraries.
 
-## Capstone
+## Built-in Samples
 
-This is the software license for Capstone disassembly framework.
-Capstone has been designed & implemented by Nguyen Anh Quynh <aquynh@gmail.com>
+- `demo/signal-survey`: Arm64 Mach-O demonstration binary compiled from the accompanying `demo/signal-survey.c` source.
+- Synthetic Cortex-M / U-Boot / gzip firmware sample generated inside `zeus-analysis`.
 
-See http://www.capstone-engine.org for further information.
+## Open-Source Rust Crates
 
-Copyright (c) 2013, COSEINC.
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice,
-  this list of conditions and the following disclaimer.
-* Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-* Neither the name of the developer(s) nor the names of its
-  contributors may be used to endorse or promote products derived from this
-  software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
-LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-POSSIBILITY OF SUCH DAMAGE.
+- **UI & Desktop Shell:** `eframe`, `egui`, `winit`, `rfd`, `image`, `objc2` / `objc2-app-kit` / `objc2-foundation`
+- **Persistence & Concurrency:** `redb`, `rayon`, `serde`, `serde_json`, `sha2`
+- **Pure-Rust Disassemblers & Assemblers:** `iced-x86` (x86/x86-64), `disarm64` (ARM64), `yaxpeax-arm` & `yaxpeax-arch` (ARM/Thumb2), `raki` (RISC-V 32/64), `yaxpeax-mips` (MIPS32/64), `yaxpeax-avr` (AVR)
+- **Debug Info & Symbol Demangling:** `gimli` (DWARF), `pdb` (Windows PDB), `cpp_demangle`, `rustc-demangle`, `msvc-demangler`
+- **Pattern Scanning & Firmware Unpacking:** `yara-x`, `aho-corasick`, `memchr`, `crc32fast`, `flate2`, `lzma-rs`, `ruzstd`, `bzip2-rs`, `lz4_flex`, `backhand` (pure-Rust SquashFS), `roxmltree`
+- **Embedded Scripting & Sandboxed Plugins:** `rhai`, `wasmi`, `wat`

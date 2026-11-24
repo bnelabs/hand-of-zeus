@@ -1,12 +1,14 @@
 use super::{
     InputKind, Launch,
     evidence::{self, FunctionView, Page, ToolResult},
+    suite_tools,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use zeus_analysis::{
@@ -15,10 +17,12 @@ use zeus_analysis::{
 };
 use zeus_core::{
     arch::{Architecture, RawOptions},
+    patch::PatchLayer,
     project::{self, Annotation},
 };
 use zeus_decompiler::{self as decompiler, Pseudocode};
 use zeus_firmware::Mapping;
+use zeus_types::TypeLibrary;
 
 const HISTORY_LENGTH: usize = 24;
 
@@ -46,12 +50,14 @@ struct Stage {
 }
 
 struct Case {
-    document: Document,
+    document: Arc<Document>,
     original: Selection,
     revision: u64,
     draft: Draft,
     drafts: Vec<(Selection, Draft)>,
     cached_code: Option<(u64, Result<Pseudocode, &'static str>)>,
+    types: TypeLibrary,
+    patches: PatchLayer,
 }
 
 struct Draft {
@@ -71,6 +77,18 @@ impl Session {
 
     pub fn can_save(&self) -> bool {
         self.launch.output_dir.is_some()
+    }
+
+    pub(crate) fn open_document(
+        &mut self,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Result<Arc<Document>, String> {
+        if self.active.is_none() {
+            self.active = Some(Case::open(&self.launch, stage)?);
+        }
+        Ok(Arc::clone(
+            &self.active.as_ref().expect("case opened").document,
+        ))
     }
 
     pub fn call(
@@ -175,6 +193,58 @@ impl Session {
                     call,
                 )
             }
+            "zeus_yara" => {
+                stage("scan_yara_rules");
+                suite_tools::run_yara(&case.document, inputs(arguments)?)
+            }
+            "zeus_signatures" => {
+                stage("scan_signatures");
+                suite_tools::run_signatures(&case.document, inputs(arguments)?)
+            }
+            "zeus_types" => {
+                stage("manage_type_library");
+                suite_tools::run_types(&case.document, &mut case.types, inputs(arguments)?)
+            }
+            "zeus_decompile_ssa" => {
+                stage("decompile_ssa");
+                let args: suite_tools::DecompileSsaArgs = inputs(arguments)?;
+                let addr = case.resolve(&args.location)?;
+                suite_tools::run_decompile_ssa(&case.document, &case.types, addr)
+            }
+            "zeus_diff" => {
+                stage("diff_binaries");
+                suite_tools::run_diff(&case.document, inputs(arguments)?)
+            }
+            "zeus_firmware_extract" => {
+                stage("extract_firmware_tree");
+                suite_tools::run_firmware_extract(&case.document, inputs(arguments)?)
+            }
+            "zeus_emulate" => {
+                stage("emulate_zir");
+                let args: suite_tools::EmulateArgs = inputs(arguments)?;
+                let addr = case.resolve(&args.location)?;
+                suite_tools::run_emulate(&case.document, addr, args)
+            }
+            "zeus_taint" => {
+                stage("analyze_taint");
+                let args: suite_tools::TaintArgs = inputs(arguments)?;
+                let addr = case.resolve(&args.location)?;
+                suite_tools::run_taint(&case.document, addr, args)
+            }
+            "zeus_patch" => {
+                stage("manage_patches");
+                let args: suite_tools::PatchArgs = inputs(arguments)?;
+                let addr = args
+                    .location
+                    .as_deref()
+                    .map(|loc| case.resolve(loc))
+                    .transpose()?;
+                suite_tools::run_patch(&case.document, &mut case.patches, addr, args)
+            }
+            "zeus_script" => {
+                stage("execute_script");
+                suite_tools::run_script(Arc::clone(&case.document), &case.types, inputs(arguments)?)
+            }
             _ => Err("Unknown tool.".into()),
         }
     }
@@ -222,12 +292,14 @@ impl Case {
         };
         let original = document.selection();
         Ok(Self {
-            document,
+            document: Arc::new(document),
             original,
             revision: 1,
             draft,
             drafts: Vec::new(),
             cached_code: None,
+            types: TypeLibrary::default(),
+            patches: PatchLayer::new(),
         })
     }
 
@@ -472,9 +544,10 @@ impl Case {
                 if !old.notes.is_empty() || old.focus != self.document.start_address() {
                     self.drafts.push((current, old));
                 }
-                self.document = candidate;
+                self.document = Arc::new(candidate);
                 self.revision += 1;
                 self.cached_code = None;
+                self.patches = PatchLayer::new();
             }
         }
         stage("compare_mappings");

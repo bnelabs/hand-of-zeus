@@ -124,14 +124,18 @@ pub fn overview(document: &Document, focus: u64) -> Value {
         .enumerate()
         .map(|(index, slice)| {
             json!({
-                "index": index, "architecture": slice.architecture,
-                "file_offset": slice.range.start, "length": slice.range.len()
+                "index": index,
+                "architecture": slice.architecture,
+                "subtype": slice.subtype,
+                "file_offset": slice.range.start,
+                "length": slice.range.len()
             })
         })
         .collect();
     json!({
         "format": layout.format,
         "architecture": layout.architecture,
+        "subtype": layout.subtype,
         "endian": format!("{:?}", layout.endian).to_lowercase(),
         "bits": layout.bits,
         "file_bytes": analysis.bytes.len(),

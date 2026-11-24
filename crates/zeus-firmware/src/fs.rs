@@ -3,8 +3,10 @@
 //! FAT12/16/32, EXT2/3/4, UEFI PI Firmware File System (`_FVH`), and GPT/MBR.
 
 use backhand::{FilesystemReader, InnerNode};
+use flate2::read::ZlibDecoder;
+use memchr::memmem;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
 struct PureRustSquashfsCompressor;
@@ -1180,6 +1182,732 @@ fn c_str(slice: &[u8]) -> String {
     String::from_utf8_lossy(&slice[..end]).into_owned()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UbifsInfo {
+    pub peb_count: usize,
+    pub vid_headers: usize,
+    pub ubifs_nodes: usize,
+    pub ec_version: u8,
+    pub vid_hdr_offset: u32,
+    pub data_offset: u32,
+}
+
+/// Inspect UBI erase-counter/VID headers and UBIFS superblock/node counts in pure Rust.
+pub fn parse_ubifs_info(bytes: &[u8]) -> Result<UbifsInfo, String> {
+    let mut ec_version = 0_u8;
+    let mut vid_hdr_offset = 0_u32;
+    let mut data_offset = 0_u32;
+    let mut peb_count = 0_usize;
+    for off in memmem::find_iter(bytes, b"UBI#") {
+        if let Some(hdr) = bytes.get(off..off + 24) {
+            if peb_count == 0 {
+                ec_version = hdr[4];
+                vid_hdr_offset = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+                data_offset = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+            }
+            peb_count += 1;
+        }
+        if peb_count >= 16_384 {
+            break;
+        }
+    }
+    let vid_headers = memmem::find_iter(bytes, b"UBI!").take(16_384).count();
+    let ubifs_nodes = memmem::find_iter(bytes, &[0x31, 0x18, 0x10, 0x06])
+        .take(32_768)
+        .count();
+    if peb_count == 0 && vid_headers == 0 && ubifs_nodes == 0 {
+        return Err("No UBI/UBIFS headers found.".into());
+    }
+    Ok(UbifsInfo {
+        peb_count,
+        vid_headers,
+        ubifs_nodes,
+        ec_version,
+        vid_hdr_offset,
+        data_offset,
+    })
+}
+
+/// Parse an Android Sparse (`0xED26FF3A`) image in pure Rust into raw contiguous bytes.
+pub fn parse_android_sparse(bytes: &[u8], max_total_bytes: usize) -> Result<Vec<u8>, String> {
+    if bytes.len() < 28 || le32_at(bytes, 0) != Some(0xED26_FF3A) {
+        return Err("Not an Android sparse image.".into());
+    }
+    let file_hdr_sz = le16_at(bytes, 8).unwrap_or(0) as usize;
+    let chunk_hdr_sz = le16_at(bytes, 10).unwrap_or(0) as usize;
+    let blk_sz = le32_at(bytes, 12).unwrap_or(0) as usize;
+    let total_chunks = le32_at(bytes, 20).unwrap_or(0) as usize;
+    if file_hdr_sz < 28 || chunk_hdr_sz < 12 || blk_sz == 0 {
+        return Err("Invalid Android sparse header dimensions.".into());
+    }
+    let mut pos = file_hdr_sz;
+    let mut out = Vec::new();
+    for _ in 0..total_chunks.min(100_000) {
+        if pos + chunk_hdr_sz > bytes.len() {
+            break;
+        }
+        let chunk_type = le16_at(bytes, pos).unwrap_or(0);
+        let chunk_sz = le32_at(bytes, pos + 4).unwrap_or(0) as usize;
+        let total_sz = le32_at(bytes, pos + 8).unwrap_or(0) as usize;
+        if total_sz < chunk_hdr_sz || pos.saturating_add(total_sz) > bytes.len() {
+            return Err("Truncated or corrupt Android sparse chunk.".into());
+        }
+        let payload = &bytes[pos + chunk_hdr_sz..pos + total_sz];
+        let out_bytes = chunk_sz
+            .checked_mul(blk_sz)
+            .ok_or("Android sparse chunk size overflow.")?;
+        if out.len().saturating_add(out_bytes) > max_total_bytes {
+            return Err("Android sparse image exceeds extraction byte budget.".into());
+        }
+        match chunk_type {
+            0xCAC1 => {
+                if payload.len() < out_bytes {
+                    return Err("Truncated Android sparse RAW chunk.".into());
+                }
+                out.extend_from_slice(&payload[..out_bytes]);
+            }
+            0xCAC2 => {
+                if payload.len() < 4 {
+                    return Err("Truncated Android sparse FILL chunk.".into());
+                }
+                let pat = &payload[..4];
+                out.reserve(out_bytes);
+                for i in 0..out_bytes {
+                    out.push(pat[i % 4]);
+                }
+            }
+            0xCAC3 => {
+                out.resize(out.len() + out_bytes, 0);
+            }
+            0xCAC4 => {}
+            _ => {}
+        }
+        pos += total_sz;
+    }
+    Ok(out)
+}
+
+/// Extract kernel, ramdisk, second bootloader, and DTB from an Android boot image (`ANDROID!`).
+pub fn parse_android_bootimg(bytes: &[u8], max_total_bytes: usize) -> Result<Vec<FsEntry>, String> {
+    if bytes.len() < 64 || !bytes.starts_with(b"ANDROID!") {
+        return Err("Not an Android boot image.".into());
+    }
+    let align_up = |val: usize, page: usize| -> Option<usize> {
+        let rem = val % page;
+        if rem == 0 {
+            Some(val)
+        } else {
+            val.checked_add(page - rem)
+        }
+    };
+    let mut used = 0_usize;
+    let mut entries = Vec::new();
+    let mut push_part = |name: &str, off: usize, size: usize| -> Result<(), String> {
+        if size == 0 {
+            return Ok(());
+        }
+        let end = off
+            .checked_add(size)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| format!("Android boot image section `{name}` exceeds file bounds."))?;
+        if used.saturating_add(size) > max_total_bytes {
+            return Err("Android boot image exceeds byte budget.".into());
+        }
+        used += size;
+        entries.push(FsEntry {
+            path: name.to_owned(),
+            is_dir: false,
+            symlink: None,
+            size,
+            data: bytes[off..end].to_vec(),
+        });
+        Ok(())
+    };
+
+    let hdr_ver_v3 = le32_at(bytes, 20).unwrap_or(0);
+    let page_v0 = le32_at(bytes, 36).unwrap_or(0) as usize;
+    if matches!(hdr_ver_v3, 3 | 4)
+        && !(page_v0.is_power_of_two() && (2048..=65536).contains(&page_v0))
+    {
+        let kernel_size = le32_at(bytes, 8).unwrap_or(0) as usize;
+        let ramdisk_size = le32_at(bytes, 12).unwrap_or(0) as usize;
+        let page = 4096_usize;
+        let k_off = page;
+        let r_off = k_off + align_up(kernel_size, page).unwrap_or(0);
+        push_part("kernel", k_off, kernel_size)?;
+        push_part("ramdisk", r_off, ramdisk_size)?;
+    } else {
+        if !page_v0.is_power_of_two() || !(2048..=65536).contains(&page_v0) {
+            return Err("Invalid Android boot image page size.".into());
+        }
+        let kernel_size = le32_at(bytes, 8).unwrap_or(0) as usize;
+        let ramdisk_size = le32_at(bytes, 16).unwrap_or(0) as usize;
+        let second_size = le32_at(bytes, 24).unwrap_or(0) as usize;
+        let hdr_ver = le32_at(bytes, 40).unwrap_or(0);
+        let dtb_size = if hdr_ver >= 2 {
+            le32_at(bytes, 1640).unwrap_or(0) as usize
+        } else {
+            0
+        };
+        let mut cursor = page_v0;
+        push_part("kernel", cursor, kernel_size)?;
+        cursor += align_up(kernel_size, page_v0).ok_or("Android kernel size overflow.")?;
+        push_part("ramdisk", cursor, ramdisk_size)?;
+        cursor += align_up(ramdisk_size, page_v0).ok_or("Android ramdisk size overflow.")?;
+        push_part("second", cursor, second_size)?;
+        cursor += align_up(second_size, page_v0).ok_or("Android second size overflow.")?;
+        push_part("dtb", cursor, dtb_size)?;
+    }
+    Ok(entries)
+}
+
+/// Parse a Linux `-rom1fs-` read-only filesystem image in pure Rust.
+pub fn parse_romfs(
+    bytes: &[u8],
+    max_entries: usize,
+    max_total_bytes: usize,
+) -> Result<Vec<FsEntry>, String> {
+    if bytes.len() < 32 || !bytes.starts_with(b"-rom1fs-") {
+        return Err("Not a RomFS filesystem.".into());
+    }
+    let full_size = be32_at(bytes, 8).unwrap_or(0) as usize;
+    let bound = full_size.min(bytes.len());
+    if bound < 32 {
+        return Err("Truncated RomFS image.".into());
+    }
+    let vol_slice = &bytes[16..bound];
+    let vol_nul = vol_slice
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or("Missing RomFS volume name NUL terminator.")?;
+    let root_off = (16 + vol_nul + 1 + 15) & !15;
+    let mut entries = Vec::new();
+    let mut used = 0_usize;
+    let mut visited = BTreeSet::new();
+    walk_romfs_dir(
+        bytes,
+        bound,
+        root_off,
+        "",
+        0,
+        max_entries,
+        max_total_bytes,
+        &mut used,
+        &mut visited,
+        &mut entries,
+    )?;
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_romfs_dir(
+    bytes: &[u8],
+    bound: usize,
+    mut pos: usize,
+    prefix: &str,
+    depth: usize,
+    max_entries: usize,
+    max_total_bytes: usize,
+    used: &mut usize,
+    visited: &mut BTreeSet<usize>,
+    out: &mut Vec<FsEntry>,
+) -> Result<(), String> {
+    if depth > 32 {
+        return Ok(());
+    }
+    while pos != 0 && pos + 16 <= bound && out.len() < max_entries {
+        if !visited.insert(pos) {
+            break;
+        }
+        let next_flags = be32_at(bytes, pos).unwrap();
+        let spec_info = be32_at(bytes, pos + 4).unwrap() as usize;
+        let size = be32_at(bytes, pos + 8).unwrap() as usize;
+        let next = (next_flags & !0xF) as usize;
+        let ftype = next_flags & 0x7;
+
+        let name_region = &bytes[pos + 16..bound];
+        let Some(nul) = name_region.iter().take(512).position(|&b| b == 0) else {
+            break;
+        };
+        let fname = String::from_utf8_lossy(&name_region[..nul]).into_owned();
+        let data_off = (pos + 16 + nul + 1 + 15) & !15;
+
+        if fname != "." && fname != ".." && !fname.is_empty() {
+            let full_path = if prefix.is_empty() {
+                fname.clone()
+            } else {
+                format!("{prefix}/{fname}")
+            };
+            match ftype {
+                1 => {
+                    out.push(FsEntry {
+                        path: full_path.clone(),
+                        is_dir: true,
+                        symlink: None,
+                        size: 0,
+                        data: Vec::new(),
+                    });
+                    if spec_info >= 16 && spec_info < bound {
+                        walk_romfs_dir(
+                            bytes,
+                            bound,
+                            spec_info,
+                            &full_path,
+                            depth + 1,
+                            max_entries,
+                            max_total_bytes,
+                            used,
+                            visited,
+                            out,
+                        )?;
+                    }
+                }
+                2 => {
+                    let end = data_off.saturating_add(size);
+                    if end <= bound && used.saturating_add(size) <= max_total_bytes {
+                        *used += size;
+                        out.push(FsEntry {
+                            path: full_path,
+                            is_dir: false,
+                            symlink: None,
+                            size,
+                            data: bytes[data_off..end].to_vec(),
+                        });
+                    }
+                }
+                3 => {
+                    let end = data_off.saturating_add(size);
+                    let target = if end <= bound {
+                        String::from_utf8_lossy(&bytes[data_off..end]).into_owned()
+                    } else {
+                        String::new()
+                    };
+                    out.push(FsEntry {
+                        path: full_path,
+                        is_dir: false,
+                        symlink: (!target.is_empty()).then_some(target),
+                        size: 0,
+                        data: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        pos = next;
+    }
+    Ok(())
+}
+
+/// Parse a CramFS (`0x28cd3d45`) read-only compressed filesystem in pure Rust.
+pub fn parse_cramfs(
+    bytes: &[u8],
+    max_entries: usize,
+    max_total_bytes: usize,
+) -> Result<Vec<FsEntry>, String> {
+    if bytes.len() < 76 {
+        return Err("Image too small for CramFS superblock.".into());
+    }
+    let le = if le32_at(bytes, 0) == Some(0x28CD_3D45) {
+        true
+    } else if be32_at(bytes, 0) == Some(0x28CD_3D45) {
+        false
+    } else {
+        return Err("Not a CramFS filesystem.".into());
+    };
+    if bytes.get(16..32) != Some(b"Compressed ROMFS") {
+        return Err("Missing CramFS signature string.".into());
+    }
+    let root = decode_cramfs_inode(&bytes[64..76], le);
+    let mut entries = Vec::new();
+    let mut used = 0_usize;
+    let mut visited = BTreeSet::new();
+    walk_cramfs_dir(
+        bytes,
+        le,
+        root.offset,
+        root.size,
+        "",
+        0,
+        max_entries,
+        max_total_bytes,
+        &mut used,
+        &mut visited,
+        &mut entries,
+    )?;
+    Ok(entries)
+}
+
+struct CramfsInode {
+    mode: u16,
+    size: usize,
+    namelen_bytes: usize,
+    offset: usize,
+}
+
+fn read_u32_dir(bytes: &[u8], off: usize, le: bool) -> Option<u32> {
+    if le {
+        le32_at(bytes, off)
+    } else {
+        be32_at(bytes, off)
+    }
+}
+
+fn read_u16_dir(bytes: &[u8], off: usize, le: bool) -> Option<u16> {
+    if le {
+        le16_at(bytes, off)
+    } else {
+        let b: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(u16::from_be_bytes(b))
+    }
+}
+
+fn decode_cramfs_inode(raw: &[u8], le: bool) -> CramfsInode {
+    let mode = read_u16_dir(raw, 0, le).unwrap_or(0);
+    let size_gid = read_u32_dir(raw, 4, le).unwrap_or(0);
+    let nl_off = read_u32_dir(raw, 8, le).unwrap_or(0);
+    let size = (size_gid & 0x00FF_FFFF) as usize;
+    let (namelen, offset) = if le {
+        (((nl_off & 0x3f) * 4) as usize, ((nl_off >> 6) * 4) as usize)
+    } else {
+        (
+            ((nl_off >> 26) * 4) as usize,
+            ((nl_off & 0x03FF_FFFF) * 4) as usize,
+        )
+    };
+    CramfsInode {
+        mode,
+        size,
+        namelen_bytes: namelen,
+        offset,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_cramfs_dir(
+    bytes: &[u8],
+    le: bool,
+    dir_off: usize,
+    dir_size: usize,
+    prefix: &str,
+    depth: usize,
+    max_entries: usize,
+    max_total_bytes: usize,
+    used: &mut usize,
+    visited: &mut BTreeSet<usize>,
+    out: &mut Vec<FsEntry>,
+) -> Result<(), String> {
+    if depth > 32 || dir_off == 0 || dir_size == 0 || !visited.insert(dir_off) {
+        return Ok(());
+    }
+    let dir_end = dir_off.saturating_add(dir_size).min(bytes.len());
+    let mut pos = dir_off;
+    while pos + 12 <= dir_end && out.len() < max_entries {
+        let inode = decode_cramfs_inode(&bytes[pos..pos + 12], le);
+        pos += 12;
+        if pos + inode.namelen_bytes > dir_end || inode.namelen_bytes == 0 {
+            break;
+        }
+        let raw_name = &bytes[pos..pos + inode.namelen_bytes];
+        let trimmed = raw_name
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(raw_name, |n| &raw_name[..n]);
+        let name = String::from_utf8_lossy(trimmed).into_owned();
+        pos += inode.namelen_bytes;
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let ftype = inode.mode & 0xF000;
+        if ftype == 0x4000 {
+            out.push(FsEntry {
+                path: path.clone(),
+                is_dir: true,
+                symlink: None,
+                size: 0,
+                data: Vec::new(),
+            });
+            walk_cramfs_dir(
+                bytes,
+                le,
+                inode.offset,
+                inode.size,
+                &path,
+                depth + 1,
+                max_entries,
+                max_total_bytes,
+                used,
+                visited,
+                out,
+            )?;
+        } else if ftype == 0x8000 {
+            let mut data = Vec::new();
+            if inode.size > 0
+                && inode.offset != 0
+                && used.saturating_add(inode.size) <= max_total_bytes
+            {
+                let nblocks = inode.size.div_ceil(4096);
+                let ptr_end = inode.offset.saturating_add(nblocks * 4);
+                if ptr_end <= bytes.len() {
+                    let mut block_start = ptr_end;
+                    for blk in 0..nblocks {
+                        let Some(block_end) =
+                            read_u32_dir(bytes, inode.offset + blk * 4, le).map(|v| v as usize)
+                        else {
+                            break;
+                        };
+                        if block_end < block_start || block_end > bytes.len() {
+                            break;
+                        }
+                        let mut dec = ZlibDecoder::new(&bytes[block_start..block_end]);
+                        let mut chunk = Vec::with_capacity(4096);
+                        if dec.read_to_end(&mut chunk).is_ok() {
+                            data.extend_from_slice(&chunk);
+                        }
+                        block_start = block_end;
+                    }
+                    data.truncate(inode.size);
+                    *used += data.len();
+                }
+            }
+            out.push(FsEntry {
+                path,
+                is_dir: false,
+                symlink: None,
+                size: inode.size,
+                data,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Parse JFFS2 raw flash nodes (little- or big-endian) into files and directories.
+pub fn parse_jffs2(
+    bytes: &[u8],
+    max_entries: usize,
+    max_total_bytes: usize,
+) -> Result<Vec<FsEntry>, String> {
+    if bytes.len() < 12 {
+        return Err("Image too small for JFFS2.".into());
+    }
+    let le = if le16_at(bytes, 0) == Some(0x1985) {
+        true
+    } else if bytes.get(..2) == Some(&[0x19, 0x85]) {
+        false
+    } else {
+        return Err("Not a JFFS2 filesystem.".into());
+    };
+    #[derive(Clone)]
+    struct DirentRec {
+        pino: u32,
+        ino: u32,
+        version: u32,
+        dtype: u8,
+        name: String,
+    }
+    #[derive(Clone)]
+    struct InodeFrag {
+        offset: usize,
+        data: Vec<u8>,
+    }
+
+    let mut dirents = BTreeMap::<(u32, String), DirentRec>::new();
+    let mut inodes = BTreeMap::<u32, Vec<InodeFrag>>::new();
+    let mut pos = 0_usize;
+    let mut used = 0_usize;
+
+    while pos + 12 <= bytes.len() {
+        let magic = read_u16_dir(bytes, pos, le).unwrap_or(0);
+        if magic == 0xFFFF {
+            pos += 4;
+            continue;
+        }
+        if magic != 0x1985 {
+            break;
+        }
+        let nodetype = read_u16_dir(bytes, pos + 2, le).unwrap_or(0);
+        let totlen = read_u32_dir(bytes, pos + 4, le).unwrap_or(0) as usize;
+        if totlen < 12 || pos.saturating_add(totlen) > bytes.len() {
+            break;
+        }
+        let kind = nodetype & 0x0FFF;
+        if kind == 0x0001 && totlen >= 40 {
+            let pino = read_u32_dir(bytes, pos + 12, le).unwrap_or(0);
+            let version = read_u32_dir(bytes, pos + 16, le).unwrap_or(0);
+            let ino = read_u32_dir(bytes, pos + 20, le).unwrap_or(0);
+            let nsize = bytes[pos + 28] as usize;
+            let dtype = bytes[pos + 29];
+            if pos + 40 + nsize <= pos + totlen {
+                let name = String::from_utf8_lossy(&bytes[pos + 40..pos + 40 + nsize]).into_owned();
+                if !name.is_empty() {
+                    let key = (pino, name.clone());
+                    let replace = dirents.get(&key).is_none_or(|prev| version >= prev.version);
+                    if replace {
+                        dirents.insert(
+                            key,
+                            DirentRec {
+                                pino,
+                                ino,
+                                version,
+                                dtype,
+                                name,
+                            },
+                        );
+                    }
+                }
+            }
+        } else if kind == 0x0002 && totlen >= 68 {
+            let ino = read_u32_dir(bytes, pos + 12, le).unwrap_or(0);
+            let off = read_u32_dir(bytes, pos + 40, le).unwrap_or(0) as usize;
+            let csize = read_u32_dir(bytes, pos + 44, le).unwrap_or(0) as usize;
+            let dsize = read_u32_dir(bytes, pos + 48, le).unwrap_or(0) as usize;
+            let compr = bytes[pos + 52];
+            if pos + 68 + csize <= pos + totlen
+                && dsize <= max_total_bytes
+                && used.saturating_add(dsize) <= max_total_bytes
+            {
+                let comp = &bytes[pos + 68..pos + 68 + csize];
+                let decompressed = match compr {
+                    0 => Some(comp.to_vec()),
+                    1 => Some(vec![0u8; dsize]),
+                    2 => Some(jffs2_rtime_decompress(comp, dsize)),
+                    6 => {
+                        let mut dec = ZlibDecoder::new(comp);
+                        let mut out = Vec::new();
+                        if dec.read_to_end(&mut out).is_ok() {
+                            out.truncate(dsize);
+                            Some(out)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(data) = decompressed {
+                    used += data.len();
+                    inodes
+                        .entry(ino)
+                        .or_default()
+                        .push(InodeFrag { offset: off, data });
+                }
+            }
+        }
+        let step = (totlen + 3) & !3;
+        pos = pos.saturating_add(step.max(4));
+    }
+
+    let mut children_by_parent = BTreeMap::<u32, Vec<DirentRec>>::new();
+    for rec in dirents.into_values() {
+        if rec.ino != 0 {
+            children_by_parent.entry(rec.pino).or_default().push(rec);
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut visited_inos = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::from([(1_u32, String::new(), 0_usize)]);
+    while let Some((pino, prefix, depth)) = queue.pop_front() {
+        if depth > 32 || entries.len() >= max_entries || !visited_inos.insert(pino) {
+            continue;
+        }
+        let Some(children) = children_by_parent.get(&pino) else {
+            continue;
+        };
+        for child in children {
+            if entries.len() >= max_entries {
+                break;
+            }
+            let path = if prefix.is_empty() {
+                child.name.clone()
+            } else {
+                format!("{prefix}/{}", child.name)
+            };
+            if child.dtype == 4 {
+                entries.push(FsEntry {
+                    path: path.clone(),
+                    is_dir: true,
+                    symlink: None,
+                    size: 0,
+                    data: Vec::new(),
+                });
+                queue.push_back((child.ino, path, depth + 1));
+            } else {
+                let mut assembled = Vec::new();
+                if let Some(frags) = inodes.get(&child.ino) {
+                    let max_end = frags
+                        .iter()
+                        .map(|f| f.offset.saturating_add(f.data.len()))
+                        .max()
+                        .unwrap_or(0);
+                    if max_end <= max_total_bytes {
+                        assembled.resize(max_end, 0);
+                        for frag in frags {
+                            let end = frag.offset + frag.data.len();
+                            assembled[frag.offset..end].copy_from_slice(&frag.data);
+                        }
+                    }
+                }
+                entries.push(FsEntry {
+                    path,
+                    is_dir: false,
+                    symlink: None,
+                    size: assembled.len(),
+                    data: assembled,
+                });
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn jffs2_rtime_decompress(src: &[u8], outlen: usize) -> Vec<u8> {
+    let mut out = vec![0u8; outlen];
+    let mut positions = [0usize; 256];
+    let mut pos = 0usize;
+    let mut outpos = 0usize;
+    while outpos < outlen && pos + 2 <= src.len() {
+        let value = src[pos];
+        pos += 1;
+        let mut repeat = src[pos] as usize;
+        pos += 1;
+        out[outpos] = value;
+        outpos += 1;
+        let backoffs = positions[usize::from(value)];
+        positions[usize::from(value)] = outpos;
+        if repeat > 0 {
+            let mut src_idx = backoffs;
+            while repeat > 0 && outpos < outlen {
+                out[outpos] = if src_idx < outpos { out[src_idx] } else { 0 };
+                outpos += 1;
+                src_idx += 1;
+                repeat -= 1;
+            }
+        }
+    }
+    out.truncate(outpos);
+    out
+}
+
+fn le16_at(bytes: &[u8], off: usize) -> Option<u16> {
+    let raw: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(raw))
+}
+
+fn le32_at(bytes: &[u8], off: usize) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(raw))
+}
+
+fn be32_at(bytes: &[u8], off: usize) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_be_bytes(raw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1435,5 +2163,156 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "DxeCore.efi");
         assert_eq!(entries[0].data, pe_data);
+    }
+
+    #[test]
+    fn parses_romfs_cramfs_jffs2_android_boot_sparse_and_ubifs() {
+        // 1. RomFS synthetic image containing root file "init"
+        let mut rom = Vec::new();
+        rom.extend_from_slice(b"-rom1fs-");
+        rom.extend_from_slice(&0u32.to_be_bytes()); // full size placeholder
+        rom.extend_from_slice(&0u32.to_be_bytes()); // checksum
+        rom.extend_from_slice(b"testvol\0\0\0\0\0\0\0\0\0"); // 16-byte volume name -> hdr at 32
+        let hdr_off = rom.len();
+        rom.extend_from_slice(&2u32.to_be_bytes()); // next=0, type=2 (file)
+        rom.extend_from_slice(&0u32.to_be_bytes());
+        let body = b"ok!";
+        rom.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        rom.extend_from_slice(&0u32.to_be_bytes());
+        rom.extend_from_slice(b"init\0\0\0\0\0\0\0\0\0\0\0\0");
+        rom.extend_from_slice(body);
+        while !rom.len().is_multiple_of(16) {
+            rom.push(0);
+        }
+        let sz = rom.len() as u32;
+        rom[8..12].copy_from_slice(&sz.to_be_bytes());
+        let _ = hdr_off;
+        let rom_entries = parse_romfs(&rom, 32, 4096).unwrap();
+        assert_eq!(rom_entries.len(), 1);
+        assert_eq!(rom_entries[0].path, "init");
+        assert_eq!(rom_entries[0].data, body);
+
+        // 2. CramFS synthetic image with "hello.txt" compressed with zlib
+        use flate2::{Compression as FComp, write::ZlibEncoder};
+        use std::io::Write as _;
+        let mut zl = ZlibEncoder::new(Vec::new(), FComp::default());
+        zl.write_all(b"cram ok").unwrap();
+        let compressed = zl.finish().unwrap();
+        let mut cram = vec![0u8; 256];
+        cram[0..4].copy_from_slice(&0x28CD_3D45_u32.to_le_bytes());
+        cram[16..32].copy_from_slice(b"Compressed ROMFS");
+        // root inode at 64: dir mode=0x4000, size=24, namelen=0, offset=24 (96/4)
+        cram[64..66].copy_from_slice(&0x4000u16.to_le_bytes());
+        cram[68..72].copy_from_slice(&24u32.to_le_bytes());
+        cram[72..76].copy_from_slice(&(24u32 << 6).to_le_bytes());
+        // child entry at 96: mode=0x8000, size=7, namelen=3*4=12 bytes, data_off = 120 -> 30
+        cram[96..98].copy_from_slice(&0x8000u16.to_le_bytes());
+        cram[100..104].copy_from_slice(&7u32.to_le_bytes());
+        cram[104..108].copy_from_slice(&(((120u32 / 4) << 6) | 3).to_le_bytes());
+        cram[108..120].copy_from_slice(b"hello.txt\0\0\0");
+        let blk_end = (124 + compressed.len()) as u32;
+        cram[120..124].copy_from_slice(&blk_end.to_le_bytes());
+        cram[124..124 + compressed.len()].copy_from_slice(&compressed);
+        let cram_entries = parse_cramfs(&cram, 32, 4096).unwrap();
+        assert_eq!(cram_entries.len(), 1);
+        assert_eq!(cram_entries[0].path, "hello.txt");
+        assert_eq!(cram_entries[0].data, b"cram ok");
+
+        // 3. JFFS2 LE synthetic dirent + inode
+        let mut jffs = Vec::new();
+        // dirent: pino=1, version=1, ino=2, nsize=5, dtype=8 (file), name="cfg.t"
+        let d_tot = 45u32;
+        jffs.extend_from_slice(&0x1985u16.to_le_bytes());
+        jffs.extend_from_slice(&0xE001u16.to_le_bytes());
+        jffs.extend_from_slice(&d_tot.to_le_bytes());
+        jffs.extend_from_slice(&0u32.to_le_bytes());
+        jffs.extend_from_slice(&1u32.to_le_bytes()); // pino
+        jffs.extend_from_slice(&1u32.to_le_bytes()); // ver
+        jffs.extend_from_slice(&2u32.to_le_bytes()); // ino
+        jffs.extend_from_slice(&0u32.to_le_bytes()); // mctime
+        jffs.push(5); // nsize
+        jffs.push(8); // DT_REG
+        jffs.extend_from_slice(&[0u8; 10]); // align to 40
+        jffs.extend_from_slice(b"cfg.t");
+        while !jffs.len().is_multiple_of(4) {
+            jffs.push(0);
+        }
+        // inode: ino=2, off=0, csize=4, dsize=4, compr=0 (none)
+        let i_tot = 68u32 + 4;
+        let i_start = jffs.len();
+        jffs.resize(i_start + i_tot as usize, 0);
+        jffs[i_start..i_start + 2].copy_from_slice(&0x1985u16.to_le_bytes());
+        jffs[i_start + 2..i_start + 4].copy_from_slice(&0xE002u16.to_le_bytes());
+        jffs[i_start + 4..i_start + 8].copy_from_slice(&i_tot.to_le_bytes());
+        jffs[i_start + 12..i_start + 16].copy_from_slice(&2u32.to_le_bytes());
+        jffs[i_start + 40..i_start + 44].copy_from_slice(&0u32.to_le_bytes());
+        jffs[i_start + 44..i_start + 48].copy_from_slice(&4u32.to_le_bytes());
+        jffs[i_start + 48..i_start + 52].copy_from_slice(&4u32.to_le_bytes());
+        jffs[i_start + 68..i_start + 72].copy_from_slice(b"test");
+        let jffs_entries = parse_jffs2(&jffs, 32, 4096).unwrap();
+        assert_eq!(jffs_entries.len(), 1);
+        assert_eq!(jffs_entries[0].path, "cfg.t");
+        assert_eq!(jffs_entries[0].data, b"test");
+
+        // 4. Android boot image v0
+        let mut aboot = vec![0u8; 6144];
+        aboot[..8].copy_from_slice(b"ANDROID!");
+        aboot[8..12].copy_from_slice(&4u32.to_le_bytes()); // kernel=4
+        aboot[16..20].copy_from_slice(&3u32.to_le_bytes()); // ramdisk=3
+        aboot[36..40].copy_from_slice(&2048u32.to_le_bytes()); // page_size=2048
+        aboot[2048..2052].copy_from_slice(b"KERN");
+        aboot[4096..4099].copy_from_slice(b"RAM");
+        let ab = parse_android_bootimg(&aboot, 65536).unwrap();
+        assert_eq!(ab.len(), 2);
+        assert_eq!(ab[0].path, "kernel");
+        assert_eq!(ab[0].data, b"KERN");
+        assert_eq!(ab[1].data, b"RAM");
+
+        // 5. Android sparse image (FILL + DONT_CARE)
+        let mut sparse = Vec::new();
+        sparse.extend_from_slice(&0xED26_FF3A_u32.to_le_bytes());
+        sparse.extend_from_slice(&1u16.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&28u16.to_le_bytes());
+        sparse.extend_from_slice(&12u16.to_le_bytes());
+        sparse.extend_from_slice(&16u32.to_le_bytes()); // blk_sz = 16
+        sparse.extend_from_slice(&2u32.to_le_bytes()); // total_blks = 2
+        sparse.extend_from_slice(&2u32.to_le_bytes()); // total_chunks = 2
+        sparse.extend_from_slice(&0u32.to_le_bytes());
+        // chunk 0: FILL 1 blk of 0xAA
+        sparse.extend_from_slice(&0xCAC2u16.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&16u32.to_le_bytes());
+        sparse.extend_from_slice(&[0xAA, 0xAA, 0xAA, 0xAA]);
+        // chunk 1: DONT_CARE 1 blk
+        sparse.extend_from_slice(&0xCAC3u16.to_le_bytes());
+        sparse.extend_from_slice(&0u16.to_le_bytes());
+        sparse.extend_from_slice(&1u32.to_le_bytes());
+        sparse.extend_from_slice(&12u32.to_le_bytes());
+        let unsparsed = parse_android_sparse(&sparse, 65536).unwrap();
+        assert_eq!(unsparsed.len(), 32);
+        assert!(unsparsed[..16].iter().all(|&b| b == 0xAA));
+        assert!(unsparsed[16..].iter().all(|&b| b == 0));
+
+        // 6. UBIFS info
+        let mut ubi = vec![0u8; 128];
+        ubi[0..4].copy_from_slice(b"UBI#");
+        ubi[4] = 1;
+        ubi[16..20].copy_from_slice(&2048u32.to_be_bytes());
+        ubi[20..24].copy_from_slice(&4096u32.to_be_bytes());
+        ubi[64..68].copy_from_slice(b"UBI!");
+        let uinfo = parse_ubifs_info(&ubi).unwrap();
+        assert_eq!(uinfo.peb_count, 1);
+        assert_eq!(uinfo.vid_headers, 1);
+        assert_eq!(uinfo.vid_hdr_offset, 2048);
+
+        // Truncated rejection checks
+        assert!(parse_romfs(b"bad", 8, 1024).is_err());
+        assert!(parse_cramfs(b"bad", 8, 1024).is_err());
+        assert!(parse_jffs2(b"bad", 8, 1024).is_err());
+        assert!(parse_android_bootimg(b"bad", 1024).is_err());
+        assert!(parse_android_sparse(b"bad", 1024).is_err());
+        assert!(parse_ubifs_info(b"bad").is_err());
     }
 }

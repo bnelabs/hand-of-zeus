@@ -63,29 +63,209 @@ impl SignatureRule {
     }
 }
 
-/// Built-in `.zsig` signature database for common prologues, thunks, and runtime stubs.
+/// Built-in `.zsig` signature database for crypto constants, prologues, formats, runtimes, and packers.
 pub fn builtin_signatures() -> Vec<SignatureRule> {
     let defs = [
+        // --- Prologues, CFI, Syscalls & Frame Patterns (18) ---
         ("x86_64.sysv_frame_prologue", "prologue", "55 48 89 E5"),
         (
             "x86_64.cet_endbr64_prologue",
             "prologue",
             "F3 0F 1E FA 55 48 89 E5",
         ),
+        ("x86_64.cet_endbr64", "prologue", "F3 0F 1E FA"),
         (
             "x86_64.msvc_hotpatch_prologue",
             "prologue",
             "48 89 5C 24 ?? 57 48 83 EC ??",
         ),
         (
+            "x86_64.msvc_push_regs_sub_rsp",
+            "prologue",
+            "40 53 48 83 EC ??",
+        ),
+        ("x86_64.gcc_push_rbx_sub_rsp", "prologue", "53 48 83 EC ??"),
+        ("x86_64.syscall", "syscall", "0F 05"),
+        (
+            "x86_64.win64_peb_access",
+            "prologue",
+            "65 48 8B 04 25 60 00 00 00",
+        ),
+        ("x86.cdecl_frame_prologue", "prologue", "55 89 E5"),
+        ("x86.hotpatch_nop_frame", "prologue", "8B FF 55 8B EC"),
+        (
             "arm64.stp_fp_lr_prologue",
             "prologue",
             "FD 7B ?? A9 FD ?? 00 91",
         ),
+        (
+            "arm64.stp_preindex_prologue",
+            "prologue",
+            "FD 7B BF A9 FD 03 00 91",
+        ),
         ("arm64.pacibsp_prologue", "prologue", "7F 23 03 D5"),
+        ("arm64.bti_c", "prologue", "5F 24 03 D5"),
+        ("arm64.svc_zero", "syscall", "01 00 00 D4"),
+        ("arm32.stmfd_fp_lr", "prologue", "?? ?? 2D E9"),
         ("thumb.push_lr_prologue", "prologue", "?? B5"),
-        ("upx.magic_header", "packer", "55 50 58 21"),
-        ("pyinstaller.cookie", "packer", "4D 45 49 0C 0B 0A 0B 0E"),
+        (
+            "riscv64.addi_sp_sd_ra",
+            "prologue",
+            "?? ?? 01 11 ?? ?? ?? E3",
+        ),
+        ("mips32.addiu_sp_sw_ra", "prologue", "27 BD FF ?? AF BF"),
+        // --- Symmetric & Hash Cryptographic Constants (20) ---
+        ("crypto.aes_sbox_head", "crypto", "63 7C 77 7B F2 6B 6F C5"),
+        (
+            "crypto.aes_invsbox_head",
+            "crypto",
+            "52 09 6A D5 30 36 A5 38",
+        ),
+        ("crypto.aes_rcon", "crypto", "01 02 04 08 10 20 40 80 1B 36"),
+        ("crypto.aes_te0_le", "crypto", "A5 63 63 C6 84 7C 7C F8"),
+        (
+            "crypto.sha1_iv_le",
+            "crypto",
+            "01 23 45 67 89 AB CD EF FE DC BA 98 76 54 32 10",
+        ),
+        (
+            "crypto.sha1_iv_be",
+            "crypto",
+            "67 45 23 01 EF CD AB 89 98 BA DC FE 10 32 54 76",
+        ),
+        (
+            "crypto.sha256_h0_be",
+            "crypto",
+            "6A 09 E6 67 BB 67 AE 85 3C 6E F3 72",
+        ),
+        (
+            "crypto.sha256_h0_le",
+            "crypto",
+            "67 E6 09 6A 85 AE 67 BB 72 F3 6E 3C",
+        ),
+        ("crypto.sha256_k0_be", "crypto", "42 8A 2F 98 71 37 44 91"),
+        ("crypto.sha256_k0_le", "crypto", "98 2F 8A 42 91 44 37 71"),
+        ("crypto.sha512_h0_le", "crypto", "08 C9 BC F3 67 E6 09 6A"),
+        (
+            "crypto.md5_k_le",
+            "crypto",
+            "78 A4 6A D7 56 B7 C7 E8 DB 70 20 24",
+        ),
+        (
+            "crypto.crc32_ieee_le",
+            "crypto",
+            "00 00 00 00 96 30 07 77 2C 61 0E EE",
+        ),
+        ("crypto.crc32_poly_le", "crypto", "20 83 B8 ED"),
+        ("crypto.crc32c_poly_le", "crypto", "F6 3B 78 82"),
+        (
+            "crypto.chacha20_sigma",
+            "crypto",
+            "65 78 70 61 6E 64 20 33 32 2D 62 79 74 65 20 6B",
+        ),
+        (
+            "crypto.salsa20_tau",
+            "crypto",
+            "65 78 70 61 6E 64 20 31 36 2D 62 79 74 65 20 6B",
+        ),
+        (
+            "crypto.blake2s_iv_le",
+            "crypto",
+            "67 E6 09 6A 85 AE 67 BB 72 F3 6E 3C 3A F5 4F A5",
+        ),
+        ("crypto.tea_delta_le", "crypto", "B9 79 37 9E"),
+        ("crypto.tea_delta_be", "crypto", "9E 37 79 B9"),
+        (
+            "crypto.blowfish_pi_be",
+            "crypto",
+            "24 3F 6A 88 85 A3 08 D3 13 19 8A 2E",
+        ),
+        (
+            "crypto.curve25519_p_le",
+            "crypto",
+            "ED FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
+        ),
+        // --- Compression, Archive & Filesystem Signatures (16) ---
+        ("format.gzip_deflate", "compression", "1F 8B 08"),
+        ("format.zlib_default", "compression", "78 9C"),
+        ("format.zlib_best", "compression", "78 DA"),
+        ("format.zstd_frame", "compression", "28 B5 2F FD"),
+        ("format.lz4_frame", "compression", "04 22 4D 18"),
+        ("format.xz_stream", "compression", "FD 37 7A 58 5A 00"),
+        (
+            "format.bzip2_stream",
+            "compression",
+            "42 5A 68 ?? 31 41 59 26 53 59",
+        ),
+        ("format.squashfs_le", "filesystem", "68 73 71 73"),
+        ("format.cramfs_magic", "filesystem", "45 3D CD 28"),
+        (
+            "format.romfs_magic",
+            "filesystem",
+            "2D 72 6F 6D 31 66 73 2D",
+        ),
+        ("format.jffs2_dirent_le", "filesystem", "85 19 01 E0"),
+        (
+            "format.android_bootimg",
+            "firmware",
+            "41 4E 44 52 4F 49 44 21",
+        ),
+        ("format.android_sparse", "firmware", "3A FF 26 ED"),
+        ("format.ubi_ec_header", "filesystem", "55 42 49 23"),
+        (
+            "format.sqlite3_header",
+            "database",
+            "53 51 4C 69 74 65 20 66 6F 72 6D 61 74 20 33 00",
+        ),
+        (
+            "format.pem_begin",
+            "certificate",
+            "2D 2D 2D 2D 2D 42 45 47 49 4E 20",
+        ),
+        ("format.der_seq_oid", "certificate", "30 82 ?? ?? 30 82"),
+        // --- Packers, Bundlers & Runtime Markers (14) ---
+        ("packer.upx_magic", "packer", "55 50 58 21"),
+        (
+            "packer.pyinstaller_cookie",
+            "packer",
+            "4D 45 49 0C 0B 0A 0B 0E",
+        ),
+        ("packer.mpress_marker", "packer", "4D 50 52 45 53 53"),
+        ("packer.aspack_section", "packer", "2E 61 73 70 61 63 6B"),
+        ("packer.nuitka_marker", "packer", "4E 75 69 74 6B 61"),
+        (
+            "runtime.go_buildinfo",
+            "runtime",
+            "FF 20 47 6F 20 62 75 69 6C 64 69 6E 66 3A",
+        ),
+        (
+            "runtime.rust_panic_core",
+            "runtime",
+            "63 6F 72 65 3A 3A 70 61 6E 69 63 6B 69 6E 67",
+        ),
+        (
+            "runtime.objc_msgsend",
+            "runtime",
+            "6F 62 6A 63 5F 6D 73 67 53 65 6E 64",
+        ),
+        (
+            "runtime.swift_alloc",
+            "runtime",
+            "73 77 69 66 74 5F 61 6C 6C 6F 63 4F 62 6A 65 63 74",
+        ),
+        ("runtime.dotnet_bsjb", "runtime", "42 53 4A 42"),
+        (
+            "runtime.hermes_bytecode",
+            "runtime",
+            "C6 1F BC 03 C1 03 19 1F",
+        ),
+        (
+            "runtime.electron_asar",
+            "runtime",
+            "7B 22 66 69 6C 65 73 22 3A 7B",
+        ),
+        ("runtime.macho_64_le", "executable", "CF FA ED FE"),
+        ("runtime.elf_header", "executable", "7F 45 4C 46"),
     ];
     defs.into_iter()
         .filter_map(|(name, cat, pat)| SignatureRule::parse(name, cat, pat).ok())
@@ -232,5 +412,14 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].file_offset, 1);
         assert_eq!(hits[1].file_offset, 6);
+    }
+
+    #[test]
+    fn builtin_signature_database_exceeds_60_unique_valid_rules() {
+        let sigs = builtin_signatures();
+        assert!(sigs.len() >= 60, "got only {} signatures", sigs.len());
+        let names: std::collections::BTreeSet<&str> =
+            sigs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names.len(), sigs.len());
     }
 }

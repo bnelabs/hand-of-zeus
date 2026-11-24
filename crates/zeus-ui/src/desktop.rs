@@ -173,12 +173,17 @@ impl Zeus {
                             .map_or(layout.format, |artifact| artifact.format);
                         small(ui, format!("{prefix}{format}  ·  {size}"));
                     } else {
+                        let arch_sub = layout
+                            .subtype
+                            .as_deref()
+                            .map(|s| format!(" ({s})"))
+                            .unwrap_or_default();
                         small(
                             ui,
                             format!(
-                                "{prefix}{}  ·  {}  ·  {size}",
+                                "{prefix}{}  ·  {}{arch_sub}  ·  {size}",
                                 layout.format,
-                                layout.architecture.label()
+                                layout.architecture.label(),
                             ),
                         );
                     }
@@ -232,16 +237,21 @@ impl Zeus {
 
     fn slice_picker(&mut self, ui: &mut Ui, ctx: &Context, document: &Document) {
         let layout = &document.analysis.layout;
+        let selected_label = match layout.subtype.as_deref() {
+            Some(sub) => format!("{} ({sub})", layout.architecture.label()),
+            None => layout.architecture.label().to_owned(),
+        };
         ui.add_enabled_ui(self.pending.is_none(), |ui| {
             egui::ComboBox::from_id_salt("architecture-slice")
-                .selected_text(layout.architecture.label())
+                .selected_text(selected_label)
                 .show_ui(ui, |ui| {
                     for (index, slice) in layout.slices.iter().enumerate() {
-                        let label = format!(
-                            "{} · {}",
-                            slice.architecture.label(),
-                            body_size(slice.range.len() as u64)
-                        );
+                        let arch_text = match slice.subtype.as_deref() {
+                            Some(sub) => format!("{} ({sub})", slice.architecture.label()),
+                            None => slice.architecture.label().to_owned(),
+                        };
+                        let label =
+                            format!("{arch_text} · {}", body_size(slice.range.len() as u64));
                         if ui
                             .selectable_label(index == layout.slice_index, label)
                             .clicked()

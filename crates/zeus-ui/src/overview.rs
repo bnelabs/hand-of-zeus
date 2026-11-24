@@ -146,6 +146,51 @@ impl Zeus {
                                 });
                             });
                         }
+                        let meta = &analysis.metadata;
+                        if !meta.is_empty() {
+                            ui.add_space(12.0);
+                            card_frame(palette().card, 15).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("Runtime metadata")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(palette().fg),
+                                );
+                                ui.add_space(4.0);
+                                small(
+                                    ui,
+                                    format!(
+                                        "{} ObjC classes  ·  {} Swift types  ·  {} Go funcs  ·  {} C++ vtables",
+                                        meta.objc_classes.len(),
+                                        meta.swift_types.len(),
+                                        meta.go_functions.len(),
+                                        meta.cpp_vtables.len(),
+                                    ),
+                                );
+                                for cls in meta.objc_classes.iter().take(6) {
+                                    mono(
+                                        ui,
+                                        format!(
+                                            "@interface {}{} ({} methods)",
+                                            cls.name,
+                                            cls.superclass
+                                                .as_deref()
+                                                .map(|s| format!(" : {s}"))
+                                                .unwrap_or_default(),
+                                            cls.methods.len()
+                                        ),
+                                        palette().soft,
+                                    );
+                                }
+                                for name in meta.swift_types.iter().take(4) {
+                                    mono(ui, format!("swift type {name}"), palette().soft);
+                                }
+                                for (addr, name) in meta.cpp_vtables.iter().take(4) {
+                                    mono(ui, format!("0x{addr:X}  {name}"), palette().soft);
+                                }
+                            });
+                        }
                         ui.add_space(12.0);
                         card_frame(palette().card, 15).show(ui, |ui| {
                             ui.set_width(ui.available_width());

@@ -9,8 +9,9 @@ pub use embedded_meta::{SvdMap, SvdRegister, decompile_dtb_to_dts, parse_cmsis_s
 pub use extract::{ExtractionNode, ExtractionTree, extract_recursive};
 pub use forensics::{ByteClass, HilbertMap, TriageFinding, chi_square, hilbert_map, triage_bytes};
 pub use fs::{
-    FsEntry, PartitionEntry, parse_cpio_newc, parse_ext, parse_fat, parse_partitions,
-    parse_squashfs, parse_tar, parse_uefi_ffs,
+    FsEntry, PartitionEntry, UbifsInfo, parse_android_bootimg, parse_android_sparse,
+    parse_cpio_newc, parse_cramfs, parse_ext, parse_fat, parse_jffs2, parse_partitions,
+    parse_romfs, parse_squashfs, parse_tar, parse_ubifs_info, parse_uefi_ffs,
 };
 
 use flate2::bufread::GzDecoder;
@@ -217,7 +218,7 @@ impl Report {
         let mut regions = Vec::new();
         let mut limited = false;
         type Probe = fn(&[u8], usize) -> Option<Region>;
-        let probes: [(&[u8], Probe); 13] = [
+        let probes: [(&[u8], Probe); 16] = [
             (b"\x27\x05\x19\x56", uboot),
             (b"_FVH", uefi),
             (b"hsqs", squashfs),
@@ -231,6 +232,9 @@ impl Report {
             (b"-rom1fs-", romfs_region),
             (b"ANDROID!", android_boot_region),
             (b"\x3a\xff\x26\xed", android_sparse_region),
+            (b"\x45\x3d\xcd\x28", cramfs_region),
+            (b"\x85\x19\x01\xe0", jffs2_region),
+            (b"UBI#", ubi_region),
         ];
         for (signature, probe) in probes {
             limited |= collect_matches(bytes, signature, &mut regions, probe);
@@ -673,6 +677,45 @@ fn android_sparse_region(bytes: &[u8], offset: usize) -> Option<Region> {
         length: None,
         kind: Kind::Filesystem("Android sparse image"),
         detail: format!("Android sparse v{major} image (block size {blk_sz} bytes)."),
+    })
+}
+
+fn cramfs_region(bytes: &[u8], offset: usize) -> Option<Region> {
+    if bytes.get(offset + 16..offset + 32) != Some(b"Compressed ROMFS") {
+        return None;
+    }
+    let size = le32(bytes, offset + 4)? as usize;
+    let length = (size >= 76 && size <= bytes.len() - offset).then_some(size);
+    Some(Region {
+        offset,
+        length,
+        kind: Kind::Filesystem("CramFS filesystem"),
+        detail: "CramFS Compressed ROMFS superblock.".into(),
+    })
+}
+
+fn jffs2_region(bytes: &[u8], offset: usize) -> Option<Region> {
+    let totlen = le32(bytes, offset + 4)? as usize;
+    if totlen < 40 || totlen > bytes.len() - offset {
+        return None;
+    }
+    Some(Region {
+        offset,
+        length: None,
+        kind: Kind::Filesystem("JFFS2 filesystem"),
+        detail: "JFFS2 flash filesystem node header.".into(),
+    })
+}
+
+fn ubi_region(bytes: &[u8], offset: usize) -> Option<Region> {
+    if bytes.len() - offset < 24 || bytes[offset + 4] != 1 {
+        return None;
+    }
+    Some(Region {
+        offset,
+        length: None,
+        kind: Kind::Filesystem("UBI / UBIFS volume"),
+        detail: "UBI erase-counter (EC) header.".into(),
     })
 }
 

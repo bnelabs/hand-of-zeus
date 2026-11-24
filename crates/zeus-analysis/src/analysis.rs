@@ -10,7 +10,10 @@ use std::{
 };
 use zeus_arch::decode::{Decoder, Flow, Instruction, immediate};
 use zeus_core::arch::{Architecture, Layout, SymbolKind};
-use zeus_formats::{binary, demangle};
+use zeus_formats::{
+    binary, demangle,
+    metadata::{self, RuntimeMetadata},
+};
 
 pub const DEFAULT_STRING_LENGTH: usize = 5;
 pub const MAX_FILE_BYTES: usize = zeus_core::MAX_FILE_BYTES;
@@ -67,6 +70,7 @@ pub struct Analysis {
     pub strings: Vec<TextString>,
     pub warnings: Vec<String>,
     pub fingerprint: BinaryFingerprint,
+    pub metadata: RuntimeMetadata,
     pub noreturn_functions: BTreeSet<u64>,
     pub demangled_names: BTreeMap<u64, String>,
     pub data_overrides: BTreeMap<u64, u8>,
@@ -166,6 +170,29 @@ impl Analysis {
             }
         }
 
+        let mut layout = layout;
+        let metadata = metadata::extract_runtime_metadata(&bytes, &layout);
+        for cls in &metadata.objc_classes {
+            for (method, imp) in &cls.methods {
+                if let Some(va) = imp
+                    && layout.section(*va).is_some_and(|s| s.executable)
+                {
+                    layout.function_starts.push(*va);
+                    names
+                        .entry(*va)
+                        .or_insert_with(|| format!("-[{} {method}]", cls.name));
+                }
+            }
+        }
+        for (va, go_name) in &metadata.go_functions {
+            if layout.section(*va).is_some_and(|s| s.executable) {
+                layout.function_starts.push(*va);
+                names.entry(*va).or_insert_with(|| go_name.clone());
+            }
+        }
+        layout.function_starts.sort_unstable();
+        layout.function_starts.dedup();
+
         let functions = collect_functions(&instructions, &layout);
         let function_index = functions
             .iter()
@@ -198,6 +225,7 @@ impl Analysis {
             strings,
             warnings,
             fingerprint,
+            metadata,
             noreturn_functions,
             demangled_names,
             data_overrides: BTreeMap::new(),

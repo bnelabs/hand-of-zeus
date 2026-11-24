@@ -145,6 +145,46 @@ fn expand_into(parent: &mut ExtractionNode, bytes: &[u8], budget: &mut Budget) {
         attach_fs_entries(parent, "UEFI FFS", entries, budget);
         return;
     }
+    if bytes.starts_with(b"-rom1fs-")
+        && let Ok(entries) = fs::parse_romfs(bytes, 512, budget.remaining())
+    {
+        attach_fs_entries(parent, "RomFS", entries, budget);
+        return;
+    }
+    if bytes.starts_with(b"ANDROID!")
+        && let Ok(entries) = fs::parse_android_bootimg(bytes, budget.remaining())
+    {
+        attach_fs_entries(parent, "Android bootimg", entries, budget);
+        return;
+    }
+    if bytes.starts_with(b"\x3a\xff\x26\xed")
+        && let Ok(unsparsed) =
+            fs::parse_android_sparse(bytes, budget.remaining().min(32 * 1024 * 1024))
+        && !unsparsed.is_empty()
+    {
+        add_child(
+            parent,
+            format!("{}/raw_image.img", parent.path),
+            "Unsparsed Android image".into(),
+            0,
+            unsparsed,
+            budget,
+        );
+        return;
+    }
+    if (bytes.starts_with(b"\x45\x3d\xcd\x28") || bytes.starts_with(b"\x28\xcd\x3d\x45"))
+        && let Ok(entries) = fs::parse_cramfs(bytes, 512, budget.remaining())
+    {
+        attach_fs_entries(parent, "CramFS", entries, budget);
+        return;
+    }
+    if (bytes.starts_with(b"\x85\x19") || bytes.starts_with(b"\x19\x85"))
+        && let Ok(entries) = fs::parse_jffs2(bytes, 512, budget.remaining())
+        && !entries.is_empty()
+    {
+        attach_fs_entries(parent, "JFFS2", entries, budget);
+        return;
+    }
 
     // 3. Scan for embedded regions inside container/image
     let report = Report::scan(bytes);
@@ -241,6 +281,66 @@ fn expand_into(parent: &mut ExtractionNode, bytes: &[u8], budget: &mut Budget) {
                         bytes[range].to_vec(),
                         budget,
                     );
+                }
+            }
+            Kind::Filesystem(fs_kind) => {
+                let tail = &bytes[region.offset..];
+                let container_path = format!("{}/fs_{idx}_0x{:x}", parent.path, region.offset);
+                let mut extracted = None;
+                match fs_kind {
+                    "RomFS filesystem" => {
+                        if let Ok(entries) = fs::parse_romfs(tail, 512, budget.remaining()) {
+                            extracted = Some(("RomFS", entries));
+                        }
+                    }
+                    "Android boot image" => {
+                        if let Ok(entries) = fs::parse_android_bootimg(tail, budget.remaining()) {
+                            extracted = Some(("Android bootimg", entries));
+                        }
+                    }
+                    "CramFS filesystem" => {
+                        if let Ok(entries) = fs::parse_cramfs(tail, 512, budget.remaining()) {
+                            extracted = Some(("CramFS", entries));
+                        }
+                    }
+                    "JFFS2 filesystem" => {
+                        if let Ok(entries) = fs::parse_jffs2(tail, 512, budget.remaining()) {
+                            extracted = Some(("JFFS2", entries));
+                        }
+                    }
+                    "Android sparse image" => {
+                        if let Ok(raw) =
+                            fs::parse_android_sparse(tail, budget.remaining().min(32 * 1024 * 1024))
+                            && !raw.is_empty()
+                        {
+                            add_child(
+                                parent,
+                                format!("{container_path}.raw"),
+                                "Unsparsed Android image".into(),
+                                region.offset,
+                                raw,
+                                budget,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some((label, entries)) = extracted {
+                    let mut container = ExtractionNode {
+                        path: container_path,
+                        kind: fs_kind.into(),
+                        source_offset: region.offset,
+                        size: region.length.unwrap_or(tail.len()),
+                        sha256: sha256_hex(
+                            &tail[..region.length.unwrap_or(tail.len()).min(tail.len())],
+                        ),
+                        depth: parent.depth + 1,
+                        children: Vec::new(),
+                        payload: Vec::new(),
+                    };
+                    budget.total_nodes += 1;
+                    attach_fs_entries(&mut container, label, entries, budget);
+                    parent.children.push(container);
                 }
             }
             _ => {}

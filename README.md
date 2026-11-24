@@ -10,23 +10,23 @@ Select **Open file** or drop a binary, firmware image, package, or saved project
 
 Choose **Inspect firmware** to scan an image and compute Shannon entropy and Chi-square uniformity:
 
-- **Validated region scanning:** U-Boot, UEFI Firmware Volumes (`_FVH`), SquashFS (gzip, LZ4, XZ, LZMA, Zstd in pure Rust), Flattened Device Tree (DTB), gzip, XZ/LZMA, Zstd, BZip2, LZ4, CPIO `newc`, RomFS, Android Boot/Sparse, embedded ELF/PE/Mach-O, and Cortex-M Thumb vector hints.
-- **Recursive Matryoshka extraction & decompression:** Pure-Rust unpacking of SquashFS 4.0 (BE & LE), CPIO, TAR, FAT12/16/32, EXT2/3/4, UEFI PI FFS, GPT/MBR, and compressed streams with SHA-256 cycle detection and zip-bomb budget guards.
+- **Validated region scanning:** U-Boot, UEFI Firmware Volumes (`_FVH`), SquashFS (gzip, LZ4, XZ, LZMA, Zstd in pure Rust), CramFS, JFFS2, UBI/UBIFS, RomFS, Android Boot/Sparse, Flattened Device Tree (DTB), gzip, XZ/LZMA, Zstd, BZip2, LZ4, CPIO `newc`, embedded ELF/PE/Mach-O, and Cortex-M Thumb vector hints.
+- **Recursive Matryoshka extraction & decompression:** Pure-Rust unpacking of SquashFS 4.0 (BE & LE), CramFS, JFFS2 (zlib & rtime), RomFS, Android Boot Images/Sparse unsparsing, CPIO, TAR, FAT12/16/32, EXT2/3/4, UEFI PI FFS, GPT/MBR, and compressed streams with SHA-256 cycle detection and zip-bomb budget guards.
 - **Embedded metadata & secret triage:** Spec-exact DTB-to-DTS decompilation, ARM CMSIS-SVD peripheral register parsing, secret/credential/key scanning, and **2D Hilbert space-filling curve maps** in **Analysis → Firmware & Forensics**.
 
 ## Disassembly, SSA Decompiler & Types
 
-Open Mach-O (including debug info/unwind metadata), ELF (`.eh_frame` + DWARF), Windows PE (`.pdata`, exports/imports, TLS callbacks, PDB), or raw machine code across **10 pure-Rust architectures**: **ARM64, ARM, Thumb, x86, x86-64, RISC-V 32/64, MIPS32/64, and AVR**, with C++/Rust/MSVC symbol demangling, byte-proportional section decode budgets, and switch jump-table recovery.
+Open Mach-O (including `arm64e` PAC subtype, `__eh_frame`, Objective-C/Swift metadata, and embedded DWARF), ELF (`.plt`/`.rela.plt`, `.eh_frame`, DWARF, and Go `gopclntab`), Windows PE (`.pdata`, exports/imports, TLS callbacks, companion `.pdb` auto-load & **File → Load PDB Symbols…**), or raw machine code across **10 pure-Rust architectures**: **ARM64, ARM, Thumb, x86, x86-64, RISC-V 32/64, MIPS32/64, and AVR**, with C++/Rust/MSVC symbol demangling, on-demand decoding beyond 4M instructions (`C`/`D`/`U` interactive code & data typing), and switch jump-table recovery.
 
-- Choose **Pseudocode** (`F5`) to decompile functions. Switch between the fast direct decompiler and the **ZIR SSA Decompiler** (**Analysis → Use ZIR SSA Decompiler**) which lifts machine instructions (including conditional selects and pre/post-indexed memory addressing) to Zeus IR, builds minimal SSA ($\phi$-nodes), folds same-block pure expressions, resolves ABI call arguments and `TypeLibrary` struct field dereferences, and structures `if`/`else`/`while`/`switch` blocks.
-- Open **Analysis → Types & C Header Editor** to parse C structs, unions, enums, typedefs, and prototypes, compute ABI layouts, and apply parameter/type signatures directly to SSA pseudocode.
-- Open **Analysis → Emulation & Taint**, **Script Console**, or **Binary Diffing** in the workstation UI alongside interactive **CFG Zoom** controls and runtime **Trace Overlays**, or run **Security, YARA-X & Forensics** (`yara-x`, `.zsig` signatures, secret triage, 2D Hilbert entropy maps).
+- Choose **Pseudocode** (`F5`) to decompile functions. The default **ZIR SSA Decompiler** lifts machine instructions (including PAC/bitfields/conditional selects) to Zeus IR, builds minimal SSA, eliminates $\phi$-nodes into structured assignments, folds constants, propagates immutable entry arguments and RPO ABI call arguments, resolves built-in C/POSIX/Apple/Win32/Rust stdlib prototypes and `TypeLibrary` structs/unions/enums (imported from C headers, DWARF, or PDB), and structures `if`/`else`/`while`/`switch` blocks. Press `Y` on any function to edit its C prototype inline.
+- Open **Analysis → Types & C Header Editor** to parse C structs, unions, enums, typedefs, and prototypes, compute ABI layouts, and apply signatures directly to SSA pseudocode.
+- Open **Analysis → Emulation & Taint**, **Script Console** (with mutable Rhai API: `rename`, `set_comment`, `set_bookmark`, `patch_bytes`, `patch_asm`, `define_types`, `create_function`), **Live Debugger (GDB RSP & OS)**, or **Binary Diffing** in the workstation UI alongside interactive **CFG Zoom** controls and runtime **Trace Overlays**, or run **Security, YARA-X & Forensics** (`yara-x`, 70+ `.zsig` signatures, secret triage, 2D Hilbert entropy maps).
 
-## Patching, Structural BinDiff & Emulation
+## Patching, Structural BinDiff, Emulation & Live Debugging
 
-- **Non-Destructive Patching & In-Place Assembler:** Open **Analysis → Patch Manager & Assembler** to assemble x86/x86-64 (`push`/`pop`/`add`/`sub`/`cmp`/`test`/`jcc`+), ARM64 (`add`/`sub`/`cmp`/`b.<cond>`/`cbz`/`cbnz`+), ARM/Thumb/RISC-V instructions or record NOP/hex patches into a copy-on-write `PatchLayer` persisted transactionally in `.zeusdb` with full Undo/Redo history (`⌘Z`/`⌘⇧Z`). Export patched binaries with Windows PE `CheckSum` and Mach-O SHA-256 `CS_CodeDirectory` ad-hoc re-signing.
+- **Live Patch Overlay, Inline Hex Editor & In-Place Assembler:** Open **Analysis → Patch Manager & Assembler** (or edit hex bytes inline in the **Bytes** tab) to assemble x86/x86-64 (`push`/`pop`/`and`/`or`/`shl`/`shr`/`sar`/`lea`/`mov`/`jcc`/`int3`/`ud2`), ARM64 (`mov`/`movz`/`movk`/`ldr`/`str`/`and`/`orr`/`eor`/`lsl`/`lsr`/`add`/`sub`/`cmp`/`b`/`bl`/`b.<cond>`/`cbz`/`cbnz`/`ret`/`brk`), ARM/Thumb/RISC-V (`addi`/`jal`/`ret`) instructions or record NOP/hex patches into a copy-on-write `PatchLayer`. Changes immediately re-decode disassembly, mark patched rows (`[PATCHED]`), highlight patched hex bytes, invalidate CFG/pseudocode caches, persist transactionally in `.zeusdb` with full Undo/Redo history (`⌘Z`/`⌘⇧Z`), and export with Windows PE `CheckSum` and Mach-O SHA-256 `CS_CodeDirectory` ad-hoc re-signing.
 - **Structural Binary Diffing (`zeus-analysis::bindiff` / `zeus_diff`):** Match functions across two binary revisions by symbol name, mnemonic hashes, CFG topology, and callee fingerprints with instruction-level diffing, alongside interactive UI comparison and raw byte-range comparison (**Analysis → Compare files**).
-- **Pure-Rust Dynamic Engine (`zeus-dynamic`):** Execute lifted ZIR functions across any ISA inside `ZirEmulator` (with CoW RAM overlay, snapshots & time-travel rewind, API call stubs, and automated decrypted-string recovery), track source-to-sink dataflow via forward ZIR taint propagation and interval opaque-predicate detection, connect to QEMU/OpenOCD/`gdbserver` over **GDB RSP** (including `qXfer:features:read:target.xml`), or attach to local processes with explicit user consent (`mach2` on macOS, `nix` ptrace on Linux).
+- **Pure-Rust Dynamic Engine & Live Debugging (`zeus-dynamic`):** Execute inter-procedural ZIR functions across any ISA inside `ZirEmulator` (with CoW RAM overlay, snapshots & time-travel rewind, built-in libc stubs, and automated decrypted-string recovery), track source-to-sink dataflow via forward ZIR taint propagation and interval opaque-predicate detection, connect to QEMU/OpenOCD/`gdbserver` over **GDB RSP** (UI panel, `zeus debug gdb`, and `zeus_debug_gdb`), or attach to local processes with explicit user consent (`mach2` threads/regs/mem on macOS, `nix` ptrace on Linux).
 
 ## Packages and bytecode
 
@@ -37,11 +37,14 @@ Open packages or bytecode in **Contents** to inspect ZIP, APK, AAB, IPA, Electro
 The `zeus` executable exposes the entire engine from the command line, scripts, and MCP:
 
 ```sh
-# Inspect, compare revisions, or export automated triage reports
+# Inspect, inspect runtime metadata, compare revisions, or export automated triage reports
 zeus inspect "/path/to/file"
+zeus metadata "/path/to/binary"
 zeus compare "/path/to/before" "/path/to/after"
 zeus report --format sarif "/path/to/file"
 zeus report --format markdown "/path/to/firmware.bin" --firmware
+zeus debug info
+zeus debug gdb 127.0.0.1:1234 --regs --mem 0x1000:64
 
 # Run embedded Rhai automation scripts or sandboxed Wasm/WAT plugins (zero external runtime)
 zeus run script.rhai "/path/to/binary"
@@ -59,7 +62,7 @@ To connect an AI assistant via MCP over stdio (`zeus --mcp`), open **Help → AI
 zeus --mcp --output-dir "/path/to/findings" -- "/path/to/file-or-project"
 ```
 
-Use `--project` for projects (`.zeusdb` or `.zeus.json`), `--file` to force binary mode on `.json`, or `--firmware` to scan as firmware. The MCP server exposes 21 tools (`zeus_overview`, `zeus_status`, `zeus_list`, `zeus_artifact`, `zeus_function`, `zeus_bytes`, `zeus_references`, `zeus_call_path`, `zeus_remap`, `zeus_note`, `zeus_yara`, `zeus_signatures`, `zeus_types`, `zeus_decompile_ssa`, `zeus_diff`, `zeus_firmware_extract`, `zeus_emulate`, `zeus_taint`, `zeus_patch`, `zeus_script`, plus `zeus_save_findings` when `--output-dir` is configured). Live process attachment requires explicit consent and binary exports stay non-destructive unless explicitly saved.
+Use `--project` for projects (`.zeusdb` or `.zeus.json`), `--file` to force binary mode on `.json`, or `--firmware` to scan as firmware. The MCP server exposes 23 tools (`zeus_overview`, `zeus_status`, `zeus_list`, `zeus_artifact`, `zeus_function`, `zeus_bytes`, `zeus_references`, `zeus_call_path`, `zeus_remap`, `zeus_note`, `zeus_yara`, `zeus_signatures`, `zeus_types`, `zeus_decompile_ssa`, `zeus_diff`, `zeus_firmware_extract`, `zeus_emulate`, `zeus_taint`, `zeus_patch`, `zeus_script`, `zeus_metadata`, `zeus_debug_info`, `zeus_debug_gdb`, plus `zeus_save_findings` when `--output-dir` is configured). Live process attachment requires explicit consent and binary exports stay non-destructive unless explicitly saved.
 
 ## Build
 

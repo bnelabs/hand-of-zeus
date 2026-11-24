@@ -257,6 +257,11 @@ impl Session {
                 stage("execute_script");
                 suite_tools::run_script(Arc::clone(&case.document), &case.types, inputs(arguments)?)
             }
+            "zeus_metadata" => {
+                stage("read_runtime_metadata");
+                inputs::<Empty>(arguments)?;
+                suite_tools::run_metadata(&case.document)
+            }
             _ => Err("Unknown tool.".into()),
         }
     }

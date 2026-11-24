@@ -93,12 +93,23 @@ fn slices(data: &[u8]) -> Result<Vec<Slice>, String> {
         let size = record.word(size_offset, wide).unwrap();
         let range =
             range(offset, size, data.len()).ok_or("Invalid universal Mach-O slice range.")?;
+        let cputype = record.u32(0).unwrap();
+        let cpusubtype = record.u32(4).unwrap();
         result.push(Slice {
-            architecture: Architecture::macho(record.u32(0).unwrap()),
+            architecture: Architecture::macho(cputype),
+            subtype: macho_subtype(cputype, cpusubtype),
             range,
         });
     }
     Ok(result)
+}
+
+fn macho_subtype(cputype: u32, cpusubtype: u32) -> Option<String> {
+    if cputype == 0x0100000c && (cpusubtype & 0x00ffffff) == 2 {
+        Some("arm64e (PAC)".into())
+    } else {
+        None
+    }
 }
 
 pub fn parse(
@@ -183,12 +194,15 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
     let header = file
         .record(0, header_size)
         .ok_or("Truncated Mach-O header.")?;
+    let cputype = header.u32(4).unwrap();
+    let cpusubtype = header.u32(8).unwrap();
     let mut layout = Layout::new(
         "Mach-O",
-        Architecture::macho(header.u32(4).unwrap()),
+        Architecture::macho(cputype),
         endian,
         if wide { 64 } else { 32 },
     );
+    layout.subtype = macho_subtype(cputype, cpusubtype);
     let count = header.u32(16).unwrap() as usize;
     let command_size = header.u32(20).unwrap() as usize;
     let commands = file
@@ -682,8 +696,147 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
             }
         }
     }
+    harvest_elf_plt_stubs(
+        data,
+        count,
+        wide,
+        endian,
+        names,
+        &get_section,
+        &file_range,
+        architecture,
+        &mut layout,
+    );
     harvest_eh_frame_and_dwarf(data, &mut layout);
     Ok(layout)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn harvest_elf_plt_stubs<'a>(
+    data: &'a [u8],
+    count: usize,
+    wide: bool,
+    endian: Endian,
+    names: Option<&'a [u8]>,
+    get_section: &impl Fn(usize) -> Option<Reader<'a>>,
+    file_range: &impl Fn(Reader<'a>) -> Option<Range<usize>>,
+    architecture: Architecture,
+    layout: &mut Layout,
+) {
+    let plt_sec = layout.sections.iter().find(|s| s.name == ".plt.sec");
+    let plt = layout.sections.iter().find(|s| s.name == ".plt");
+    let (first_stub, stub_size, plt_end) = if let Some(s) = plt_sec {
+        (s.address, 16_u64, s.address.saturating_add(s.size))
+    } else if let Some(s) = plt {
+        let plt0 = match architecture {
+            Architecture::Arm64 => 32_u64,
+            Architecture::X86_64 | Architecture::X86 => 16_u64,
+            _ => 16_u64,
+        };
+        (
+            s.address.saturating_add(plt0),
+            16_u64,
+            s.address.saturating_add(s.size),
+        )
+    } else {
+        return;
+    };
+    if first_stub >= plt_end {
+        return;
+    }
+
+    for index in 1..count {
+        let Some(sec) = get_section(index) else {
+            continue;
+        };
+        let sh_type = sec.u32(4).unwrap();
+        if sh_type != 4 && sh_type != 9 {
+            continue;
+        }
+        let name_off = sec.u32(0).unwrap() as usize;
+        let sec_name = names
+            .and_then(|n| n.get(name_off..))
+            .map(name)
+            .unwrap_or_default();
+        if sec_name != ".rela.plt" && sec_name != ".rel.plt" {
+            continue;
+        }
+        let Some(rel_bytes) = file_range(sec).and_then(|r| data.get(r)) else {
+            continue;
+        };
+        let min_rel = if sh_type == 4 {
+            if wide { 24 } else { 12 }
+        } else if wide {
+            16
+        } else {
+            8
+        };
+        let rel_stride = usize::try_from(sec.word(if wide { 56 } else { 36 }, wide).unwrap_or(0))
+            .unwrap_or(0)
+            .max(min_rel);
+        let symtab_idx = sec.u32(if wide { 40 } else { 24 }).unwrap() as usize;
+        let Some(symtab_sec) = get_section(symtab_idx) else {
+            continue;
+        };
+        let Some(symtab_bytes) = file_range(symtab_sec).and_then(|r| data.get(r)) else {
+            continue;
+        };
+        let sym_stride = usize::try_from(
+            symtab_sec
+                .word(if wide { 56 } else { 36 }, wide)
+                .unwrap_or(0),
+        )
+        .unwrap_or(0)
+        .max(if wide { 24 } else { 16 });
+        let strtab_idx = symtab_sec.u32(if wide { 40 } else { 24 }).unwrap() as usize;
+        let Some(strtab) = get_section(strtab_idx)
+            .and_then(file_range)
+            .and_then(|r| data.get(r))
+        else {
+            continue;
+        };
+
+        for (slot, chunk) in rel_bytes.chunks_exact(rel_stride).enumerate().take(65_536) {
+            let rec = Reader {
+                data: chunk,
+                endian,
+            };
+            let Some(r_info) = rec.word(if wide { 8 } else { 4 }, wide) else {
+                break;
+            };
+            let sym_idx = if wide {
+                (r_info >> 32) as usize
+            } else {
+                (r_info >> 8) as usize
+            };
+            let Some(sym_off) = sym_idx.checked_mul(sym_stride) else {
+                continue;
+            };
+            let Some(sym_rec) = Reader {
+                data: symtab_bytes,
+                endian,
+            }
+            .record(sym_off, sym_stride) else {
+                continue;
+            };
+            let st_name = sym_rec.u32(0).unwrap() as usize;
+            let sym_name = strtab.get(st_name..).map(name).unwrap_or_default();
+            if sym_name.is_empty() {
+                continue;
+            }
+            let stub_va = first_stub.saturating_add((slot as u64) * stub_size);
+            if stub_va >= plt_end {
+                break;
+            }
+            layout.symbols.push(Symbol {
+                name: format!("{sym_name}@plt"),
+                kind: SymbolKind::Import,
+                size: stub_size,
+                address: Some(stub_va),
+            });
+        }
+        break;
+    }
 }
 
 fn pe(data: &[u8]) -> Result<Layout, String> {
@@ -1016,5 +1169,78 @@ mod tests {
         assert_eq!(layout.image_base, Some(0x140000000));
         assert!(layout.function_starts.contains(&0x140001000));
         assert!(layout.function_starts.contains(&0x140001010));
+    }
+
+    #[test]
+    fn elf_parses_plt_relocation_stub_names_and_macho_arm64e_subtype() {
+        // Minimal 64-bit little-endian ELF with .shstrtab, .text, .plt, .dynsym, .dynstr, .rela.plt
+        let mut elf = vec![0u8; 0x800];
+        elf[0..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2_u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&62_u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x401000_u64.to_le_bytes()); // e_entry
+        let shoff = 0x500usize;
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        elf[58..60].copy_from_slice(&64_u16.to_le_bytes()); // e_shentsize
+        elf[60..62].copy_from_slice(&6_u16.to_le_bytes()); // e_shnum
+        elf[62..64].copy_from_slice(&1_u16.to_le_bytes()); // e_shstrndx = 1
+
+        // Section name strings at 0x100
+        let shstr = b"\0.shstrtab\0.plt\0.dynsym\0.dynstr\0.rela.plt\0";
+        elf[0x100..0x100 + shstr.len()].copy_from_slice(shstr);
+        // .dynstr at 0x180: "\0puts\0"
+        elf[0x180..0x186].copy_from_slice(b"\0puts\0");
+        // .dynsym at 0x200 (2 entries * 24 bytes): entry 1 st_name = 1 ("puts")
+        elf[0x200 + 24..0x200 + 28].copy_from_slice(&1_u32.to_le_bytes());
+        // .rela.plt at 0x280 (1 entry * 24 bytes): r_info = (1 << 32) | 7
+        elf[0x280 + 8..0x280 + 16].copy_from_slice(&((1_u64 << 32) | 7).to_le_bytes());
+        // .plt code bytes at 0x300 (32 bytes = PLT0 + 1 stub at 0x401010)
+        elf[0x300..0x320].fill(0x90);
+
+        let write_shdr = |buf: &mut [u8],
+                          idx: usize,
+                          name_off: u32,
+                          ty: u32,
+                          flags: u64,
+                          addr: u64,
+                          off: u64,
+                          size: u64,
+                          link: u32,
+                          entsize: u64| {
+            let b = shoff + idx * 64;
+            buf[b..b + 4].copy_from_slice(&name_off.to_le_bytes());
+            buf[b + 4..b + 8].copy_from_slice(&ty.to_le_bytes());
+            buf[b + 8..b + 16].copy_from_slice(&flags.to_le_bytes());
+            buf[b + 16..b + 24].copy_from_slice(&addr.to_le_bytes());
+            buf[b + 24..b + 32].copy_from_slice(&off.to_le_bytes());
+            buf[b + 32..b + 40].copy_from_slice(&size.to_le_bytes());
+            buf[b + 40..b + 44].copy_from_slice(&link.to_le_bytes());
+            buf[b + 56..b + 64].copy_from_slice(&entsize.to_le_bytes());
+        };
+        write_shdr(&mut elf, 1, 1, 3, 0, 0, 0x100, shstr.len() as u64, 0, 0);
+        write_shdr(&mut elf, 2, 11, 1, 6, 0x401000, 0x300, 0x20, 0, 16); // .plt
+        write_shdr(&mut elf, 3, 16, 11, 2, 0x402000, 0x200, 48, 4, 24); // .dynsym -> link 4
+        write_shdr(&mut elf, 4, 24, 3, 2, 0x402100, 0x180, 6, 0, 0); // .dynstr
+        write_shdr(&mut elf, 5, 32, 4, 2, 0x402200, 0x280, 24, 3, 24); // .rela.plt -> link 3
+
+        let parsed = parse(&elf, None, None).unwrap();
+        assert!(
+            parsed
+                .symbols
+                .iter()
+                .any(|s| s.name == "puts@plt" && s.address == Some(0x401010)),
+            "{:?}",
+            parsed.symbols
+        );
+
+        // Minimal thin Mach-O arm64e (cpusubtype 0x80000002 with PAC bits)
+        let mut macho_bin = vec![0u8; 64];
+        macho_bin[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        macho_bin[4..8].copy_from_slice(&0x0100_000c_u32.to_le_bytes()); // CPU_TYPE_ARM64
+        macho_bin[8..12].copy_from_slice(&0x8000_0002_u32.to_le_bytes()); // CPU_SUBTYPE_ARM64E
+        let m_layout = parse(&macho_bin, None, None).unwrap();
+        assert_eq!(m_layout.subtype.as_deref(), Some("arm64e (PAC)"));
     }
 }

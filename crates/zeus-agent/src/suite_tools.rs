@@ -640,3 +640,35 @@ pub(crate) fn run_debug_gdb(args: DebugGdbArgs) -> ToolResult {
         "memory": memory
     }))
 }
+
+pub(crate) fn run_metadata(document: &Document) -> ToolResult {
+    let meta = &document.analysis.metadata;
+    let layout = &document.analysis.layout;
+    Ok(json!({
+        "format": layout.format,
+        "architecture": layout.architecture,
+        "subtype": layout.subtype,
+        "objc_classes_count": meta.objc_classes.len(),
+        "go_functions_count": meta.go_functions.len(),
+        "swift_types_count": meta.swift_types.len(),
+        "cpp_vtables_count": meta.cpp_vtables.len(),
+        "objc_classes": meta.objc_classes.iter().take(200).map(|c| json!({
+            "name": c.name,
+            "address": format!("0x{:X}", c.address),
+            "superclass": c.superclass,
+            "methods": c.methods.iter().take(64).map(|(m, imp)| json!({
+                "name": m,
+                "imp": imp.map(|a| format!("0x{a:X}"))
+            })).collect::<Vec<_>>()
+        })).collect::<Vec<_>>(),
+        "go_functions": meta.go_functions.iter().take(200).map(|(va, name)| json!({
+            "address": format!("0x{va:X}"),
+            "name": name
+        })).collect::<Vec<_>>(),
+        "swift_types": meta.swift_types.iter().take(200).collect::<Vec<_>>(),
+        "cpp_vtables": meta.cpp_vtables.iter().take(200).map(|(va, name)| json!({
+            "address": format!("0x{va:X}"),
+            "name": name
+        })).collect::<Vec<_>>()
+    }))
+}

@@ -74,6 +74,7 @@ pub enum Endian {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Slice {
     pub architecture: Architecture,
+    pub subtype: Option<String>,
     pub range: Range<usize>,
 }
 
@@ -129,6 +130,7 @@ pub struct Symbol {
 pub struct Layout {
     pub format: &'static str,
     pub architecture: Architecture,
+    pub subtype: Option<String>,
     pub endian: Endian,
     pub bits: u8,
     pub image_base: Option<u64>,
@@ -148,6 +150,7 @@ impl Layout {
         Self {
             format,
             architecture,
+            subtype: None,
             endian,
             bits,
             image_base: None,

@@ -1,6 +1,7 @@
 use zeus_firmware::{
-    Compression, Report, decompile_dtb_to_dts, decompress, hilbert_map, parse_cmsis_svd,
-    parse_cpio_newc, parse_ext, parse_fat, parse_partitions, parse_squashfs, parse_tar,
+    Compression, Report, decompile_dtb_to_dts, decompress, hilbert_map, parse_android_bootimg,
+    parse_android_sparse, parse_cmsis_svd, parse_cpio_newc, parse_cramfs, parse_ext, parse_fat,
+    parse_jffs2, parse_partitions, parse_romfs, parse_squashfs, parse_tar, parse_ubifs_info,
     parse_uefi_ffs, triage_bytes,
 };
 
@@ -70,6 +71,12 @@ fn firmware_parsers_and_decompressors_never_panic_on_fuzz_inputs() {
         let _ = parse_fat(&buf, 32, 65_536);
         let _ = parse_ext(&buf, 32, 65_536);
         let _ = parse_uefi_ffs(&buf, 32, 65_536);
+        let _ = parse_romfs(&buf, 32, 65_536);
+        let _ = parse_cramfs(&buf, 32, 65_536);
+        let _ = parse_jffs2(&buf, 32, 65_536);
+        let _ = parse_android_bootimg(&buf, 65_536);
+        let _ = parse_android_sparse(&buf, 65_536);
+        let _ = parse_ubifs_info(&buf);
         let _ = parse_partitions(&buf);
         let _ = decompile_dtb_to_dts(&buf);
         let _ = triage_bytes(&buf, 32);

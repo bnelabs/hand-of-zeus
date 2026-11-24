@@ -26,6 +26,7 @@ pub const CLI_USAGE: &str = "\
        zeus tool TOOL [--args JSON] [--file | --project | --firmware] [--] [INPUT]
        zeus run SCRIPT [--func NAME] [--file | --project | --firmware] [--] [INPUT]
        zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]
+       zeus metadata [--file | --project | --firmware] [--] [INPUT]
        zeus debug info
        zeus debug gdb HOST:PORT [--regs] [--mem HEX:LEN] [--step] [--endian little|big]";
 
@@ -309,6 +310,11 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
                 )),
             }
         }
+        "metadata" => {
+            let launch = Launch::parse(args)?;
+            let doc = session::Session::new(launch).open_document(&mut |_| {})?;
+            suite_tools::run_metadata(&doc).map(CliOutput::Json)
+        }
         "debug" => {
             let sub = args.next().ok_or("Usage: zeus debug <info|gdb>")?;
             match sub.to_str() {
@@ -394,6 +400,7 @@ const TOOLS: &[&str] = &[
     "zeus_taint",
     "zeus_patch",
     "zeus_script",
+    "zeus_metadata",
     "zeus_debug_info",
     "zeus_debug_gdb",
 ];
@@ -686,6 +693,13 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "max_operations": {"type": "integer", "minimum": 1}
             }),
             &["source"],
+            true,
+        ),
+        tool(
+            "zeus_metadata",
+            "Inspect extracted Objective-C classes/methods, Go gopclntab functions, Swift nominal types, C++ vtables, and subtype.",
+            json!({}),
+            &[],
             true,
         ),
         tool(

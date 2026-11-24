@@ -53,13 +53,14 @@ fn cli_tools_exposes_all_suite_tools() {
         "zeus_taint",
         "zeus_patch",
         "zeus_script",
+        "zeus_metadata",
         "zeus_debug_info",
         "zeus_debug_gdb",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
     assert!(!names.contains(&"zeus_save_findings"));
-    assert_eq!(names.len(), 22);
+    assert_eq!(names.len(), 23);
 }
 
 #[test]
@@ -403,4 +404,8 @@ fn cli_debug_info_and_loopback_gdb_rsp_work_end_to_end() {
     assert_eq!(res["registers"]["rax"], 0x42);
     assert_eq!(res["memory"]["hex"], "909090c3");
     server.join().unwrap();
+
+    let meta = run_json(&[OsStr::new("metadata")]);
+    assert_eq!(meta["format"], "Mach-O");
+    assert!(meta["objc_classes_count"].is_u64());
 }

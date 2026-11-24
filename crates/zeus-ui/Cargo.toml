@@ -16,8 +16,10 @@ zeus-analysis.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true
 zeus-decompiler.workspace = true
+zeus-dynamic.workspace = true
 zeus-firmware.workspace = true
 zeus-formats.workspace = true
+zeus-script.workspace = true
 zeus-types.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

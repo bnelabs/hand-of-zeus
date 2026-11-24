@@ -698,12 +698,39 @@ impl Zeus {
                 return;
             }
         };
+        // Ctrl/Cmd + Scroll zooms CFG smoothly between 40% and 200%
+        let zoom_delta = ui.ctx().input(|input| {
+            if input.modifiers.command || input.modifiers.ctrl {
+                input.smooth_scroll_delta.y * 0.002
+            } else {
+                0.0
+            }
+        });
+        if zoom_delta != 0.0 {
+            self.workstation.graph_zoom =
+                (self.workstation.graph_zoom + zoom_delta).clamp(0.4, 2.0);
+        }
         Frame::NONE
             .fill(palette().nav)
             .inner_margin(Margin::symmetric(13, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     small(ui, format!("{} basic blocks", graph.nodes.len()));
+                    ui.separator();
+                    if ui.small_button("−").clicked() {
+                        self.workstation.graph_zoom =
+                            (self.workstation.graph_zoom - 0.1).clamp(0.4, 2.0);
+                    }
+                    if ui
+                        .small_button(format!("{:.0}%", self.workstation.graph_zoom * 100.0))
+                        .clicked()
+                    {
+                        self.workstation.graph_zoom = 1.0;
+                    }
+                    if ui.small_button("+").clicked() {
+                        self.workstation.graph_zoom =
+                            (self.workstation.graph_zoom + 0.1).clamp(0.4, 2.0);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new("Jump").size(11.0).color(palette().muted));
                         ui.label(
@@ -1064,12 +1091,14 @@ fn draw_graph(
     graph: &Graph,
     scroll_to_selection: bool,
 ) -> Option<(u64, bool)> {
-    let node_width = 305.0;
-    let header_height = 26.0;
-    let line_height = 16.0;
-    let column_gap = 62.0;
-    let row_gap = 35.0;
-    let node_height = |len: usize| header_height + line_height * len as f32 + 5.0;
+    let zoom = zeus.workstation.graph_zoom.clamp(0.4, 2.0);
+    let node_width = 305.0 * zoom;
+    let header_height = 26.0 * zoom;
+    let line_height = 16.0 * zoom;
+    let column_gap = 62.0 * zoom;
+    let row_gap = 35.0 * zoom;
+    let font_size = (11.5 * zoom).max(7.0);
+    let node_height = |len: usize| header_height + line_height * len as f32 + 5.0 * zoom;
     let ranks = graph.nodes.iter().map(|node| node.rank).max().unwrap_or(0) + 1;
     let mut layers = vec![(0_usize, 0.0_f32); ranks];
     for node in &graph.nodes {
@@ -1173,32 +1202,58 @@ fn draw_graph(
             continue;
         }
         let active = active_row.is_some();
+        let trace_hits = if zeus.workstation.overlay_trace_on_cfg {
+            zeus.workstation
+                .trace_overlay
+                .as_ref()
+                .and_then(|ov| ov.instruction_hits.get(&node.address).copied())
+        } else {
+            None
+        };
+        let border_color = if active {
+            palette().accent
+        } else if trace_hits.is_some() {
+            palette().teal
+        } else {
+            palette().rule
+        };
         painter.rect_filled(rect, CornerRadius::same(6), palette().card);
         painter.rect_stroke(
             rect,
             6,
             Stroke::new(
-                1.0_f32,
-                if active {
-                    palette().accent
+                if trace_hits.is_some() {
+                    1.8_f32
                 } else {
-                    palette().rule
+                    1.0_f32
                 },
+                border_color,
             ),
             StrokeKind::Inside,
         );
         let inside = painter.with_clip_rect(rect.shrink(1.0).intersect(ui.clip_rect()));
         inside.text(
-            rect.min + vec2(10.0, 6.0),
+            rect.min + vec2(10.0 * zoom, 6.0 * zoom),
             Align2::LEFT_TOP,
             address_text(node.address),
-            code_font(11.5),
+            code_font(font_size),
             if active {
                 palette().accent
+            } else if trace_hits.is_some() {
+                palette().teal
             } else {
                 palette().soft
             },
         );
+        if let Some(hits) = trace_hits {
+            inside.text(
+                pos2(rect.right() - 8.0 * zoom, rect.top() + 6.0 * zoom),
+                Align2::RIGHT_TOP,
+                format!("[hits: {hits}]"),
+                code_font(font_size * 0.9),
+                palette().teal,
+            );
+        }
         inside.hline(
             (rect.left() + 1.0)..=(rect.right() - 1.0),
             rect.top() + header_height - 2.0,
@@ -1230,10 +1285,10 @@ fn draw_graph(
             );
             paint_table_row(&inside, row, &response, active_row == Some(index));
             inside.text(
-                row.left_center() + vec2(10.0, 0.0),
+                row.left_center() + vec2(10.0 * zoom, 0.0),
                 Align2::LEFT_CENTER,
                 &instruction.mnemonic,
-                code_font(11.5),
+                code_font(font_size),
                 match instruction.flow {
                     Flow::Call => palette().warm,
                     Flow::Conditional | Flow::Jump | Flow::Return => palette().blue,
@@ -1253,10 +1308,10 @@ fn draw_graph(
                 operands.push_str(&format!("  ; {note}"));
             }
             inside.text(
-                row.left_center() + vec2(66.0, 0.0),
+                row.left_center() + vec2(66.0 * zoom, 0.0),
                 Align2::LEFT_CENTER,
                 &operands,
-                code_font(11.5),
+                code_font(font_size),
                 palette().fg,
             );
             if response.double_clicked() && target.is_some() {

@@ -6923,8 +6923,10 @@ dependencies = [
  "zeus-arch",
  "zeus-core",
  "zeus-decompiler",
+ "zeus-dynamic",
  "zeus-firmware",
  "zeus-formats",
+ "zeus-script",
  "zeus-types",
 ]
 

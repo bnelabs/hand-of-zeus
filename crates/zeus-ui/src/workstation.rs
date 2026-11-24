@@ -5,19 +5,26 @@
 
 use super::*;
 use eframe::egui::{Align2, Color32, Rect, RichText, ScrollArea, TextEdit, pos2, vec2};
-use zeus_analysis::{SignatureHit, YaraHit};
-use zeus_firmware::{ByteClass, HilbertMap, TriageFinding, hilbert_map, triage_bytes};
+use zeus_analysis::{BinaryDiff, SignatureHit, YaraHit};
+use zeus_dynamic::{EmuResult, EmulatedDebugSession, IntervalReport, TaintReport, TraceOverlay};
+use zeus_firmware::{
+    ByteClass, ExtractionTree, HilbertMap, SvdMap, TriageFinding, hilbert_map, triage_bytes,
+};
 use zeus_formats::patch_export;
 use zeus_types::{TypeLibrary, compute_layout};
 
-#[derive(Default)]
 pub(super) struct WorkstationState {
     pub dark_theme: bool,
     pub split_view: bool,
     pub use_ssa_decompiler: bool,
+    pub graph_zoom: f32,
     pub show_patch_manager: bool,
     pub show_security_panel: bool,
     pub show_types_panel: bool,
+    pub show_emulation_panel: bool,
+    pub show_script_panel: bool,
+    pub show_bindiff_panel: bool,
+    pub show_firmware_forensics_panel: bool,
     pub asm_input: String,
     pub patch_feedback: Option<String>,
     pub yara_custom_rule: String,
@@ -28,6 +35,84 @@ pub(super) struct WorkstationState {
     pub c_header_input: String,
     pub type_feedback: Option<String>,
     pub type_library: TypeLibrary,
+    // P2: Emulator, Taint & Trace Overlay
+    pub emu_regs_input: String,
+    pub emu_mem_input: String,
+    pub emu_max_steps_input: String,
+    pub emu_status: Option<String>,
+    pub emu_result: Option<Result<EmuResult, String>>,
+    pub emu_session: Option<EmulatedDebugSession>,
+    pub taint_sources_input: String,
+    pub taint_report: Option<Result<TaintReport, String>>,
+    pub interval_report: Option<IntervalReport>,
+    pub trace_overlay: Option<TraceOverlay>,
+    pub overlay_trace_on_cfg: bool,
+    // P2: Rhai / Wasm Script Console
+    pub script_source: String,
+    pub script_output: Option<Result<String, String>>,
+    pub wasm_output: Option<Result<String, String>>,
+    // P2: Structural BinDiff Viewer
+    pub bindiff_other_title: Option<String>,
+    pub bindiff_result: Option<Result<BinaryDiff, String>>,
+    pub bindiff_filter: String,
+    pub bindiff_selected: Option<usize>,
+    // P2: Firmware Extraction Tree, DTB->DTS & CMSIS-SVD
+    pub extraction_tree: Option<ExtractionTree>,
+    pub dtb_offset_input: String,
+    pub dts_output: Option<Result<String, String>>,
+    pub svd_map: Option<Result<SvdMap, String>>,
+}
+
+impl Default for WorkstationState {
+    fn default() -> Self {
+        Self {
+            dark_theme: false,
+            split_view: false,
+            use_ssa_decompiler: false,
+            graph_zoom: 1.0,
+            show_patch_manager: false,
+            show_security_panel: false,
+            show_types_panel: false,
+            show_emulation_panel: false,
+            show_script_panel: false,
+            show_bindiff_panel: false,
+            show_firmware_forensics_panel: false,
+            asm_input: String::new(),
+            patch_feedback: None,
+            yara_custom_rule: String::new(),
+            yara_hits: None,
+            sig_hits: None,
+            triage_hits: None,
+            hilbert: None,
+            c_header_input: String::new(),
+            type_feedback: None,
+            type_library: TypeLibrary::default(),
+            emu_regs_input: "x0=0x1000, x1=4".into(),
+            emu_mem_input: String::new(),
+            emu_max_steps_input: "20000".into(),
+            emu_status: None,
+            emu_result: None,
+            emu_session: None,
+            taint_sources_input: "x0=input, rdi=input".into(),
+            taint_report: None,
+            interval_report: None,
+            trace_overlay: None,
+            overlay_trace_on_cfg: true,
+            script_source:
+                "let fns = functions();\nprint(`Binary ${title()} (${arch()}): ${fns.len()} functions`);\nfns.len()"
+                    .into(),
+            script_output: None,
+            wasm_output: None,
+            bindiff_other_title: None,
+            bindiff_result: None,
+            bindiff_filter: String::new(),
+            bindiff_selected: None,
+            extraction_tree: None,
+            dtb_offset_input: "0".into(),
+            dts_output: None,
+            svd_map: None,
+        }
+    }
 }
 
 impl WorkstationState {
@@ -37,6 +122,19 @@ impl WorkstationState {
         self.sig_hits = None;
         self.triage_hits = None;
         self.hilbert = None;
+        self.emu_status = None;
+        self.emu_result = None;
+        self.emu_session = None;
+        self.taint_report = None;
+        self.interval_report = None;
+        self.trace_overlay = None;
+        self.script_output = None;
+        self.wasm_output = None;
+        self.bindiff_other_title = None;
+        self.bindiff_result = None;
+        self.bindiff_selected = None;
+        self.extraction_tree = None;
+        self.dts_output = None;
     }
 }
 

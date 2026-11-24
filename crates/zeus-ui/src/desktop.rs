@@ -72,6 +72,24 @@ impl Zeus {
                     if menu_action(ui, "Types & C headers…", "", true) {
                         self.workstation.show_types_panel = true;
                     }
+                    ui.separator();
+                    if menu_action(
+                        ui,
+                        "Emulator, debug & taint…",
+                        "",
+                        !self.document.image_only(),
+                    ) {
+                        self.workstation.show_emulation_panel = true;
+                    }
+                    if menu_action(ui, "Script console (Rhai / Wasm)…", "", true) {
+                        self.workstation.show_script_panel = true;
+                    }
+                    if menu_action(ui, "Structural binary diff (BinDiff)…", "", true) {
+                        self.workstation.show_bindiff_panel = true;
+                    }
+                    if menu_action(ui, "Firmware tree, DTB & SVD…", "", true) {
+                        self.workstation.show_firmware_forensics_panel = true;
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     if menu_action(ui, "AI access settings…", "", true) {

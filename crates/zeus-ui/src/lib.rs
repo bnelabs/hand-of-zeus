@@ -9,6 +9,7 @@ mod inspector;
 mod keymap;
 mod nav_bar;
 mod overview;
+mod panels;
 mod pseudocode;
 mod search;
 mod theme;
@@ -1330,6 +1331,10 @@ impl Zeus {
         self.patch_manager_window(ctx);
         self.security_forensics_window(ctx);
         self.types_editor_window(ctx);
+        self.emulation_taint_window(ctx);
+        self.script_console_window(ctx);
+        self.bindiff_window(ctx);
+        self.firmware_forensics_window(ctx);
         self.search_window(ctx);
         self.workspace_dialog(ctx);
     }
@@ -2037,5 +2042,37 @@ mod tests {
         assert_eq!(palette().canvas, DARK.canvas);
         assert_ne!(DARK.canvas, LIGHT.canvas);
         configure_theme(&context, false);
+    }
+
+    #[test]
+    fn workstation_panels_cfg_zoom_and_trace_overlay_render_cleanly() {
+        let context = Context::default();
+        let document = Document::sample().unwrap();
+        let main_addr = document.analysis.by_name("_main").unwrap();
+        let mut app = Zeus::new(
+            &context,
+            Opened {
+                document,
+                project: None,
+            },
+            None,
+        );
+        app.set_graph_mode(true);
+        app.workstation.graph_zoom = 1.25;
+        app.workstation.trace_overlay = Some(zeus_dynamic::TraceOverlay::from_trace(
+            &app.document.analysis,
+            &[zeus_dynamic::TraceStep {
+                step: 1,
+                address: main_addr,
+            }],
+            &[],
+        ));
+        app.workstation.show_emulation_panel = true;
+        app.workstation.show_script_panel = true;
+        app.workstation.show_bindiff_panel = true;
+        app.workstation.show_firmware_forensics_panel = true;
+        desktop_frame(&context, &mut app, vec![]);
+        assert_eq!(app.workstation.graph_zoom, 1.25);
+        assert!(app.workstation.trace_overlay.is_some());
     }
 }

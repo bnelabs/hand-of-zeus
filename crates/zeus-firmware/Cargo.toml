@@ -1,0 +1,15 @@
+[package]
+name = "zeus-firmware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Binwalk++ firmware signature scanning, recursive extraction, and filesystem inspection"
+
+[dependencies]
+crc32fast.workspace = true
+flate2.workspace = true
+memchr.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+zeus-core.workspace = true
+zeus-formats.workspace = true

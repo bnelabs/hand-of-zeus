@@ -1,0 +1,10 @@
+[package]
+name = "zeus-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C/ABI type system, struct/enum/union layouts, and calling convention library for Hand of Zeus"
+
+[dependencies]
+serde.workspace = true
+zeus-core.workspace = true

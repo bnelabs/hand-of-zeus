@@ -1,0 +1,11 @@
+[package]
+name = "zeus-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zeus IR (ZIR), control-flow graphs, dominators, SSA form, and optimization passes"
+
+[dependencies]
+serde.workspace = true
+zeus-arch.workspace = true
+zeus-core.workspace = true

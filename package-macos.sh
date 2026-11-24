@@ -7,7 +7,14 @@ bundle_name='Hand of Zeus (HoZ).app'
 bundle="$target/$bundle_name"
 
 cd "$app_dir"
-cargo build --locked --bin zeus --target-dir "$target" >&2
+profile=${ZEUS_PROFILE:-release}
+if [ "$profile" = "debug" ]; then
+    cargo build -p zeus --bin zeus --target-dir "$target" >&2
+    binary="$target/debug/zeus"
+else
+    cargo build --release -p zeus --bin zeus --target-dir "$target" >&2
+    binary="$target/release/zeus"
+fi
 staging=$(mktemp -d "$target/hoz-bundle.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
 icon_sizes="$staging/icons"
@@ -36,7 +43,7 @@ icon = b"".join(chunks)
 destination.write_bytes(struct.pack(">4sI", b"icns", len(icon) + 8) + icon)
 PY
 cp macos/Info.plist "$contents/Info.plist"
-cp "$target/debug/zeus" "$contents/MacOS/zeus"
+cp "$binary" "$contents/MacOS/zeus"
 cp CREDITS.md "$contents/Resources/Credits.txt"
 staged_bundle=$(dirname "$contents")
 codesign --force --sign - "$staged_bundle" >&2

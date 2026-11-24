@@ -1,0 +1,13 @@
+[package]
+name = "zeus-dynamic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust ZIR emulator, taint/symbolic analysis, GDB RSP client, and native debugger"
+
+[dependencies]
+serde.workspace = true
+zeus-analysis.workspace = true
+zeus-arch.workspace = true
+zeus-core.workspace = true
+zeus-ir.workspace = true

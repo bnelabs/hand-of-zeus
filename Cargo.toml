@@ -1,23 +1,53 @@
-[package]
-name = "zeus"
-version = "0.1.0"
-edition = "2024"
-description = "Hand of Zeus (HoZ), a desktop reverse-engineering workspace"
+[workspace]
+resolver = "3"
+members = [
+    "crates/zeus-core",
+    "crates/zeus-formats",
+    "crates/zeus-arch",
+    "crates/zeus-ir",
+    "crates/zeus-types",
+    "crates/zeus-firmware",
+    "crates/zeus-analysis",
+    "crates/zeus-decompiler",
+    "crates/zeus-dynamic",
+    "crates/zeus-script",
+    "crates/zeus-agent",
+    "crates/zeus-ui",
+    "binaries/zeus",
+]
 
-[dependencies]
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/bnelabs/hand-of-zeus"
+
+[workspace.dependencies]
 crc32fast = "1.5"
 eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "accesskit"] }
 flate2 = "1.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 memchr = "2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
+redb = "5.0"
 rfd = "0.15.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
 winit = "0.30.13"
+
+zeus-core = { path = "crates/zeus-core" }
+zeus-formats = { path = "crates/zeus-formats" }
+zeus-arch = { path = "crates/zeus-arch" }
+zeus-ir = { path = "crates/zeus-ir" }
+zeus-types = { path = "crates/zeus-types" }
+zeus-firmware = { path = "crates/zeus-firmware" }
+zeus-analysis = { path = "crates/zeus-analysis" }
+zeus-decompiler = { path = "crates/zeus-decompiler" }
+zeus-dynamic = { path = "crates/zeus-dynamic" }
+zeus-script = { path = "crates/zeus-script" }
+zeus-agent = { path = "crates/zeus-agent" }
+zeus-ui = { path = "crates/zeus-ui" }

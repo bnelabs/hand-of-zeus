@@ -1,0 +1,348 @@
+use super::*;
+use eframe::egui::{
+    Align2, Frame, Label, Margin, RichText, ScrollArea, Sense, Stroke, TextFormat, UiBuilder, pos2,
+    text::LayoutJob, vec2,
+};
+use zeus_decompiler::{LineKind, Pseudocode};
+
+enum Action {
+    Select(u64),
+    Follow(u64),
+    Assembly,
+    Retry,
+}
+
+impl Zeus {
+    pub(super) fn pseudocode(&mut self, ui: &mut Ui, analysis: &Analysis) {
+        let Some(function) = analysis.function(self.address) else {
+            Frame::NONE.inner_margin(Margin::same(22)).show(ui, |ui| {
+                ui.heading("Select a function");
+                small(
+                    ui,
+                    "Choose a function to see its C-like code and the instructions behind it.",
+                );
+            });
+            return;
+        };
+        self.prepare_pseudocode(ui.ctx(), false);
+        let address = function.start;
+        let name = self
+            .name_at(analysis, address)
+            .unwrap_or(&function.name)
+            .to_owned();
+        let result = self.decompile_result.get(&address);
+        let code = result.and_then(|result| result.as_ref().ok());
+        let scroll_to = code
+            .filter(|_| std::mem::take(&mut self.scroll_code))
+            .and_then(|code| {
+                code.lines
+                    .iter()
+                    .position(|row| row.address == self.address)
+            })
+            .map(|line| line.saturating_sub(3));
+        let mut action = None;
+        Frame::NONE
+            .inner_margin(Margin::symmetric(20, 15))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.add(
+                            Label::new(RichText::new(&name).size(23.0).strong().monospace())
+                                .truncate(),
+                        );
+                        ui.horizontal(|ui| {
+                            mono(ui, address_text(address), ACCENT);
+                            small(ui, function.source);
+                        });
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(code) = code
+                            && primary(ui, "Copy code").clicked()
+                        {
+                            ui.ctx().copy_text(code.text(&name));
+                        }
+                        if ui
+                            .button("Open assembly")
+                            .on_hover_text("Show the selected instruction in Code")
+                            .clicked()
+                        {
+                            action = Some(Action::Assembly);
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                if let Some(code) = code {
+                    ui.horizontal_wrapped(|ui| {
+                        small(ui, format!("{} instructions", code.instructions));
+                        ui.separator();
+                        small(ui, format!("{} control-flow blocks", code.blocks));
+                        if code.review > 0 {
+                            ui.separator();
+                            if ui
+                                .link(
+                                    RichText::new(format!("{} to review", code.review)).color(WARM),
+                                )
+                                .on_hover_text(
+                                    "Go to the next unsupported instruction or indirect target",
+                                )
+                                .clicked()
+                            {
+                                let mut review =
+                                    code.lines.iter().filter(|row| row.kind == LineKind::Review);
+                                if let Some(row) = review
+                                    .clone()
+                                    .find(|row| row.address > self.address)
+                                    .or_else(|| review.next())
+                                {
+                                    action = Some(Action::Follow(row.address));
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let height = ui.available_height();
+                    if let Some(selected) = editor(ui, code, &name, self.address, scroll_to, height)
+                    {
+                        action = Some(Action::Select(selected));
+                    }
+                } else {
+                    card_frame(CARD, 12).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if let Some(Err(error)) = result
+                            && !self
+                                .decompile_job
+                                .as_ref()
+                                .is_some_and(|(running, _)| *running == address)
+                        {
+                            ui.colored_label(WARM, *error);
+                            if ui.button("Retry").clicked() {
+                                action = Some(Action::Retry);
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                small(ui, "Reading the selected function…");
+                            });
+                        }
+                    });
+                }
+            });
+        match action {
+            Some(Action::Select(address)) => {
+                self.select_row(address);
+                ui.ctx().request_repaint();
+            }
+            Some(Action::Follow(address)) => self.jump(address, None),
+            Some(Action::Assembly) => self.set_graph_mode(false),
+            Some(Action::Retry) => self.prepare_pseudocode(ui.ctx(), true),
+            None => {}
+        }
+    }
+}
+
+fn editor(
+    ui: &mut Ui,
+    code: &Pseudocode,
+    name: &str,
+    address: u64,
+    scroll_to: Option<usize>,
+    height: f32,
+) -> Option<u64> {
+    let mut selected = None;
+    let rect = ui.available_rect_before_wrap();
+    let height = height.max(96.0);
+    ui.scope_builder(
+        UiBuilder::new().max_rect(egui::Rect::from_min_size(
+            rect.min,
+            vec2(rect.width(), height),
+        )),
+        |ui| {
+            Frame::NONE
+                .fill(CANVAS)
+                .stroke(Stroke::new(1.0_f32, RULE))
+                .corner_radius(9)
+                .show(ui, |ui| {
+                    ui.set_min_size(vec2((rect.width() - 2.0).max(0.0), (height - 2.0).max(0.0)));
+                    ui.set_clip_rect(ui.clip_rect().intersect(rect));
+                    let signature = Pseudocode::signature(name);
+                    let (heading, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                    let painter = ui.painter().with_clip_rect(heading);
+                    painter.rect_filled(
+                        heading,
+                        egui::CornerRadius {
+                            nw: 8,
+                            ne: 8,
+                            ..Default::default()
+                        },
+                        HEADER,
+                    );
+                    painter.hline(
+                        heading.x_range(),
+                        heading.bottom(),
+                        Stroke::new(1.0_f32, RULE),
+                    );
+                    painter.vline(
+                        heading.left() + 48.0,
+                        heading.y_range(),
+                        Stroke::new(1.0_f32, FAINT),
+                    );
+                    painter.text(
+                        pos2(heading.left() + 37.0, heading.center().y),
+                        Align2::RIGHT_CENTER,
+                        "1",
+                        code_font(11.0),
+                        MUTED,
+                    );
+                    paint_code(
+                        &painter,
+                        heading.min + vec2(60.0, 9.0),
+                        &signature,
+                        LineKind::Control,
+                    );
+
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let row_height = 22.0;
+                    let text_width = code
+                        .lines
+                        .iter()
+                        .map(|line| line.text.len() + line.indent * 4)
+                        .max()
+                        .unwrap_or(0) as f32
+                        * 8.2
+                        + 64.0;
+                    let width = ui.available_width().max(text_width);
+                    let mut scroll = ScrollArea::both()
+                        .id_salt(("pseudocode", name))
+                        .max_height((height - 40.0).max(row_height))
+                        .auto_shrink([false, false]);
+                    if let Some(row) = scroll_to {
+                        scroll = scroll.vertical_scroll_offset(row as f32 * row_height);
+                    }
+                    scroll.show_rows(ui, row_height, code.lines.len() + 1, |ui, rows| {
+                        for index in rows {
+                            let line = code.lines.get(index);
+                            let sense = if line.is_some() {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            };
+                            let (rect, response) =
+                                ui.allocate_exact_size(vec2(width, row_height), sense);
+                            let clip_rect = rect.intersect(ui.clip_rect());
+                            let painter = ui.painter().with_clip_rect(clip_rect);
+                            let current = line.is_some_and(|line| {
+                                line.address == address && line.kind != LineKind::Block
+                            });
+                            if current
+                                || response.hovered()
+                                || response.has_focus()
+                                || index % 2 == 0
+                            {
+                                let fill = if current {
+                                    SELECTED
+                                } else if response.hovered() || response.has_focus() {
+                                    HOVER
+                                } else {
+                                    CARD
+                                };
+                                painter.rect_filled(rect, 0, fill);
+                            }
+                            let gutter = rect.left() + 48.0;
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(rect.min, pos2(gutter, rect.bottom())),
+                                0,
+                                if current { SELECTED } else { HEADER },
+                            );
+                            if current {
+                                painter.vline(
+                                    rect.left() + 1.0,
+                                    rect.y_range(),
+                                    Stroke::new(2.0_f32, ACCENT),
+                                );
+                            }
+                            painter.vline(gutter, rect.y_range(), Stroke::new(1.0_f32, FAINT));
+                            painter.text(
+                                pos2(gutter - 11.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                index + 2,
+                                code_font(11.0),
+                                if current { ACCENT } else { MUTED },
+                            );
+                            let (text, indent, kind) = line
+                                .map_or(("}", 0, LineKind::Control), |line| {
+                                    (line.text.as_str(), line.indent, line.kind)
+                                });
+                            paint_code(
+                                &painter,
+                                pos2(gutter + 12.0 + indent as f32 * 28.0, rect.top() + 3.0),
+                                text,
+                                kind,
+                            );
+                            if let Some(line) = line {
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        format!("{} at {}", line.text, address_text(line.address)),
+                                    )
+                                });
+                                if response.clicked() {
+                                    selected = Some(line.address);
+                                }
+                                response
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(if line.kind == LineKind::Review {
+                                        format!(
+                                            "{}  ·  Review in assembly",
+                                            address_text(line.address)
+                                        )
+                                    } else {
+                                        address_text(line.address)
+                                    });
+                            }
+                        }
+                    });
+                });
+        },
+    );
+    selected
+}
+
+fn paint_code(painter: &egui::Painter, position: egui::Pos2, code: &str, kind: LineKind) {
+    let font = code_font(13.0);
+    if matches!(kind, LineKind::Block | LineKind::Review) {
+        painter.text(
+            position,
+            Align2::LEFT_TOP,
+            code,
+            font,
+            if kind == LineKind::Review {
+                WARM
+            } else {
+                MUTED
+            },
+        );
+        return;
+    }
+    let mut job = LayoutJob::default();
+    // Group identifiers and integers into spans while keeping punctuation and spaces intact.
+    for token in code.split_inclusive(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
+        let word = token.trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+        let color = match word {
+            "function" | "if" | "goto" | "do" | "while" | "return" | "jump" | "call" => BLUE,
+            "entry_sp" => SOFT,
+            _ if word.starts_with("block_") => ACCENT,
+            _ if word.starts_with("load") || word.starts_with("store") => TEAL,
+            _ if word.starts_with(|ch: char| ch.is_ascii_digit()) => WARM,
+            _ => FG,
+        };
+        job.append(word, 0.0, TextFormat::simple(font.clone(), color));
+        job.append(
+            &token[word.len()..],
+            0.0,
+            TextFormat::simple(font.clone(), SOFT),
+        );
+    }
+    painter.galley(position, painter.layout_job(job), FG);
+}

@@ -1,0 +1,14 @@
+[package]
+name = "zeus-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded pure-Rust scripting (Rhai/RustPython) and sandboxed Wasm plugin host"
+
+[dependencies]
+zeus-analysis.workspace = true
+zeus-core.workspace = true
+zeus-decompiler.workspace = true
+zeus-dynamic.workspace = true
+zeus-firmware.workspace = true
+zeus-types.workspace = true

@@ -2367,6 +2367,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
+name = "redb"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11175cc688ba1b9d3cec4fe582fd82cb97e2a82e28ccc8101b7b8030a8003280"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3942,22 +3951,157 @@ dependencies = [
 
 [[package]]
 name = "zeus"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zeus-agent",
+ "zeus-core",
+ "zeus-ui",
+]
+
+[[package]]
+name = "zeus-agent"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zeus-analysis",
+ "zeus-arch",
+ "zeus-core",
+ "zeus-decompiler",
+ "zeus-firmware",
+ "zeus-formats",
+]
+
+[[package]]
+name = "zeus-analysis"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "sha2",
+ "zeus-arch",
+ "zeus-core",
+ "zeus-firmware",
+ "zeus-formats",
+]
+
+[[package]]
+name = "zeus-arch"
+version = "0.2.0"
+dependencies = [
+ "zeus-core",
+]
+
+[[package]]
+name = "zeus-core"
+version = "0.2.0"
+dependencies = [
+ "redb",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "zeus-decompiler"
+version = "0.2.0"
+dependencies = [
+ "zeus-analysis",
+ "zeus-arch",
+ "zeus-core",
+ "zeus-ir",
+ "zeus-types",
+]
+
+[[package]]
+name = "zeus-dynamic"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "zeus-analysis",
+ "zeus-arch",
+ "zeus-core",
+ "zeus-ir",
+]
+
+[[package]]
+name = "zeus-firmware"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
- "eframe",
  "flate2",
- "image",
  "memchr",
+ "serde",
+ "tempfile",
+ "zeus-core",
+ "zeus-formats",
+]
+
+[[package]]
+name = "zeus-formats"
+version = "0.2.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "memchr",
+ "serde",
+ "serde_json",
+ "sha2",
+ "zeus-core",
+]
+
+[[package]]
+name = "zeus-ir"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "zeus-arch",
+ "zeus-core",
+]
+
+[[package]]
+name = "zeus-script"
+version = "0.2.0"
+dependencies = [
+ "zeus-analysis",
+ "zeus-core",
+ "zeus-decompiler",
+ "zeus-dynamic",
+ "zeus-firmware",
+ "zeus-types",
+]
+
+[[package]]
+name = "zeus-types"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "zeus-core",
+]
+
+[[package]]
+name = "zeus-ui"
+version = "0.2.0"
+dependencies = [
+ "eframe",
+ "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "rfd",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "winit",
+ "zeus-agent",
+ "zeus-analysis",
+ "zeus-arch",
+ "zeus-core",
+ "zeus-decompiler",
+ "zeus-firmware",
+ "zeus-formats",
 ]
 
 [[package]]

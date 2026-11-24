@@ -71,10 +71,10 @@ hand-of-zeus/
 
 ### Phase 0 — Repository & Workspace Foundation (Weeks 1–2)
 - [x] Establish clean standalone Git repository (`bnelabs/hand-of-zeus`).
-- [ ] Split monolithic `src/` into the Cargo workspace (`zeus-core`, `zeus-formats`, `zeus-arch`, `zeus-analysis`, `zeus-decompiler`, `zeus-firmware`, `zeus-agent`, `zeus-ui`) with **zero regressions** on the existing 33 tests.
-- [ ] Add CI workflow (`.github/workflows/ci.yml`: `cargo test`, `cargo clippy`, `cargo fmt --check`, cross-platform builds) and release-mode packaging in `package-macos.sh` (`--release`).
-- [ ] Introduce `zeus-core` memory map (`AddressSpace` + `Segment` permissions/overlays) and copy-on-write `PatchLayer`.
-- [ ] Implement `.zeusdb` transactional persistence using pure-Rust `redb` (preserving backward-compatible `.zeus.json` import/export) + command undo/redo stack.
+- [x] Split monolithic `src/` into the Cargo workspace (`zeus-core`, `zeus-formats`, `zeus-arch`, `zeus-analysis`, `zeus-decompiler`, `zeus-firmware`, `zeus-agent`, `zeus-ui`) with **zero regressions** on the existing 33 tests.
+- [x] Add CI workflow (`.github/workflows/ci.yml`: `cargo test`, `cargo clippy`, `cargo fmt --check`, cross-platform builds) and release-mode packaging in `package-macos.sh` (`--release`).
+- [x] Introduce `zeus-core` memory map (`AddressSpace` + `Segment` permissions/overlays) and copy-on-write `PatchLayer`.
+- [x] Implement `.zeusdb` transactional persistence using pure-Rust `redb` (preserving backward-compatible `.zeus.json` import/export) + command undo/redo stack.
 
 ### Phase 1 — Pure-Rust Disassembly, Formats & Deep Static Analysis (Weeks 3–6)
 - [ ] **Remove external Capstone C dependency (`build.rs`)**:

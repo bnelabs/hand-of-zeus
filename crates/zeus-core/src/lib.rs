@@ -1,0 +1,43 @@
+pub mod arch;
+pub mod db;
+pub mod mapping;
+pub mod memory;
+pub mod patch;
+pub mod project;
+pub mod undo;
+
+use sha2::{Digest, Sha256};
+use std::{fs::File, io::Read, path::Path, sync::Arc};
+
+pub const APP_NAME: &str = "Hand of Zeus (HoZ)";
+pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
+
+pub fn read_bounded_file(path: &Path) -> Result<Arc<[u8]>, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("Could not read the file information. {error}"))?;
+    if !metadata.is_file() {
+        return Err("Select a regular file.".into());
+    }
+    if metadata.len() > MAX_FILE_BYTES as u64 {
+        return Err("This file exceeds the 256 MiB input limit.".into());
+    }
+    let file = File::open(path).map_err(|error| format!("Could not open the file. {error}"))?;
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| format!("Could not read the file. {error}"))?;
+    if data.len() > MAX_FILE_BYTES {
+        return Err("This file exceeds the 256 MiB input limit.".into());
+    }
+    Ok(data.into())
+}
+
+pub fn file_title(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}

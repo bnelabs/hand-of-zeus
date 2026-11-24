@@ -1,0 +1,9 @@
+[package]
+name = "zeus-arch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multi-architecture instruction decoders, encoders, and CPU semantics for Hand of Zeus"
+
+[dependencies]
+zeus-core.workspace = true

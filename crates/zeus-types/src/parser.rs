@@ -273,6 +273,7 @@ pub fn parse_type_expr(expr: &str) -> Result<TypeKind, String> {
         | ["long", "long", "int"]
         | ["int64_t"]
         | ["ssize_t"]
+        | ["isize"]
         | ["intptr_t"] => TypeKind::Int {
             bits: 64,
             signed: true,
@@ -282,6 +283,7 @@ pub fn parse_type_expr(expr: &str) -> Result<TypeKind, String> {
         | ["unsigned", "long", "long"]
         | ["uint64_t"]
         | ["size_t"]
+        | ["usize"]
         | ["uintptr_t"] => TypeKind::Int {
             bits: 64,
             signed: false,

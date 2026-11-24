@@ -91,9 +91,11 @@ fn normalize_arm64_aliases(mnemonic: &mut String, operands: &mut String) {
             return;
         }
     }
-    // movz rd, #imm, lsl #0 -> mov rd, #imm
+    // movz rd, #imm, lsl #0 / lsl #0x0 -> mov rd, #imm
     if mnemonic == "movz"
-        && let Some(stripped) = operands.strip_suffix(", lsl #0")
+        && let Some(stripped) = operands
+            .strip_suffix(", lsl #0")
+            .or_else(|| operands.strip_suffix(", lsl #0x0"))
     {
         *mnemonic = "mov".into();
         *operands = stripped.to_owned();

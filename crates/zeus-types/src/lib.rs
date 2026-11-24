@@ -2,6 +2,7 @@ pub mod abi;
 pub mod importer;
 pub mod layout;
 pub mod parser;
+pub mod stdlib;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,6 +11,7 @@ pub use abi::{CallingConvention, default_convention, param_registers, return_reg
 pub use importer::import_debug_info;
 pub use layout::{FieldLayout, TypeLayout, compute_layout};
 pub use parser::parse_c_declarations;
+pub use stdlib::{builtin_stdlib_prototypes, normalize_symbol_name};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TypeKind {
@@ -65,6 +67,13 @@ pub struct TypeLibrary {
 }
 
 impl TypeLibrary {
+    pub fn with_builtins() -> Self {
+        Self {
+            definitions: BTreeMap::new(),
+            functions: builtin_stdlib_prototypes(),
+        }
+    }
+
     pub fn insert(&mut self, name: impl Into<String>, ty: TypeKind) {
         self.definitions.insert(name.into(), ty);
     }
@@ -78,9 +87,23 @@ impl TypeLibrary {
     }
 
     pub fn get_function(&self, name: &str) -> Option<&FunctionSignature> {
+        let stripped = normalize_symbol_name(name);
         self.functions
             .get(name)
             .or_else(|| name.strip_prefix('_').and_then(|s| self.functions.get(s)))
+            .or_else(|| self.functions.get(stripped))
+    }
+
+    pub fn get_function_with_builtins(&self, name: &str) -> Option<&FunctionSignature> {
+        if let Some(sig) = self.get_function(name) {
+            return Some(sig);
+        }
+        let builtins = stdlib::builtin_map();
+        let stripped = normalize_symbol_name(name);
+        builtins
+            .get(name)
+            .or_else(|| name.strip_prefix('_').and_then(|s| builtins.get(s)))
+            .or_else(|| builtins.get(stripped))
     }
 
     /// Parse C declarations (`struct`, `union`, `enum`, `typedef`, prototypes) into this library.

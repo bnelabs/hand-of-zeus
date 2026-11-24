@@ -2,7 +2,7 @@
 //! copy propagation, and dead code elimination (DCE).
 
 use crate::ir::{Op, Space, VarNode, ZirFunction};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OptStats {
@@ -65,6 +65,17 @@ fn constant_fold_and_simplify(func: &mut ZirFunction) -> usize {
                     continue;
                 }
             }
+            if insn.inputs.len() == 1
+                && insn.inputs[0].space == Space::Constant
+                && let Some(res) =
+                    eval_const_unop(insn.op, insn.inputs[0].offset, insn.inputs[0].size)
+            {
+                let size = insn.output.as_ref().map_or(insn.inputs[0].size, |o| o.size);
+                insn.op = Op::Copy;
+                insn.inputs = vec![VarNode::constant(mask_width(res, size), size)];
+                changes += 1;
+                continue;
+            }
             if insn.inputs.len() == 2 {
                 let a = &insn.inputs[0];
                 let b = &insn.inputs[1];
@@ -89,6 +100,21 @@ fn constant_fold_and_simplify(func: &mut ZirFunction) -> usize {
         }
     }
     changes
+}
+
+fn eval_const_unop(op: Op, a: u64, src_size: u16) -> Option<u64> {
+    Some(match op {
+        Op::ZExt | Op::Trunc => mask_width(a, src_size),
+        Op::SExt => match src_size {
+            1 => (a as i8 as i64) as u64,
+            2 => (a as i16 as i64) as u64,
+            4 => (a as i32 as i64) as u64,
+            _ => a,
+        },
+        Op::Not => !a,
+        Op::Neg => a.wrapping_neg(),
+        _ => return None,
+    })
 }
 
 fn eval_const_binop(op: Op, a: u64, b: u64) -> Option<u64> {
@@ -161,7 +187,7 @@ fn copy_and_const_propagate(func: &mut ZirFunction) -> usize {
                 && out.is_ssa_trackable()
             {
                 let rhs = &insn.inputs[0];
-                if rhs.space == Space::Constant || rhs.version > 0 {
+                if rhs.space == Space::Constant || rhs.space == Space::Register || rhs.version > 0 {
                     copies.insert((out.space, out.offset, out.version), rhs.clone());
                 }
             }
@@ -173,12 +199,20 @@ fn copy_and_const_propagate(func: &mut ZirFunction) -> usize {
     let mut changes = 0;
     for block in &mut func.blocks {
         for insn in &mut block.insns {
-            for input in &mut insn.inputs {
+            for (slot_idx, input) in insn.inputs.iter_mut().enumerate() {
                 if input.is_ssa_trackable()
                     && let Some(repl) = copies.get(&(input.space, input.offset, input.version))
                     && repl != input
                 {
+                    let orig_size = input.size;
                     *input = repl.clone();
+                    // Preserve narrow operand widths (e.g., 8/16/32-bit Store values or SExt sources)
+                    if input.space == Space::Constant
+                        && (insn.op == Op::SExt || (insn.op == Op::Store && slot_idx == 1))
+                    {
+                        input.size = orig_size;
+                        input.offset = mask_width(input.offset, orig_size);
+                    }
                     changes += 1;
                 }
             }
@@ -191,35 +225,59 @@ fn dead_code_eliminate(func: &mut ZirFunction) -> usize {
     if !func.is_ssa {
         return 0;
     }
-    let mut used: BTreeSet<(Space, u64, u32)> = BTreeSet::new();
-    for block in &func.blocks {
-        for insn in &block.insns {
-            for input in &insn.inputs {
-                if input.is_ssa_trackable() && input.version > 0 {
-                    used.insert((input.space, input.offset, input.version));
-                }
+    type SsaKey = (Space, u64, u32);
+    let mut defs: BTreeMap<SsaKey, (usize, usize)> = BTreeMap::new();
+    for (bid, block) in func.blocks.iter().enumerate() {
+        for (idx, insn) in block.insns.iter().enumerate() {
+            if insn.op != Op::Nop
+                && let Some(out) = &insn.output
+                && out.is_ssa_trackable()
+                && out.version > 0
+            {
+                defs.insert((out.space, out.offset, out.version), (bid, idx));
+            }
+        }
+    }
+
+    // Root-liveness mark-and-sweep so self-referential dead loop-carried Phis are eliminated too.
+    let mut live: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut work: VecDeque<(usize, usize)> = VecDeque::new();
+    for (bid, block) in func.blocks.iter().enumerate() {
+        for (idx, insn) in block.insns.iter().enumerate() {
+            let root = insn.op.has_side_effects()
+                || (insn.op != Op::Nop
+                    && insn
+                        .output
+                        .as_ref()
+                        .is_none_or(|o| !o.is_ssa_trackable() || o.version == 0));
+            if root && live.insert((bid, idx)) {
+                work.push_back((bid, idx));
+            }
+        }
+    }
+    while let Some((bid, idx)) = work.pop_front() {
+        for input in &func.blocks[bid].insns[idx].inputs {
+            if input.is_ssa_trackable()
+                && input.version > 0
+                && let Some(&def_loc) = defs.get(&(input.space, input.offset, input.version))
+                && live.insert(def_loc)
+            {
+                work.push_back(def_loc);
             }
         }
     }
 
     let mut eliminated = 0;
-    for block in &mut func.blocks {
-        let before = block.insns.len();
-        block.insns.retain(|insn| {
-            if insn.op == Op::Nop {
-                return false;
+    for (bid, block) in func.blocks.iter_mut().enumerate() {
+        let mut kept = Vec::with_capacity(block.insns.len());
+        for (idx, insn) in block.insns.drain(..).enumerate() {
+            if insn.op != Op::Nop && live.contains(&(bid, idx)) {
+                kept.push(insn);
+            } else {
+                eliminated += 1;
             }
-            if insn.op.has_side_effects() {
-                return true;
-            }
-            match &insn.output {
-                Some(out) if out.is_ssa_trackable() && out.version > 0 => {
-                    used.contains(&(out.space, out.offset, out.version))
-                }
-                _ => true,
-            }
-        });
-        eliminated += before - block.insns.len();
+        }
+        block.insns = kept;
     }
     eliminated
 }

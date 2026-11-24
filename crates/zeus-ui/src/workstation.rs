@@ -68,7 +68,7 @@ impl Default for WorkstationState {
         Self {
             dark_theme: false,
             split_view: false,
-            use_ssa_decompiler: false,
+            use_ssa_decompiler: true,
             graph_zoom: 1.0,
             show_patch_manager: false,
             show_security_panel: false,

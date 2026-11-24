@@ -42,6 +42,12 @@ pub(super) enum WorkspaceDialog {
         text: String,
         focus: bool,
     },
+    EditPrototype {
+        func_name: String,
+        header: String,
+        focus: bool,
+        error: Option<String>,
+    },
 }
 
 impl Zeus {
@@ -90,6 +96,19 @@ impl Zeus {
         });
     }
 
+    pub(super) fn open_prototype_editor(&mut self, func_name: String) {
+        if self.pending.is_some() {
+            return;
+        }
+        let header = format!("int {func_name}(void);");
+        self.workspace_dialog = Some(WorkspaceDialog::EditPrototype {
+            func_name,
+            header,
+            focus: true,
+            error: None,
+        });
+    }
+
     pub(super) fn workspace_dialog(&mut self, ctx: &Context) {
         let Some(mut dialog) = self.workspace_dialog.take() else {
             return;
@@ -111,6 +130,12 @@ impl Zeus {
                 text,
                 focus,
             } => self.annotation_dialog(ctx, *address, *field, text, focus),
+            WorkspaceDialog::EditPrototype {
+                func_name,
+                header,
+                focus,
+                error,
+            } => self.prototype_dialog(ctx, func_name, header, focus, error),
         };
         if !close {
             self.workspace_dialog = Some(dialog);
@@ -418,6 +443,72 @@ impl Zeus {
                 self.dirty = true;
             }
             true
+        } else {
+            modal.should_close()
+        }
+    }
+
+    fn prototype_dialog(
+        &mut self,
+        ctx: &Context,
+        func_name: &str,
+        header: &mut String,
+        focus: &mut bool,
+        error: &mut Option<String>,
+    ) -> bool {
+        let enter = shortcut(ctx, Modifiers::NONE, Key::Enter);
+        let modal = Modal::new(Id::new("prototype-dialog")).show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.heading("Edit function C prototype");
+            mono(ui, func_name, palette().accent);
+            small(
+                ui,
+                "Example: int parse_packet(struct Packet *pkt, size_t len);",
+            );
+            let input = ui.add(
+                TextEdit::singleline(header)
+                    .font(TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+            if *focus {
+                input.request_focus();
+                *focus = false;
+            }
+            if let Some(err) = error {
+                ui.colored_label(palette().warm, err.as_str());
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                primary(ui, "Apply & Re-decompile").clicked() || enter
+            })
+            .inner
+        });
+        if modal.inner {
+            let trimmed = header.trim();
+            let normalized = if trimmed.ends_with(';') {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed};")
+            };
+            match self.workstation.type_library.load_c_header(&normalized) {
+                Ok(_) => {
+                    self.undo_stack.push(zeus_core::undo::UndoAction::SetType {
+                        name: func_name.to_owned(),
+                        before: None,
+                        after: Some(normalized),
+                    });
+                    self.decompile_result.clear();
+                    self.dirty = true;
+                    self.notify(format!("Updated prototype for {func_name}."), false);
+                    true
+                }
+                Err(err) => {
+                    *error = Some(err);
+                    false
+                }
+            }
         } else {
             modal.should_close()
         }

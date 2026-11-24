@@ -3,7 +3,10 @@
 use crate::{Line, LineKind, Pseudocode, identifier};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zeus_analysis::analysis::{Analysis, EdgeKind, Graph};
-use zeus_ir::{DomTree, Op, Space, VarNode, ZirFunction, ZirInsn, lift_blocks, optimize, to_ssa};
+use zeus_ir::{
+    DomTree, Op, Space, VarNode, ZirFunction, ZirInsn, attach_call_arguments, eliminate_phis,
+    lift_blocks, optimize, to_ssa,
+};
 use zeus_types::{TypeKind, TypeLibrary, compute_layout, default_convention, param_registers};
 
 type SsaKey = (Space, u64, u32);
@@ -65,19 +68,53 @@ pub fn decompile_ssa(
         ));
     }
 
-    let mut zir = lift_blocks(&function.name, arch, &raw_blocks);
-    let before = zir.instruction_count();
-    let dom = to_ssa(&mut zir);
-    let stats = optimize(&mut zir);
-    let after = zir.instruction_count();
-
     let conv = default_convention(arch, analysis.layout.format);
     let abi_regs = param_registers(conv);
     let ptr_bytes = u64::from(arch.bits() / 8).max(4);
+    let default_types = TypeLibrary::default();
+    let lookup_sig = |name: &str| {
+        types
+            .and_then(|t| t.get_function_with_builtins(name))
+            .or_else(|| default_types.get_function_with_builtins(name))
+    };
+
+    let mut zir = lift_blocks(&function.name, arch, &raw_blocks);
+    let mut callee_arities = BTreeMap::new();
+    for block in &zir.blocks {
+        for insn in &block.insns {
+            if insn.op == Op::Call
+                && let Some(target) = insn
+                    .inputs
+                    .first()
+                    .filter(|v| v.space == Space::Constant)
+                    .map(|v| v.offset)
+                && let Some(name) = analysis.display_name(target)
+                && let Some(sig) = lookup_sig(name)
+            {
+                let darwin_arm64_vararg = sig.variadic
+                    && arch == zeus_core::arch::Architecture::Arm64
+                    && analysis.layout.format == "Mach-O";
+                let count = if sig.variadic && !darwin_arm64_vararg {
+                    sig.params.len().max(2)
+                } else {
+                    sig.params.len()
+                };
+                callee_arities.insert(target, count);
+            }
+        }
+    }
+    attach_call_arguments(&mut zir, abi_regs, &callee_arities);
+
+    let before = zir.instruction_count();
+    let _ = to_ssa(&mut zir);
+    let stats = optimize(&mut zir);
+    eliminate_phis(&mut zir);
+    let after = zir.instruction_count();
+    let dom = DomTree::compute(&zir);
 
     let mut param_map: BTreeMap<String, String> = BTreeMap::new();
     let mut param_structs: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
-    let signature = if let Some(sig) = types.and_then(|t| t.get_function(&function.name)) {
+    let signature = if let Some(sig) = lookup_sig(&function.name) {
         let mut param_list = Vec::new();
         for (i, (pname, pty)) in sig.params.iter().enumerate() {
             if let Some(&reg) = abi_regs.get(i) {
@@ -106,39 +143,48 @@ pub fn decompile_ssa(
     };
 
     let use_counts = count_ssa_uses(&zir);
+    let sp_frame_regs_used = collect_non_sp_uses(&zir);
     let loops = find_natural_loops(&zir, &dom);
+    let strings_by_addr: BTreeMap<u64, String> = analysis
+        .strings
+        .iter()
+        .map(|s| (s.address, s.text.clone()))
+        .collect();
 
     let mut ctx = Emitter {
         analysis,
         zir: &zir,
         dom: &dom,
-        types,
-        abi_regs,
         param_map,
         param_structs,
         use_counts,
+        sp_frame_regs_used,
+        strings_by_addr,
         loops,
         active_loops: BTreeSet::new(),
         emitted: BTreeSet::new(),
+        block_line_starts: BTreeMap::new(),
         lines: Vec::new(),
         review: 0,
     };
-    ctx.emit_region(zir.entry, None, 1);
+    ctx.emit_region(zir.entry, None, None, 1);
 
     for id in 0..zir.blocks.len() {
         if !ctx.emitted.contains(&id) {
             ctx.emit_labeled_block(id, 1);
         }
     }
+    ctx.ensure_goto_labels();
 
     let instructions: usize = graph.nodes.iter().map(|n| n.instructions.len()).sum();
     Ok(SsaDecompileResult {
-        signature,
+        signature: signature.clone(),
         pseudocode: Pseudocode {
             lines: ctx.lines,
             instructions,
             blocks: graph.nodes.len(),
             review: ctx.review,
+            signature: Some(signature),
         },
         zir_instructions_before: before,
         zir_instructions_after: after,
@@ -185,6 +231,29 @@ fn count_ssa_uses(zir: &ZirFunction) -> BTreeMap<SsaKey, usize> {
         }
     }
     counts
+}
+
+fn collect_non_sp_uses(zir: &ZirFunction) -> BTreeSet<SsaKey> {
+    let mut used_outside_sp = BTreeSet::new();
+    let is_sp_def = |insn: &ZirInsn| -> bool {
+        insn.output
+            .as_ref()
+            .and_then(|v| v.name.as_deref())
+            .is_some_and(|n| matches!(n, "sp" | "rsp" | "esp" | "$sp"))
+    };
+    for block in &zir.blocks {
+        for insn in &block.insns {
+            if is_sp_def(insn) {
+                continue;
+            }
+            for input in &insn.inputs {
+                if input.is_ssa_trackable() && input.version > 0 {
+                    used_outside_sp.insert((input.space, input.offset, input.version));
+                }
+            }
+        }
+    }
+    used_outside_sp
 }
 
 fn find_natural_loops(zir: &ZirFunction, dom: &DomTree) -> BTreeMap<usize, NaturalLoop> {
@@ -278,14 +347,15 @@ struct Emitter<'a> {
     analysis: &'a Analysis,
     zir: &'a ZirFunction,
     dom: &'a DomTree,
-    types: Option<&'a TypeLibrary>,
-    abi_regs: &'static [&'static str],
     param_map: BTreeMap<String, String>,
     param_structs: BTreeMap<String, BTreeMap<u64, String>>,
     use_counts: BTreeMap<SsaKey, usize>,
+    sp_frame_regs_used: BTreeSet<SsaKey>,
+    strings_by_addr: BTreeMap<u64, String>,
     loops: BTreeMap<usize, NaturalLoop>,
     active_loops: BTreeSet<usize>,
     emitted: BTreeSet<usize>,
+    block_line_starts: BTreeMap<usize, usize>,
     lines: Vec<Line>,
     review: usize,
 }
@@ -303,10 +373,46 @@ impl<'a> Emitter<'a> {
         });
     }
 
-    fn emit_region(&mut self, start: usize, stop_at: Option<usize>, indent: usize) {
+    fn emit_region(
+        &mut self,
+        start: usize,
+        stop_at: Option<usize>,
+        guard_dom: Option<usize>,
+        indent: usize,
+    ) {
         let mut current = Some(start);
         while let Some(bid) = current {
-            if Some(bid) == stop_at || self.emitted.contains(&bid) {
+            if Some(bid) == stop_at {
+                break;
+            }
+            if bid != start && self.active_loops.contains(&bid) {
+                let addr = self.zir.blocks[bid].start_address;
+                self.push(addr, indent, "continue;".into(), LineKind::Control);
+                break;
+            }
+            if let Some(g) = guard_dom
+                && bid != start
+                && !self.dom.dominates(g, bid)
+            {
+                let addr = self.zir.blocks[bid].start_address;
+                self.push(
+                    addr,
+                    indent,
+                    format!("goto block_{};", bid + 1),
+                    LineKind::Control,
+                );
+                break;
+            }
+            if self.emitted.contains(&bid) {
+                if bid != start {
+                    let addr = self.zir.blocks[bid].start_address;
+                    self.push(
+                        addr,
+                        indent,
+                        format!("goto block_{};", bid + 1),
+                        LineKind::Control,
+                    );
+                }
                 break;
             }
             current = self.emit_structured_block(bid, stop_at, indent);
@@ -318,6 +424,8 @@ impl<'a> Emitter<'a> {
             return;
         }
         let block = &self.zir.blocks[bid];
+        let start_idx = self.lines.len();
+        self.block_line_starts.insert(bid, start_idx);
         self.push(
             block.start_address,
             0,
@@ -325,6 +433,76 @@ impl<'a> Emitter<'a> {
             LineKind::Block,
         );
         self.emit_body(bid, indent, false);
+        // If this block falls through linearly into a block that isn't immediately next, or back to an emitted block
+        if block.successors.len() == 1
+            && !block
+                .insns
+                .last()
+                .is_some_and(|i| matches!(i.op, Op::Branch | Op::BranchInd | Op::Return))
+        {
+            let next = block.successors[0];
+            if self.active_loops.contains(&next) {
+                self.push(
+                    block.start_address,
+                    indent,
+                    "continue;".into(),
+                    LineKind::Control,
+                );
+            } else if next != bid + 1 || self.emitted.contains(&next) {
+                self.push(
+                    block.start_address,
+                    indent,
+                    format!("goto block_{};", next + 1),
+                    LineKind::Control,
+                );
+            }
+        }
+    }
+
+    fn ensure_goto_labels(&mut self) {
+        let mut needed: BTreeSet<usize> = BTreeSet::new();
+        for line in &self.lines {
+            let t = line.text.trim();
+            if let Some(rest) = t.strip_prefix("goto block_")
+                && let Some(num) = rest.strip_suffix(';')
+                && let Ok(one_based) = num.parse::<usize>()
+                && let Some(bid) = one_based.checked_sub(1)
+            {
+                needed.insert(bid);
+            } else if let Some(idx) = t.find("goto block_") {
+                let tail = &t[idx + "goto block_".len()..];
+                if let Some(num) = tail.strip_suffix(';')
+                    && let Ok(one_based) = num.parse::<usize>()
+                    && let Some(bid) = one_based.checked_sub(1)
+                {
+                    needed.insert(bid);
+                }
+            }
+        }
+        let mut insertions: Vec<(usize, Line)> = Vec::new();
+        for bid in needed {
+            if let Some(&line_idx) = self.block_line_starts.get(&bid)
+                && !self
+                    .lines
+                    .get(line_idx)
+                    .is_some_and(|l| l.kind == LineKind::Block)
+            {
+                let addr = self.zir.blocks.get(bid).map_or(0, |b| b.start_address);
+                insertions.push((
+                    line_idx,
+                    Line {
+                        address: addr,
+                        indent: 0,
+                        text: format!("block_{}:", bid + 1),
+                        kind: LineKind::Block,
+                    },
+                ));
+            }
+        }
+        insertions.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (idx, line) in insertions {
+            self.lines.insert(idx, line);
+        }
     }
 
     fn emit_structured_block(
@@ -342,6 +520,9 @@ impl<'a> Emitter<'a> {
                 && !self.emitted.contains(&bid)
             {
                 self.emitted.insert(bid);
+                self.block_line_starts
+                    .entry(bid)
+                    .or_insert(self.lines.len());
                 let fallthrough = self.zir.blocks[bid].successors[0];
                 let taken = self.zir.blocks[bid].successors[1];
                 let negate = taken == exit;
@@ -358,7 +539,7 @@ impl<'a> Emitter<'a> {
                     LineKind::Control,
                 );
                 if inside != bid {
-                    self.emit_region(inside, Some(bid), indent + 1);
+                    self.emit_region(inside, Some(bid), Some(inside), indent + 1);
                 }
                 self.push(header_addr, indent, "}".into(), LineKind::Control);
                 self.active_loops.remove(&lp.header);
@@ -370,6 +551,9 @@ impl<'a> Emitter<'a> {
         if !self.emitted.insert(bid) {
             return None;
         }
+        self.block_line_starts
+            .entry(bid)
+            .or_insert(self.lines.len());
         let block = &self.zir.blocks[bid];
 
         // Case 1: Self-loop (`do { ... } while (cond);`)
@@ -425,8 +609,27 @@ impl<'a> Emitter<'a> {
                     format!("case {case_idx}: {{"),
                     LineKind::Control,
                 );
-                self.emit_region(succ, merge, indent + 2);
-                self.push(case_addr, indent + 2, "break;".into(), LineKind::Control);
+                let arm_start = self.lines.len();
+                if self.active_loops.contains(&succ) {
+                    self.push(case_addr, indent + 2, "continue;".into(), LineKind::Control);
+                } else if self.emitted.contains(&succ) || !self.dom.dominates(bid, succ) {
+                    self.push(
+                        case_addr,
+                        indent + 2,
+                        format!("goto block_{};", succ + 1),
+                        LineKind::Control,
+                    );
+                } else {
+                    self.emit_region(succ, merge, Some(succ), indent + 2);
+                }
+                let ends_with_jump = self.lines.len() > arm_start
+                    && self.lines.last().is_some_and(|l| {
+                        let t = l.text.trim();
+                        t == "continue;" || t.starts_with("goto ") || t.starts_with("return ")
+                    });
+                if !ends_with_jump {
+                    self.push(case_addr, indent + 2, "break;".into(), LineKind::Control);
+                }
                 self.push(case_addr, indent + 1, "}".into(), LineKind::Control);
             }
             self.push(branch_ind.address, indent, "}".into(), LineKind::Control);
@@ -454,7 +657,7 @@ impl<'a> Emitter<'a> {
                     format!("if ({cond}) {{"),
                     LineKind::Control,
                 );
-                self.emit_region(fallthrough, merge, indent + 1);
+                self.emit_region(fallthrough, merge, Some(fallthrough), indent + 1);
                 self.push(term_addr, indent, "}".into(), LineKind::Control);
                 return merge;
             }
@@ -468,7 +671,7 @@ impl<'a> Emitter<'a> {
                     format!("if ({cond}) {{"),
                     LineKind::Control,
                 );
-                self.emit_region(taken, merge, indent + 1);
+                self.emit_region(taken, merge, Some(taken), indent + 1);
                 self.push(term_addr, indent, "}".into(), LineKind::Control);
                 return merge;
             }
@@ -486,9 +689,9 @@ impl<'a> Emitter<'a> {
                     format!("if ({cond}) {{"),
                     LineKind::Control,
                 );
-                self.emit_region(taken, Some(m), indent + 1);
+                self.emit_region(taken, Some(m), Some(taken), indent + 1);
                 self.push(term_addr, indent, "} else {".into(), LineKind::Control);
-                self.emit_region(fallthrough, Some(m), indent + 1);
+                self.emit_region(fallthrough, Some(m), Some(fallthrough), indent + 1);
                 self.push(term_addr, indent, "}".into(), LineKind::Control);
                 return Some(m);
             }
@@ -845,11 +1048,10 @@ impl<'a> Emitter<'a> {
 
     fn emit_body(&mut self, bid: usize, indent: usize, skip_terminator: bool) {
         let (folded_inputs, inline_defs, _) = self.prepare_block_folding(bid, skip_terminator);
-        let insns = &self.zir.blocks[bid].insns;
+        let block = &self.zir.blocks[bid];
+        let insns = &block.insns;
         let last_idx = insns.len().saturating_sub(1);
-
-        // Seed ABI argument register tracking from entry parameter names
-        let mut live_arg_exprs: BTreeMap<String, String> = self.param_map.clone();
+        let is_exit_block = insns.last().is_some_and(|i| i.op == Op::Return);
 
         for (idx, insn) in insns.iter().enumerate() {
             if insn.op == Op::Nop {
@@ -860,47 +1062,56 @@ impl<'a> Emitter<'a> {
             {
                 continue;
             }
-            let input_expr = |slot: usize| -> String {
-                folded_inputs
-                    .get(&(idx * 16 + slot))
-                    .map(|e| e.as_str().to_owned())
-                    .unwrap_or_else(|| {
-                        insn.inputs
-                            .get(slot)
-                            .map(|v| self.fmt_var(v))
-                            .unwrap_or_default()
-                    })
-            };
-
-            if let Some(out) = &insn.output
-                && out.space == Space::Register
-                && let Some(reg_name) = &out.name
-                && self.abi_regs.contains(&reg_name.as_str())
-                && !matches!(insn.op, Op::Call | Op::CallInd)
-            {
-                let rhs = match insn.op {
-                    Op::Copy => input_expr(0),
-                    Op::ZExt => format!("(uint{}_t){}", out.size * 8, input_expr(0)),
-                    Op::SExt => format!("(int{}_t){}", out.size * 8, input_expr(0)),
-                    Op::Load => folded_inputs
-                        .get(&(idx * 16))
-                        .map(|p| self.format_load_target(p, u32::from(out.size) * 8))
-                        .unwrap_or_else(|| format!("load{}({})", out.size * 8, input_expr(0))),
-                    _ => self.fmt_var(out),
-                };
-                live_arg_exprs.insert(reg_name.clone(), rhs);
-            }
-
-            if inline_defs.contains(&idx) {
+            if inline_defs.contains(&idx) || self.is_boilerplate_insn(bid, is_exit_block, insn) {
                 continue;
             }
 
-            if let Some((text, kind)) =
-                self.render_insn(idx, insn, &folded_inputs, &mut live_arg_exprs)
-            {
+            if let Some((text, kind)) = self.render_insn(idx, insn, &folded_inputs) {
                 self.push(insn.address, indent, text, kind);
             }
         }
+    }
+
+    fn is_boilerplate_insn(&self, bid: usize, is_exit_block: bool, insn: &ZirInsn) -> bool {
+        // Suppress dead `sp = sp +/- frame_size` adjustments when `sp_N` is not used outside sp ops
+        if let Some(out) = &insn.output
+            && let Some(name) = out.name.as_deref()
+            && matches!(name, "sp" | "rsp" | "esp" | "$sp")
+            && out.version > 0
+            && !self
+                .sp_frame_regs_used
+                .contains(&(out.space, out.offset, out.version))
+        {
+            return true;
+        }
+        // Suppress entry callee-saved register spills to negative stack slots
+        if bid == self.zir.entry
+            && insn.op == Op::Store
+            && insn.inputs.len() >= 2
+            && insn.inputs[0].space == Space::Stack
+            && (insn.inputs[0].offset as i64) < 0
+            && insn.inputs[1].space == Space::Register
+            && insn.inputs[1].version == 0
+            && is_callee_saved_reg(insn.inputs[1].name.as_deref().unwrap_or(""))
+        {
+            return true;
+        }
+        // Suppress exit callee-saved register restores in Return blocks
+        if is_exit_block
+            && insn.op == Op::Load
+            && insn
+                .inputs
+                .first()
+                .is_some_and(|v| v.space == Space::Stack && (v.offset as i64) < 0)
+            && insn
+                .output
+                .as_ref()
+                .and_then(|v| v.name.as_deref())
+                .is_some_and(is_callee_saved_reg)
+        {
+            return true;
+        }
+        false
     }
 
     fn render_insn(
@@ -908,7 +1119,6 @@ impl<'a> Emitter<'a> {
         idx: usize,
         insn: &ZirInsn,
         folded: &BTreeMap<usize, FoldExpr>,
-        live_args: &mut BTreeMap<String, String>,
     ) -> Option<(String, LineKind)> {
         let out = insn.output.as_ref().map(|v| self.fmt_var(v));
         let arg = |slot: usize| -> String {
@@ -1019,12 +1229,9 @@ impl<'a> Emitter<'a> {
                 let callee = raw_name
                     .map(identifier)
                     .unwrap_or_else(|| format!("sub_{target_addr:X}"));
-                let args = self.collect_call_args(raw_name, live_args);
-                if let Some(&r0) = self.abi_regs.first()
-                    && let Some(ref d) = out
-                {
-                    live_args.insert(r0.to_owned(), d.clone());
-                }
+                let args: Vec<String> = (1..insn.inputs.len())
+                    .map(|slot| strip_outer_parens(&arg(slot)).to_owned())
+                    .collect();
                 let call_expr = format!("{callee}({})", args.join(", "));
                 let line = match out {
                     Some(dst) => format!("{dst} = {call_expr};"),
@@ -1034,9 +1241,14 @@ impl<'a> Emitter<'a> {
             }
             Op::CallInd => {
                 let target = insn.note.clone().unwrap_or_else(|| arg(0));
+                let args: Vec<String> = (1..insn.inputs.len())
+                    .map(|slot| strip_outer_parens(&arg(slot)).to_owned())
+                    .collect();
                 let line = match out {
-                    Some(dst) => format!("{dst} = call_indirect({target:?});"),
-                    None => format!("call_indirect({target:?});"),
+                    Some(dst) => {
+                        format!("{dst} = call_indirect({target:?}, [{}]);", args.join(", "))
+                    }
+                    None => format!("call_indirect({target:?}, [{}]);", args.join(", ")),
                 };
                 Some((line, LineKind::Review))
             }
@@ -1070,40 +1282,21 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn collect_call_args(
-        &self,
-        callee_name: Option<&str>,
-        live_args: &BTreeMap<String, String>,
-    ) -> Vec<String> {
-        if let Some(lib) = self.types
-            && let Some(cname) = callee_name
-            && let Some(sig) = lib.get_function(cname)
-        {
-            return self
-                .abi_regs
-                .iter()
-                .take(sig.params.len())
-                .map(|&r| live_args.get(r).cloned().unwrap_or_else(|| r.to_owned()))
-                .collect();
-        }
-        // Without an explicit prototype, include contiguous leading ABI regs written locally
-        let mut out = Vec::new();
-        for &r in self.abi_regs.iter().take(4) {
-            if !self.param_map.contains_key(r) && !live_args.contains_key(r) {
-                break;
-            }
-            if let Some(expr) = live_args.get(r)
-                && !self.param_map.get(r).is_some_and(|p| p == expr)
-            {
-                out.push(strip_outer_parens(expr).to_owned());
-            } else {
-                break;
-            }
-        }
-        out
-    }
-
     fn fmt_var(&self, var: &VarNode) -> String {
+        if var.space == Space::Constant {
+            if var.offset >= 0x1000 {
+                if let Some(text) = self.strings_by_addr.get(&var.offset) {
+                    return format_c_string_literal(text);
+                }
+                if let Some(short) = lookup_short_rodata_cstring(self.analysis, var.offset) {
+                    return format_c_string_literal(&short);
+                }
+                if let Some(sym) = self.analysis.display_name(var.offset) {
+                    return format!("&{}", identifier(sym));
+                }
+            }
+            return format!("{var}");
+        }
         if var.space == Space::Register
             && var.version == 0
             && let Some(name) = &var.name
@@ -1112,6 +1305,95 @@ impl<'a> Emitter<'a> {
             return param.clone();
         }
         format!("{var}")
+    }
+}
+
+fn is_callee_saved_reg(name: &str) -> bool {
+    matches!(
+        name,
+        "x19"
+            | "x20"
+            | "x21"
+            | "x22"
+            | "x23"
+            | "x24"
+            | "x25"
+            | "x26"
+            | "x27"
+            | "x28"
+            | "x29"
+            | "x30"
+            | "lr"
+            | "fp"
+            | "rbx"
+            | "rbp"
+            | "r12"
+            | "r13"
+            | "r14"
+            | "r15"
+            | "r4"
+            | "r5"
+            | "r6"
+            | "r7"
+            | "r8"
+            | "r9"
+            | "r10"
+            | "r11"
+            | "ra"
+            | "s0"
+            | "s1"
+            | "s2"
+            | "s3"
+            | "s4"
+            | "s5"
+            | "s6"
+            | "s7"
+            | "s8"
+            | "s9"
+            | "s10"
+            | "s11"
+    )
+}
+
+fn format_c_string_literal(text: &str) -> String {
+    let trimmed = if text.chars().count() > 48 {
+        let mut s: String = text.chars().take(45).collect();
+        s.push_str("...");
+        s
+    } else {
+        text.to_owned()
+    };
+    format!("{trimmed:?}")
+}
+
+fn lookup_short_rodata_cstring(analysis: &Analysis, address: u64) -> Option<String> {
+    let sec = analysis.layout.section(address)?;
+    if sec.executable || sec.writable {
+        return None;
+    }
+    let name_lower = sec.name.to_ascii_lowercase();
+    if !(name_lower.contains("cstring")
+        || name_lower.contains("rodata")
+        || name_lower.contains(".str"))
+    {
+        return None;
+    }
+    let off = analysis.layout.file_offset(address)?;
+    let slice = analysis
+        .bytes
+        .get(off..off.saturating_add(48).min(analysis.bytes.len()))?;
+    let nul = slice.iter().position(|&b| b == 0)?;
+    if nul == 0 && !name_lower.contains("cstring") {
+        return None;
+    }
+    let raw = &slice[..nul];
+    if raw
+        .iter()
+        .all(|&b| b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+    {
+        Some(String::from_utf8_lossy(raw).into_owned())
+    } else {
+        None
     }
 }
 

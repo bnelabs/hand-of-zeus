@@ -1012,7 +1012,9 @@ impl Zeus {
     }
 
     fn prepare_pseudocode(&mut self, ctx: &Context, retry: bool) {
-        if self.view != View::Pseudocode || self.decompile_job.is_some() {
+        if (self.view != View::Pseudocode && !self.workstation.split_view)
+            || self.decompile_job.is_some()
+        {
             return;
         }
         let analysis = &self.document.analysis;
@@ -1183,6 +1185,11 @@ impl Zeus {
         {
             if let Some(address) = self.selected_address() {
                 self.open_annotation(address, AnnotationField::Comment);
+            }
+        } else if code && plain(Key::Y) {
+            if let Some(func) = self.document.analysis.function(self.address) {
+                let name = func.name.clone();
+                self.open_prototype_editor(name);
             }
         } else if alt(Key::M) {
             if let Some(address) = self.selected_address() {
@@ -1780,7 +1787,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .unwrap();
-        assert!(code.text("summarize").contains("call(_normalize_sample)"));
+        assert!(code.text("summarize").contains("_normalize_sample("));
 
         app.jump(next, None);
         desktop_frame(&context, &mut app, vec![]);

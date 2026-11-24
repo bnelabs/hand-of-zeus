@@ -33,6 +33,7 @@ pub struct Pseudocode {
     pub instructions: usize,
     pub blocks: usize,
     pub review: usize,
+    pub signature: Option<String>,
 }
 
 impl Pseudocode {
@@ -50,7 +51,10 @@ impl Pseudocode {
     }
 
     pub fn text(&self, name: &str) -> String {
-        let mut output = Self::signature(name);
+        let mut output = self
+            .signature
+            .clone()
+            .unwrap_or_else(|| Self::signature(name));
         output.push('\n');
         for line in &self.lines {
             let _ = writeln!(output, "{}{}", "    ".repeat(line.indent), line.text);
@@ -95,6 +99,7 @@ pub fn decompile(analysis: &Analysis, address: u64) -> Result<Pseudocode, &'stat
         instructions: 0,
         blocks: graph.nodes.len(),
         review: 0,
+        signature: None,
     };
     for (index, node) in graph.nodes.iter().enumerate() {
         let rows = &analysis.instructions[node.instructions.clone()];

@@ -8,6 +8,10 @@ use zeus_decompiler::{LineKind, Pseudocode};
 enum Action {
     Select(u64),
     Follow(u64),
+    FollowTarget(u64),
+    Rename(u64),
+    Comment(u64),
+    EditPrototype(String),
     Assembly,
     Retry,
 }
@@ -30,6 +34,7 @@ impl Zeus {
             .name_at(analysis, address)
             .unwrap_or(&function.name)
             .to_owned();
+        let raw_fn_name = function.name.clone();
         let result = self.decompile_result.get(&address);
         let code = result.and_then(|result| result.as_ref().ok());
         let scroll_to = code
@@ -68,6 +73,27 @@ impl Zeus {
                         {
                             action = Some(Action::Assembly);
                         }
+                        if ui
+                            .button("Prototype (Y)")
+                            .on_hover_text("Edit C prototype and re-decompile")
+                            .clicked()
+                        {
+                            action = Some(Action::EditPrototype(raw_fn_name.clone()));
+                        }
+                        if ui
+                            .button("Rename (N)")
+                            .on_hover_text("Rename selected address or function")
+                            .clicked()
+                        {
+                            action = Some(Action::Rename(address));
+                        }
+                        if ui
+                            .button("Note (;)")
+                            .on_hover_text("Add or edit note at current address")
+                            .clicked()
+                        {
+                            action = Some(Action::Comment(self.address));
+                        }
                     });
                 });
                 ui.add_space(12.0);
@@ -102,9 +128,16 @@ impl Zeus {
                     });
                     ui.add_space(8.0);
                     let height = ui.available_height();
-                    if let Some(selected) = editor(ui, code, &name, self.address, scroll_to, height)
-                    {
-                        action = Some(Action::Select(selected));
+                    if let Some(edit_action) = editor(
+                        ui,
+                        code,
+                        &name,
+                        self.address,
+                        &self.annotations,
+                        scroll_to,
+                        height,
+                    ) {
+                        action = Some(edit_action);
                     }
                 } else {
                     card_frame(palette().card, 12).show(ui, |ui| {
@@ -134,6 +167,17 @@ impl Zeus {
                 ui.ctx().request_repaint();
             }
             Some(Action::Follow(address)) => self.jump(address, None),
+            Some(Action::FollowTarget(address)) => {
+                if let Some(target) = self.operand_target(address) {
+                    self.jump(target, None);
+                } else {
+                    self.select_row(address);
+                    self.set_graph_mode(false);
+                }
+            }
+            Some(Action::Rename(addr)) => self.open_annotation(addr, AnnotationField::Name),
+            Some(Action::Comment(addr)) => self.open_annotation(addr, AnnotationField::Comment),
+            Some(Action::EditPrototype(fn_name)) => self.open_prototype_editor(fn_name),
             Some(Action::Assembly) => self.set_graph_mode(false),
             Some(Action::Retry) => self.prepare_pseudocode(ui.ctx(), true),
             None => {}
@@ -146,10 +190,11 @@ fn editor(
     code: &Pseudocode,
     name: &str,
     address: u64,
+    annotations: &BTreeMap<u64, Annotation>,
     scroll_to: Option<usize>,
     height: f32,
-) -> Option<u64> {
-    let mut selected = None;
+) -> Option<Action> {
+    let mut action = None;
     let rect = ui.available_rect_before_wrap();
     let height = height.max(96.0);
     ui.scope_builder(
@@ -165,7 +210,10 @@ fn editor(
                 .show(ui, |ui| {
                     ui.set_min_size(vec2((rect.width() - 2.0).max(0.0), (height - 2.0).max(0.0)));
                     ui.set_clip_rect(ui.clip_rect().intersect(rect));
-                    let signature = Pseudocode::signature(name);
+                    let signature = code
+                        .signature
+                        .clone()
+                        .unwrap_or_else(|| Pseudocode::signature(name));
                     let (heading, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                     let painter = ui.painter().with_clip_rect(heading);
@@ -282,14 +330,24 @@ fn editor(
                                     palette().muted
                                 },
                             );
-                            let (text, indent, kind) = line
-                                .map_or(("}", 0, LineKind::Control), |line| {
-                                    (line.text.as_str(), line.indent, line.kind)
+                            let (text, indent, kind) =
+                                line.map_or(("}".to_owned(), 0, LineKind::Control), |line| {
+                                    let rendered = if let Some(note) = annotations
+                                        .get(&line.address)
+                                        .map(|a| a.note.trim())
+                                        .filter(|n| !n.is_empty())
+                                        && line.kind != LineKind::Block
+                                    {
+                                        format!("{}  // {note}", line.text)
+                                    } else {
+                                        line.text.clone()
+                                    };
+                                    (rendered, line.indent, line.kind)
                                 });
                             paint_code(
                                 &painter,
                                 pos2(gutter + 12.0 + indent as f32 * 28.0, rect.top() + 3.0),
-                                text,
+                                &text,
                                 kind,
                             );
                             if let Some(line) = line {
@@ -300,18 +358,23 @@ fn editor(
                                         format!("{} at {}", line.text, address_text(line.address)),
                                     )
                                 });
-                                if response.clicked() {
-                                    selected = Some(line.address);
+                                if response.double_clicked() {
+                                    action = Some(Action::FollowTarget(line.address));
+                                } else if response.clicked() {
+                                    action = Some(Action::Select(line.address));
                                 }
                                 response
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(if line.kind == LineKind::Review {
                                         format!(
-                                            "{}  ·  Review in assembly",
+                                            "{}  ·  Review in assembly (double-click to follow)",
                                             address_text(line.address)
                                         )
                                     } else {
-                                        address_text(line.address)
+                                        format!(
+                                            "{}  ·  Double-click to follow target / assembly",
+                                            address_text(line.address)
+                                        )
                                     });
                             }
                         }
@@ -319,7 +382,7 @@ fn editor(
                 });
         },
     );
-    selected
+    action
 }
 
 fn paint_code(painter: &egui::Painter, position: egui::Pos2, code: &str, kind: LineKind) {
@@ -343,9 +406,8 @@ fn paint_code(painter: &egui::Painter, position: egui::Pos2, code: &str, kind: L
     for token in code.split_inclusive(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_') {
         let word = token.trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
         let color = match word {
-            "function" | "if" | "goto" | "do" | "while" | "return" | "jump" | "call" => {
-                palette().blue
-            }
+            "function" | "if" | "else" | "goto" | "do" | "while" | "switch" | "case" | "break"
+            | "continue" | "return" | "jump" | "call" => palette().blue,
             "entry_sp" => palette().soft,
             _ if word.starts_with("block_") => palette().accent,
             _ if word.starts_with("load") || word.starts_with("store") => palette().teal,

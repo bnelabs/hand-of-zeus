@@ -4,6 +4,6 @@ pub mod opt;
 pub mod ssa;
 
 pub use ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
-pub use lift::lift_blocks;
+pub use lift::{attach_call_arguments, lift_blocks};
 pub use opt::{OptStats, optimize};
-pub use ssa::{DomTree, to_ssa};
+pub use ssa::{DomTree, eliminate_phis, to_ssa};

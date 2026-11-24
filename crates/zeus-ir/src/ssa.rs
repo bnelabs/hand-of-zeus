@@ -1,6 +1,6 @@
 //! Cooper–Harvey–Kennedy Dominator Tree + Cytron et al. Minimal SSA construction.
 
-use crate::ir::{Op, Space, VarNode, ZirFunction, ZirInsn};
+use crate::ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
@@ -151,12 +151,13 @@ pub fn to_ssa(func: &mut ZirFunction) -> DomTree {
         return dom;
     }
 
-    // 1. Collect all trackable variable definitions per block
+    // 1. Collect all trackable persistent variable definitions per block (skip intra-block Temps)
     let mut defs_by_var: BTreeMap<(Space, u64), (VarNode, BTreeSet<usize>)> = BTreeMap::new();
     for block in &func.blocks {
         for insn in &block.insns {
             if let Some(out) = &insn.output
                 && out.is_ssa_trackable()
+                && out.space != Space::Temp
             {
                 let key = out.base_key();
                 defs_by_var
@@ -278,11 +279,215 @@ fn rename_block(
     }
 }
 
+/// Eliminate `Op::Phi` nodes (out-of-SSA destruction) by inserting sequential copies along
+/// incoming edges, splitting critical edges when needed, and coalescing parallel copies.
+pub fn eliminate_phis(func: &mut ZirFunction) {
+    let orig_block_count = func.blocks.len();
+    let mut temp_seq = 0x00F0_0000_u64;
+
+    for bid in 0..orig_block_count {
+        let mut phis = Vec::new();
+        let mut remaining = Vec::with_capacity(func.blocks[bid].insns.len());
+        for insn in std::mem::take(&mut func.blocks[bid].insns) {
+            if insn.op == Op::Phi {
+                if let Some(dst) = insn.output {
+                    phis.push((dst, insn.inputs));
+                }
+            } else {
+                remaining.push(insn);
+            }
+        }
+        func.blocks[bid].insns = remaining;
+        if phis.is_empty() {
+            continue;
+        }
+
+        let preds = func.blocks[bid].predecessors.clone();
+        for (pred_idx, &pred_id) in preds.iter().enumerate() {
+            if pred_id >= func.blocks.len() {
+                continue;
+            }
+            let copy_addr = func.blocks[pred_id]
+                .insns
+                .last()
+                .map_or(func.blocks[bid].start_address, |i| i.address);
+
+            let mut pairs: Vec<(VarNode, VarNode)> = Vec::new();
+            for (dst, inputs) in &phis {
+                if let Some(src) = inputs.get(pred_idx)
+                    && src != dst
+                {
+                    pairs.push((dst.clone(), src.clone()));
+                }
+            }
+            if pairs.is_empty() {
+                continue;
+            }
+
+            let emitted_copies = schedule_parallel_copies(&pairs, copy_addr, &mut temp_seq);
+            let is_critical = func.blocks[pred_id].successors.len() > 1;
+            if is_critical {
+                let split_id = func.blocks.len();
+                func.blocks.push(ZirBlock {
+                    id: split_id,
+                    start_address: copy_addr,
+                    insns: emitted_copies,
+                    predecessors: vec![pred_id],
+                    successors: vec![bid],
+                });
+                for s in &mut func.blocks[pred_id].successors {
+                    if *s == bid {
+                        *s = split_id;
+                    }
+                }
+                for p in &mut func.blocks[bid].predecessors {
+                    if *p == pred_id {
+                        *p = split_id;
+                    }
+                }
+            } else {
+                insert_copies_before_terminator(&mut func.blocks[pred_id], emitted_copies);
+            }
+        }
+    }
+    func.is_ssa = false;
+}
+
+fn insert_copies_before_terminator(block: &mut ZirBlock, copies: Vec<ZirInsn>) {
+    let pos = block
+        .insns
+        .iter()
+        .rposition(|i| !matches!(i.op, Op::Branch | Op::CBranch | Op::BranchInd | Op::Return))
+        .map_or(0, |last| last + 1);
+    block.insns.splice(pos..pos, copies);
+}
+
+fn schedule_parallel_copies(
+    pairs: &[(VarNode, VarNode)],
+    address: u64,
+    temp_seq: &mut u64,
+) -> Vec<ZirInsn> {
+    let mut result = Vec::with_capacity(pairs.len());
+    let mut resolved_srcs: Vec<(VarNode, VarNode)> = Vec::with_capacity(pairs.len());
+    let dst_keys: BTreeSet<(Space, u64, u32)> = pairs
+        .iter()
+        .map(|(d, _)| (d.space, d.offset, d.version))
+        .collect();
+
+    // Break potential write-before-read conflicts cleanly using temporary snapshots.
+    for (idx, (dst, src)) in pairs.iter().enumerate() {
+        let written_earlier = pairs[..idx].iter().any(|(d, _)| d == src)
+            || (src.is_ssa_trackable()
+                && dst_keys.contains(&(src.space, src.offset, src.version))
+                && pairs.iter().position(|(d, _)| d == src) != Some(idx));
+        if written_earlier {
+            *temp_seq += 1;
+            let mut tmp = VarNode::temp(*temp_seq, src.size);
+            tmp.version = 1;
+            result.push(ZirInsn {
+                address,
+                op: Op::Copy,
+                output: Some(tmp.clone()),
+                inputs: vec![src.clone()],
+                note: None,
+            });
+            resolved_srcs.push((dst.clone(), tmp));
+        } else {
+            resolved_srcs.push((dst.clone(), src.clone()));
+        }
+    }
+
+    for (dst, src) in resolved_srcs {
+        result.push(ZirInsn {
+            address,
+            op: Op::Copy,
+            output: Some(dst),
+            inputs: vec![src],
+            note: None,
+        });
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::ZirBlock;
     use zeus_core::arch::Architecture;
+
+    #[test]
+    fn eliminate_phis_removes_all_phi_nodes_and_preserves_values() {
+        let x = VarNode::reg("x0", 8);
+        let mut func = ZirFunction {
+            name: "diamond".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x1000,
+                    insns: vec![ZirInsn {
+                        address: 0x1000,
+                        op: Op::CBranch,
+                        output: None,
+                        inputs: vec![VarNode::reg("cond", 1), VarNode::constant(0x1008, 8)],
+                        note: None,
+                    }],
+                    predecessors: vec![],
+                    successors: vec![1, 2],
+                },
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x1004,
+                    insns: vec![ZirInsn {
+                        address: 0x1004,
+                        op: Op::Copy,
+                        output: Some(x.clone()),
+                        inputs: vec![VarNode::constant(10, 8)],
+                        note: None,
+                    }],
+                    predecessors: vec![0],
+                    successors: vec![3],
+                },
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x1008,
+                    insns: vec![ZirInsn {
+                        address: 0x1008,
+                        op: Op::Copy,
+                        output: Some(x.clone()),
+                        inputs: vec![VarNode::constant(20, 8)],
+                        note: None,
+                    }],
+                    predecessors: vec![0],
+                    successors: vec![3],
+                },
+                ZirBlock {
+                    id: 3,
+                    start_address: 0x100c,
+                    insns: vec![ZirInsn {
+                        address: 0x100c,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![x],
+                        note: None,
+                    }],
+                    predecessors: vec![1, 2],
+                    successors: vec![],
+                },
+            ],
+        };
+        to_ssa(&mut func);
+        eliminate_phis(&mut func);
+        assert!(
+            func.blocks
+                .iter()
+                .all(|b| b.insns.iter().all(|i| i.op != Op::Phi))
+        );
+        assert!(!func.is_ssa);
+        assert!(func.blocks[1].insns.iter().any(|i| i.op == Op::Copy));
+        assert!(func.blocks[2].insns.iter().any(|i| i.op == Op::Copy));
+    }
 
     #[test]
     fn diamond_cfg_inserts_phi_node_at_merge_block() {

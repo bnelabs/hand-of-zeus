@@ -641,10 +641,13 @@ fn discover_jump_tables(
             continue;
         };
         let jmp_sec_end = jmp_sec.address.saturating_add(jmp_sec.file_size as u64);
-        let window_start = idx.saturating_sub(16);
+        let window_start = idx.saturating_sub(24);
 
         let mut bound: Option<usize> = None;
         let mut table_candidates: Vec<u64> = Vec::new();
+        let mut adr_bases: Vec<u64> = Vec::new();
+        let mut has_byte_table_load = false;
+        let mut has_half_table_load = false;
         let mut arm64_pages: HashMap<String, (u64, u64)> = HashMap::new();
 
         for prev in &instructions[window_start..idx] {
@@ -654,6 +657,12 @@ fn discover_jump_tables(
             {
                 bound = Some(imm as usize + 1);
             }
+            if matches!(prev.mnemonic.as_str(), "ldrb" | "ldurb") {
+                has_byte_table_load = true;
+            }
+            if matches!(prev.mnemonic.as_str(), "ldrh" | "ldrsh" | "ldurh") {
+                has_half_table_load = true;
+            }
             if layout.architecture == Architecture::Arm64 {
                 let mut ops = prev.operands.split(',').map(str::trim);
                 let dst = ops.next().unwrap_or_default();
@@ -662,10 +671,22 @@ fn discover_jump_tables(
                     && let Some(page) = immediate(src)
                 {
                     arm64_pages.insert(dst.to_owned(), (page, prev.address));
+                } else if prev.mnemonic == "adr" {
+                    let target = prev.data_target.or_else(|| {
+                        let s = src.trim_start_matches('#');
+                        if let Some(neg) = s.strip_prefix('-') {
+                            immediate(neg).map(|m| prev.address.wrapping_sub(m))
+                        } else {
+                            immediate(s).map(|m| prev.address.wrapping_add(m))
+                        }
+                    });
+                    if let Some(addr) = target {
+                        adr_bases.push(addr);
+                    }
                 } else if prev.mnemonic == "add"
                     && !prev.operands.contains("lsl")
                     && let Some(&(page, origin)) = arm64_pages.get(src)
-                    && prev.address.saturating_sub(origin) <= 32
+                    && prev.address.saturating_sub(origin) <= 48
                     && let Some(off) = ops.next().and_then(immediate)
                     && let Some(addr) = page.checked_add(off)
                     && layout.file_offset(addr).is_some()
@@ -691,9 +712,18 @@ fn discover_jump_tables(
         };
 
         'tables: for table_addr in table_candidates.into_iter().rev() {
-            let Some(base_off) = layout.file_offset(table_addr) else {
+            // `payload` is already sliced by `layout.slice`, so subtract `layout.slice.start`.
+            let Some(base_off) = layout
+                .file_offset(table_addr)
+                .and_then(|off| off.checked_sub(layout.slice.start))
+            else {
                 continue;
             };
+
+            let mut rel_bases: Vec<u64> = adr_bases.iter().copied().rev().collect();
+            if !rel_bases.contains(&table_addr) {
+                rel_bases.push(table_addr);
+            }
 
             // Encoding 1: Pointer-sized absolute targets
             let mut abs_targets = Vec::new();
@@ -721,57 +751,122 @@ fn discover_jump_tables(
                 break 'tables;
             }
 
-            // Encoding 2: Signed 32-bit table-relative offsets (PIC jump table)
-            let mut rel32_targets = Vec::new();
-            for i in 0..max_entries {
-                let off = base_off + i * 4;
-                if let Some(raw) = read_u32(off) {
-                    let target = table_addr.wrapping_add(raw as i32 as i64 as u64);
-                    if is_valid_case_target(target) {
-                        rel32_targets.push(target);
-                        continue;
+            // Encoding 2: Signed 32-bit offsets relative to `adr` base or `table_addr`
+            for &rel_base in &rel_bases {
+                let mut rel32_targets = Vec::new();
+                for i in 0..max_entries {
+                    let off = base_off + i * 4;
+                    if let Some(raw) = read_u32(off) {
+                        let target = rel_base.wrapping_add(raw as i32 as i64 as u64);
+                        if is_valid_case_target(target) {
+                            rel32_targets.push(target);
+                            continue;
+                        }
                     }
+                    break;
                 }
-                break;
-            }
-            if rel32_targets.len() >= 2 {
-                for to in rel32_targets {
-                    jump_refs.push(Reference {
-                        from: insn.address,
-                        to,
-                        kind: ReferenceKind::Branch,
-                    });
+                if rel32_targets.len() >= 2 {
+                    for to in rel32_targets {
+                        jump_refs.push(Reference {
+                            from: insn.address,
+                            to,
+                            kind: ReferenceKind::Branch,
+                        });
+                    }
+                    break 'tables;
                 }
-                break 'tables;
             }
 
-            // Encoding 3: Compact 16-bit scaled offsets (* 4 relative to table base)
-            let mut rel16_targets = Vec::new();
-            for i in 0..max_entries {
-                let off = base_off + i * 2;
-                let Some(pair) = payload.get(off..off + 2).and_then(|s| s.try_into().ok()) else {
-                    break;
-                };
-                let signed = match layout.endian {
-                    binary::Endian::Little => i16::from_le_bytes(pair),
-                    binary::Endian::Big => i16::from_be_bytes(pair),
-                };
-                let target = table_addr.wrapping_add(i64::from(signed).wrapping_mul(4) as u64);
-                if is_valid_case_target(target) {
-                    rel16_targets.push(target);
-                } else {
-                    break;
+            // Encoding 3: Signed 16-bit scaled offsets (* 4 relative to `rel_base`)
+            for &rel_base in &rel_bases {
+                let mut rel16_targets = Vec::new();
+                for i in 0..max_entries {
+                    let off = base_off + i * 2;
+                    let Some(pair) = payload.get(off..off + 2).and_then(|s| s.try_into().ok())
+                    else {
+                        break;
+                    };
+                    let signed = match layout.endian {
+                        binary::Endian::Little => i16::from_le_bytes(pair),
+                        binary::Endian::Big => i16::from_be_bytes(pair),
+                    };
+                    let target = rel_base.wrapping_add(i64::from(signed).wrapping_mul(4) as u64);
+                    if is_valid_case_target(target) {
+                        rel16_targets.push(target);
+                    } else {
+                        break;
+                    }
+                }
+                if rel16_targets.len() >= 2 {
+                    for to in rel16_targets {
+                        jump_refs.push(Reference {
+                            from: insn.address,
+                            to,
+                            kind: ReferenceKind::Branch,
+                        });
+                    }
+                    break 'tables;
                 }
             }
-            if rel16_targets.len() >= 2 {
-                for to in rel16_targets {
-                    jump_refs.push(Reference {
-                        from: insn.address,
-                        to,
-                        kind: ReferenceKind::Branch,
-                    });
+
+            // Encoding 4: Unsigned u8/u16 scaled *4 tables (only when ldrb/ldrh precedes branch)
+            if has_half_table_load {
+                for &rel_base in &rel_bases {
+                    let mut u16_targets = Vec::new();
+                    for i in 0..max_entries {
+                        let off = base_off + i * 2;
+                        let Some(pair) = payload.get(off..off + 2).and_then(|s| s.try_into().ok())
+                        else {
+                            break;
+                        };
+                        let val = match layout.endian {
+                            binary::Endian::Little => u16::from_le_bytes(pair),
+                            binary::Endian::Big => u16::from_be_bytes(pair),
+                        };
+                        let target = rel_base.wrapping_add(u64::from(val) * 4);
+                        if is_valid_case_target(target) {
+                            u16_targets.push(target);
+                        } else {
+                            break;
+                        }
+                    }
+                    if u16_targets.len() >= 2 {
+                        for to in u16_targets {
+                            jump_refs.push(Reference {
+                                from: insn.address,
+                                to,
+                                kind: ReferenceKind::Branch,
+                            });
+                        }
+                        break 'tables;
+                    }
                 }
-                break 'tables;
+            }
+            if has_byte_table_load {
+                for &rel_base in &rel_bases {
+                    let mut u8_targets = Vec::new();
+                    for i in 0..max_entries {
+                        let Some(&val) = payload.get(base_off + i) else {
+                            break;
+                        };
+                        let target = rel_base.wrapping_add(u64::from(val) * 4);
+                        if is_valid_case_target(target) {
+                            u8_targets.push(target);
+                        } else {
+                            break;
+                        }
+                    }
+                    if u8_targets.len() >= 2 {
+                        for to in u8_targets {
+                            jump_refs.push(Reference {
+                                from: insn.address,
+                                to,
+                                kind: ReferenceKind::Branch,
+                            });
+                        }
+                        break 'tables;
+                    }
+                }
             }
         }
     }
@@ -890,12 +985,23 @@ impl Graph {
             .collect();
         let mut starts = BTreeSet::from([function.start]);
         for (index, instruction) in instructions.iter().enumerate() {
-            if matches!(instruction.flow, Flow::Conditional | Flow::Jump)
-                && let Some(target) = instruction
+            if matches!(instruction.flow, Flow::Conditional | Flow::Jump) {
+                if let Some(target) = instruction
                     .target
                     .filter(|target| locations.contains(target))
-            {
-                starts.insert(target);
+                {
+                    starts.insert(target);
+                } else if instruction.flow == Flow::Jump && instruction.target.is_none() {
+                    for reference in analysis
+                        .outgoing(instruction.address, instruction.address.saturating_add(1))
+                    {
+                        if reference.kind == ReferenceKind::Branch
+                            && locations.contains(&reference.to)
+                        {
+                            starts.insert(reference.to);
+                        }
+                    }
+                }
             }
             if let Some(next) = instructions.get(index + 1)
                 && (matches!(
@@ -932,21 +1038,36 @@ impl Graph {
         let mut edges = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
             let row = &analysis.instructions[node.instructions.end - 1];
-            if matches!(row.flow, Flow::Conditional | Flow::Jump)
-                && let Some(to) = row
+            if matches!(row.flow, Flow::Conditional | Flow::Jump) {
+                if let Some(to) = row
                     .target
                     .and_then(|address| by_start.get(&address).copied())
-            {
-                let kind = if row.flow == Flow::Conditional {
-                    EdgeKind::Taken
-                } else {
-                    EdgeKind::Jump
-                };
-                edges.push(GraphEdge {
-                    from: index,
-                    to,
-                    kind,
-                });
+                {
+                    let kind = if row.flow == Flow::Conditional {
+                        EdgeKind::Taken
+                    } else {
+                        EdgeKind::Jump
+                    };
+                    edges.push(GraphEdge {
+                        from: index,
+                        to,
+                        kind,
+                    });
+                } else if row.flow == Flow::Jump && row.target.is_none() {
+                    let mut seen_targets = BTreeSet::new();
+                    for reference in analysis.outgoing(row.address, row.address.saturating_add(1)) {
+                        if reference.kind == ReferenceKind::Branch
+                            && let Some(&to) = by_start.get(&reference.to)
+                            && seen_targets.insert(to)
+                        {
+                            edges.push(GraphEdge {
+                                from: index,
+                                to,
+                                kind: EdgeKind::Jump,
+                            });
+                        }
+                    }
+                }
             }
             if !matches!(row.flow, Flow::Jump | Flow::Return)
                 && nodes.get(index + 1).is_some_and(|next| {
@@ -1302,5 +1423,108 @@ mod tests {
             .map(|r| r.to)
             .collect();
         assert_eq!(targets, vec![0x2020, 0x2026, 0x202C]);
+
+        // Verify Graph::for_pseudocode wires all 3 switch targets as outgoing Jump edges
+        let func = analysis.function(0x2000).unwrap();
+        let graph = Graph::for_pseudocode(&analysis, func).unwrap();
+        let jmp_node_idx = graph
+            .nodes
+            .iter()
+            .position(|n| {
+                analysis.instructions[n.instructions.clone()]
+                    .iter()
+                    .any(|i| i.address == 0x2013)
+            })
+            .unwrap();
+        let edge_addrs: Vec<u64> = graph
+            .edges
+            .iter()
+            .filter(|e| e.from == jmp_node_idx && matches!(e.kind, EdgeKind::Jump))
+            .map(|e| graph.nodes[e.to].address)
+            .collect();
+        assert_eq!(edge_addrs, vec![0x2020, 0x2026, 0x202C]);
+    }
+
+    #[test]
+    fn discovers_arm64_adr_relative_jump_table_and_wires_cfg() {
+        // Apple Clang ARM64 switch pattern at 0x10000:
+        //   0x10000: cmp w0, #2
+        //   0x10004: b.hi 0x10040
+        //   0x10008: adrp x17, 0x10000
+        //   0x1000C: add x17, x17, #0x44 -> table at 0x10044
+        //   0x10010: ldrsw x16, [x17, x0, lsl #2]
+        //   0x10014: adr x17, 0x10014
+        //   0x10018: add x16, x17, x16
+        //   0x1001C: br x16
+        //   0x10020: case 0 (mov w0, #10; ret)
+        //   0x10028: case 1 (mov w0, #20; ret)
+        //   0x10030: case 2 (mov w0, #30; ret)
+        //   0x10038..0x10040: nop; nop
+        //   0x10040: default (mov w0, #0; ret) - wait align table at 0x10048
+        let mut words: Vec<u32> = vec![
+            0x7100_081F, // 0x10000: cmp w0, #2
+            0x5400_0208, // 0x10004: b.hi +0x40 -> 0x10044? Let's encode imm19 = 0x10 -> +0x40 = 0x10044
+            0x9000_0011, // 0x10008: adrp x17, 0x10000
+            0x9101_3231, // 0x1000C: add x17, x17, #0x4c (0x1004C)
+            0xF860_7A30, // 0x10010: ldr x16, [x17, x0, lsl #3] / ldrsw -> let's use real ldrsw: 0xB8A0_7A30
+            0x1000_0011, // 0x10014: adr x17, #0 -> 0x10014
+            0x8B10_0230, // 0x10018: add x16, x17, x16
+            0xD61F_0200, // 0x1001C: br x16
+            0x5280_0140, // 0x10020: mov w0, #10
+            0xD65F_03C0, // 0x10024: ret
+            0x5280_0280, // 0x10028: mov w0, #20
+            0xD65F_03C0, // 0x1002C: ret
+            0x5280_03C0, // 0x10030: mov w0, #30
+            0xD65F_03C0, // 0x10034: ret
+            0xD503_201F, // 0x10038: nop
+            0xD503_201F, // 0x1003C: nop
+            0xD503_201F, // 0x10040: nop
+            0x5280_0000, // 0x10044: mov w0, #0
+            0xD65F_03C0, // 0x10048: ret
+        ];
+        // Fix ldrsw x16, [x17, x0, lsl #2]: bit31..22 = 10_111_000_10 (0xB8A0) | Rm=0 (x0) | opt=011 S=1 10 | Rn=17 | Rt=16
+        words[4] = 0xB8A0_7A30;
+        // Relative to adr base 0x10014: cases at 0x10020 (+0x0c), 0x10028 (+0x14), 0x10030 (+0x1c)
+        let mut raw = Vec::new();
+        for w in words {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        for rel in [0x0Ci32, 0x14i32, 0x1Ci32] {
+            raw.extend_from_slice(&rel.to_le_bytes());
+        }
+        let analysis = Analysis::analyze(
+            raw.into(),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Arm64,
+                base: 0x10000,
+            }),
+        )
+        .unwrap();
+        let targets: Vec<u64> = analysis
+            .outgoing(0x1001C, 0x10020)
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Branch)
+            .map(|r| r.to)
+            .collect();
+        assert_eq!(targets, vec![0x10020, 0x10028, 0x10030]);
+        let func = analysis.function(0x10000).unwrap();
+        let graph = Graph::for_pseudocode(&analysis, func).unwrap();
+        let br_idx = graph
+            .nodes
+            .iter()
+            .position(|n| {
+                analysis.instructions[n.instructions.clone()]
+                    .iter()
+                    .any(|i| i.address == 0x1001C)
+            })
+            .unwrap();
+        let edge_addrs: Vec<u64> = graph
+            .edges
+            .iter()
+            .filter(|e| e.from == br_idx && matches!(e.kind, EdgeKind::Jump))
+            .map(|e| graph.nodes[e.to].address)
+            .collect();
+        assert_eq!(edge_addrs, vec![0x10020, 0x10028, 0x10030]);
     }
 }

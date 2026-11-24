@@ -1,6 +1,7 @@
 mod assistant;
 mod call_paths;
 mod contents;
+mod debugger_panel;
 mod desktop;
 mod dialogs;
 mod firmware_view;
@@ -1342,6 +1343,7 @@ impl Zeus {
         self.script_console_window(ctx);
         self.bindiff_window(ctx);
         self.firmware_forensics_window(ctx);
+        self.live_debugger_window(ctx);
         self.search_window(ctx);
         self.workspace_dialog(ctx);
     }

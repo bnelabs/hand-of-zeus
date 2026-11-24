@@ -554,7 +554,31 @@ impl Zeus {
                         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                         let active = self.address >= instruction.address
                             && self.address - instruction.address < u64::from(instruction.size);
-                        let background = if active {
+                        let is_dbg_pc = self
+                            .workstation
+                            .live_debugger
+                            .active_pc()
+                            .or_else(|| {
+                                self.workstation
+                                    .emu_session
+                                    .as_ref()
+                                    .map(|s| s.cpu_state().pc)
+                            })
+                            .is_some_and(|pc| {
+                                pc >= instruction.address
+                                    && pc - instruction.address < u64::from(instruction.size)
+                            });
+                        let is_bp = self
+                            .workstation
+                            .live_debugger
+                            .gdb_breakpoints
+                            .contains(&instruction.address)
+                            || self.workstation.emu_session.as_ref().is_some_and(|s| {
+                                s.breakpoints()
+                                    .iter()
+                                    .any(|b| b.enabled && b.address == instruction.address)
+                            });
+                        let background = if is_dbg_pc || active {
                             palette().selected
                         } else if response.hovered() {
                             palette().hover
@@ -564,11 +588,26 @@ impl Zeus {
                             palette().bar
                         };
                         painter.rect_filled(rect, 0, background);
-                        if active {
+                        if active || is_dbg_pc {
                             painter.rect_filled(
                                 Rect::from_min_size(rect.min, vec2(2.5, row_height)),
                                 0,
                                 palette().accent,
+                            );
+                        }
+                        if is_bp {
+                            painter.circle_filled(
+                                pos2(rect.left() + 10.0, rect.center().y),
+                                3.5,
+                                palette().warm,
+                            );
+                        } else if is_dbg_pc {
+                            painter.text(
+                                pos2(rect.left() + 6.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                "▶",
+                                code_font(10.0),
+                                palette().teal,
                             );
                         }
                         painter.text(

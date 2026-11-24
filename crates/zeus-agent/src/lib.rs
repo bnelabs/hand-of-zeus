@@ -25,7 +25,9 @@ pub const CLI_USAGE: &str = "\
        zeus tools
        zeus tool TOOL [--args JSON] [--file | --project | --firmware] [--] [INPUT]
        zeus run SCRIPT [--func NAME] [--file | --project | --firmware] [--] [INPUT]
-       zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]";
+       zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]
+       zeus debug info
+       zeus debug gdb HOST:PORT [--regs] [--mem HEX:LEN] [--step] [--endian little|big]";
 
 #[derive(Debug, Default)]
 struct Launch {
@@ -307,6 +309,65 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
                 )),
             }
         }
+        "debug" => {
+            let sub = args.next().ok_or("Usage: zeus debug <info|gdb>")?;
+            match sub.to_str() {
+                Some("info") => suite_tools::run_debug_info().map(CliOutput::Json),
+                Some("gdb") => {
+                    let host_port = args
+                        .next()
+                        .ok_or("Usage: zeus debug gdb HOST:PORT [--regs] [--mem HEX:LEN] [--step]")?
+                        .into_string()
+                        .map_err(|_| "Expected UTF-8 host:port".to_owned())?;
+                    let mut step = false;
+                    let mut endian = None;
+                    let mut mem_addr = None;
+                    let mut mem_len = None;
+                    while let Some(flag) = args.next() {
+                        match flag.to_str() {
+                            Some("--regs") => {}
+                            Some("--step") => step = true,
+                            Some("--endian") => {
+                                endian = Some(
+                                    args.next()
+                                        .ok_or("Supply little or big after --endian.")?
+                                        .into_string()
+                                        .map_err(|_| "Expected UTF-8 endianness".to_owned())?,
+                                );
+                            }
+                            Some("--mem") => {
+                                let spec = args
+                                    .next()
+                                    .ok_or("Supply HEX_ADDR:LEN after --mem.")?
+                                    .into_string()
+                                    .map_err(|_| "Expected UTF-8 memory range".to_owned())?;
+                                let (a, l) = spec
+                                    .split_once(':')
+                                    .ok_or("Memory range must be HEX_ADDR:LEN (e.g. 0x1000:64).")?;
+                                mem_addr = Some(a.to_owned());
+                                mem_len = Some(
+                                    l.parse::<usize>()
+                                        .map_err(|_| format!("Invalid memory length '{l}'."))?,
+                                );
+                            }
+                            Some(other) => {
+                                return Err(format!("Unknown debug flag '{other}'."));
+                            }
+                            None => return Err("Expected UTF-8 debug flag.".into()),
+                        }
+                    }
+                    suite_tools::run_debug_gdb(suite_tools::DebugGdbArgs {
+                        host_port,
+                        endian,
+                        step: Some(step),
+                        memory_address: mem_addr,
+                        memory_length: mem_len,
+                    })
+                    .map(CliOutput::Json)
+                }
+                _ => Err("Usage: zeus debug <info|gdb ...>".into()),
+            }
+        }
         _ => Err(CLI_USAGE.into()),
     }
 }
@@ -333,6 +394,8 @@ const TOOLS: &[&str] = &[
     "zeus_taint",
     "zeus_patch",
     "zeus_script",
+    "zeus_debug_info",
+    "zeus_debug_gdb",
 ];
 
 fn tools_list(can_save: bool) -> Vec<Value> {
@@ -624,6 +687,26 @@ fn tools_list(can_save: bool) -> Vec<Value> {
             }),
             &["source"],
             true,
+        ),
+        tool(
+            "zeus_debug_info",
+            "Inspect host platform pure-Rust live debugging capabilities (Mach / ptrace / GDB RSP).",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool(
+            "zeus_debug_gdb",
+            "Connect to a GDB Remote Serial Protocol TCP stub, parse target.xml, read registers/memory, and optionally single-step.",
+            json!({
+                "host_port": {"type": "string", "description": "TCP stub endpoint e.g. 127.0.0.1:1234."},
+                "endian": {"enum": ["little", "big"], "default": "little"},
+                "step": {"type": "boolean", "default": false},
+                "memory_address": {"type": "string", "description": "Optional 0x-prefixed hex address to read."},
+                "memory_length": {"type": "integer", "minimum": 1, "maximum": 4096}
+            }),
+            &["host_port"],
+            false,
         ),
     ];
     if can_save {

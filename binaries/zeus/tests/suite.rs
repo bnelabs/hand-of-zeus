@@ -53,11 +53,13 @@ fn cli_tools_exposes_all_suite_tools() {
         "zeus_taint",
         "zeus_patch",
         "zeus_script",
+        "zeus_debug_info",
+        "zeus_debug_gdb",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
     assert!(!names.contains(&"zeus_save_findings"));
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 22);
 }
 
 #[test]
@@ -335,4 +337,70 @@ fn mcp_session_persists_types_into_ssa_decompiler_and_manages_patches() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn cli_debug_info_and_loopback_gdb_rsp_work_end_to_end() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::thread;
+
+    let info = run_json(&[OsStr::new("debug"), OsStr::new("info")]);
+    assert_eq!(info["external_cli_required"], false);
+    assert_eq!(info["requires_explicit_consent"], true);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let frame = |body: &str| -> Vec<u8> {
+            let sum = body.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+            format!("${body}#{sum:02x}").into_bytes()
+        };
+        let mut buf = [0u8; 512];
+        loop {
+            let n = sock.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if text.contains("qSupported") {
+                sock.write_all(b"+").unwrap();
+                sock.write_all(&frame("PacketSize=4000;qXfer:features:read+"))
+                    .unwrap();
+            } else if text.contains("qXfer:features:read:target.xml") {
+                sock.write_all(b"+").unwrap();
+                let xml = "<target><architecture>i386:x86-64</architecture><reg name=\"rax\" bitsize=\"64\"/><reg name=\"rip\" bitsize=\"64\"/></target>";
+                sock.write_all(&frame(&format!("l{xml}"))).unwrap();
+            } else if text.contains("$g#") {
+                sock.write_all(b"+").unwrap();
+                // rax = 0x42, rip = 0x1000 (little endian u64 hex)
+                let g = format!("{}{}", "4200000000000000", "0010000000000000");
+                sock.write_all(&frame(&g)).unwrap();
+            } else if text.contains("$m1000,4#") {
+                sock.write_all(b"+").unwrap();
+                sock.write_all(&frame("909090c3")).unwrap();
+            } else if text.contains("$D#") {
+                sock.write_all(b"+").unwrap();
+                sock.write_all(&frame("OK")).unwrap();
+                break;
+            }
+        }
+    });
+
+    let addr_str = addr.to_string();
+    let res = run_json(&[
+        OsStr::new("tool"),
+        OsStr::new("zeus_debug_gdb"),
+        OsStr::new("--args"),
+        OsStr::new(&format!(
+            "{{\"host_port\":\"{addr_str}\",\"memory_address\":\"0x1000\",\"memory_length\":4}}"
+        )),
+    ]);
+    assert_eq!(res["target_xml_registers"], 2);
+    assert_eq!(res["pc"], "0x1000");
+    assert_eq!(res["registers"]["rax"], 0x42);
+    assert_eq!(res["memory"]["hex"], "909090c3");
+    server.join().unwrap();
 }

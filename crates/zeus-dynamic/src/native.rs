@@ -447,6 +447,333 @@ impl NativeProcessHandle {
         self.detach_inner()
     }
 
+    /// List live OS thread IDs / Mach thread port names for the attached process.
+    pub fn threads(&self) -> Result<Vec<u32>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            use core::mem::size_of;
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_types::thread_act_t;
+            use mach2::message::mach_msg_type_number_t;
+            use mach2::task::task_threads;
+            use mach2::traps::mach_task_self;
+            use mach2::vm::mach_vm_deallocate;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            let mut list: *mut thread_act_t = core::ptr::null_mut();
+            let mut count: mach_msg_type_number_t = 0;
+            let kr = unsafe { task_threads(self.task_port, &mut list, &mut count) };
+            if kr != KERN_SUCCESS {
+                return Err(format!("task_threads failed (kern_return={kr})"));
+            }
+            let tids = if list.is_null() || count == 0 {
+                Vec::new()
+            } else {
+                let slice = unsafe { core::slice::from_raw_parts(list, count as usize) };
+                let out: Vec<u32> = slice.to_vec();
+                for &tp in slice {
+                    unsafe {
+                        mach_port_deallocate(mach_task_self(), tp);
+                    }
+                }
+                unsafe {
+                    mach_vm_deallocate(
+                        mach_task_self(),
+                        list as mach_vm_address_t,
+                        (count as usize * size_of::<thread_act_t>()) as mach_vm_size_t,
+                    );
+                }
+                out
+            };
+            Ok(tids)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(vec![self.pid])
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err("Thread enumeration unsupported on this target.".into())
+        }
+    }
+
+    /// Read live CPU registers from the attached process's primary thread.
+    pub fn read_registers(&self) -> Result<CpuState, String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_types::thread_act_t;
+            use mach2::message::mach_msg_type_number_t;
+            use mach2::structs::arm_thread_state64_t;
+            use mach2::task::task_threads;
+            use mach2::thread_act::thread_get_state;
+            use mach2::thread_status::{ARM_THREAD_STATE64, thread_state_t};
+            use mach2::traps::mach_task_self;
+            use mach2::vm::mach_vm_deallocate;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            let mut list: *mut thread_act_t = core::ptr::null_mut();
+            let mut count: mach_msg_type_number_t = 0;
+            let kr = unsafe { task_threads(self.task_port, &mut list, &mut count) };
+            if kr != KERN_SUCCESS || list.is_null() || count == 0 {
+                return Err(format!("task_threads failed (kern_return={kr})"));
+            }
+            let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
+            let first = threads[0];
+            let mut state = arm_thread_state64_t::new();
+            let mut state_cnt = arm_thread_state64_t::count();
+            let reg_kr = unsafe {
+                thread_get_state(
+                    first,
+                    ARM_THREAD_STATE64,
+                    (&mut state as *mut arm_thread_state64_t).cast::<u32>() as thread_state_t,
+                    &mut state_cnt,
+                )
+            };
+            for &tp in threads {
+                unsafe {
+                    mach_port_deallocate(mach_task_self(), tp);
+                }
+            }
+            unsafe {
+                mach_vm_deallocate(
+                    mach_task_self(),
+                    list as mach_vm_address_t,
+                    (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                );
+            }
+            if reg_kr != KERN_SUCCESS {
+                return Err(format!("thread_get_state failed (kern_return={reg_kr})"));
+            }
+            let mut regs = BTreeMap::new();
+            for (i, val) in state.__x.iter().enumerate() {
+                regs.insert(format!("x{i}"), *val);
+            }
+            regs.insert("fp".into(), state.__fp);
+            regs.insert("lr".into(), state.__lr);
+            regs.insert("sp".into(), state.__sp);
+            regs.insert("pc".into(), state.__pc);
+            regs.insert("cpsr".into(), u64::from(state.__cpsr));
+            Ok(CpuState {
+                pc: state.__pc,
+                registers: regs,
+            })
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_types::thread_act_t;
+            use mach2::message::mach_msg_type_number_t;
+            use mach2::structs::x86_thread_state64_t;
+            use mach2::task::task_threads;
+            use mach2::thread_act::thread_get_state;
+            use mach2::thread_status::{thread_state_t, x86_THREAD_STATE64};
+            use mach2::traps::mach_task_self;
+            use mach2::vm::mach_vm_deallocate;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            let mut list: *mut thread_act_t = core::ptr::null_mut();
+            let mut count: mach_msg_type_number_t = 0;
+            let kr = unsafe { task_threads(self.task_port, &mut list, &mut count) };
+            if kr != KERN_SUCCESS || list.is_null() || count == 0 {
+                return Err(format!("task_threads failed (kern_return={kr})"));
+            }
+            let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
+            let first = threads[0];
+            let mut state = x86_thread_state64_t::new();
+            let mut state_cnt = x86_thread_state64_t::count();
+            let reg_kr = unsafe {
+                thread_get_state(
+                    first,
+                    x86_THREAD_STATE64,
+                    (&mut state as *mut x86_thread_state64_t).cast::<u32>() as thread_state_t,
+                    &mut state_cnt,
+                )
+            };
+            for &tp in threads {
+                unsafe {
+                    mach_port_deallocate(mach_task_self(), tp);
+                }
+            }
+            unsafe {
+                mach_vm_deallocate(
+                    mach_task_self(),
+                    list as mach_vm_address_t,
+                    (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                );
+            }
+            if reg_kr != KERN_SUCCESS {
+                return Err(format!("thread_get_state failed (kern_return={reg_kr})"));
+            }
+            let mut regs = BTreeMap::new();
+            for (k, v) in [
+                ("rax", state.__rax),
+                ("rbx", state.__rbx),
+                ("rcx", state.__rcx),
+                ("rdx", state.__rdx),
+                ("rdi", state.__rdi),
+                ("rsi", state.__rsi),
+                ("rbp", state.__rbp),
+                ("rsp", state.__rsp),
+                ("r8", state.__r8),
+                ("r9", state.__r9),
+                ("r10", state.__r10),
+                ("r11", state.__r11),
+                ("r12", state.__r12),
+                ("r13", state.__r13),
+                ("r14", state.__r14),
+                ("r15", state.__r15),
+                ("rip", state.__rip),
+                ("rflags", state.__rflags),
+            ] {
+                regs.insert(k.into(), v);
+            }
+            Ok(CpuState {
+                pc: state.__rip,
+                registers: regs,
+            })
+        }
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            any(target_env = "gnu", target_env = "musl")
+        ))]
+        {
+            use nix::sys::ptrace;
+            let ur = ptrace::getregs(self.nix_pid)
+                .map_err(|e| format!("ptrace(PTRACE_GETREGS) failed: {e}"))?;
+            let mut regs = BTreeMap::new();
+            for (k, v) in [
+                ("rax", ur.rax),
+                ("rbx", ur.rbx),
+                ("rcx", ur.rcx),
+                ("rdx", ur.rdx),
+                ("rdi", ur.rdi),
+                ("rsi", ur.rsi),
+                ("rbp", ur.rbp),
+                ("rsp", ur.rsp),
+                ("r8", ur.r8),
+                ("r9", ur.r9),
+                ("r10", ur.r10),
+                ("r11", ur.r11),
+                ("r12", ur.r12),
+                ("r13", ur.r13),
+                ("r14", ur.r14),
+                ("r15", ur.r15),
+                ("rip", ur.rip),
+                ("eflags", ur.eflags),
+            ] {
+                regs.insert(k.into(), v);
+            }
+            Ok(CpuState {
+                pc: ur.rip,
+                registers: regs,
+            })
+        }
+        #[cfg(all(
+            target_os = "linux",
+            not(all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")))
+        ))]
+        {
+            Err("Native ptrace register reading requires Linux x86_64 gnu/musl; use GdbRspClient on this architecture.".into())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err("Native live register reading unsupported on this target.".into())
+        }
+    }
+
+    /// Write live memory to the attached process (bounded to 1 MiB).
+    pub fn write_memory(&self, address: u64, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() > 1024 * 1024 {
+            return Err("Live memory write exceeds 1 MiB bound.".into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::message::mach_msg_type_number_t;
+            use mach2::vm::mach_vm_write;
+            use mach2::vm_types::{mach_vm_address_t, vm_offset_t};
+
+            let cnt = mach_msg_type_number_t::try_from(bytes.len())
+                .map_err(|_| "Live memory write length overflow.".to_owned())?;
+            let kr = unsafe {
+                mach_vm_write(
+                    self.task_port,
+                    address as mach_vm_address_t,
+                    bytes.as_ptr() as vm_offset_t,
+                    cnt,
+                )
+            };
+            if kr != KERN_SUCCESS {
+                return Err(format!(
+                    "mach_vm_write at 0x{address:x} failed (kern_return={kr})"
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use core::ffi::c_long;
+            use nix::sys::ptrace;
+
+            let word_size = std::mem::size_of::<c_long>();
+            let mut cursor = 0usize;
+            while cursor < bytes.len() {
+                let target_addr = address.wrapping_add(cursor as u64);
+                let aligned = target_addr & !(word_size as u64 - 1);
+                let skip = (target_addr - aligned) as usize;
+                let existing =
+                    ptrace::read(self.nix_pid, aligned as ptrace::AddressType).map_err(|e| {
+                        format!("ptrace read before write at 0x{aligned:x} failed: {e}")
+                    })?;
+                let mut word_bytes = existing.to_ne_bytes();
+                let take = (word_size - skip).min(bytes.len() - cursor);
+                word_bytes[skip..skip + take].copy_from_slice(&bytes[cursor..cursor + take]);
+                let new_word = c_long::from_ne_bytes(word_bytes);
+                ptrace::write(self.nix_pid, aligned as ptrace::AddressType, new_word)
+                    .map_err(|e| format!("ptrace write at 0x{aligned:x} failed: {e}"))?;
+                cursor += take;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = address;
+            Err("Native live memory write unsupported on this target.".into())
+        }
+    }
+
+    /// Execute one hardware single-step on the attached OS process (Linux ptrace).
+    pub fn single_step(&self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::ptrace;
+            use nix::sys::signal::Signal;
+            use nix::sys::wait::waitpid;
+
+            ptrace::step(self.nix_pid, Option::<Signal>::None)
+                .map_err(|e| format!("ptrace(PTRACE_SINGLESTEP) failed: {e}"))?;
+            waitpid(self.nix_pid, None)
+                .map_err(|e| format!("waitpid after single_step failed: {e}"))?;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Err("Single-step on macOS requires Mach exception ports; use GdbRspClient or suspend/resume.".into())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err("Native single-step unsupported on this target.".into())
+        }
+    }
+
     fn detach_inner(&mut self) -> Result<(), String> {
         if self.detached {
             return Ok(());
@@ -543,6 +870,10 @@ mod tests {
             let self_pid = std::process::id();
             if let Ok(handle) = NativeProcessHandle::attach(self_pid, true) {
                 assert_eq!(handle.pid(), self_pid);
+                let threads = handle.threads().unwrap();
+                assert!(!threads.is_empty());
+                let regs = handle.read_registers().unwrap();
+                assert!(!regs.registers.is_empty());
                 let ptr = marker.as_ptr() as u64;
                 let mem = handle.read_memory(ptr, marker.len()).unwrap();
                 assert_eq!(mem, marker);

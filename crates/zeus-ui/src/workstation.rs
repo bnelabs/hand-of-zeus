@@ -61,6 +61,8 @@ pub(super) struct WorkstationState {
     pub dtb_offset_input: String,
     pub dts_output: Option<Result<String, String>>,
     pub svd_map: Option<Result<SvdMap, String>>,
+    // M2: Live GDB RSP + Native OS Debugger
+    pub live_debugger: debugger_panel::LiveDebuggerState,
 }
 
 impl Default for WorkstationState {
@@ -111,6 +113,7 @@ impl Default for WorkstationState {
             dtb_offset_input: "0".into(),
             dts_output: None,
             svd_map: None,
+            live_debugger: debugger_panel::LiveDebuggerState::default(),
         }
     }
 }
@@ -135,6 +138,9 @@ impl WorkstationState {
         self.bindiff_selected = None;
         self.extraction_tree = None;
         self.dts_output = None;
+        self.live_debugger.gdb_pc = None;
+        self.live_debugger.gdb_mem_dump = None;
+        self.live_debugger.native_mem_dump = None;
     }
 }
 

@@ -146,6 +146,18 @@ impl Session {
         if name == "zeus_save_findings" && !self.can_save() {
             return Err("Choose a findings folder in AI access settings to save a project.".into());
         }
+        match name {
+            "zeus_debug_info" => {
+                inputs::<Empty>(arguments)?;
+                stage("query_debug_backend");
+                return suite_tools::run_debug_info();
+            }
+            "zeus_debug_gdb" => {
+                stage("inspect_gdb_stub");
+                return suite_tools::run_debug_gdb(inputs(arguments)?);
+            }
+            _ => {}
+        }
         if self.active.is_none() {
             self.active = Some(Case::open(&self.launch, stage)?);
         }

@@ -322,6 +322,15 @@ impl GdbRspClient {
         Ok(())
     }
 
+    /// Send an asynchronous RSP break (`0x03`) to halt the remote target and read its stop reply.
+    pub fn interrupt(&mut self) -> Result<StopReply, String> {
+        self.stream
+            .write_all(&[0x03])
+            .map_err(|e| format!("RSP interrupt failed: {e}"))?;
+        let _ = self.stream.flush();
+        Ok(parse_stop_reply(&self.read_packet()?))
+    }
+
     /// Fetch the GDB target description XML via paginated `qXfer:features:read:target.xml`.
     pub fn read_target_xml(&mut self) -> Result<String, String> {
         let mut xml = String::new();

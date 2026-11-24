@@ -85,6 +85,16 @@ fn collect_expr_taint(
     out
 }
 
+fn call_arg_regs(arch: Architecture) -> &'static [&'static str] {
+    match arch {
+        Architecture::X86_64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        Architecture::Arm64 => &["x0", "x1", "x2", "x3", "x4", "x5"],
+        Architecture::Arm | Architecture::Thumb => &["r0", "r1", "r2", "r3"],
+        Architecture::RiscV32 | Architecture::RiscV64 => &["a0", "a1", "a2", "a3"],
+        _ => &["eax", "ecx", "edx"],
+    }
+}
+
 /// Propagate taint labels to fixed point across a lifted `ZirFunction`.
 pub fn analyze_taint(func: &ZirFunction, sources: &[TaintSource]) -> TaintReport {
     let arch = func.architecture;
@@ -102,6 +112,13 @@ pub fn analyze_taint(func: &ZirFunction, sources: &[TaintSource]) -> TaintReport
                 let mut combined = BTreeSet::new();
                 for input in &insn.inputs {
                     combined.extend(collect_expr_taint(arch, input, &taint));
+                }
+                if matches!(insn.op, Op::Call | Op::CallInd) {
+                    for &r in call_arg_regs(arch) {
+                        if let Some(labels) = taint.get(r) {
+                            combined.extend(labels.iter().cloned());
+                        }
+                    }
                 }
                 if combined.is_empty() {
                     continue;
@@ -211,13 +228,7 @@ pub fn analyze_taint(func: &ZirFunction, sources: &[TaintSource]) -> TaintReport
                 }
                 Op::Call => {
                     // Check if any standard ABI arg register is tainted at call site
-                    let arg_regs: &[&str] = match arch {
-                        Architecture::X86_64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
-                        Architecture::Arm64 => &["x0", "x1", "x2", "x3", "x4", "x5"],
-                        Architecture::Arm | Architecture::Thumb => &["r0", "r1", "r2", "r3"],
-                        Architecture::RiscV32 | Architecture::RiscV64 => &["a0", "a1", "a2", "a3"],
-                        _ => &["eax", "ecx", "edx"],
-                    };
+                    let arg_regs = call_arg_regs(arch);
                     let mut call_t = BTreeSet::new();
                     let mut tainted_args = Vec::new();
                     for &r in arg_regs {
@@ -281,7 +292,18 @@ pub fn analyze_taint_on_analysis(
     address: u64,
     sources: &[TaintSource],
 ) -> Result<TaintReport, String> {
-    let func = lift_analysis_function(analysis, address)?;
+    let mut func = lift_analysis_function(analysis, address)?;
+    for block in &mut func.blocks {
+        for insn in &mut block.insns {
+            if insn.op == Op::Call
+                && insn.note.is_none()
+                && let Some(target) = insn.inputs.first().filter(|v| v.space == Space::Constant)
+                && let Some(sym) = analysis.display_name(target.offset)
+            {
+                insn.note = Some(sym.to_owned());
+            }
+        }
+    }
     Ok(analyze_taint(&func, sources))
 }
 

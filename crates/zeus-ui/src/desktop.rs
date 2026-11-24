@@ -81,6 +81,9 @@ impl Zeus {
                     ) {
                         self.workstation.show_emulation_panel = true;
                     }
+                    if menu_action(ui, "Live Debugger (GDB RSP & OS)…", "", true) {
+                        self.workstation.live_debugger.open = true;
+                    }
                     if menu_action(ui, "Script console (Rhai / Wasm)…", "", true) {
                         self.workstation.show_script_panel = true;
                     }

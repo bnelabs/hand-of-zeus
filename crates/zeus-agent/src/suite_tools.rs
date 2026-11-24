@@ -16,8 +16,9 @@ use zeus_arch::encode::{assemble_line, nop_sled};
 use zeus_core::patch::PatchLayer;
 use zeus_decompiler::decompile_ssa;
 use zeus_dynamic::{
-    Interval, TaintSource, analyze_intervals, analyze_taint_on_analysis, emulate_analysis_function,
-    lift_analysis_function,
+    GdbRspClient, Interval, TaintSource, analyze_intervals, analyze_taint_on_analysis,
+    decode_g_packet, emulate_analysis_function, lift_analysis_function, native_platform_info,
+    parse_target_xml_registers,
 };
 use zeus_firmware::{chi_square, decompile_dtb_to_dts, extract_recursive, triage_bytes};
 use zeus_formats::patch_export::build_patched_binary;
@@ -318,6 +319,7 @@ pub(crate) fn run_emulate(document: &Document, address: u64, args: EmulateArgs) 
         "return_value": format!("0x{:X}", res.return_value),
         "return_value_dec": res.return_value,
         "steps_executed": res.steps_executed,
+        "unlifted_steps": res.unlifted_steps,
         "final_pc": format!("0x{:X}", res.final_state.pc),
         "registers": res.final_state.registers,
         "recovered_strings": res.recovered_strings.iter().map(|(a, s)| json!({
@@ -542,4 +544,98 @@ pub(crate) fn run_script(
             "Unsupported script language '{other}'. Use 'rhai' or 'wat'."
         )),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DebugGdbArgs {
+    pub host_port: String,
+    #[serde(default)]
+    pub endian: Option<String>,
+    #[serde(default)]
+    pub step: Option<bool>,
+    #[serde(default)]
+    pub memory_address: Option<String>,
+    #[serde(default)]
+    pub memory_length: Option<usize>,
+}
+
+pub(crate) fn run_debug_info() -> ToolResult {
+    serde_json::to_value(native_platform_info()).map_err(|e| e.to_string())
+}
+
+pub(crate) fn run_debug_gdb(args: DebugGdbArgs) -> ToolResult {
+    let target = args.host_port.trim();
+    if target.is_empty() {
+        return Err("Provide `host_port` such as `127.0.0.1:1234`.".into());
+    }
+    let endian = match args
+        .endian
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("big") => zeus_core::arch::Endian::Big,
+        _ => zeus_core::arch::Endian::Little,
+    };
+    let mut client = GdbRspClient::connect(target, std::time::Duration::from_secs(3))?;
+    let supported = client.query_supported().unwrap_or_default();
+    let target_regs = client
+        .read_target_xml()
+        .and_then(|xml| parse_target_xml_registers(&xml))
+        .unwrap_or_default();
+    let step_reply = if args.step.unwrap_or(false) {
+        Some(client.single_step()?)
+    } else {
+        None
+    };
+    let raw_regs = client.read_registers()?;
+    let cpu = if !target_regs.is_empty() {
+        decode_g_packet(&raw_regs, &target_regs, endian)
+    } else {
+        let mut registers = BTreeMap::new();
+        for (idx, chunk) in raw_regs.as_chunks::<8>().0.iter().enumerate() {
+            let val = if endian == zeus_core::arch::Endian::Big {
+                u64::from_be_bytes(*chunk)
+            } else {
+                u64::from_le_bytes(*chunk)
+            };
+            registers.insert(format!("r{idx}"), val);
+        }
+        zeus_dynamic::CpuState { pc: 0, registers }
+    };
+    let memory = if let Some(addr_str) = args.memory_address.as_deref() {
+        let addr = evidence::address(addr_str)?;
+        let len = args.memory_length.unwrap_or(64).clamp(1, 4096);
+        let bytes = client.read_memory(addr, len)?;
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let ascii: String = bytes
+            .iter()
+            .map(|&b| {
+                if (0x20..=0x7E).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        Some(json!({
+            "address": format!("0x{addr:X}"),
+            "length": bytes.len(),
+            "hex": hex,
+            "ascii": ascii
+        }))
+    } else {
+        None
+    };
+    let _ = client.detach();
+    Ok(json!({
+        "host_port": target,
+        "supported": supported,
+        "target_xml_registers": target_regs.len(),
+        "step_reply": step_reply,
+        "pc": format!("0x{:X}", cpu.pc),
+        "registers": cpu.registers,
+        "memory": memory
+    }))
 }

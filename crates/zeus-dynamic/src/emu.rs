@@ -42,10 +42,14 @@ pub struct EmuResult {
     pub final_state: CpuState,
     pub return_value: u64,
     pub steps_executed: u64,
+    #[serde(default)]
+    pub unlifted_steps: u64,
     pub trace: Vec<TraceStep>,
     pub written_ranges: Vec<(u64, Vec<u8>)>,
     pub recovered_strings: Vec<(u64, String)>,
 }
+
+pub const DEFAULT_HEAP_BASE: u64 = 0x6000_0000_0000;
 
 pub type CallStub = Arc<dyn Fn(&mut ZirEmulator) -> u64 + Send + Sync>;
 
@@ -101,6 +105,8 @@ pub struct ZirEmulator {
     backing: Option<AddressSpace>,
     written_addrs: BTreeSet<u64>,
     call_stubs: BTreeMap<u64, CallStub>,
+    heap_cursor: u64,
+    unlifted_steps: u64,
     step_count: u64,
 }
 
@@ -133,8 +139,21 @@ impl ZirEmulator {
             backing: None,
             written_addrs: BTreeSet::new(),
             call_stubs: BTreeMap::new(),
+            heap_cursor: DEFAULT_HEAP_BASE,
+            unlifted_steps: 0,
             step_count: 0,
         }
+    }
+
+    pub fn alloc_heap(&mut self, size: u64) -> u64 {
+        let addr = self.heap_cursor;
+        let aligned = size.max(16).saturating_add(15) & !15;
+        self.heap_cursor = self.heap_cursor.saturating_add(aligned);
+        addr
+    }
+
+    pub fn unlifted_steps(&self) -> u64 {
+        self.unlifted_steps
     }
 
     pub fn with_address_space(mut self, space: AddressSpace) -> Self {
@@ -421,7 +440,11 @@ impl ZirEmulator {
         let out_size = insn.output.as_ref().map_or(8, |o| o.size);
 
         match insn.op {
-            Op::Nop | Op::Phi | Op::Unimplemented => StepControl::Next,
+            Op::Nop | Op::Phi => StepControl::Next,
+            Op::Unimplemented => {
+                self.unlifted_steps += 1;
+                StepControl::Next
+            }
             Op::Copy => {
                 let v = in0();
                 if let Some(out) = &insn.output {
@@ -648,6 +671,338 @@ impl ZirEmulator {
         self.finish(stop)
     }
 
+    /// Register pure-Rust ABI-aware stubs for standard libc memory/string/allocation imports.
+    pub fn register_builtin_libc_stubs(&mut self, analysis: &Analysis) {
+        let arch = analysis.layout.architecture;
+        let format = analysis.layout.format;
+        let arg = move |emu: &ZirEmulator, idx: usize| -> u64 {
+            abi_arg_reg(arch, format, idx)
+                .map(|r| emu.get_reg(r))
+                .unwrap_or(0)
+        };
+
+        for sym in &analysis.layout.symbols {
+            let Some(addr) = sym.address else {
+                continue;
+            };
+            if self.call_stubs.contains_key(&addr) {
+                continue;
+            }
+            let base = sym
+                .name
+                .trim()
+                .strip_suffix("@plt")
+                .or_else(|| sym.name.trim().strip_suffix("$stub"))
+                .unwrap_or(sym.name.trim());
+            let base = base
+                .strip_prefix("__imp_")
+                .or_else(|| base.strip_prefix("imp_"))
+                .unwrap_or(base);
+            let canonical = base.strip_prefix('_').unwrap_or(base);
+
+            let stub: Option<CallStub> = match canonical {
+                "strlen" => Some(Arc::new(move |emu| {
+                    let s_ptr = arg(emu, 0);
+                    let mut len = 0u64;
+                    while len < 65_536 && emu.read_byte(s_ptr.wrapping_add(len)) != 0 {
+                        len += 1;
+                    }
+                    len
+                })),
+                "strnlen" => Some(Arc::new(move |emu| {
+                    let s_ptr = arg(emu, 0);
+                    let max_len = arg(emu, 1).min(65_536);
+                    let mut len = 0u64;
+                    while len < max_len && emu.read_byte(s_ptr.wrapping_add(len)) != 0 {
+                        len += 1;
+                    }
+                    len
+                })),
+                "strcmp" => Some(Arc::new(move |emu| {
+                    let p1 = arg(emu, 0);
+                    let p2 = arg(emu, 1);
+                    for i in 0..65_536u64 {
+                        let a = emu.read_byte(p1.wrapping_add(i));
+                        let b = emu.read_byte(p2.wrapping_add(i));
+                        if a != b || a == 0 {
+                            return (i64::from(a) - i64::from(b)) as u64;
+                        }
+                    }
+                    0
+                })),
+                "strncmp" => Some(Arc::new(move |emu| {
+                    let p1 = arg(emu, 0);
+                    let p2 = arg(emu, 1);
+                    let n = arg(emu, 2).min(65_536);
+                    for i in 0..n {
+                        let a = emu.read_byte(p1.wrapping_add(i));
+                        let b = emu.read_byte(p2.wrapping_add(i));
+                        if a != b || a == 0 {
+                            return (i64::from(a) - i64::from(b)) as u64;
+                        }
+                    }
+                    0
+                })),
+                "memcpy" | "memmove" => Some(Arc::new(move |emu| {
+                    let dst = arg(emu, 0);
+                    let src = arg(emu, 1);
+                    let n = usize::try_from(arg(emu, 2)).unwrap_or(0).min(65_536);
+                    let buf = emu.read_memory(src, n);
+                    emu.write_memory(dst, &buf);
+                    dst
+                })),
+                "memset" => Some(Arc::new(move |emu| {
+                    let dst = arg(emu, 0);
+                    let ch = (arg(emu, 1) & 0xFF) as u8;
+                    let n = usize::try_from(arg(emu, 2)).unwrap_or(0).min(65_536);
+                    let buf = vec![ch; n];
+                    emu.write_memory(dst, &buf);
+                    dst
+                })),
+                "memcmp" => Some(Arc::new(move |emu| {
+                    let p1 = arg(emu, 0);
+                    let p2 = arg(emu, 1);
+                    let n = arg(emu, 2).min(65_536);
+                    for i in 0..n {
+                        let a = emu.read_byte(p1.wrapping_add(i));
+                        let b = emu.read_byte(p2.wrapping_add(i));
+                        if a != b {
+                            return (i64::from(a) - i64::from(b)) as u64;
+                        }
+                    }
+                    0
+                })),
+                "strcpy" => Some(Arc::new(move |emu| {
+                    let dst = arg(emu, 0);
+                    let src = arg(emu, 1);
+                    let mut buf = Vec::new();
+                    for i in 0..65_536u64 {
+                        let b = emu.read_byte(src.wrapping_add(i));
+                        buf.push(b);
+                        if b == 0 {
+                            break;
+                        }
+                    }
+                    emu.write_memory(dst, &buf);
+                    dst
+                })),
+                "strncpy" => Some(Arc::new(move |emu| {
+                    let dst = arg(emu, 0);
+                    let src = arg(emu, 1);
+                    let n = usize::try_from(arg(emu, 2)).unwrap_or(0).min(65_536);
+                    let mut buf = vec![0u8; n];
+                    for (i, slot) in buf.iter_mut().enumerate() {
+                        let b = emu.read_byte(src.wrapping_add(i as u64));
+                        *slot = b;
+                        if b == 0 {
+                            break;
+                        }
+                    }
+                    emu.write_memory(dst, &buf);
+                    dst
+                })),
+                "malloc" => Some(Arc::new(move |emu| emu.alloc_heap(arg(emu, 0)))),
+                "calloc" => Some(Arc::new(move |emu| {
+                    let total = arg(emu, 0).saturating_mul(arg(emu, 1)).min(65_536);
+                    let ptr = emu.alloc_heap(total);
+                    if total > 0 {
+                        emu.write_memory(ptr, &vec![0u8; total as usize]);
+                    }
+                    ptr
+                })),
+                "free" => Some(Arc::new(|_| 0)),
+                _ => None,
+            };
+            if let Some(s) = stub {
+                self.register_call_stub(addr, s);
+            }
+        }
+    }
+
+    /// Execute `entry_addr` inter-procedurally across `analysis` functions up to `max_call_depth`.
+    pub fn run_with_analysis(
+        &mut self,
+        analysis: &Analysis,
+        entry_addr: u64,
+        max_call_depth: usize,
+    ) -> Result<EmuResult, String> {
+        struct CallFrame {
+            func_addr: u64,
+            block_id: usize,
+            return_insn_idx: usize,
+            output: Option<VarNode>,
+            saved_temps: BTreeMap<u64, u64>,
+        }
+
+        let entry_func = lift_analysis_function(analysis, entry_addr)?;
+        if entry_func.blocks.is_empty() {
+            return Ok(self.finish(EmuStopReason::Halted(
+                "Function has no basic blocks.".into(),
+            )));
+        }
+
+        let mut funcs: BTreeMap<u64, ZirFunction> = BTreeMap::new();
+        let mut addr_maps: BTreeMap<u64, BTreeMap<u64, usize>> = BTreeMap::new();
+        let entry_map: BTreeMap<u64, usize> = entry_func
+            .blocks
+            .iter()
+            .map(|b| (b.start_address, b.id))
+            .collect();
+        funcs.insert(entry_addr, entry_func);
+        addr_maps.insert(entry_addr, entry_map);
+
+        let mut call_stack: Vec<CallFrame> = Vec::new();
+        let mut cur_func_addr = entry_addr;
+        let mut block_id = funcs[&entry_addr].entry;
+        let mut insn_idx = 0usize;
+
+        let stop = loop {
+            if self.step_count >= self.max_steps {
+                break EmuStopReason::StepLimitReached;
+            }
+            let cur_func = &funcs[&cur_func_addr];
+            let Some(block) = cur_func.blocks.get(block_id) else {
+                break EmuStopReason::Halted(format!("Invalid block id {block_id}"));
+            };
+            if insn_idx >= block.insns.len() {
+                if let Some(&next) = block.successors.first() {
+                    block_id = next;
+                    insn_idx = 0;
+                    continue;
+                }
+                let ret = self.get_reg(self.return_register_name());
+                if let Some(frame) = call_stack.pop() {
+                    self.temps = frame.saved_temps;
+                    if let Some(out) = &frame.output {
+                        self.write_var(out, ret);
+                    } else {
+                        let r = self.return_register_name();
+                        self.set_reg(r, ret);
+                    }
+                    cur_func_addr = frame.func_addr;
+                    block_id = frame.block_id;
+                    insn_idx = frame.return_insn_idx;
+                    continue;
+                }
+                break EmuStopReason::Returned(ret);
+            }
+
+            let insn = block.insns[insn_idx].clone();
+            if self.step_count > 0 && self.breakpoints.contains(&insn.address) {
+                self.cpu.pc = insn.address;
+                break EmuStopReason::BreakpointHit(insn.address);
+            }
+
+            if matches!(insn.op, Op::Call | Op::CallInd) {
+                self.cpu.pc = insn.address;
+                self.step_count += 1;
+                if self.trace.len() < 50_000 {
+                    self.trace.push(TraceStep {
+                        step: self.step_count,
+                        address: insn.address,
+                    });
+                }
+                let target = insn.inputs.first().map(|v| self.read_var(v)).unwrap_or(0);
+                if matches!(insn.op, Op::CallInd) {
+                    self.indirect_observations.push((insn.address, target));
+                }
+                if let Some(stub) = self.call_stubs.get(&target).cloned() {
+                    let ret_val = stub(self);
+                    if let Some(out) = &insn.output {
+                        self.write_var(out, ret_val);
+                    } else {
+                        let ret_reg = self.return_register_name();
+                        self.set_reg(ret_reg, ret_val);
+                    }
+                    insn_idx += 1;
+                    continue;
+                }
+                let is_import_stub = analysis
+                    .layout
+                    .section(target)
+                    .is_some_and(|s| s.name.contains("stubs") || s.name.starts_with(".plt"));
+                if !is_import_stub
+                    && call_stack.len() < max_call_depth
+                    && analysis.function(target).is_some()
+                {
+                    if !funcs.contains_key(&target)
+                        && let Ok(callee) = lift_analysis_function(analysis, target)
+                        && !callee.blocks.is_empty()
+                    {
+                        let map = callee
+                            .blocks
+                            .iter()
+                            .map(|b| (b.start_address, b.id))
+                            .collect();
+                        funcs.insert(target, callee);
+                        addr_maps.insert(target, map);
+                    }
+                    if let Some(callee) = funcs.get(&target) {
+                        call_stack.push(CallFrame {
+                            func_addr: cur_func_addr,
+                            block_id,
+                            return_insn_idx: insn_idx + 1,
+                            output: insn.output.clone(),
+                            saved_temps: std::mem::take(&mut self.temps),
+                        });
+                        cur_func_addr = target;
+                        block_id = callee.entry;
+                        insn_idx = 0;
+                        continue;
+                    }
+                }
+                if let Some(out) = &insn.output {
+                    self.write_var(out, 0);
+                } else {
+                    let ret_reg = self.return_register_name();
+                    self.set_reg(ret_reg, 0);
+                }
+                insn_idx += 1;
+                continue;
+            }
+
+            if insn.op == Op::Return && !call_stack.is_empty() {
+                self.cpu.pc = insn.address;
+                self.step_count += 1;
+                if self.trace.len() < 50_000 {
+                    self.trace.push(TraceStep {
+                        step: self.step_count,
+                        address: insn.address,
+                    });
+                }
+                let ret = insn
+                    .inputs
+                    .first()
+                    .map(|v| self.read_var(v))
+                    .unwrap_or_else(|| self.get_reg(self.return_register_name()));
+                let frame = call_stack.pop().expect("checked non-empty");
+                self.temps = frame.saved_temps;
+                if let Some(out) = &frame.output {
+                    self.write_var(out, ret);
+                } else {
+                    let r = self.return_register_name();
+                    self.set_reg(r, ret);
+                }
+                cur_func_addr = frame.func_addr;
+                block_id = frame.block_id;
+                insn_idx = frame.return_insn_idx;
+                continue;
+            }
+
+            let cur_func = &funcs[&cur_func_addr];
+            let cur_map = &addr_maps[&cur_func_addr];
+            match self.exec_insn(cur_func, block_id, &insn, cur_map) {
+                StepControl::Next => insn_idx += 1,
+                StepControl::JumpBlock(next) => {
+                    block_id = next;
+                    insn_idx = 0;
+                }
+                StepControl::Stop(reason) => break reason,
+            }
+        };
+        Ok(self.finish(stop))
+    }
+
     pub fn finish(&self, stop_reason: EmuStopReason) -> EmuResult {
         let return_value = match stop_reason {
             EmuStopReason::Returned(v) => v,
@@ -660,6 +1015,7 @@ impl ZirEmulator {
             final_state: self.cpu.clone(),
             return_value,
             steps_executed: self.step_count,
+            unlifted_steps: self.unlifted_steps,
             trace: self.trace.clone(),
             written_ranges,
             recovered_strings,
@@ -702,18 +1058,31 @@ pub fn emulate_analysis_function(
     initial_mem: &[(u64, Vec<u8>)],
     max_steps: u64,
 ) -> Result<EmuResult, String> {
-    let func = lift_analysis_function(analysis, address)?;
     let space = AddressSpace::from_layout(Arc::clone(&analysis.bytes), &analysis.layout);
     let mut emu = ZirEmulator::new(analysis.layout.architecture, analysis.layout.endian)
         .with_address_space(space)
         .with_max_steps(max_steps);
+    emu.register_builtin_libc_stubs(analysis);
     for (reg, &val) in initial_regs {
         emu.set_reg(reg, val);
     }
     for (addr, data) in initial_mem {
         emu.seed_memory(*addr, data);
     }
-    Ok(emu.run_function(&func))
+    emu.run_with_analysis(analysis, address, 16)
+}
+
+fn abi_arg_reg(arch: Architecture, format: &str, idx: usize) -> Option<&'static str> {
+    let regs: &[&str] = match (arch, format) {
+        (Architecture::X86_64, "PE") => &["rcx", "rdx", "r8", "r9"],
+        (Architecture::X86_64, _) => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        (Architecture::Arm64, _) => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+        (Architecture::Arm | Architecture::Thumb, _) => &["r0", "r1", "r2", "r3"],
+        (Architecture::RiscV32 | Architecture::RiscV64, _) => &["a0", "a1", "a2", "a3", "a4", "a5"],
+        (Architecture::Mips32 | Architecture::Mips64, _) => &["$a0", "$a1", "$a2", "$a3"],
+        _ => &["eax", "ecx", "edx"],
+    };
+    regs.get(idx).copied()
 }
 
 fn recover_strings_from_ranges(ranges: &[(u64, Vec<u8>)]) -> Vec<(u64, String)> {
@@ -901,5 +1270,45 @@ mod tests {
         emu.restore(&snap);
         assert_eq!(emu.get_reg("x0"), 0);
         assert_eq!(emu.step_count(), 0);
+    }
+
+    #[test]
+    fn interprocedural_emulation_calls_internal_callees_and_stubs() {
+        // Real binary (`signal-survey`): `_summarize_readings` calls `_normalize_sample`.
+        let analysis = Analysis::analyze(
+            Arc::from(include_bytes!("../../../demo/signal-survey").as_slice()),
+            None,
+            None,
+        )
+        .unwrap();
+        let entry = analysis.by_name("_main").unwrap();
+        let res =
+            emulate_analysis_function(&analysis, entry, &BTreeMap::new(), &[], 20_000).unwrap();
+        assert_eq!(res.stop_reason, EmuStopReason::Returned(0));
+        assert!(res.steps_executed >= 20, "steps={}", res.steps_executed);
+
+        // Verify direct inter-procedural call in raw ARM64:
+        // 0x1000: mov w0, #9; bl 0x1010; add w0, w0, #1; ret
+        // 0x1010: add w0, w0, w0; ret
+        let raw_code: Vec<u8> = [
+            0x20, 0x01, 0x80, 0x52, // mov w0, #9
+            0x03, 0x00, 0x00, 0x94, // bl +12 -> 0x1010
+            0x00, 0x04, 0x00, 0x11, // add w0, w0, #1
+            0xC0, 0x03, 0x5F, 0xD6, // ret
+            0x00, 0x00, 0x00, 0x0B, // add w0, w0, w0
+            0xC0, 0x03, 0x5F, 0xD6, // ret
+        ]
+        .to_vec();
+        let raw_an = Analysis::analyze(
+            raw_code.into(),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Arm64,
+                base: 0x1000,
+            }),
+        )
+        .unwrap();
+        let res = emulate_analysis_function(&raw_an, 0x1000, &BTreeMap::new(), &[], 500).unwrap();
+        assert_eq!(res.stop_reason, EmuStopReason::Returned(19));
     }
 }

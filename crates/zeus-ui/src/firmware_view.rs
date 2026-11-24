@@ -602,8 +602,8 @@ fn inspection_report(document: &Document, report: &Report) -> String {
 fn region_color(kind: Kind) -> Color32 {
     match kind {
         Kind::UBoot | Kind::Uefi => BLUE,
-        Kind::DeviceTree | Kind::SquashFs => TEAL,
-        Kind::Gzip => WARM,
+        Kind::DeviceTree | Kind::SquashFs | Kind::Filesystem(_) => TEAL,
+        Kind::Gzip | Kind::Compressed(_) => WARM,
         Kind::Executable(_) | Kind::CortexM(_) => ACCENT,
     }
 }

@@ -1,3 +1,17 @@
+pub mod decompress;
+pub mod embedded_meta;
+pub mod extract;
+pub mod forensics;
+pub mod fs;
+
+pub use decompress::{Compression, decompress};
+pub use embedded_meta::{SvdMap, SvdRegister, decompile_dtb_to_dts, parse_cmsis_svd};
+pub use extract::{ExtractionNode, ExtractionTree, extract_recursive};
+pub use forensics::{ByteClass, HilbertMap, TriageFinding, chi_square, hilbert_map, triage_bytes};
+pub use fs::{
+    FsEntry, PartitionEntry, parse_cpio_newc, parse_partitions, parse_squashfs, parse_tar,
+};
+
 use flate2::bufread::GzDecoder;
 use memchr::memmem;
 use std::{
@@ -95,6 +109,8 @@ pub enum Kind {
     SquashFs,
     DeviceTree,
     Gzip,
+    Compressed(&'static str),
+    Filesystem(&'static str),
     Executable(Embedded),
     CortexM(CortexM),
 }
@@ -107,6 +123,8 @@ impl Kind {
             Self::SquashFs => "SquashFS filesystem",
             Self::DeviceTree => "Flattened device tree",
             Self::Gzip => "gzip stream",
+            Self::Compressed(name) => name,
+            Self::Filesystem(name) => name,
             Self::Executable(format) => format.label(),
             Self::CortexM(_) => "Cortex-M vector table",
         }
@@ -118,7 +136,8 @@ impl Kind {
             Self::Uefi => "fv",
             Self::SquashFs => "squashfs",
             Self::DeviceTree => "dtb",
-            Self::Gzip => "bin",
+            Self::Gzip | Self::Compressed(_) => "bin",
+            Self::Filesystem(_) => "fs",
             Self::Executable(format) => format.extension(),
             Self::CortexM(_) => "bin",
         }
@@ -126,7 +145,7 @@ impl Kind {
 
     pub fn evidence(self) -> &'static str {
         match self {
-            Self::Gzip => "Header match",
+            Self::Gzip | Self::Compressed(_) => "Header match",
             Self::CortexM(_) => "Suggested mapping",
             _ => "Sized region",
         }
@@ -197,12 +216,20 @@ impl Report {
         let mut regions = Vec::new();
         let mut limited = false;
         type Probe = fn(&[u8], usize) -> Option<Region>;
-        let probes: [(&[u8], Probe); 5] = [
+        let probes: [(&[u8], Probe); 13] = [
             (b"\x27\x05\x19\x56", uboot),
             (b"_FVH", uefi),
             (b"hsqs", squashfs),
             (b"\xd0\x0d\xfe\xed", device_tree),
             (b"\x1f\x8b\x08", gzip),
+            (b"\xfd\x37\x7a\x58\x5a\x00", xz_stream),
+            (b"\x28\xb5\x2f\xfd", zstd_stream),
+            (b"BZh", bzip2_stream),
+            (b"\x04\x22\x4d\x18", lz4_stream),
+            (b"070701", cpio_newc_region),
+            (b"-rom1fs-", romfs_region),
+            (b"ANDROID!", android_boot_region),
+            (b"\x3a\xff\x26\xed", android_sparse_region),
         ];
         for (signature, probe) in probes {
             limited |= collect_matches(bytes, signature, &mut regions, probe);
@@ -537,7 +564,116 @@ fn cortex_m(bytes: &[u8], range: Range<usize>) -> Option<Region> {
     ))
 }
 
-fn shannon_entropy(bytes: &[u8]) -> f32 {
+fn xz_stream(bytes: &[u8], offset: usize) -> Option<Region> {
+    if bytes.len() - offset < 12 {
+        return None;
+    }
+    Some(Region {
+        offset,
+        length: None,
+        kind: Kind::Compressed("XZ stream"),
+        detail: "Validated XZ magic header; use recursive extraction to unpack.".into(),
+    })
+}
+
+fn zstd_stream(bytes: &[u8], offset: usize) -> Option<Region> {
+    if bytes.len() - offset < 8 {
+        return None;
+    }
+    Some(Region {
+        offset,
+        length: None,
+        kind: Kind::Compressed("Zstandard stream"),
+        detail: "Zstandard frame header; use recursive extraction to unpack.".into(),
+    })
+}
+
+fn bzip2_stream(bytes: &[u8], offset: usize) -> Option<Region> {
+    let block = *bytes.get(offset + 3)?;
+    if !(b'1'..=b'9').contains(&block)
+        || bytes.get(offset + 4..offset + 10) != Some(b"\x31\x41\x59\x26\x53\x59")
+    {
+        return None;
+    }
+    Some(Region {
+        offset,
+        length: None,
+        kind: Kind::Compressed("BZip2 stream"),
+        detail: format!(
+            "BZip2 block size level {} with validated Pi sync magic.",
+            char::from(block)
+        ),
+    })
+}
+
+fn lz4_stream(bytes: &[u8], offset: usize) -> Option<Region> {
+    if bytes.len() - offset < 7 {
+        return None;
+    }
+    Some(Region {
+        offset,
+        length: None,
+        kind: Kind::Compressed("LZ4 frame"),
+        detail: "LZ4 frame header; use recursive extraction to unpack.".into(),
+    })
+}
+
+fn cpio_newc_region(bytes: &[u8], offset: usize) -> Option<Region> {
+    let hdr = bytes.get(offset..offset + 110)?;
+    if !hdr[6..110].iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(Region {
+        offset,
+        length: None,
+        kind: Kind::Filesystem("CPIO newc archive"),
+        detail: "Validated SVR4 newc CPIO header (initramfs / firmware rootfs).".into(),
+    })
+}
+
+fn romfs_region(bytes: &[u8], offset: usize) -> Option<Region> {
+    let full_size = be32(bytes, offset + 8)? as usize;
+    if full_size < 32 || full_size > bytes.len() - offset {
+        return None;
+    }
+    Some(Region::sized(
+        offset,
+        full_size,
+        Kind::Filesystem("RomFS filesystem"),
+        format!("RomFS image ({full_size} bytes)."),
+    ))
+}
+
+fn android_boot_region(bytes: &[u8], offset: usize) -> Option<Region> {
+    let kernel_size = le32(bytes, offset + 8)? as usize;
+    let page_size = le32(bytes, offset + 36)? as usize;
+    if kernel_size == 0 || !page_size.is_power_of_two() || !(2048..=65536).contains(&page_size) {
+        return None;
+    }
+    Some(Region {
+        offset,
+        length: None,
+        kind: Kind::Filesystem("Android boot image"),
+        detail: format!("Android boot header (kernel {kernel_size} bytes, page size {page_size})."),
+    })
+}
+
+fn android_sparse_region(bytes: &[u8], offset: usize) -> Option<Region> {
+    let major = le16(bytes, offset + 4)?;
+    let hdr_sz = le16(bytes, offset + 8)?;
+    let blk_sz = le32(bytes, offset + 12)?;
+    if major != 1 || hdr_sz < 28 || blk_sz == 0 || !blk_sz.is_multiple_of(512) {
+        return None;
+    }
+    Some(Region {
+        offset,
+        length: None,
+        kind: Kind::Filesystem("Android sparse image"),
+        detail: format!("Android sparse v{major} image (block size {blk_sz} bytes)."),
+    })
+}
+
+pub fn shannon_entropy(bytes: &[u8]) -> f32 {
     let mut counts = [0_u32; 256];
     for &byte in bytes {
         counts[usize::from(byte)] += 1;

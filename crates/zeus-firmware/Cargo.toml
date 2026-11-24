@@ -3,12 +3,18 @@ name = "zeus-firmware"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust Binwalk++ firmware signature scanning, recursive extraction, and filesystem inspection"
+description = "Pure-Rust Binwalk++ firmware signature scanning, recursive extraction, filesystems, DTB/SVD, and forensics"
 
 [dependencies]
+backhand.workspace = true
+bzip2-rs.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
+lz4_flex.workspace = true
+lzma-rs.workspace = true
 memchr.workspace = true
+roxmltree.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 tempfile.workspace = true
 zeus-core.workspace = true

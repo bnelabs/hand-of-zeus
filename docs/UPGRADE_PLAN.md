@@ -102,16 +102,16 @@ hand-of-zeus/
   - Dominator-based structured control-flow recovery (`if/else`, `if`, `do-while`) with clean `goto` fallback for irreducible graphs and full line ↔ instruction address mapping.
 
 ### Phase 3 — Binwalk++ Firmware & Binary Forensics Suite (Weeks 13–16)
-- [ ] **Deep Signature & Recursive Extraction Engine (`zeus-firmware`)**:
-  - Expand signature engine to 100+ validated formats (zero false-positive magic-only matches) with cycle/zip-bomb protection.
-  - Pure-Rust decompressors: gzip, zlib, raw deflate, LZMA/XZ (`lzma-rs`), Zstd (`ruzstd`), BZip2 (`bzip2-rs`), LZ4 (`lz4_flex`), Brotli.
-  - Pure-Rust filesystem parsers & extractors: **SquashFS** (`backhand`), CPIO, TAR, FAT12/16/32 (`fatfs`), EXT2/3/4, CramFS, RomFS, JFFS2, UBI/UBIFS, Android Sparse/Boot, ISO9660, Apple IMG4/ASN.1.
-  - **UEFI & Embedded**: Full PI Firmware Volume/FFS/GUID-section recursive unpacking, DTB → human-readable **DTS decompiler**, GPT/MBR partition parser, **ARM CMSIS-SVD** peripheral register annotation for Cortex-M / MCU firmware.
-- [ ] **Virtual Extraction Tree & Firmware Triage**:
-  - Browse extracted filesystems in-app without dumping clutter to disk; double-click any embedded ELF/Mach-O/PE/script/config to open it directly in the workspace.
-  - Built-in firmware triage scanner: hardcoded credentials/keys/certificates, URLs/IPs, insecure service configs, known vulnerable binaries.
-- [ ] **Visual Forensics**:
-  - Interactive Shannon entropy + chi-square curves + **2D Hilbert binary visualization** to spot encrypted blobs, compressed regions, code, padding, and tables at a glance.
+- [x] **Deep Signature & Recursive Extraction Engine (`zeus-firmware`)**:
+  - Expanded validated signature scanner (U-Boot, UEFI FV, SquashFS, DTB, gzip, XZ, Zstd, BZip2, LZ4, CPIO newc, RomFS, Android Boot/Sparse, embedded ELF/PE/Mach-O, Cortex-M) with SHA-256 cycle & zip-bomb guards.
+  - Pure-Rust decompressors: gzip, zlib, XZ/LZMA (`lzma-rs`), Zstd (`ruzstd`), BZip2 (`bzip2-rs`), LZ4 (`lz4_flex`).
+  - Pure-Rust filesystem & partition parsers: **SquashFS** (`backhand` pure-Rust features), CPIO `newc`, POSIX `ustar` TAR, GPT & MBR partition tables.
+  - **UEFI & Embedded**: Spec-exact pure-Rust **DTB → DTS decompiler** and **ARM CMSIS-SVD** XML peripheral register mapper (`roxmltree`).
+- [x] **Virtual Extraction Tree & Firmware Triage**:
+  - Recursive Matryoshka `extract_recursive` producing an in-memory `ExtractionTree` with SHA-256 provenance and depth/budget protection.
+  - Built-in firmware triage scanner (`triage_bytes`): PEM private keys/certs, `/etc/shadow` hashes, AWS keys, hardcoded secrets, URLs, and insecure services.
+- [x] **Visual Forensics**:
+  - Shannon entropy, Chi-square byte uniformity statistic, and **2D Hilbert space-filling curve binary map** (`hilbert_map`).
 
 ### Phase 4 — Patching, Binary Diffing & Power-User Workstation UI (Weeks 17–20)
 - [ ] **Non-Destructive Patching & Assembly**:

@@ -1,0 +1,432 @@
+use super::views::filter_match;
+use super::*;
+use eframe::egui::{Label, Modal, RichText, ScrollArea, TextEdit, TextStyle};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy)]
+pub(super) enum AnnotationField {
+    Name,
+    Comment,
+}
+
+impl AnnotationField {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Name => "Rename address",
+            Self::Comment => "Edit location note",
+        }
+    }
+
+    fn value(self, annotation: &mut Annotation) -> &mut String {
+        match self {
+            Self::Name => &mut annotation.label,
+            Self::Comment => &mut annotation.note,
+        }
+    }
+}
+
+pub(super) enum WorkspaceDialog {
+    Jump {
+        query: String,
+        selected: usize,
+        focus: bool,
+    },
+    References {
+        address: u64,
+        incoming: bool,
+        selected: usize,
+    },
+    Annotate {
+        address: u64,
+        field: AnnotationField,
+        text: String,
+        focus: bool,
+    },
+}
+
+impl Zeus {
+    pub(super) fn open_jump(&mut self) {
+        self.workspace_dialog = Some(WorkspaceDialog::Jump {
+            query: String::new(),
+            selected: 0,
+            focus: true,
+        });
+    }
+
+    pub(super) fn open_references(&mut self, address: u64) {
+        let target = self
+            .view
+            .is_code()
+            .then(|| self.operand_target(address))
+            .flatten()
+            .unwrap_or(address);
+        self.open_references_at(target, true);
+    }
+
+    pub(super) fn open_references_at(&mut self, address: u64, incoming: bool) {
+        self.workspace_dialog = Some(WorkspaceDialog::References {
+            address,
+            incoming,
+            selected: 0,
+        });
+    }
+
+    pub(super) fn open_annotation(&mut self, address: u64, field: AnnotationField) {
+        if self.pending.is_some() || self.document.analysis.layout.section(address).is_none() {
+            return;
+        }
+        let text = self
+            .annotations
+            .get(&address)
+            .map_or_else(String::new, |entry| match field {
+                AnnotationField::Name => entry.label.clone(),
+                AnnotationField::Comment => entry.note.clone(),
+            });
+        self.workspace_dialog = Some(WorkspaceDialog::Annotate {
+            address,
+            field,
+            text,
+            focus: true,
+        });
+    }
+
+    pub(super) fn workspace_dialog(&mut self, ctx: &Context) {
+        let Some(mut dialog) = self.workspace_dialog.take() else {
+            return;
+        };
+        let close = match &mut dialog {
+            WorkspaceDialog::Jump {
+                query,
+                selected,
+                focus,
+            } => self.jump_dialog(ctx, query, selected, focus),
+            WorkspaceDialog::References {
+                address,
+                incoming,
+                selected,
+            } => self.references_dialog(ctx, *address, incoming, selected),
+            WorkspaceDialog::Annotate {
+                address,
+                field,
+                text,
+                focus,
+            } => self.annotation_dialog(ctx, *address, *field, text, focus),
+        };
+        if !close {
+            self.workspace_dialog = Some(dialog);
+        }
+    }
+
+    fn jump_dialog(
+        &mut self,
+        ctx: &Context,
+        query: &mut String,
+        selected: &mut usize,
+        focus: &mut bool,
+    ) -> bool {
+        let up = shortcut(ctx, Modifiers::NONE, Key::ArrowUp);
+        let down = shortcut(ctx, Modifiers::NONE, Key::ArrowDown);
+        let enter = shortcut(ctx, Modifiers::NONE, Key::Enter);
+        let analysis = &self.document.analysis;
+        let image_only = self.document.image_only();
+        let modal = Modal::new(Id::new("jump-dialog")).show(ctx, |ui| {
+            ui.set_width(475.0);
+            ui.heading(if image_only {
+                "Go to file offset"
+            } else {
+                "Jump to address or name"
+            });
+            let input = ui.add(
+                TextEdit::singleline(query)
+                    .hint_text(if image_only {
+                        "Hexadecimal offset or label"
+                    } else {
+                        "Hexadecimal address, function, or section"
+                    })
+                    .desired_width(f32::INFINITY),
+            );
+            if *focus {
+                input.request_focus();
+                *focus = false;
+            }
+            let matches = self.jump_matches(query);
+            if input.changed() {
+                *selected = 0;
+            }
+            choose_row(selected, matches.len(), up, down);
+            if matches.is_empty() {
+                small(
+                    ui,
+                    if image_only {
+                        "No matching offset or label."
+                    } else {
+                        "No matching mapped address or name."
+                    },
+                );
+            }
+            let mut target = None;
+            for (index, &address) in matches.iter().enumerate() {
+                let label = self
+                    .name_at(analysis, address)
+                    .or_else(|| {
+                        analysis
+                            .layout
+                            .section(address)
+                            .map(|section| section.name.as_str())
+                    })
+                    .unwrap_or("Address");
+                if dialog_row(ui, address, label, index == *selected).clicked() {
+                    target = Some(address);
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        !matches.is_empty(),
+                        egui::Button::new("Jump").shortcut_text("Enter"),
+                    )
+                    .clicked()
+                    || enter
+                {
+                    target = matches.get(*selected).copied();
+                }
+            });
+            target
+        });
+        if let Some(address) = modal.inner {
+            self.jump(address, None);
+            true
+        } else {
+            modal.should_close()
+        }
+    }
+
+    fn jump_matches(&self, query: &str) -> Vec<u64> {
+        let analysis = &self.document.analysis;
+        let filter = query.trim().to_ascii_lowercase();
+        let annotations = self
+            .annotations
+            .iter()
+            .filter(|(_, entry)| !entry.label.is_empty())
+            .map(|(&address, entry)| (address, entry.label.as_str()));
+        let functions = analysis
+            .functions
+            .iter()
+            .map(|function| (function.start, function.name.as_str()));
+        let sections = analysis
+            .layout
+            .sections
+            .iter()
+            .map(|section| (section.address, section.name.as_str()));
+        let mut seen = BTreeSet::new();
+        self.resolve_address(query)
+            .into_iter()
+            .chain(
+                annotations
+                    .chain(functions)
+                    .chain(analysis.named_addresses())
+                    .chain(sections)
+                    .filter(|&(address, name)| filter_match(&filter, name, address))
+                    .map(|(address, _)| address),
+            )
+            .filter(|&address| analysis.layout.section(address).is_some() && seen.insert(address))
+            .take(9)
+            .collect()
+    }
+
+    fn references_dialog(
+        &mut self,
+        ctx: &Context,
+        address: u64,
+        incoming: &mut bool,
+        selected: &mut usize,
+    ) -> bool {
+        let up = shortcut(ctx, Modifiers::NONE, Key::ArrowUp);
+        let down = shortcut(ctx, Modifiers::NONE, Key::ArrowDown);
+        let enter = shortcut(ctx, Modifiers::NONE, Key::Enter);
+        let analysis = &self.document.analysis;
+        let label = self.name_at(analysis, address);
+        let to = analysis.incoming(address);
+        let function = analysis.function(address);
+        let from = function.map_or_else(
+            || analysis.outgoing(address, address.saturating_add(1)),
+            |function| analysis.outgoing(function.start, function.end),
+        );
+        let modal = Modal::new(Id::new("xref-dialog")).show(ctx, |ui| {
+            ui.set_width(535.0);
+            ui.heading("Cross-references");
+            ui.horizontal(|ui| {
+                mono(ui, address_text(address), ACCENT);
+                if let Some(label) = label {
+                    ui.add(Label::new(RichText::new(label).strong()).truncate());
+                }
+            });
+            ui.horizontal(|ui| {
+                if tab(ui, &format!("Incoming ({})", to.len()), *incoming).clicked() {
+                    *incoming = true;
+                    *selected = 0;
+                }
+                let title = if function.is_some() {
+                    "From this function"
+                } else {
+                    "Outgoing"
+                };
+                if tab(ui, &format!("{title} ({})", from.len()), !*incoming).clicked() {
+                    *incoming = false;
+                    *selected = 0;
+                }
+            });
+            let refs = if *incoming { to } else { from };
+            choose_row(selected, refs.len(), up, down);
+            let destination = |index: usize| {
+                refs.get(index).map(|reference| {
+                    if *incoming {
+                        reference.from
+                    } else {
+                        reference.to
+                    }
+                })
+            };
+            let mut target = None;
+            if refs.is_empty() {
+                small(ui, "No direct references found.");
+            } else {
+                let mut scroll = ScrollArea::vertical()
+                    .id_salt(("xref-list", *incoming))
+                    .max_height(275.0);
+                if up || down {
+                    let row = *selected;
+                    let row_height = 24.0 + ui.spacing().item_spacing.y;
+                    scroll =
+                        scroll.vertical_scroll_offset(row.saturating_sub(5) as f32 * row_height);
+                }
+                scroll.show_rows(ui, 24.0, refs.len(), |ui, rows| {
+                    for index in rows {
+                        let reference = &refs[index];
+                        let addr = if *incoming {
+                            reference.from
+                        } else {
+                            reference.to
+                        };
+                        let name = self.name_at(analysis, addr).map(str::to_owned).or_else(|| {
+                            let function = analysis.function(addr)?;
+                            let name = self
+                                .name_at(analysis, function.start)
+                                .unwrap_or(&function.name);
+                            Some(format!("{name} + 0x{:X}", addr - function.start))
+                        });
+                        let kind = reference.kind.label();
+                        let title =
+                            name.map_or_else(|| kind.to_owned(), |name| format!("{kind}   {name}"));
+                        if dialog_row(ui, addr, &title, index == *selected).clicked() {
+                            target = Some(addr);
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        !refs.is_empty(),
+                        egui::Button::new("Jump").shortcut_text("Enter"),
+                    )
+                    .clicked()
+                    || enter
+                {
+                    target = destination(*selected);
+                }
+            });
+            target
+        });
+        if let Some(target) = modal.inner {
+            self.jump(target, None);
+            true
+        } else {
+            modal.should_close()
+        }
+    }
+
+    fn annotation_dialog(
+        &mut self,
+        ctx: &Context,
+        address: u64,
+        field: AnnotationField,
+        text: &mut String,
+        focus: &mut bool,
+    ) -> bool {
+        let enter = match field {
+            AnnotationField::Name => shortcut(ctx, Modifiers::NONE, Key::Enter),
+            AnnotationField::Comment => shortcut(ctx, Modifiers::COMMAND, Key::Enter),
+        };
+        let modal = Modal::new(Id::new("annotation-dialog")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(field.title());
+            mono(ui, address_text(address), ACCENT);
+            let edit = match field {
+                AnnotationField::Name => TextEdit::singleline(text)
+                    .font(TextStyle::Monospace)
+                    .hint_text("Name"),
+                AnnotationField::Comment => {
+                    TextEdit::multiline(text).desired_rows(4).hint_text("Note")
+                }
+            };
+            let input = ui.add(edit.desired_width(f32::INFINITY));
+            if *focus {
+                input.request_focus();
+                *focus = false;
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                primary(ui, "Apply").clicked() || enter
+            })
+            .inner
+        });
+        if modal.inner {
+            let value = field.value(self.annotations.entry(address).or_default());
+            let new_text = match field {
+                AnnotationField::Name => text.trim(),
+                AnnotationField::Comment => text.as_str(),
+            };
+            if *value != new_text {
+                *value = new_text.to_owned();
+                self.dirty = true;
+            }
+            true
+        } else {
+            modal.should_close()
+        }
+    }
+}
+
+pub(super) fn choose_row(selected: &mut usize, count: usize, up: bool, down: bool) {
+    let last = count.saturating_sub(1);
+    *selected = if up {
+        selected.saturating_sub(1)
+    } else if down {
+        (*selected + 1).min(last)
+    } else {
+        (*selected).min(last)
+    };
+}
+
+fn dialog_row(ui: &mut Ui, address: u64, name: &str, selected: bool) -> egui::Response {
+    ui.add(
+        egui::Button::selectable(
+            selected,
+            RichText::new(format!("{}   {name}", address_text(address))).monospace(),
+        )
+        .truncate()
+        .min_size(egui::vec2(ui.available_width(), 24.0)),
+    )
+    .on_hover_text(name)
+}

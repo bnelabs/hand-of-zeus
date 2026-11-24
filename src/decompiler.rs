@@ -1,0 +1,255 @@
+mod frame;
+mod lift;
+
+use crate::{
+    analysis::{Analysis, EdgeKind, Graph},
+    binary::Architecture,
+    decode::{Flow, Instruction},
+};
+use frame::Frame;
+use lift::{condition, lower};
+use std::fmt::Write;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    Statement,
+    Control,
+    Block,
+    Review,
+}
+
+pub struct Line {
+    pub address: u64,
+    pub indent: usize,
+    pub text: String,
+    pub kind: LineKind,
+}
+
+pub struct Pseudocode {
+    pub lines: Vec<Line>,
+    pub instructions: usize,
+    pub blocks: usize,
+    pub review: usize,
+}
+
+impl Pseudocode {
+    fn line(&mut self, address: u64, indent: usize, text: String, kind: LineKind) {
+        self.lines.push(Line {
+            address,
+            indent,
+            text,
+            kind,
+        });
+    }
+
+    pub fn signature(name: &str) -> String {
+        format!("function {}(...) {{", identifier(name))
+    }
+
+    pub fn text(&self, name: &str) -> String {
+        let mut output = Self::signature(name);
+        output.push('\n');
+        for line in &self.lines {
+            let _ = writeln!(output, "{}{}", "    ".repeat(line.indent), line.text);
+        }
+        output.push_str("}\n");
+        output
+    }
+}
+
+fn identifier(name: &str) -> String {
+    let mut chars = name.chars();
+    if chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    {
+        name.to_owned()
+    } else {
+        format!("{name:?}")
+    }
+}
+
+pub fn decompile(analysis: &Analysis, address: u64) -> Result<Pseudocode, &'static str> {
+    let function = analysis
+        .function(address)
+        .ok_or("Select a recognized function.")?;
+    let architecture = analysis.layout.architecture;
+    let graph = Graph::for_pseudocode(analysis, function)?;
+    let frames = Frame::at_blocks(architecture, &analysis.instructions, &graph);
+    let mut named_blocks = vec![false; graph.nodes.len()];
+    let mut fallthrough = vec![false; graph.nodes.len()];
+    fallthrough[0] = true;
+    for edge in &graph.edges {
+        if matches!(edge.kind, EdgeKind::Fallthrough) {
+            fallthrough[edge.to] = true;
+        } else {
+            named_blocks[edge.to] = true;
+        }
+    }
+    let mut result = Pseudocode {
+        lines: Vec::new(),
+        instructions: 0,
+        blocks: graph.nodes.len(),
+        review: 0,
+    };
+    for (index, node) in graph.nodes.iter().enumerate() {
+        let rows = &analysis.instructions[node.instructions.clone()];
+        result.instructions += rows.len();
+        let mut frame = frames[index];
+        let first = graph.edges.partition_point(|edge| edge.from < index);
+        let mut edges = graph.edges[first..]
+            .iter()
+            .take_while(|edge| edge.from == index);
+        let self_loop = edges
+            .clone()
+            .any(|edge| edge.to == index && matches!(edge.kind, EdgeKind::Taken))
+            && edges.any(|edge| matches!(edge.kind, EdgeKind::Fallthrough));
+        if named_blocks[index] || !fallthrough[index] {
+            result.line(
+                node.address,
+                0,
+                format!("{}:", block_name(index)),
+                LineKind::Block,
+            );
+        }
+        let mut loop_condition = None;
+        if self_loop {
+            // The terminal condition uses the frame after the block body.
+            let (branch, body) = rows.split_last().expect("nonempty basic block");
+            let final_frame = body
+                .iter()
+                .fold(frame, |frame, row| frame.after(architecture, row));
+            loop_condition = condition(architecture, branch, body.last(), final_frame);
+            if loop_condition.is_some() {
+                result.line(node.address, 1, "do {".into(), LineKind::Control);
+            }
+        }
+
+        for (i, row) in rows.iter().enumerate() {
+            let previous = i.checked_sub(1).map(|i| &rows[i]);
+            let indent = 1 + usize::from(loop_condition.is_some());
+            if i + 1 == rows.len()
+                && let Some(condition) = &loop_condition
+            {
+                result.line(
+                    row.address,
+                    1,
+                    format!("}} while ({condition});"),
+                    LineKind::Control,
+                );
+                continue;
+            }
+            let (text, kind) = statement(analysis, &graph, architecture, row, previous, frame);
+            result.review += usize::from(kind == LineKind::Review);
+            result.line(row.address, indent, text, kind);
+            frame = frame.after(architecture, row);
+        }
+    }
+    Ok(result)
+}
+
+fn block_name(index: usize) -> String {
+    format!("block_{}", index + 1)
+}
+
+fn destination(analysis: &Analysis, address: u64) -> String {
+    analysis
+        .symbol(address)
+        .map_or_else(|| format!("0x{address:X}"), identifier)
+}
+
+fn statement(
+    analysis: &Analysis,
+    graph: &Graph,
+    architecture: Architecture,
+    row: &Instruction,
+    previous: Option<&Instruction>,
+    frame: Frame,
+) -> (String, LineKind) {
+    let control = |text| (text, LineKind::Control);
+    let review = |text| (text, LineKind::Review);
+    let unlifted = || review(format!("unlifted({:?});", assembly(row)));
+    let jump = |target| match graph
+        .nodes
+        .binary_search_by_key(&target, |node| node.address)
+    {
+        Ok(index) => format!("goto {};", block_name(index)),
+        Err(_) => format!("jump({});", destination(analysis, target)),
+    };
+    let identifiable = |target| {
+        analysis.instruction_index(target).is_some_and(|index| {
+            let row = &analysis.instructions[index];
+            row.address == target && row.mnemonic != ".byte"
+        })
+    };
+    let transfer = |target, text: String| {
+        if identifiable(target) {
+            control(text)
+        } else {
+            review(format!("{text} /* target outside decoded code */"))
+        }
+    };
+
+    match row.flow {
+        Flow::Linear => lower(architecture, row, previous, frame)
+            .map_or_else(unlifted, |text| (text, LineKind::Statement)),
+        Flow::Call => match row.target {
+            Some(address) => transfer(
+                address,
+                format!("call({});", destination(analysis, address)),
+            ),
+            None => review(format!("call_indirect({:?});", row.operands)),
+        },
+        Flow::Jump => match row.target {
+            Some(target) => transfer(target, jump(target)),
+            None => review(format!("jump_indirect({:?});", row.operands)),
+        },
+        Flow::Conditional => {
+            let Some(target) = row.target else {
+                return unlifted();
+            };
+            match condition(architecture, row, previous, frame) {
+                Some(test) => transfer(target, format!("if ({test}) {}", jump(target))),
+                None => review(format!(
+                    "if (unknown_condition({:?})) {}",
+                    row.mnemonic,
+                    jump(target)
+                )),
+            }
+        }
+        Flow::Return => {
+            let register = match architecture {
+                Architecture::Arm64 => "x0",
+                Architecture::Arm | Architecture::Thumb => "r0",
+                Architecture::X86 => "eax",
+                Architecture::X86_64 => "rax",
+                Architecture::RiscV32 | Architecture::RiscV64 => "a0",
+                Architecture::Other(_) => return unlifted(),
+            };
+            match row.mnemonic.as_str() {
+                "ret" if row.operands.is_empty() => control(format!("return {register};")),
+                "ret" if matches!(architecture, Architecture::X86 | Architecture::X86_64) => {
+                    control(format!(
+                        "return_with_cleanup({register}, {});",
+                        row.operands
+                    ))
+                }
+                "bx" | "jr" | "c.jr" => control(format!("return {register};")),
+                "pop" => control(format!("pop({}); return {register};", row.operands)),
+                _ => unlifted(),
+            }
+        }
+    }
+}
+
+fn assembly(row: &Instruction) -> String {
+    if row.operands.is_empty() {
+        row.mnemonic.clone()
+    } else {
+        format!("{} {}", row.mnemonic, row.operands)
+    }
+}
+
+#[cfg(test)]
+mod tests;

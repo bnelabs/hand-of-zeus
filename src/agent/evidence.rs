@@ -1,0 +1,482 @@
+use crate::{
+    analysis::{Analysis, Function, Graph, Reference},
+    binary::RawOptions,
+    decode::Instruction,
+    decompiler::{LineKind, Pseudocode},
+    document::Document,
+    firmware::{Kind, Mapping, Region},
+    project::Annotation,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fmt::Write};
+
+pub const MAX_PAGE: usize = 64;
+pub const MAX_BYTES: usize = 512;
+pub type ToolResult = Result<Value, String>;
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
+impl Page {
+    pub fn read<T>(
+        &self,
+        values: impl IntoIterator<Item = T>,
+        mut item: impl FnMut(T) -> Value,
+    ) -> ToolResult {
+        let limit = self.limit.unwrap_or(24);
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(format!("A page must contain 1 to {MAX_PAGE} items."));
+        }
+        let mut values = values.into_iter().skip(self.offset);
+        let items: Vec<_> = values.by_ref().take(limit).map(&mut item).collect();
+        Ok(json!({
+            "offset": self.offset,
+            "next_offset": values.next().map(|_| self.offset + items.len()),
+            "items": items
+        }))
+    }
+}
+
+pub fn hex(value: u64) -> String {
+    format!("0x{value:X}")
+}
+
+pub fn address(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    text.strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+        .ok_or_else(|| "Supply a hexadecimal address beginning with 0x.".into())
+}
+
+fn excerpt(text: &str, max_bytes: usize) -> &str {
+    &text[..text.floor_char_boundary(max_bytes.min(text.len()))]
+}
+
+pub fn mapping(document: &Document) -> Value {
+    let selection = document.selection();
+    let raw = |options: RawOptions| {
+        json!({
+            "architecture": options.architecture,
+            "base": hex(options.base)
+        })
+    };
+    let mut value = match selection.firmware {
+        Some(Mapping::Image) => json!({"mode": "image"}),
+        Some(Mapping::Native { offset, length }) => {
+            json!({"mode": "embedded", "file_offset": offset, "length": length})
+        }
+        Some(Mapping::Raw {
+            offset,
+            length,
+            options,
+            code_start,
+            entry,
+        }) => {
+            json!({
+                "mode": "raw", "file_offset": offset, "length": length,
+                "architecture": options.architecture, "base": hex(options.base),
+                "code_start": code_start, "entry": entry
+            })
+        }
+        None => match selection.raw {
+            Some(options) => {
+                let mut value = raw(options);
+                value["mode"] = json!("whole_file_raw");
+                value
+            }
+            None if document.image_only() => json!({"mode": "contents"}),
+            None => json!({"mode": "native"}),
+        },
+    };
+    value["slice"] = json!(selection.slice);
+    value
+}
+
+pub fn coverage(analysis: &Analysis) -> Value {
+    let undecoded = analysis
+        .instructions
+        .iter()
+        .filter(|row| row.mnemonic == ".byte")
+        .count();
+    json!({
+        "instructions": analysis.instructions.len(),
+        "undecoded_rows": undecoded,
+        "functions": analysis.functions.len(),
+        "strings": analysis.strings.len(),
+        "sections": analysis.layout.sections.len(),
+        "symbols": analysis.layout.symbols.len(),
+        "warnings": analysis.warnings
+    })
+}
+
+pub fn overview(document: &Document, focus: u64) -> Value {
+    let analysis = &document.analysis;
+    let layout = &analysis.layout;
+    let slices: Vec<_> = layout
+        .slices
+        .iter()
+        .enumerate()
+        .map(|(index, slice)| {
+            json!({
+                "index": index, "architecture": slice.architecture,
+                "file_offset": slice.range.start, "length": slice.range.len()
+            })
+        })
+        .collect();
+    json!({
+        "format": layout.format,
+        "architecture": layout.architecture,
+        "endian": format!("{:?}", layout.endian).to_lowercase(),
+        "bits": layout.bits,
+        "file_bytes": analysis.bytes.len(),
+        "mapped_file_offset": layout.slice.start,
+        "mapped_file_length": layout.slice.len(),
+        "entry": layout.entry.map(|address| location(analysis, address)),
+        "focus": location(analysis, focus),
+        "slices": slices,
+        "coverage": coverage(analysis),
+        "contents": document.artifact.as_ref().map(|report| json!({
+            "format": report.format,
+            "indexed_entries": report.entries.len(),
+            "truncated": report.truncated,
+            "warnings": report.warnings
+        })),
+        "firmware": document.firmware.as_ref().map(|firmware| json!({
+            "regions": firmware.report.regions.len(),
+            "scanned_bytes": firmware.report.scanned_bytes,
+            "bytes_in_sized_regions": firmware.report.sized_bytes,
+            "entropy_window_bytes": firmware.report.entropy_window,
+            "scan_limited": firmware.report.limited
+        })),
+        "next": if document.artifact.is_some() {
+            "Use zeus_artifact to page through the indexed contents."
+        } else if document.image_only() {
+            "List regions, then remap a suggested region or an explicitly chosen code range."
+        } else {
+            "List functions or instructions. Compare pseudocode review lines with assembly and original bytes."
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactArgs {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    page: Page,
+}
+
+pub fn artifact(document: &Document, args: ArtifactArgs) -> ToolResult {
+    let Some(report) = &document.artifact else {
+        return Ok(json!({
+            "available": false,
+            "reason": "This file has no supported package or bytecode index."
+        }));
+    };
+    let mut result = args
+        .page
+        .read(report.matching(&args.query), |entry| json!(entry))?;
+    result["available"] = json!(true);
+    result["format"] = json!(report.format);
+    result["indexed_entries"] = json!(report.entries.len());
+    result["truncated"] = json!(report.truncated);
+    result["warnings"] = json!(report.warnings);
+    Ok(result)
+}
+
+pub fn location(analysis: &Analysis, address: u64) -> Value {
+    json!({"address": hex(address), "file_offset": analysis.layout.file_offset(address)})
+}
+
+fn optional_location(analysis: &Analysis, address: Option<u64>) -> Value {
+    address.map_or(Value::Null, |address| location(analysis, address))
+}
+
+pub fn function(analysis: &Analysis, function: &Function) -> Value {
+    json!({
+        "start": location(analysis, function.start), "end_exclusive": hex(function.end),
+        "name": excerpt(&function.name, 256), "discovery": function.source
+    })
+}
+
+pub fn annotation(analysis: &Analysis, address: u64, annotation: &Annotation) -> Value {
+    json!({
+        "location": location(analysis, address),
+        "label": excerpt(&annotation.label, 256),
+        "note": excerpt(&annotation.note, 4096),
+        "text_truncated": annotation.label.len() > 256 || annotation.note.len() > 4096,
+        "bookmarked": annotation.bookmarked
+    })
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn instruction(analysis: &Analysis, row: &Instruction) -> Value {
+    json!({
+        "location": location(analysis, row.address),
+        "size": row.size,
+        "bytes_hex": hex_bytes(analysis.bytes_at(row.address, usize::from(row.size))),
+        "mnemonic": row.mnemonic,
+        "operands": row.operands,
+        "flow": format!("{:?}", row.flow).to_lowercase(),
+        "target": optional_location(analysis, row.target),
+        "data_target": optional_location(analysis, row.data_target)
+    })
+}
+
+pub fn reference(analysis: &Analysis, reference: &Reference) -> Value {
+    json!({
+        "from": location(analysis, reference.from),
+        "to": location(analysis, reference.to),
+        "kind": reference.kind.label()
+    })
+}
+
+fn region(index: usize, region: &Region) -> Value {
+    let mut result = json!({
+        "index": index,
+        "file_offset": region.offset,
+        "length": region.length,
+        "kind": region.kind.label(),
+        "evidence": region.kind.evidence(),
+        "detail": excerpt(&region.detail, 512),
+        "can_map_code": region.code_mapping().is_some()
+    });
+    if let Kind::CortexM(hint) = region.kind {
+        result["suggested_thumb_layout"] = json!({
+            "base": hex(hint.base), "code_start": hint.code_start,
+            "entry": hint.reset, "matching_handlers": hint.handlers
+        });
+    }
+    result
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Collection {
+    Functions,
+    Instructions,
+    Sections,
+    Symbols,
+    Strings,
+    Regions,
+    Entropy,
+    Notes,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListArgs {
+    kind: Collection,
+    query: Option<String>,
+    #[serde(default)]
+    page: Page,
+}
+
+pub fn list(document: &Document, notes: &BTreeMap<u64, Annotation>, args: ListArgs) -> ToolResult {
+    let analysis = &document.analysis;
+    let layout = &analysis.layout;
+    let query = args.query.unwrap_or_default().to_lowercase();
+    let matches = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
+    let page = args.page;
+    match args.kind {
+        Collection::Functions => page.read(
+            analysis.functions.iter().filter(|row| {
+                matches(&row.name) || notes.get(&row.start).is_some_and(|note| matches(&note.label))
+            }),
+            |row| {
+                let mut value = function(analysis, row);
+                value["draft_label"] = json!(notes.get(&row.start).map(|note| excerpt(&note.label, 256)));
+                value
+            },
+        ),
+        Collection::Instructions => page.read(
+            analysis.instructions.iter().filter(|row| matches(&row.mnemonic) || matches(&row.operands)),
+            |row| instruction(analysis, row),
+        ),
+        Collection::Sections => page.read(
+            layout.sections.iter().filter(|row| matches(&row.name) || matches(&row.group)),
+            |row| json!({
+                "name": excerpt(&row.name, 256), "group": excerpt(&row.group, 256),
+                "address": hex(row.address), "virtual_size": row.size,
+                "file_offset": (row.file_size > 0).then_some(layout.slice.start + row.offset),
+                "file_size": row.file_size, "executable": row.executable, "writable": row.writable
+            }),
+        ),
+        Collection::Symbols => page.read(
+            layout.symbols.iter().filter(|row| matches(&row.name)),
+            |row| json!({
+                "name": excerpt(&row.name, 256), "location": optional_location(analysis, row.address),
+                "size": row.size, "kind": format!("{:?}", row.kind).to_lowercase()
+            }),
+        ),
+        Collection::Strings => page.read(
+            analysis.strings.iter().filter(|row| matches(&row.text)),
+            |row| json!({
+                "text": excerpt(&row.text, 512), "text_truncated": row.text.len() > 512,
+                "location": location(analysis, row.address), "length": row.length, "encoding": row.encoding
+            }),
+        ),
+        Collection::Notes => page.read(
+            notes.iter().filter(|(_, row)| matches(&row.label) || matches(&row.note)),
+            |(&address, note)| annotation(analysis, address, note),
+        ),
+        Collection::Regions | Collection::Entropy => {
+            let report = &document.firmware.as_ref()
+                .ok_or("Switch to the image mapping with zeus_remap to scan the file.")?.report;
+            let mut result = if matches!(args.kind, Collection::Regions) {
+                page.read(
+                    report.regions.iter().enumerate().filter(|(_, row)| matches(row.kind.label()) || matches(&row.detail)),
+                    |(index, row)| region(index, row),
+                )?
+            } else {
+                if !query.is_empty() {
+                    return Err("Entropy is ordered by file offset. Use page to choose a range.".into());
+                }
+                page.read(report.entropy.iter().enumerate(), |(index, entropy)| {
+                    let offset = index * report.entropy_window;
+                    json!({
+                        "file_offset": offset, "bits_per_byte": entropy,
+                        "length": report.entropy_window.min(report.scanned_bytes - offset)
+                    })
+                })?
+            };
+            result["scan_limited"] = json!(report.limited);
+            Ok(result)
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionView {
+    #[default]
+    Pseudocode,
+    Review,
+    Assembly,
+    Blocks,
+}
+
+pub fn assembly(analysis: &Analysis, function: &Function, page: &Page) -> ToolResult {
+    let range = analysis.instruction_range(function.start, function.end);
+    page.read(&analysis.instructions[range], |row| {
+        instruction(analysis, row)
+    })
+}
+
+pub fn blocks(analysis: &Analysis, graph: &Graph, page: &Page) -> ToolResult {
+    page.read(graph.nodes.iter().enumerate(), |(index, block)| {
+        let first = graph.edges.partition_point(|edge| edge.from < index);
+        let successors: Vec<_> = graph.edges[first..]
+            .iter()
+            .take_while(|edge| edge.from == index)
+            .map(|edge| {
+                json!({
+                    "to": location(analysis, graph.nodes[edge.to].address),
+                    "kind": format!("{:?}", edge.kind).to_lowercase()
+                })
+            })
+            .collect();
+        json!({
+            "start": location(analysis, block.address),
+            "last": location(analysis, analysis.instructions[block.instructions.end - 1].address),
+            "instructions": block.instructions.len(),
+            "successors": successors
+        })
+    })
+}
+
+pub fn pseudocode(
+    analysis: &Analysis,
+    code: &Pseudocode,
+    name: &str,
+    page: &Page,
+    review_only: bool,
+) -> ToolResult {
+    let mut data = page.read(
+        code.lines
+            .iter()
+            .filter(|line| !review_only || line.kind == LineKind::Review),
+        |line| {
+            let mut row = json!({
+                "location": location(analysis, line.address),
+                "indent": line.indent,
+                "text": excerpt(&line.text, 768),
+                "text_truncated": line.text.len() > 768,
+                "needs_review": line.kind == LineKind::Review
+            });
+            if review_only && let Some(index) = analysis.instruction_index(line.address) {
+                row["instruction"] = instruction(analysis, &analysis.instructions[index]);
+            }
+            row
+        },
+    )?;
+    data["signature"] = json!(Pseudocode::signature(excerpt(name, 256)));
+    data["instructions"] = json!(code.instructions);
+    data["blocks"] = json!(code.blocks);
+    data["review_lines"] = json!(code.review);
+    Ok(data)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BytesArgs {
+    file_offset: Option<usize>,
+    address: Option<String>,
+    length: Option<usize>,
+}
+
+pub fn bytes(analysis: &Analysis, args: BytesArgs) -> ToolResult {
+    let length = args.length.unwrap_or(64);
+    if !(1..=MAX_BYTES).contains(&length) {
+        return Err(format!("Read 1 to {MAX_BYTES} bytes at a time."));
+    }
+    let (offset, available, start_address) = match (args.file_offset, args.address) {
+        (Some(offset), None) if offset < analysis.bytes.len() => {
+            (offset, analysis.bytes.len() - offset, None)
+        }
+        (Some(_), None) => return Err("The offset is outside the file.".into()),
+        (None, Some(value)) => {
+            let address = address(&value)?;
+            let section = analysis.layout.sections.iter()
+                .find(|section| section.contains_file_address(address))
+                .ok_or("This address has no bytes in the file. Check the mapping or use a file offset.")?;
+            let delta = (address - section.address) as usize;
+            (
+                analysis.layout.slice.start + section.offset + delta,
+                section.file_size - delta,
+                Some(address),
+            )
+        }
+        _ => return Err("Supply exactly one file_offset or address.".into()),
+    };
+    let count = length.min(available);
+    let data = analysis
+        .bytes
+        .get(offset..offset + count)
+        .ok_or("The mapping extends beyond the end of the file.")?;
+    let more = count < available;
+    Ok(json!({
+        "file_offset": offset,
+        "address": start_address.or_else(|| analysis.layout.address_at(offset)).map(hex),
+        "length": count,
+        "truncated_at_boundary": count < length,
+        "bytes_hex": hex_bytes(data),
+        "next_file_offset": (more && start_address.is_none()).then_some(offset + count),
+        "next_address": start_address.filter(|_| more).map(|address| hex(address + count as u64))
+    }))
+}

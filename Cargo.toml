@@ -15,6 +15,7 @@ members = [
     "crates/zeus-ui",
     "binaries/zeus",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.2.0"
@@ -61,7 +62,6 @@ yara-x = "1.24"
 yaxpeax-arch = "0.3"
 yaxpeax-arm = "0.5"
 yaxpeax-avr = "0.1"
-yaxpeax-mips = "0.1"
 
 zeus-core = { path = "crates/zeus-core" }
 zeus-formats = { path = "crates/zeus-formats" }

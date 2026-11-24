@@ -66,7 +66,7 @@ fn rva_offset(
         return Some(rva as usize);
     }
     let mut found = None;
-    for section in sections.chunks_exact(40) {
+    for section in sections.as_chunks::<40>().0 {
         let base = le32(section, 12)?;
         let raw_len = le32(section, 16)?;
         let raw_start = le32(section, 20)?;

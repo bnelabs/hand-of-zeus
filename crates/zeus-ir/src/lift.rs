@@ -626,14 +626,9 @@ fn lift_instruction(
                 if let Some((base, delta)) = pre {
                     emit_writeback(addr, base, delta, w, out);
                 }
-                let op = if matches!(mnem, "movsx" | "movsxd") {
-                    Op::Load
-                } else {
-                    Op::Load
-                };
                 out.push(ZirInsn {
                     address: addr,
-                    op,
+                    op: Op::Load,
                     output: Some(parse_atom(arch, dst)),
                     inputs: vec![addr_node],
                     note: None,

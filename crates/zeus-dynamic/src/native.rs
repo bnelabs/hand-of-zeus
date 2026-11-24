@@ -268,6 +268,226 @@ pub fn validate_live_attach_consent(pid: u32, explicit_user_consent: bool) -> Re
     Ok(())
 }
 
+/// Consent-gated live OS process debugging handle (`mach2` on macOS, `nix::sys::ptrace` on Linux).
+pub struct NativeProcessHandle {
+    pid: u32,
+    #[cfg(target_os = "macos")]
+    task_port: mach2::port::mach_port_name_t,
+    #[cfg(target_os = "linux")]
+    nix_pid: nix::unistd::Pid,
+    detached: bool,
+}
+
+impl NativeProcessHandle {
+    /// Attach to a live OS process only after explicit user consent.
+    pub fn attach(pid: u32, explicit_user_consent: bool) -> Result<Self, String> {
+        validate_live_attach_consent(pid, explicit_user_consent)?;
+
+        #[cfg(target_os = "macos")]
+        {
+            use core::ffi::c_int;
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::port::{MACH_PORT_NULL, mach_port_name_t};
+            use mach2::traps::{mach_task_self, task_for_pid};
+
+            let raw_pid = c_int::try_from(pid).map_err(|_| format!("PID {pid} out of range"))?;
+            let mut task_port: mach_port_name_t = MACH_PORT_NULL;
+            let kr = unsafe { task_for_pid(mach_task_self(), raw_pid, &mut task_port) };
+            if kr != KERN_SUCCESS || task_port == MACH_PORT_NULL {
+                return Err(format!(
+                    "mach2::task_for_pid({pid}) failed (kern_return={kr}; macOS requires entitlements or root)"
+                ));
+            }
+            Ok(Self {
+                pid,
+                task_port,
+                detached: false,
+            })
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::ptrace;
+            use nix::sys::wait::waitpid;
+            use nix::unistd::Pid;
+
+            let raw_pid = i32::try_from(pid).map_err(|_| format!("PID {pid} out of range"))?;
+            let nix_pid = Pid::from_raw(raw_pid);
+            ptrace::attach(nix_pid)
+                .map_err(|e| format!("ptrace(PTRACE_ATTACH, {pid}) failed: {e}"))?;
+            let _ = waitpid(nix_pid, None);
+            Ok(Self {
+                pid,
+                nix_pid,
+                detached: false,
+            })
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = pid;
+            Err("Native live OS attach is supported on macOS and Linux; use GdbRspClient on this platform.".into())
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Read live memory from the attached process (bounded to 16 MiB).
+    pub fn read_memory(&self, address: u64, len: usize) -> Result<Vec<u8>, String> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if len > 16 * 1024 * 1024 {
+            return Err("Live memory read exceeds 16 MiB bound.".into());
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::vm::mach_vm_read_overwrite;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            let mut buf = vec![0u8; len];
+            let mut out_size: mach_vm_size_t = 0;
+            let kr = unsafe {
+                mach_vm_read_overwrite(
+                    self.task_port,
+                    address as mach_vm_address_t,
+                    len as mach_vm_size_t,
+                    buf.as_mut_ptr() as mach_vm_address_t,
+                    &mut out_size,
+                )
+            };
+            if kr != KERN_SUCCESS {
+                return Err(format!(
+                    "mach_vm_read_overwrite at 0x{address:x} failed (kern_return={kr})"
+                ));
+            }
+            let actual = usize::try_from(out_size).unwrap_or(len).min(len);
+            buf.truncate(actual);
+            Ok(buf)
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::ptrace;
+
+            let word_size = std::mem::size_of::<usize>();
+            let mut out = Vec::with_capacity(len);
+            let mut cursor = address;
+            while out.len() < len {
+                let aligned = cursor & !(word_size as u64 - 1);
+                let skip = (cursor - aligned) as usize;
+                let word = ptrace::read(self.nix_pid, aligned as ptrace::AddressType)
+                    .map_err(|e| format!("ptrace read at 0x{aligned:x} failed: {e}"))?;
+                let bytes = word.to_ne_bytes();
+                let take = (bytes.len() - skip).min(len - out.len());
+                out.extend_from_slice(&bytes[skip..skip + take]);
+                cursor = cursor.saturating_add(take as u64);
+            }
+            Ok(out)
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = address;
+            Err("Native live memory read unsupported on this target.".into())
+        }
+    }
+
+    pub fn suspend(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::task::task_suspend;
+            let kr = unsafe { task_suspend(self.task_port) };
+            if kr != KERN_SUCCESS {
+                return Err(format!("task_suspend failed (kern_return={kr})"));
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::signal::{Signal, kill};
+            kill(self.nix_pid, Signal::SIGSTOP).map_err(|e| format!("SIGSTOP failed: {e}"))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err("Native suspend unsupported on this target.".into())
+        }
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::task::task_resume;
+            let kr = unsafe { task_resume(self.task_port) };
+            if kr != KERN_SUCCESS {
+                return Err(format!("task_resume failed (kern_return={kr})"));
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::ptrace;
+            use nix::sys::signal::Signal;
+            ptrace::cont(self.nix_pid, Option::<Signal>::None)
+                .map_err(|e| format!("ptrace(PTRACE_CONT) failed: {e}"))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err("Native resume unsupported on this target.".into())
+        }
+    }
+
+    pub fn detach(mut self) -> Result<(), String> {
+        self.detach_inner()
+    }
+
+    fn detach_inner(&mut self) -> Result<(), String> {
+        if self.detached {
+            return Ok(());
+        }
+        self.detached = true;
+
+        #[cfg(target_os = "macos")]
+        {
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::port::MACH_PORT_NULL;
+            use mach2::traps::mach_task_self;
+            if self.task_port != MACH_PORT_NULL {
+                unsafe {
+                    mach_port_deallocate(mach_task_self(), self.task_port);
+                }
+                self.task_port = MACH_PORT_NULL;
+            }
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::ptrace;
+            use nix::sys::signal::Signal;
+            ptrace::detach(self.nix_pid, Option::<Signal>::None)
+                .map_err(|e| format!("ptrace(PTRACE_DETACH) failed: {e}"))
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for NativeProcessHandle {
+    fn drop(&mut self) {
+        let _ = self.detach_inner();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +532,22 @@ mod tests {
         assert_eq!(dbg.emulator().get_reg("rax"), 0);
         assert!(validate_live_attach_consent(1234, false).is_err());
         assert!(validate_live_attach_consent(1234, true).is_ok());
+
+        // Consent & validation gates for live OS attach
+        assert!(NativeProcessHandle::attach(1234, false).is_err());
+        assert!(NativeProcessHandle::attach(0, true).is_err());
+
+        #[cfg(target_os = "macos")]
+        {
+            let marker: [u8; 4] = [0xDE, 0xAD, 0xC0, 0xDE];
+            let self_pid = std::process::id();
+            if let Ok(handle) = NativeProcessHandle::attach(self_pid, true) {
+                assert_eq!(handle.pid(), self_pid);
+                let ptr = marker.as_ptr() as u64;
+                let mem = handle.read_memory(ptr, marker.len()).unwrap();
+                assert_eq!(mem, marker);
+                handle.detach().unwrap();
+            }
+        }
     }
 }

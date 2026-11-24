@@ -168,7 +168,10 @@ impl Analysis {
             .enumerate()
             .map(|(index, function)| (function.start, index))
             .collect();
-        let outgoing = collect_references(&instructions, &layout);
+        let mut outgoing = collect_references(&instructions, &layout);
+        outgoing.extend(discover_jump_tables(&instructions, &layout, payload));
+        outgoing.sort_unstable();
+        outgoing.dedup();
         let mut incoming = BTreeMap::<u64, Vec<_>>::new();
         for &reference in &outgoing {
             incoming.entry(reference.to).or_default().push(reference);
@@ -379,12 +382,13 @@ fn collect_functions(instructions: &[Instruction], layout: &Layout) -> Vec<Funct
     };
 
     for symbol in &layout.symbols {
-        if let Some(address) = symbol.address {
-            if symbol.kind == SymbolKind::Function && is_instruction(address) {
-                seeds
-                    .entry(address)
-                    .or_insert_with(|| (symbol.name.clone(), symbol.size, "Symbol table"));
-            }
+        if let Some(address) = symbol.address
+            && symbol.kind == SymbolKind::Function
+            && is_instruction(address)
+        {
+            seeds
+                .entry(address)
+                .or_insert_with(|| (symbol.name.clone(), symbol.size, "Symbol table"));
         }
     }
     for &address in &layout.function_starts {
@@ -537,15 +541,15 @@ fn collect_references(instructions: &[Instruction], layout: &Layout) -> Vec<Refe
                     pages.insert(destination, (page, address));
                 }
             } else {
-                if instruction.mnemonic == "add" && !instruction.operands.contains("lsl") {
-                    if let Some(&(page, origin)) = pages.get(source) {
-                        if address.saturating_sub(origin) <= 24 {
-                            data_target = operands
-                                .next()
-                                .and_then(immediate)
-                                .and_then(|offset| page.checked_add(offset));
-                        }
-                    }
+                if instruction.mnemonic == "add"
+                    && !instruction.operands.contains("lsl")
+                    && let Some(&(page, origin)) = pages.get(source)
+                    && address.saturating_sub(origin) <= 24
+                {
+                    data_target = operands
+                        .next()
+                        .and_then(immediate)
+                        .and_then(|offset| page.checked_add(offset));
                 }
                 pages.remove(destination);
             }
@@ -564,6 +568,214 @@ fn collect_references(instructions: &[Instruction], layout: &Layout) -> Vec<Refe
     references.sort_unstable();
     references.dedup();
     references
+}
+
+fn parse_operand_addr(insn: &Instruction) -> Option<u64> {
+    if let Some(target) = insn.data_target {
+        return Some(target);
+    }
+    let ops = insn.operands.as_str();
+    if let (Some(l), Some(r)) = (ops.find('['), ops.rfind(']'))
+        && l < r
+    {
+        let inner = ops[l + 1..r].trim();
+        if let Some(addr) = immediate(inner) {
+            return Some(addr);
+        }
+        if let Some(rest) = inner.strip_prefix("rip").map(str::trim) {
+            if let Some(disp) = rest.strip_prefix('+').map(str::trim).and_then(immediate) {
+                return insn
+                    .address
+                    .checked_add(u64::from(insn.size))
+                    .and_then(|next| next.checked_add(disp));
+            }
+            if let Some(disp) = rest.strip_prefix('-').map(str::trim).and_then(immediate) {
+                return insn
+                    .address
+                    .checked_add(u64::from(insn.size))
+                    .and_then(|next| next.checked_sub(disp));
+            }
+        }
+    }
+    ops.split(',')
+        .next_back()
+        .map(str::trim)
+        .and_then(immediate)
+}
+
+fn discover_jump_tables(
+    instructions: &[Instruction],
+    layout: &Layout,
+    payload: &[u8],
+) -> Vec<Reference> {
+    let mut jump_refs = Vec::new();
+    let ptr_bytes = match layout.architecture {
+        Architecture::X86
+        | Architecture::Arm
+        | Architecture::Thumb
+        | Architecture::RiscV32
+        | Architecture::Mips32
+        | Architecture::Avr => 4,
+        _ => 8,
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s: [u8; 4] = payload.get(off..off + 4)?.try_into().ok()?;
+        Some(match layout.endian {
+            binary::Endian::Little => u32::from_le_bytes(s),
+            binary::Endian::Big => u32::from_be_bytes(s),
+        })
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let s: [u8; 8] = payload.get(off..off + 8)?.try_into().ok()?;
+        Some(match layout.endian {
+            binary::Endian::Little => u64::from_le_bytes(s),
+            binary::Endian::Big => u64::from_be_bytes(s),
+        })
+    };
+
+    for (idx, insn) in instructions.iter().enumerate() {
+        if insn.flow != Flow::Jump || insn.target.is_some() || insn.operands.trim().is_empty() {
+            continue;
+        }
+        let Some(jmp_sec) = layout.section(insn.address) else {
+            continue;
+        };
+        let jmp_sec_end = jmp_sec.address.saturating_add(jmp_sec.file_size as u64);
+        let window_start = idx.saturating_sub(16);
+
+        let mut bound: Option<usize> = None;
+        let mut table_candidates: Vec<u64> = Vec::new();
+        let mut arm64_pages: HashMap<String, (u64, u64)> = HashMap::new();
+
+        for prev in &instructions[window_start..idx] {
+            if matches!(prev.mnemonic.as_str(), "cmp" | "sub" | "subs")
+                && let Some(imm) = prev.operands.split(',').nth(1).and_then(immediate)
+                && (1..=512).contains(&imm)
+            {
+                bound = Some(imm as usize + 1);
+            }
+            if layout.architecture == Architecture::Arm64 {
+                let mut ops = prev.operands.split(',').map(str::trim);
+                let dst = ops.next().unwrap_or_default();
+                let src = ops.next().unwrap_or_default();
+                if prev.mnemonic == "adrp"
+                    && let Some(page) = immediate(src)
+                {
+                    arm64_pages.insert(dst.to_owned(), (page, prev.address));
+                } else if prev.mnemonic == "add"
+                    && !prev.operands.contains("lsl")
+                    && let Some(&(page, origin)) = arm64_pages.get(src)
+                    && prev.address.saturating_sub(origin) <= 32
+                    && let Some(off) = ops.next().and_then(immediate)
+                    && let Some(addr) = page.checked_add(off)
+                    && layout.file_offset(addr).is_some()
+                {
+                    table_candidates.push(addr);
+                }
+            }
+            if prev.flow == Flow::Linear
+                && let Some(addr) =
+                    parse_operand_addr(prev).filter(|&a| layout.file_offset(a).is_some())
+            {
+                table_candidates.push(addr);
+            }
+        }
+
+        let max_entries = bound.unwrap_or(64).clamp(2, 513);
+        let is_valid_case_target = |addr: u64| -> bool {
+            addr >= jmp_sec.address
+                && addr < jmp_sec_end
+                && instructions
+                    .binary_search_by_key(&addr, |row| row.address)
+                    .is_ok()
+        };
+
+        'tables: for table_addr in table_candidates.into_iter().rev() {
+            let Some(base_off) = layout.file_offset(table_addr) else {
+                continue;
+            };
+
+            // Encoding 1: Pointer-sized absolute targets
+            let mut abs_targets = Vec::new();
+            for i in 0..max_entries {
+                let off = base_off + i * ptr_bytes;
+                let candidate = if ptr_bytes == 8 {
+                    read_u64(off)
+                } else {
+                    read_u32(off).map(u64::from)
+                };
+                if let Some(target) = candidate.filter(|&t| is_valid_case_target(t)) {
+                    abs_targets.push(target);
+                } else {
+                    break;
+                }
+            }
+            if abs_targets.len() >= 2 {
+                for to in abs_targets {
+                    jump_refs.push(Reference {
+                        from: insn.address,
+                        to,
+                        kind: ReferenceKind::Branch,
+                    });
+                }
+                break 'tables;
+            }
+
+            // Encoding 2: Signed 32-bit table-relative offsets (PIC jump table)
+            let mut rel32_targets = Vec::new();
+            for i in 0..max_entries {
+                let off = base_off + i * 4;
+                if let Some(raw) = read_u32(off) {
+                    let target = table_addr.wrapping_add(raw as i32 as i64 as u64);
+                    if is_valid_case_target(target) {
+                        rel32_targets.push(target);
+                        continue;
+                    }
+                }
+                break;
+            }
+            if rel32_targets.len() >= 2 {
+                for to in rel32_targets {
+                    jump_refs.push(Reference {
+                        from: insn.address,
+                        to,
+                        kind: ReferenceKind::Branch,
+                    });
+                }
+                break 'tables;
+            }
+
+            // Encoding 3: Compact 16-bit scaled offsets (* 4 relative to table base)
+            let mut rel16_targets = Vec::new();
+            for i in 0..max_entries {
+                let off = base_off + i * 2;
+                let Some(pair) = payload.get(off..off + 2).and_then(|s| s.try_into().ok()) else {
+                    break;
+                };
+                let signed = match layout.endian {
+                    binary::Endian::Little => i16::from_le_bytes(pair),
+                    binary::Endian::Big => i16::from_be_bytes(pair),
+                };
+                let target = table_addr.wrapping_add(i64::from(signed).wrapping_mul(4) as u64);
+                if is_valid_case_target(target) {
+                    rel16_targets.push(target);
+                } else {
+                    break;
+                }
+            }
+            if rel16_targets.len() >= 2 {
+                for to in rel16_targets {
+                    jump_refs.push(Reference {
+                        from: insn.address,
+                        to,
+                        kind: ReferenceKind::Branch,
+                    });
+                }
+                break 'tables;
+            }
+        }
+    }
+    jump_refs
 }
 
 fn collect_strings(layout: &Layout, data: &[u8]) -> Vec<TextString> {
@@ -1040,5 +1252,55 @@ mod tests {
         assert_eq!(windows.default_address(), 0x140001000);
         assert_eq!(windows.layout.file_offset(0x140001001), Some(0x201));
         assert_eq!(windows.instructions[1].mnemonic, "ret");
+    }
+
+    #[test]
+    fn discovers_indirect_jump_table_targets() {
+        // x86-64 switch dispatcher at 0x2000 with 3 relative i32 jump-table entries at 0x2034:
+        //   0x2000: 83 F8 02          cmp eax, 2
+        //   0x2003: 77 1B             ja 0x2020
+        //   0x2005: 48 8D 0D 28 00 00 00  lea rcx, [rip + 0x28] -> 0x2034
+        //   0x200C: 48 63 04 81       movsxd rax, dword ptr [rcx + rax*4]
+        //   0x2010: 48 01 C8          add rax, rcx
+        //   0x2013: FF E0             jmp rax
+        //   0x2015..0x2020: nops/ret
+        //   0x2020: case 0 (mov eax, 10; ret)
+        //   0x2026: case 1 (mov eax, 20; ret)
+        //   0x202C: case 2 (mov eax, 30; ret)
+        //   0x2032..0x2034: nop; nop
+        //   0x2034: [-20i32, -14i32, -8i32]
+        let mut raw = vec![
+            0x83, 0xF8, 0x02, // cmp eax, 2
+            0x77, 0x1B, // ja 0x2020
+            0x48, 0x8D, 0x0D, 0x28, 0x00, 0x00, 0x00, // lea rcx, [rip + 0x28]
+            0x48, 0x63, 0x04, 0x81, // movsxd rax, [rcx + rax*4]
+            0x48, 0x01, 0xC8, // add rax, rcx
+            0xFF, 0xE0, // jmp rax
+        ];
+        raw.resize(0x20, 0x90);
+        raw.extend_from_slice(&[0xB8, 10, 0, 0, 0, 0xC3]); // 0x2020
+        raw.extend_from_slice(&[0xB8, 20, 0, 0, 0, 0xC3]); // 0x2026
+        raw.extend_from_slice(&[0xB8, 30, 0, 0, 0, 0xC3]); // 0x202C
+        raw.extend_from_slice(&[0x90, 0x90]); // 0x2032..0x2034
+        for rel in [-20i32, -14i32, -8i32] {
+            raw.extend_from_slice(&rel.to_le_bytes());
+        }
+
+        let analysis = Analysis::analyze(
+            raw.into(),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::X86_64,
+                base: 0x2000,
+            }),
+        )
+        .unwrap();
+        let targets: Vec<u64> = analysis
+            .outgoing(0x2013, 0x2014)
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Branch)
+            .map(|r| r.to)
+            .collect();
+        assert_eq!(targets, vec![0x2020, 0x2026, 0x202C]);
     }
 }

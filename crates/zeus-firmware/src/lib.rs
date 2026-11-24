@@ -9,7 +9,8 @@ pub use embedded_meta::{SvdMap, SvdRegister, decompile_dtb_to_dts, parse_cmsis_s
 pub use extract::{ExtractionNode, ExtractionTree, extract_recursive};
 pub use forensics::{ByteClass, HilbertMap, TriageFinding, chi_square, hilbert_map, triage_bytes};
 pub use fs::{
-    FsEntry, PartitionEntry, parse_cpio_newc, parse_partitions, parse_squashfs, parse_tar,
+    FsEntry, PartitionEntry, parse_cpio_newc, parse_ext, parse_fat, parse_partitions,
+    parse_squashfs, parse_tar, parse_uefi_ffs,
 };
 
 use flate2::bufread::GzDecoder;
@@ -409,15 +410,17 @@ fn uefi(bytes: &[u8], signature: usize) -> Option<Region> {
         return None;
     }
     let checksum = remaining[..header_size]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .fold(0_u16, |sum, pair| {
-            sum.wrapping_add(u16::from_le_bytes([pair[0], pair[1]]))
+            sum.wrapping_add(u16::from_le_bytes(*pair))
         });
     if checksum != 0 {
         return None;
     }
     let mut block_bytes = 0_u64;
-    for record in remaining[56..header_size].chunks_exact(8) {
+    for record in remaining[56..header_size].as_chunks::<8>().0 {
         let count = u64::from(le32(record, 0)?);
         let size = u64::from(le32(record, 4)?);
         if (count, size) == (0, 0) {
@@ -486,9 +489,9 @@ fn device_tree(bytes: &[u8], offset: usize) -> Option<Region> {
         || be32(remaining, 24)? > 17
         || length > remaining.len()
         || reservations < 40
-        || reservations % 8 != 0
+        || !reservations.is_multiple_of(8)
         || reservations.checked_add(16)? > structure
-        || structure % 4 != 0
+        || !structure.is_multiple_of(4)
         || structure_length < 12
         || structure.checked_add(structure_length)? > strings
         || strings.checked_add(strings_length)? > length
@@ -522,7 +525,7 @@ fn cortex_m(bytes: &[u8], range: Range<usize>) -> Option<Region> {
     let vectors = image.get(..64)?;
     let stack = le32(vectors, 0)?;
     let reset = le32(vectors, 4)?;
-    if !(0x2000_0000..=0x4000_0000).contains(&stack) || stack % 8 != 0 || reset & 1 == 0 {
+    if !(0x2000_0000..=0x4000_0000).contains(&stack) || !stack.is_multiple_of(8) || reset & 1 == 0 {
         return None;
     }
     let base: u64 = [0x0800_0000, 0x1000_0000, 0x6000_0000, 0]
@@ -535,7 +538,7 @@ fn cortex_m(bytes: &[u8], range: Range<usize>) -> Option<Region> {
     let reset = (u64::from(reset & !1) - base) as usize;
     let mut code_start = reset;
     let mut handlers = 1;
-    for vector in vectors[8..].chunks_exact(4) {
+    for vector in vectors[8..].as_chunks::<4>().0 {
         let address = le32(vector, 0)?;
         if matches!(address, 0 | u32::MAX) {
             continue;
@@ -774,9 +777,13 @@ mod tests {
         volume[55] = 2;
         put(volume, 56, &1_u32.to_le_bytes());
         put(volume, 60, &512_u32.to_le_bytes());
-        let checksum = volume[..72].chunks_exact(2).fold(0_u16, |sum, pair| {
-            sum.wrapping_sub(u16::from_le_bytes([pair[0], pair[1]]))
-        });
+        let checksum = volume[..72]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .fold(0_u16, |sum, pair| {
+                sum.wrapping_sub(u16::from_le_bytes(*pair))
+            });
         put(volume, 50, &checksum.to_le_bytes());
 
         let filesystem = &mut image[512..768];

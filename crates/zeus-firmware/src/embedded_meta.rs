@@ -133,8 +133,10 @@ fn format_fdt_value(bytes: &[u8]) -> String {
     }
     if bytes.len().is_multiple_of(4) && bytes.len() <= 64 {
         let cells: Vec<String> = bytes
-            .chunks_exact(4)
-            .map(|c| format!("0x{:x}", u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| format!("0x{:x}", u32::from_be_bytes(*c)))
             .collect();
         return format!("<{}>", cells.join(" "));
     }

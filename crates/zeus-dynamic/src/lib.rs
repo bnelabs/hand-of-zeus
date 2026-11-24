@@ -9,10 +9,12 @@ pub use emu::{
     EmuResult, EmuSnapshot, EmuStopReason, ZirEmulator, emulate_analysis_function,
     lift_analysis_function,
 };
-pub use gdb_rsp::{GdbRspClient, StopReply};
+pub use gdb_rsp::{
+    GdbRspClient, RegisterDesc, StopReply, decode_g_packet, parse_target_xml_registers,
+};
 pub use native::{
-    EmulatedDebugSession, NativePlatformInfo, TraceOverlay, native_platform_info,
-    validate_live_attach_consent,
+    EmulatedDebugSession, NativePlatformInfo, NativeProcessHandle, TraceOverlay,
+    native_platform_info, validate_live_attach_consent,
 };
 pub use taint::{
     Interval, IntervalReport, OpaquePredicate, TaintReport, TaintSinkHit, TaintSinkKind,

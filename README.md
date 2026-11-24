@@ -10,23 +10,23 @@ Select **Open file** or drop a binary, firmware image, package, or saved project
 
 Choose **Inspect firmware** to scan an image and compute Shannon entropy and Chi-square uniformity:
 
-- **Validated region scanning:** U-Boot, UEFI Firmware Volumes, SquashFS, Flattened Device Tree (DTB), gzip, XZ/LZMA, Zstd, BZip2, LZ4, CPIO `newc`, RomFS, Android Boot/Sparse, embedded ELF/PE/Mach-O, and Cortex-M Thumb vector hints.
-- **Recursive Matryoshka extraction & decompression:** Pure-Rust unpacking of SquashFS 4.0, CPIO, TAR, GPT/MBR, and compressed streams with SHA-256 cycle detection and zip-bomb budget guards.
-- **Embedded metadata & secret triage:** Spec-exact DTB-to-DTS decompilation, ARM CMSIS-SVD peripheral register parsing, secret/credential/key scanning, and **2D Hilbert space-filling curve maps** in **Analysis → Security, YARA-X & Forensics**.
+- **Validated region scanning:** U-Boot, UEFI Firmware Volumes (`_FVH`), SquashFS (gzip, LZ4, XZ, LZMA, Zstd in pure Rust), Flattened Device Tree (DTB), gzip, XZ/LZMA, Zstd, BZip2, LZ4, CPIO `newc`, RomFS, Android Boot/Sparse, embedded ELF/PE/Mach-O, and Cortex-M Thumb vector hints.
+- **Recursive Matryoshka extraction & decompression:** Pure-Rust unpacking of SquashFS 4.0 (BE & LE), CPIO, TAR, FAT12/16/32, EXT2/3/4, UEFI PI FFS, GPT/MBR, and compressed streams with SHA-256 cycle detection and zip-bomb budget guards.
+- **Embedded metadata & secret triage:** Spec-exact DTB-to-DTS decompilation, ARM CMSIS-SVD peripheral register parsing, secret/credential/key scanning, and **2D Hilbert space-filling curve maps** in **Analysis → Firmware & Forensics**.
 
 ## Disassembly, SSA Decompiler & Types
 
-Open Mach-O (including debug info/unwind metadata), ELF (`.eh_frame` + DWARF), Windows PE (`.pdata`, exports/imports, TLS callbacks, PDB), or raw machine code across **10 pure-Rust architectures**: **ARM64, ARM, Thumb, x86, x86-64, RISC-V 32/64, MIPS32/64, and AVR**, with C++/Rust/MSVC symbol demangling.
+Open Mach-O (including debug info/unwind metadata), ELF (`.eh_frame` + DWARF), Windows PE (`.pdata`, exports/imports, TLS callbacks, PDB), or raw machine code across **10 pure-Rust architectures**: **ARM64, ARM, Thumb, x86, x86-64, RISC-V 32/64, MIPS32/64, and AVR**, with C++/Rust/MSVC symbol demangling, byte-proportional section decode budgets, and switch jump-table recovery.
 
-- Choose **Pseudocode** (`F5`) to decompile functions. Switch between the fast direct decompiler and the **ZIR SSA Decompiler** (**Analysis → Use ZIR SSA Decompiler**) which lifts machine instructions to Zeus IR, builds minimal SSA ($\phi$-nodes), runs constant folding/copy propagation/DCE, and structures `if`/`else`/`do-while` blocks.
+- Choose **Pseudocode** (`F5`) to decompile functions. Switch between the fast direct decompiler and the **ZIR SSA Decompiler** (**Analysis → Use ZIR SSA Decompiler**) which lifts machine instructions (including conditional selects and pre/post-indexed memory addressing) to Zeus IR, builds minimal SSA ($\phi$-nodes), folds same-block pure expressions, resolves ABI call arguments and `TypeLibrary` struct field dereferences, and structures `if`/`else`/`while`/`switch` blocks.
 - Open **Analysis → Types & C Header Editor** to parse C structs, unions, enums, typedefs, and prototypes, compute ABI layouts, and apply parameter/type signatures directly to SSA pseudocode.
-- Use **Analysis → Security, YARA-X & Forensics** to run bundled crypto/PEM **YARA-X** rules, custom YARA-X rules, or `.zsig` masked byte patterns.
+- Open **Analysis → Emulation & Taint**, **Script Console**, or **Binary Diffing** in the workstation UI alongside interactive **CFG Zoom** controls and runtime **Trace Overlays**, or run **Security, YARA-X & Forensics** (`yara-x`, `.zsig` signatures, secret triage, 2D Hilbert entropy maps).
 
 ## Patching, Structural BinDiff & Emulation
 
-- **Non-Destructive Patching & In-Place Assembler:** Open **Analysis → Patch Manager & Assembler** to assemble x86/x86-64/ARM64/ARM/Thumb/RISC-V instructions or record NOP/hex patches into a copy-on-write `PatchLayer`. Toggle, undo, or export patched binaries (including Windows PE `CheckSum` recalculation).
-- **Structural Binary Diffing (`zeus-analysis::bindiff` / `zeus_diff`):** Match functions across two binary revisions by symbol name, mnemonic hashes, CFG topology, and callee fingerprints with instruction-level diffing, alongside raw byte-range comparison (**Analysis → Compare files**).
-- **Pure-Rust Dynamic Engine (`zeus-dynamic`):** Execute lifted ZIR functions across any ISA inside `ZirEmulator` (with CoW RAM overlay, snapshots & time-travel rewind, API call stubs, and automated decrypted-string recovery), track source-to-sink dataflow via forward ZIR taint propagation and interval opaque-predicate detection, or connect directly to QEMU/OpenOCD/`gdbserver` over the built-in pure-Rust **GDB Remote Serial Protocol (RSP)** client.
+- **Non-Destructive Patching & In-Place Assembler:** Open **Analysis → Patch Manager & Assembler** to assemble x86/x86-64 (`push`/`pop`/`add`/`sub`/`cmp`/`test`/`jcc`+), ARM64 (`add`/`sub`/`cmp`/`b.<cond>`/`cbz`/`cbnz`+), ARM/Thumb/RISC-V instructions or record NOP/hex patches into a copy-on-write `PatchLayer` persisted transactionally in `.zeusdb` with full Undo/Redo history (`⌘Z`/`⌘⇧Z`). Export patched binaries with Windows PE `CheckSum` and Mach-O SHA-256 `CS_CodeDirectory` ad-hoc re-signing.
+- **Structural Binary Diffing (`zeus-analysis::bindiff` / `zeus_diff`):** Match functions across two binary revisions by symbol name, mnemonic hashes, CFG topology, and callee fingerprints with instruction-level diffing, alongside interactive UI comparison and raw byte-range comparison (**Analysis → Compare files**).
+- **Pure-Rust Dynamic Engine (`zeus-dynamic`):** Execute lifted ZIR functions across any ISA inside `ZirEmulator` (with CoW RAM overlay, snapshots & time-travel rewind, API call stubs, and automated decrypted-string recovery), track source-to-sink dataflow via forward ZIR taint propagation and interval opaque-predicate detection, connect to QEMU/OpenOCD/`gdbserver` over **GDB RSP** (including `qXfer:features:read:target.xml`), or attach to local processes with explicit user consent (`mach2` on macOS, `nix` ptrace on Linux).
 
 ## Packages and bytecode
 

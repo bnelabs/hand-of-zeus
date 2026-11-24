@@ -13,5 +13,4 @@ yaxpeax-arch.workspace = true
 yaxpeax-arch-02 = { package = "yaxpeax-arch", version = "0.2" }
 yaxpeax-arm.workspace = true
 yaxpeax-avr.workspace = true
-yaxpeax-mips.workspace = true
 zeus-core.workspace = true

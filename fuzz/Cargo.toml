@@ -1,0 +1,22 @@
+[package]
+name = "zeus-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+zeus-arch = { path = "../crates/zeus-arch" }
+zeus-core = { path = "../crates/zeus-core" }
+zeus-firmware = { path = "../crates/zeus-firmware" }
+zeus-formats = { path = "../crates/zeus-formats" }
+
+[[bin]]
+name = "parse_all"
+path = "fuzz_targets/parse_all.rs"
+test = false
+doc = false
+bench = false

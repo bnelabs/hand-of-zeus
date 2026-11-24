@@ -333,6 +333,7 @@ impl Interval {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, other: Self) -> Self {
         match (
             self.min.checked_add(other.min),
@@ -343,6 +344,7 @@ impl Interval {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, other: Self) -> Self {
         if self.min >= other.max {
             Self {

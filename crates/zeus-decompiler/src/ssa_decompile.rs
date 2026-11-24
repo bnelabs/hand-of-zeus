@@ -524,12 +524,9 @@ impl<'a> Emitter<'a> {
     ) -> Option<usize> {
         let left_reach = self.reachable_within(left, stop_at);
         let right_reach = self.reachable_within(right, stop_at);
-        for &cand in &left_reach {
-            if cand != header && right_reach.contains(&cand) && self.dom.dominates(header, cand) {
-                return Some(cand);
-            }
-        }
-        None
+        left_reach.iter().copied().find(|&cand| {
+            cand != header && right_reach.contains(&cand) && self.dom.dominates(header, cand)
+        })
     }
 
     fn find_multi_merge(
@@ -546,16 +543,14 @@ impl<'a> Emitter<'a> {
             .map(|&a| self.reachable_within(a, stop_at).into_iter().collect())
             .collect();
         let first = sets.remove(0);
-        for cand in self.reachable_within(arms[0], stop_at) {
-            if cand != header
-                && first.contains(&cand)
-                && sets.iter().all(|s| s.contains(&cand))
-                && self.dom.dominates(header, cand)
-            {
-                return Some(cand);
-            }
-        }
-        None
+        self.reachable_within(arms[0], stop_at)
+            .into_iter()
+            .find(|&cand| {
+                cand != header
+                    && first.contains(&cand)
+                    && sets.iter().all(|s| s.contains(&cand))
+                    && self.dom.dominates(header, cand)
+            })
     }
 
     fn reachable_within(&self, start: usize, stop_at: Option<usize>) -> Vec<usize> {
@@ -659,12 +654,12 @@ impl<'a> Emitter<'a> {
                 let key = (out.space, out.offset, out.version);
                 let total_uses = self.use_counts.get(&key).copied().unwrap_or(0);
                 // Only auto-inline temps or single-use SSA variables inside the same block
-                if total_uses == 1 || out.space == Space::Temp {
-                    if let Some(rhs_expr) = self.build_pure_expr(insn, &resolved) {
-                        def_index_map.insert(key, (idx, insn.op));
-                        def_mem_epoch.insert(key, last_mem_effect);
-                        env.insert(key, rhs_expr);
-                    }
+                if (total_uses == 1 || out.space == Space::Temp)
+                    && let Some(rhs_expr) = self.build_pure_expr(insn, &resolved)
+                {
+                    def_index_map.insert(key, (idx, insn.op));
+                    def_mem_epoch.insert(key, last_mem_effect);
+                    env.insert(key, rhs_expr);
                 }
             }
         }
@@ -1025,10 +1020,10 @@ impl<'a> Emitter<'a> {
                     .map(identifier)
                     .unwrap_or_else(|| format!("sub_{target_addr:X}"));
                 let args = self.collect_call_args(raw_name, live_args);
-                if let Some(&r0) = self.abi_regs.first() {
-                    if let Some(ref d) = out {
-                        live_args.insert(r0.to_owned(), d.clone());
-                    }
+                if let Some(&r0) = self.abi_regs.first()
+                    && let Some(ref d) = out
+                {
+                    live_args.insert(r0.to_owned(), d.clone());
                 }
                 let call_expr = format!("{callee}({})", args.join(", "));
                 let line = match out {

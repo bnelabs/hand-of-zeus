@@ -127,10 +127,22 @@ fn expand_into(parent: &mut ExtractionNode, bytes: &[u8], budget: &mut Budget) {
         attach_fs_entries(parent, "TAR", entries, budget);
         return;
     }
-    if bytes.starts_with(b"hsqs")
+    if (bytes.starts_with(b"hsqs") || bytes.starts_with(b"sqsh"))
         && let Ok(entries) = fs::parse_squashfs(bytes, 512, budget.remaining())
     {
         attach_fs_entries(parent, "SquashFS", entries, budget);
+        return;
+    }
+    if let Ok(entries) = fs::parse_fat(bytes, 512, budget.remaining()) {
+        attach_fs_entries(parent, "FAT", entries, budget);
+        return;
+    }
+    if let Ok(entries) = fs::parse_ext(bytes, 512, budget.remaining()) {
+        attach_fs_entries(parent, "EXT", entries, budget);
+        return;
+    }
+    if let Ok(entries) = fs::parse_uefi_ffs(bytes, 512, budget.remaining()) {
+        attach_fs_entries(parent, "UEFI FFS", entries, budget);
         return;
     }
 
@@ -191,6 +203,26 @@ fn expand_into(parent: &mut ExtractionNode, bytes: &[u8], budget: &mut Budget) {
                     };
                     budget.total_nodes += 1;
                     attach_fs_entries(&mut container, "SquashFS", entries, budget);
+                    parent.children.push(container);
+                }
+            }
+            Kind::Uefi => {
+                if let Some(range) = region.sized_range()
+                    && let Ok(entries) =
+                        fs::parse_uefi_ffs(&bytes[range.clone()], 512, budget.remaining())
+                {
+                    let mut container = ExtractionNode {
+                        path: format!("{}/uefi_{idx}_0x{:x}", parent.path, region.offset),
+                        kind: "UEFI Firmware Volume".into(),
+                        source_offset: region.offset,
+                        size: range.len(),
+                        sha256: sha256_hex(&bytes[range]),
+                        depth: parent.depth + 1,
+                        children: Vec::new(),
+                        payload: Vec::new(),
+                    };
+                    budget.total_nodes += 1;
+                    attach_fs_entries(&mut container, "UEFI FFS", entries, budget);
                     parent.children.push(container);
                 }
             }

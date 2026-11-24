@@ -69,14 +69,15 @@ fn constant_fold_and_simplify(func: &mut ZirFunction) -> usize {
                 let a = &insn.inputs[0];
                 let b = &insn.inputs[1];
                 // Constant folding
-                if a.space == Space::Constant && b.space == Space::Constant {
-                    if let Some(res) = eval_const_binop(insn.op, a.offset, b.offset) {
-                        let size = insn.output.as_ref().map_or(a.size, |o| o.size);
-                        insn.op = Op::Copy;
-                        insn.inputs = vec![VarNode::constant(mask_width(res, size), size)];
-                        changes += 1;
-                        continue;
-                    }
+                if a.space == Space::Constant
+                    && b.space == Space::Constant
+                    && let Some(res) = eval_const_binop(insn.op, a.offset, b.offset)
+                {
+                    let size = insn.output.as_ref().map_or(a.size, |o| o.size);
+                    insn.op = Op::Copy;
+                    insn.inputs = vec![VarNode::constant(mask_width(res, size), size)];
+                    changes += 1;
+                    continue;
                 }
                 // Algebraic identities
                 if let Some(simplified) = simplify_identity(insn.op, a, b) {

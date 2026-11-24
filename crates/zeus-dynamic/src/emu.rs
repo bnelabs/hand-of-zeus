@@ -335,10 +335,7 @@ impl ZirEmulator {
             return self.get_reg(trimmed);
         }
         // Normalize commas and +/- spacing so we can sum signed terms cleanly
-        let normalized = trimmed
-            .replace(',', " + ")
-            .replace('+', " + ")
-            .replace('-', " - ");
+        let normalized = trimmed.replace([',', '+'], " + ").replace('-', " - ");
         let tokens: Vec<&str> = normalized.split_whitespace().collect();
         let mut acc: u64 = 0;
         let mut sign: i64 = 1;
@@ -458,11 +455,11 @@ impl ZirEmulator {
             Op::Mul => self.write_arith(insn, in0().wrapping_mul(in1())),
             Op::UDiv => {
                 let d = in1();
-                self.write_arith(insn, if d == 0 { 0 } else { in0() / d })
+                self.write_arith(insn, in0().checked_div(d).unwrap_or(0))
             }
             Op::URem => {
                 let d = in1();
-                self.write_arith(insn, if d == 0 { 0 } else { in0() % d })
+                self.write_arith(insn, in0().checked_rem(d).unwrap_or(0))
             }
             Op::SDiv => {
                 let a = sign_extend(in0(), out_size);

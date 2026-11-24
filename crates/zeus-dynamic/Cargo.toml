@@ -6,8 +6,15 @@ license.workspace = true
 description = "Pure-Rust ZIR emulator, taint/symbolic analysis, GDB RSP client, and native debugger"
 
 [dependencies]
+roxmltree.workspace = true
 serde.workspace = true
 zeus-analysis.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true
 zeus-ir.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["ptrace", "signal", "process"] }

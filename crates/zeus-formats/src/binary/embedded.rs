@@ -201,7 +201,7 @@ fn macho_extent(data: &[u8]) -> Option<usize> {
     for _ in 0..count {
         let kind = commands.u32(cursor)?;
         let size = commands.u32(cursor + 4)? as usize;
-        if size < 8 || size % 4 != 0 {
+        if size < 8 || !size.is_multiple_of(4) {
             return None;
         }
         let command = commands.record(cursor, size)?;

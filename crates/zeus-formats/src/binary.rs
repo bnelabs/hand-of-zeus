@@ -296,31 +296,31 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
     layout.entry = text_address
         .zip(main_offset)
         .and_then(|(base, offset)| base.checked_add(offset));
-    if let Some((base, (offset, size))) = text_address.zip(starts) {
-        if let Some(encoded) = file.bytes(offset as usize, size as usize) {
-            let mut address = base;
-            let mut delta = 0_u64;
-            let mut shift = 0;
-            for &byte in encoded {
-                let Some(part) = u64::from(byte & 0x7f).checked_shl(shift) else {
-                    break;
-                };
-                delta |= part;
-                if byte & 0x80 != 0 {
-                    shift += 7;
-                    continue;
-                }
-                if delta == 0 || layout.function_starts.len() >= 500_000 {
-                    break;
-                }
-                let Some(next) = address.checked_add(delta) else {
-                    break;
-                };
-                address = next;
-                layout.function_starts.push(address);
-                delta = 0;
-                shift = 0;
+    if let Some((base, (offset, size))) = text_address.zip(starts)
+        && let Some(encoded) = file.bytes(offset as usize, size as usize)
+    {
+        let mut address = base;
+        let mut delta = 0_u64;
+        let mut shift = 0;
+        for &byte in encoded {
+            let Some(part) = u64::from(byte & 0x7f).checked_shl(shift) else {
+                break;
+            };
+            delta |= part;
+            if byte & 0x80 != 0 {
+                shift += 7;
+                continue;
             }
+            if delta == 0 || layout.function_starts.len() >= 500_000 {
+                break;
+            }
+            let Some(next) = address.checked_add(delta) else {
+                break;
+            };
+            address = next;
+            layout.function_starts.push(address);
+            delta = 0;
+            shift = 0;
         }
     }
     if let Some(table) = symbols {
@@ -593,10 +593,10 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
                 }
                 if tag == 1 {
                     let offset = record.word(if wide { 8 } else { 4 }, wide).unwrap();
-                    if let Ok(offset) = usize::try_from(offset) {
-                        if let Some(bytes) = strings.get(offset..) {
-                            layout.libraries.push(name(bytes));
-                        }
+                    if let Ok(offset) = usize::try_from(offset)
+                        && let Some(bytes) = strings.get(offset..)
+                    {
+                        layout.libraries.push(name(bytes));
                     }
                 }
                 continue;
@@ -826,54 +826,52 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
     if directory_count > 0 {
         let directory = optional.u32(directories).unwrap_or(0);
         let size = optional.u32(directories + 4).unwrap_or(0);
-        if directory != 0 {
-            if let Some(export) =
+        if directory != 0
+            && let Some(export) =
                 rva_offset(directory, &layout.sections).and_then(|at| file.record(at, 40))
-            {
-                let functions = rva_offset(export.u32(28).unwrap(), &layout.sections);
-                let names = rva_offset(export.u32(32).unwrap(), &layout.sections);
-                let ordinals = rva_offset(export.u32(36).unwrap(), &layout.sections);
-                if let (Some(functions), Some(names), Some(ordinals)) = (functions, names, ordinals)
-                {
-                    let function_count = export.u32(20).unwrap() as usize;
-                    for index in 0..(export.u32(24).unwrap() as usize).min(500_000) {
-                        let Some(ordinal) = file
-                            .u16(ordinals + index * 2)
-                            .map(usize::from)
-                            .filter(|ord| *ord < function_count)
-                        else {
-                            continue;
-                        };
-                        let Some(rva) = file.u32(functions + ordinal * 4).filter(|rva| *rva != 0)
-                        else {
-                            continue;
-                        };
-                        if rva >= directory && rva - directory < size {
-                            continue;
-                        }
-                        let label = file
-                            .u32(names + index * 4)
-                            .and_then(|rva| rva_offset(rva, &layout.sections))
-                            .map(|offset| file.name(offset))
-                            .unwrap_or_default();
-                        let Some(address) = base.checked_add(rva.into()) else {
-                            continue;
-                        };
-                        let Some(section) = layout.section(address) else {
-                            continue;
-                        };
-                        if !label.is_empty() {
-                            layout.symbols.push(Symbol {
-                                name: label,
-                                address: Some(address),
-                                size: 0,
-                                kind: if section.executable {
-                                    SymbolKind::Function
-                                } else {
-                                    SymbolKind::Data
-                                },
-                            });
-                        }
+        {
+            let functions = rva_offset(export.u32(28).unwrap(), &layout.sections);
+            let names = rva_offset(export.u32(32).unwrap(), &layout.sections);
+            let ordinals = rva_offset(export.u32(36).unwrap(), &layout.sections);
+            if let (Some(functions), Some(names), Some(ordinals)) = (functions, names, ordinals) {
+                let function_count = export.u32(20).unwrap() as usize;
+                for index in 0..(export.u32(24).unwrap() as usize).min(500_000) {
+                    let Some(ordinal) = file
+                        .u16(ordinals + index * 2)
+                        .map(usize::from)
+                        .filter(|ord| *ord < function_count)
+                    else {
+                        continue;
+                    };
+                    let Some(rva) = file.u32(functions + ordinal * 4).filter(|rva| *rva != 0)
+                    else {
+                        continue;
+                    };
+                    if rva >= directory && rva - directory < size {
+                        continue;
+                    }
+                    let label = file
+                        .u32(names + index * 4)
+                        .and_then(|rva| rva_offset(rva, &layout.sections))
+                        .map(|offset| file.name(offset))
+                        .unwrap_or_default();
+                    let Some(address) = base.checked_add(rva.into()) else {
+                        continue;
+                    };
+                    let Some(section) = layout.section(address) else {
+                        continue;
+                    };
+                    if !label.is_empty() {
+                        layout.symbols.push(Symbol {
+                            name: label,
+                            address: Some(address),
+                            size: 0,
+                            kind: if section.executable {
+                                SymbolKind::Function
+                            } else {
+                                SymbolKind::Data
+                            },
+                        });
                     }
                 }
             }

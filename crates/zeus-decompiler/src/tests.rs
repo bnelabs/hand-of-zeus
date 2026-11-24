@@ -133,7 +133,8 @@ fn raw_processor_modes_generate_local_pseudocode() {
 
 #[test]
 fn arm_and_thumb_address_calculations_use_the_mapped_pc() {
-    let fixtures: &[(Architecture, &[u8], &[(&str, u64, u64)])] = &[
+    type AddrFixture<'a> = (Architecture, &'a [u8], &'a [(&'a str, u64, u64)]);
+    let fixtures: &[AddrFixture<'_>] = &[
         (
             Architecture::Thumb,
             &[

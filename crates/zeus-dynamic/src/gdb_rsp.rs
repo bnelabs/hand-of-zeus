@@ -3,11 +3,13 @@
 //! Connects directly to QEMU (`-s -S`), OpenOCD JTAG/SWD hardware probes, `gdbserver`,
 //! and kernel debug stubs over TCP without shelling out to external `gdb` or `lldb`.
 
-use crate::BreakpointKind;
+use crate::{BreakpointKind, CpuState};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+use zeus_core::arch::Endian;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum StopReply {
@@ -110,7 +112,7 @@ pub fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
         return Err("Odd-length hex string".into());
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
-    for pair in clean.as_bytes().chunks_exact(2) {
+    for pair in clean.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).map_err(|_| "Invalid UTF-8 in hex")?;
         let b = u8::from_str_radix(s, 16).map_err(|_| format!("Invalid hex byte '{s}'"))?;
         out.push(b);
@@ -319,6 +321,126 @@ impl GdbRspClient {
         let _ = self.command("D")?;
         Ok(())
     }
+
+    /// Fetch the GDB target description XML via paginated `qXfer:features:read:target.xml`.
+    pub fn read_target_xml(&mut self) -> Result<String, String> {
+        let mut xml = String::new();
+        let mut offset = 0usize;
+        let chunk_size = 0x800usize;
+        let max_bytes = 2 * 1024 * 1024usize;
+        while offset < max_bytes {
+            let cmd = format!("qXfer:features:read:target.xml:{offset:x},{chunk_size:x}");
+            let reply = self.command(&cmd)?;
+            if reply.is_empty() || reply.starts_with('E') {
+                return Err("Target stub does not expose target.xml".into());
+            }
+            if let Some(rest) = reply.strip_prefix('m') {
+                if rest.is_empty() {
+                    break;
+                }
+                xml.push_str(rest);
+                offset = offset.saturating_add(rest.len());
+            } else if let Some(rest) = reply.strip_prefix('l') {
+                xml.push_str(rest);
+                break;
+            } else {
+                return Err(format!("Unexpected qXfer target.xml reply `{reply}`"));
+            }
+        }
+        if xml.is_empty() {
+            return Err("Empty target.xml response from GDB stub".into());
+        }
+        Ok(xml)
+    }
+}
+
+/// Register descriptor extracted from GDB RSP `target.xml`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegisterDesc {
+    pub name: String,
+    pub bitsize: u32,
+    pub regnum: u32,
+    pub group: Option<String>,
+}
+
+/// Parse `<reg .../>` definitions from a GDB RSP `target.xml` document in target order.
+pub fn parse_target_xml_registers(xml: &str) -> Result<Vec<RegisterDesc>, String> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| format!("Invalid target.xml: {e}"))?;
+    let mut regs = Vec::new();
+    let mut next_regnum = 0u32;
+    for node in doc.descendants().filter(|n| n.has_tag_name("reg")) {
+        let Some(name) = node
+            .attribute("name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let bitsize: u32 = node
+            .attribute("bitsize")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(64);
+        let regnum: u32 = node
+            .attribute("regnum")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(next_regnum);
+        next_regnum = regnum.saturating_add(1);
+        let group = node
+            .attribute("group")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        regs.push(RegisterDesc {
+            name: name.to_owned(),
+            bitsize,
+            regnum,
+            group,
+        });
+    }
+    Ok(regs)
+}
+
+/// Decode raw binary `g`-packet register bytes into a structured [`CpuState`] using `target.xml` order.
+pub fn decode_g_packet(g_bytes: &[u8], layout: &[RegisterDesc], endian: Endian) -> CpuState {
+    let mut registers = BTreeMap::new();
+    let mut pc = 0u64;
+    let mut offset = 0usize;
+    for reg in layout {
+        let byte_width = (reg.bitsize as usize).max(8).div_ceil(8);
+        let Some(slice) = g_bytes.get(offset..offset + byte_width) else {
+            break;
+        };
+        let mut buf = [0u8; 8];
+        let val = if byte_width <= 8 {
+            match endian {
+                Endian::Little => {
+                    buf[..byte_width].copy_from_slice(slice);
+                    u64::from_le_bytes(buf)
+                }
+                Endian::Big => {
+                    buf[8 - byte_width..].copy_from_slice(slice);
+                    u64::from_be_bytes(buf)
+                }
+            }
+        } else {
+            match endian {
+                Endian::Little => {
+                    buf.copy_from_slice(&slice[..8]);
+                    u64::from_le_bytes(buf)
+                }
+                Endian::Big => {
+                    buf.copy_from_slice(&slice[byte_width - 8..]);
+                    u64::from_be_bytes(buf)
+                }
+            }
+        };
+        if matches!(reg.name.as_str(), "rip" | "eip" | "pc") {
+            pc = val;
+        }
+        registers.insert(reg.name.clone(), val);
+        offset += byte_width;
+    }
+    CpuState { pc, registers }
 }
 
 #[cfg(test)]
@@ -357,7 +479,11 @@ mod tests {
                 };
                 let cmd = decode_packet(&slice[pos..]).unwrap();
                 let reply = if cmd.starts_with("qSupported") {
-                    "PacketSize=4000;swbreak+"
+                    "PacketSize=4000;swbreak+;qXfer:features:read+"
+                } else if cmd.starts_with("qXfer:features:read:target.xml:0,") {
+                    "m<target><feature name=\"org.gnu.gdb.i386.core\">"
+                } else if cmd.starts_with("qXfer:features:read:target.xml:") {
+                    "l<reg name=\"rax\" bitsize=\"64\" regnum=\"0\"/><reg name=\"rip\" bitsize=\"64\" regnum=\"16\"/></feature></target>"
                 } else if cmd == "g" {
                     "0102030405060708"
                 } else if cmd.starts_with("m1000,4") {
@@ -385,9 +511,18 @@ mod tests {
         let mut client = GdbRspClient::connect(addr, Duration::from_secs(2)).unwrap();
         let supported = client.query_supported().unwrap();
         assert!(supported.contains("swbreak+"));
+        let xml = client.read_target_xml().unwrap();
+        let layout = parse_target_xml_registers(&xml).unwrap();
+        assert_eq!(layout.len(), 2);
+        assert_eq!(layout[0].name, "rax");
+        assert_eq!(layout[1].regnum, 16);
+
+        let reg_bytes = client.read_registers().unwrap();
+        assert_eq!(reg_bytes, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let cpu = decode_g_packet(&reg_bytes, &layout[..1], Endian::Little);
         assert_eq!(
-            client.read_registers().unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            cpu.registers.get("rax").copied(),
+            Some(0x0807_0605_0403_0201)
         );
         assert_eq!(
             client.read_memory(0x1000, 4).unwrap(),
@@ -409,5 +544,29 @@ mod tests {
         assert_eq!(client.continue_exec().unwrap(), StopReply::Exited(0));
         client.detach().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn parses_target_xml_and_decodes_g_packet() {
+        let xml = r#"<target version="1.0"><feature name="org.gnu.gdb.aarch64.core">
+            <reg name="x0" bitsize="64" group="general"/>
+            <reg name="pc" bitsize="64"/>
+            <reg name="cpsr" bitsize="32"/>
+        </feature></target>"#;
+        let regs = parse_target_xml_registers(xml).unwrap();
+        assert_eq!(regs.len(), 3);
+        assert_eq!(regs[0].regnum, 0);
+        assert_eq!(regs[0].group.as_deref(), Some("general"));
+        assert_eq!(regs[1].regnum, 1);
+        assert_eq!(regs[2].bitsize, 32);
+
+        let mut g = Vec::new();
+        g.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        g.extend_from_slice(&0x0000_0001_0000_4000u64.to_le_bytes());
+        g.extend_from_slice(&0x6000_0000u32.to_le_bytes());
+        let state = decode_g_packet(&g, &regs, Endian::Little);
+        assert_eq!(state.pc, 0x0000_0001_0000_4000);
+        assert_eq!(state.registers["x0"], 0x1122_3344_5566_7788);
+        assert_eq!(state.registers["cpsr"], 0x6000_0000);
     }
 }

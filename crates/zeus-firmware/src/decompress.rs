@@ -44,7 +44,7 @@ impl Compression {
         } else if bytes.len() >= 2
             && bytes[0] == 0x78
             && matches!(bytes[1], 0x01 | 0x5e | 0x9c | 0xda)
-            && (u16::from_be_bytes([bytes[0], bytes[1]]) % 31 == 0)
+            && u16::from_be_bytes([bytes[0], bytes[1]]).is_multiple_of(31)
         {
             Some(Self::Zlib)
         } else if bytes.len() >= 13 && bytes[0] == 0x5d && bytes[1] == 0x00 && bytes[2] == 0x00 {

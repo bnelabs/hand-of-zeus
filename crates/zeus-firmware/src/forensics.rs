@@ -46,7 +46,7 @@ pub fn triage_bytes(bytes: &[u8], max_findings: usize) -> Vec<TriageFinding> {
             let end = bytes[offset..]
                 .iter()
                 .take(96)
-                .position(|&b| b == 0 || b == b'\n' || b == b'\r' || b < 0x20 || b >= 0x7f)
+                .position(|&b| b == 0 || b == b'\n' || b == b'\r' || !(0x20..0x7f).contains(&b))
                 .map_or((offset + 96).min(bytes.len()), |rel| offset + rel);
             let excerpt = String::from_utf8_lossy(&bytes[offset..end]).into_owned();
             findings.push(TriageFinding {

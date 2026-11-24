@@ -1,0 +1,393 @@
+//! Power-user Workstation UI panels:
+//! - Patch Manager & In-Place Pure-Rust Assembler
+//! - Security, YARA-X, `.zsig` Signatures & 2D Hilbert Forensics Window
+//! - C Header / Type Library Editor
+
+use super::*;
+use eframe::egui::{Align2, Color32, Rect, RichText, ScrollArea, TextEdit, pos2, vec2};
+use zeus_analysis::{SignatureHit, YaraHit};
+use zeus_firmware::{ByteClass, HilbertMap, TriageFinding, hilbert_map, triage_bytes};
+use zeus_formats::patch_export;
+use zeus_types::{TypeLibrary, compute_layout};
+
+#[derive(Default)]
+pub(super) struct WorkstationState {
+    pub dark_theme: bool,
+    pub split_view: bool,
+    pub use_ssa_decompiler: bool,
+    pub show_patch_manager: bool,
+    pub show_security_panel: bool,
+    pub show_types_panel: bool,
+    pub asm_input: String,
+    pub patch_feedback: Option<String>,
+    pub yara_custom_rule: String,
+    pub yara_hits: Option<Result<Vec<YaraHit>, String>>,
+    pub sig_hits: Option<Vec<SignatureHit>>,
+    pub triage_hits: Option<Vec<TriageFinding>>,
+    pub hilbert: Option<HilbertMap>,
+    pub c_header_input: String,
+    pub type_feedback: Option<String>,
+    pub type_library: TypeLibrary,
+}
+
+impl WorkstationState {
+    pub(super) fn reset_document_caches(&mut self) {
+        self.patch_feedback = None;
+        self.yara_hits = None;
+        self.sig_hits = None;
+        self.triage_hits = None;
+        self.hilbert = None;
+    }
+}
+
+impl Zeus {
+    pub(super) fn patch_manager_window(&mut self, ctx: &Context) {
+        if !self.workstation.show_patch_manager {
+            return;
+        }
+        let mut open = self.workstation.show_patch_manager;
+        let arch = self.document.analysis.layout.architecture;
+        let selected_addr = self.address;
+        let file_off = self.document.analysis.layout.file_offset(selected_addr);
+
+        egui::Window::new("Patch Manager & Assembler")
+            .open(&mut open)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Target:").strong());
+                    mono(ui, address_text(selected_addr), ACCENT);
+                    small(ui, arch.label());
+                    if let Some(off) = file_off {
+                        small(ui, format!("file offset 0x{off:X}"));
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.workstation.asm_input)
+                            .hint_text("e.g. nop, ret, xor eax, eax, bl 0x1000004EC")
+                            .desired_width(300.0),
+                    );
+                    if primary(ui, "Assemble & Patch").clicked() {
+                        match zeus_arch::assemble_line(
+                            arch,
+                            selected_addr,
+                            &self.workstation.asm_input,
+                        ) {
+                            Ok(bytes) => {
+                                if let Some(off) = file_off {
+                                    let desc =
+                                        format!("asm: {}", self.workstation.asm_input.trim());
+                                    match self.patches.record(
+                                        &self.document.analysis.bytes,
+                                        off,
+                                        Some(selected_addr),
+                                        bytes,
+                                        desc,
+                                    ) {
+                                        Ok(id) => {
+                                            if let Some(patch) =
+                                                self.patches.patches().last().cloned()
+                                            {
+                                                self.undo_stack.push(
+                                                    zeus_core::undo::UndoAction::AddPatch { patch },
+                                                );
+                                            }
+                                            self.dirty = true;
+                                            self.workstation.patch_feedback = Some(format!(
+                                                "Recorded patch #{id} at {}.",
+                                                address_text(selected_addr)
+                                            ));
+                                        }
+                                        Err(e) => self.workstation.patch_feedback = Some(e),
+                                    }
+                                } else {
+                                    self.workstation.patch_feedback =
+                                        Some("Selected address is not file-backed.".into());
+                                }
+                            }
+                            Err(e) => self.workstation.patch_feedback = Some(e),
+                        }
+                    }
+                    if ui.button("NOP").clicked()
+                        && let Some(off) = file_off
+                        && let Some(nop) = zeus_arch::encode::nop_bytes(arch)
+                    {
+                        if let Ok(id) = self.patches.record(
+                            &self.document.analysis.bytes,
+                            off,
+                            Some(selected_addr),
+                            nop.to_vec(),
+                            "nop",
+                        ) {
+                            self.dirty = true;
+                            self.workstation.patch_feedback =
+                                Some(format!("Added NOP patch #{id}."));
+                        }
+                    }
+                });
+                if let Some(msg) = &self.workstation.patch_feedback {
+                    small(ui, msg);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Active patches: {}", self.patches.active_count()))
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                self.patches.active_count() > 0,
+                                egui::Button::new("Export patched binary…"),
+                            )
+                            .clicked()
+                            && let Some(dest) = rfd::FileDialog::new()
+                                .set_title("Export patched binary")
+                                .set_file_name(format!("{}.patched", self.document.title))
+                                .save_file()
+                        {
+                            match patch_export::export_patched_file(
+                                &dest,
+                                &self.document.analysis.bytes,
+                                &self.patches,
+                            ) {
+                                Ok(report) => {
+                                    self.workstation.patch_feedback = Some(format!(
+                                        "Exported {} bytes changed (SHA-256 {}…).",
+                                        report.bytes_changed,
+                                        &report.after_sha256[..12]
+                                    ));
+                                }
+                                Err(e) => self.workstation.patch_feedback = Some(e),
+                            }
+                        }
+                    });
+                });
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    let mut toggle_id = None;
+                    let mut remove_id = None;
+                    for patch in self.patches.patches() {
+                        ui.horizontal(|ui| {
+                            let mut enabled = patch.enabled;
+                            if ui.checkbox(&mut enabled, "").changed() {
+                                toggle_id = Some((patch.id, enabled));
+                            }
+                            mono(
+                                ui,
+                                patch
+                                    .address
+                                    .map(address_text)
+                                    .unwrap_or_else(|| format!("0x{:X}", patch.file_offset)),
+                                ACCENT,
+                            );
+                            ui.label(&patch.description);
+                            small(ui, format!("{} B", patch.len()));
+                            if ui.small_button("Remove").clicked() {
+                                remove_id = Some(patch.id);
+                            }
+                        });
+                    }
+                    if let Some((id, en)) = toggle_id {
+                        self.patches.set_enabled(id, en);
+                        self.dirty = true;
+                    }
+                    if let Some(id) = remove_id {
+                        self.patches.remove(id);
+                        self.dirty = true;
+                    }
+                });
+            });
+        self.workstation.show_patch_manager = open;
+    }
+
+    pub(super) fn security_forensics_window(&mut self, ctx: &Context) {
+        if !self.workstation.show_security_panel {
+            return;
+        }
+        let mut open = self.workstation.show_security_panel;
+        let analysis = &self.document.analysis;
+
+        egui::Window::new("Security, YARA-X & 2D Hilbert Forensics")
+            .open(&mut open)
+            .default_width(640.0)
+            .show(ctx, |ui| {
+                // Binary Fingerprint Summary
+                let fp = &analysis.fingerprint;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Languages:").strong());
+                    ui.label(if fp.languages.is_empty() {
+                        "Unknown".into()
+                    } else {
+                        fp.languages.join(", ")
+                    });
+                    ui.separator();
+                    ui.label(RichText::new("Mitigations:").strong());
+                    ui.label(if fp.mitigations.is_empty() {
+                        "None detected".into()
+                    } else {
+                        fp.mitigations.join(", ")
+                    });
+                });
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    if primary(ui, "Run Built-in YARA-X").clicked() {
+                        self.workstation.yara_hits = Some(analysis.scan_yara_builtin());
+                    }
+                    if ui.button("Scan .zsig Signatures").clicked() {
+                        self.workstation.sig_hits = Some(analysis.scan_signatures_builtin());
+                    }
+                    if ui.button("Firmware Secret Triage").clicked() {
+                        self.workstation.triage_hits = Some(triage_bytes(&analysis.bytes, 128));
+                    }
+                    if ui.button("Render 2D Hilbert Map").clicked() {
+                        self.workstation.hilbert = Some(hilbert_map(&analysis.bytes, 6));
+                    }
+                });
+                ui.collapsing("Custom YARA-X rule", |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut self.workstation.yara_custom_rule)
+                            .code_editor()
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("rule custom { strings: $a = \"secret\" condition: $a }"),
+                    );
+                    if ui.button("Run custom YARA-X rule").clicked() {
+                        let rule = self.workstation.yara_custom_rule.trim();
+                        if !rule.is_empty() {
+                            self.workstation.yara_hits = Some(zeus_analysis::yara::scan_custom(
+                                &analysis.bytes,
+                                Some(&analysis.layout),
+                                rule,
+                            ));
+                        }
+                    }
+                });
+
+                if let Some(ref map) = self.workstation.hilbert {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("2D Hilbert Binary Map (Blue=Code/Data, Teal=ASCII, Orange=High Entropy, White=0xFF, Dark=0x00)").small());
+                    let side_px = 192.0;
+                    let (rect, _) = ui.allocate_exact_size(vec2(side_px, side_px), egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    let cell_px = side_px / map.side as f32;
+                    for y in 0..map.side {
+                        for x in 0..map.side {
+                            let color = match map.cells[y * map.side + x] {
+                                ByteClass::Zero => Color32::from_rgb(20, 22, 34),
+                                ByteClass::AsciiText => TEAL,
+                                ByteClass::LowBinary => BLUE,
+                                ByteClass::HighEntropyOrBinary => WARM,
+                                ByteClass::PaddingFF => Color32::from_rgb(235, 235, 242),
+                            };
+                            let min = pos2(rect.left() + x as f32 * cell_px, rect.top() + y as f32 * cell_px);
+                            let max = pos2(min.x + cell_px + 0.5, min.y + cell_px + 0.5);
+                            painter.rect_filled(Rect::from_min_max(min, max), 0, color);
+                        }
+                    }
+                }
+
+                ui.add_space(6.0);
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    if let Some(Ok(hits)) = &self.workstation.yara_hits {
+                        ui.label(RichText::new(format!("YARA-X Matches ({})", hits.len())).strong());
+                        for hit in hits {
+                            ui.label(format!(
+                                "• {} [{}] ({} hits)",
+                                hit.rule,
+                                hit.tags.join(", "),
+                                hit.occurrences.len()
+                            ));
+                        }
+                    } else if let Some(Err(e)) = &self.workstation.yara_hits {
+                        ui.label(RichText::new(e).color(WARM));
+                    }
+
+                    if let Some(sigs) = &self.workstation.sig_hits {
+                        ui.separator();
+                        ui.label(RichText::new(format!(".zsig Matches ({})", sigs.len())).strong());
+                        for s in sigs.iter().take(32) {
+                            ui.label(format!("• {} ({}) @ offset 0x{:X}", s.name, s.category, s.file_offset));
+                        }
+                    }
+
+                    if let Some(findings) = &self.workstation.triage_hits {
+                        ui.separator();
+                        ui.label(RichText::new(format!("Triage Findings ({})", findings.len())).strong());
+                        for f in findings.iter().take(32) {
+                            ui.label(format!(
+                                "• [{}] {} @ 0x{:X}: {}",
+                                f.severity, f.category, f.offset, f.excerpt
+                            ));
+                        }
+                    }
+                });
+            });
+        self.workstation.show_security_panel = open;
+    }
+
+    pub(super) fn types_editor_window(&mut self, ctx: &Context) {
+        if !self.workstation.show_types_panel {
+            return;
+        }
+        let mut open = self.workstation.show_types_panel;
+        let ptr_bytes = u64::from(self.document.analysis.layout.bits / 8).max(4);
+
+        egui::Window::new("Types & C Header Library")
+            .open(&mut open)
+            .default_width(540.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("Paste C structs, enums, typedefs, or function prototypes:");
+                ui.add(
+                    TextEdit::multiline(&mut self.workstation.c_header_input)
+                        .code_editor()
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("struct Packet { uint32_t id; const char *data; };"),
+                );
+                ui.horizontal(|ui| {
+                    if primary(ui, "Parse & Load C Header").clicked() {
+                        match self
+                            .workstation
+                            .type_library
+                            .load_c_header(&self.workstation.c_header_input)
+                        {
+                            Ok(n) => {
+                                self.workstation.type_feedback =
+                                    Some(format!("Loaded {n} type/function definitions."));
+                                self.decompile_result.clear();
+                            }
+                            Err(e) => self.workstation.type_feedback = Some(e),
+                        }
+                    }
+                    if let Some(msg) = &self.workstation.type_feedback {
+                        small(ui, msg);
+                    }
+                });
+                ui.separator();
+                ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                    for (name, ty) in &self.workstation.type_library.definitions {
+                        let size_info =
+                            compute_layout(ty, &self.workstation.type_library, ptr_bytes)
+                                .map(|l| {
+                                    format!(
+                                        "size {} B, align {} B ({} fields)",
+                                        l.size,
+                                        l.align,
+                                        l.fields.len()
+                                    )
+                                })
+                                .unwrap_or_else(|e| e);
+                        ui.label(format!("• {name} — {size_info}"));
+                    }
+                    for (fname, sig) in &self.workstation.type_library.functions {
+                        ui.label(format!("• fn {fname}({} params)", sig.params.len()));
+                    }
+                });
+            });
+        self.workstation.show_types_panel = open;
+    }
+}

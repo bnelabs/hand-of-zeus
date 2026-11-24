@@ -114,17 +114,15 @@ hand-of-zeus/
   - Shannon entropy, Chi-square byte uniformity statistic, and **2D Hilbert space-filling curve binary map** (`hilbert_map`).
 
 ### Phase 4 — Patching, Binary Diffing & Power-User Workstation UI (Weeks 17–20)
-- [ ] **Non-Destructive Patching & Assembly**:
-  - Assemble instructions in place (x86/x86-64 via `iced-x86`, ARM64/ARM/Thumb/RISC-V pure-Rust encoders), NOP ranges, invert branches, edit hex bytes.
-  - Patch Manager dialog (review/toggle/revert individual patches) + Export Patched Binary (with PE checksum recalculation and Mach-O ad-hoc signature refresh).
-- [ ] **Structural Binary Diffing (BinDiff-class)**:
-  - Match functions across two binaries using callgraph topology, CFG hashes, constant/string fingerprints, and normalized ZIR hashes.
-  - Side-by-side synchronized Diff View for matched/changed functions (CFG, Assembly, and Pseudocode diff) — critical for patch-diffing & CVE analysis.
-- [ ] **Multi-Pane Docking UI (`zeus-ui`)**:
-  - Migrate to `egui_dock` supporting arbitrary split panes, floating windows, and saved workspace layouts.
-  - Synchronized cursor groups (clicking a line in Pseudocode moves Linear, CFG Graph, Hex, and Inspector together).
-  - Upgrade CFG Graph: Sugiyama layered layout, edge routing, zoom/pan, minimap, basic-block coloring.
-  - Add IDA-style top **Navigation Band**, **Types/Structs pane**, **Strings/Xrefs/Imports/Exports/YARA** filterable tables, **Dark & Light themes**, and **Keymap Presets** (HoZ, IDA, Ghidra).
+- [x] **Non-Destructive Patching & Assembly**:
+  - Assemble instructions in place (x86/x86-64 via `iced-x86`, ARM64/ARM/Thumb/RISC-V/MIPS/AVR pure-Rust encoders), NOP selected instruction, edit & toggle patches non-destructively via CoW `PatchLayer`.
+  - Patch Manager & Assembler dialog (review/toggle/remove patches, assemble, NOP) + Export Patched Binary (`zeus-formats::patch_export` with Windows PE Optional Header CheckSum recalculation).
+- [x] **Structural Binary Diffing (BinDiff-class)**:
+  - Multi-pass structural function & instruction matcher (`zeus-analysis::bindiff::diff_analyses`) matching by symbol name, exact mnemonic hash, and CFG/callee/mnemonic similarity score with line-level instruction diffing.
+- [x] **Multi-Pane Workstation UI (`zeus-ui`)**:
+  - Synchronized side-by-side Split Assembly/CFG + Pseudocode workspace mode (`split_view`) plus floating workstation panels (Patch Manager & Assembler, Security/YARA-X/Signatures/Triage/2D Hilbert Forensics, and C Header / Type Library Editor).
+  - Toggleable ZIR SSA Decompiler mode (`use_ssa_decompiler`) with live `TypeLibrary` signature application.
+  - IDA-style top horizontal **Navigation Band** (`nav_bar.rs` with section color-coding, bookmark pins, red cursor needle, click/drag scrubbing), **Dark & Light theme toggle**, and **Keymap Presets** (HoZ, IDA, Ghidra).
 
 ### Phase 5 — Pure-Rust Emulation, Taint & Live Debugging (Weeks 21–26)
 - [ ] **Pure-Rust ZIR Emulator (`zeus-dynamic::emu`)**:

@@ -55,6 +55,16 @@ impl Zeus {
                     if menu_action(ui, "Compare files…", "", self.pending.is_none()) {
                         self.choose_comparison(ctx);
                     }
+                    ui.separator();
+                    if menu_action(ui, "Patch manager & assembler…", "", true) {
+                        self.workstation.show_patch_manager = true;
+                    }
+                    if menu_action(ui, "Security, YARA-X & Hilbert forensics…", "", true) {
+                        self.workstation.show_security_panel = true;
+                    }
+                    if menu_action(ui, "Types & C headers…", "", true) {
+                        self.workstation.show_types_panel = true;
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     if menu_action(ui, "AI access settings…", "", true) {
@@ -314,6 +324,57 @@ impl Zeus {
         if menu_action(ui, "Toggle graph / linear", "Space", self.view.is_code()) {
             self.set_graph_mode(self.view != View::Flow);
         }
+        if menu_action(
+            ui,
+            if self.workstation.split_view {
+                "Single-pane view"
+            } else {
+                "Split Assembly + Pseudocode"
+            },
+            "",
+            !self.document.image_only(),
+        ) {
+            self.workstation.split_view = !self.workstation.split_view;
+        }
+        if menu_action(
+            ui,
+            if self.workstation.use_ssa_decompiler {
+                "Decompiler: Classic lifter"
+            } else {
+                "Decompiler: SSA structured (ZIR)"
+            },
+            "",
+            !self.document.image_only(),
+        ) {
+            self.workstation.use_ssa_decompiler = !self.workstation.use_ssa_decompiler;
+            self.decompile_result.clear();
+        }
+        ui.separator();
+        if menu_action(
+            ui,
+            if self.workstation.dark_theme {
+                "Light theme"
+            } else {
+                "Dark theme"
+            },
+            "",
+            true,
+        ) {
+            self.workstation.dark_theme = !self.workstation.dark_theme;
+            configure_theme(ctx, self.workstation.dark_theme);
+        }
+        ui.menu_button("Keymap preset", |ui| {
+            for preset in KeymapPreset::ALL {
+                if ui
+                    .selectable_label(self.keymap == preset, preset.label())
+                    .clicked()
+                {
+                    self.keymap = preset;
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
         if self.view.has_inspector() {
             let visible = self.inspector_visible(ctx);
             if menu_action(

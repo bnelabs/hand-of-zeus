@@ -21,6 +21,10 @@ pub const TEAL: Color32 = Color32::from_rgb(0, 112, 96);
 pub const WARM: Color32 = Color32::from_rgb(152, 71, 22);
 
 pub fn configure(ctx: &egui::Context) {
+    configure_theme(ctx, false);
+}
+
+pub fn configure_theme(ctx: &egui::Context, dark: bool) {
     let mut style = egui::Style::default();
     style
         .text_styles
@@ -39,6 +43,12 @@ pub fn configure(ctx: &egui::Context) {
     style.spacing.interact_size.y = 26.0;
     style.spacing.scroll.bar_width = 8.0;
     style.spacing.scroll.floating_width = 4.0;
+    if dark {
+        style.visuals = egui::Visuals::dark();
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.set_style_of(egui::Theme::Dark, style);
+        return;
+    }
     style.visuals = egui::Visuals::light();
     style.visuals.panel_fill = CANVAS;
     style.visuals.window_fill = CARD;

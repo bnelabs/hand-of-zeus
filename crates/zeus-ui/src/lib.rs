@@ -6,19 +6,24 @@ mod dialogs;
 mod firmware_view;
 mod icon;
 mod inspector;
+mod keymap;
+mod nav_bar;
 mod overview;
 mod pseudocode;
 mod search;
 mod theme;
 mod views;
+mod workstation;
 
 use self::assistant::AssistantSetup;
 use self::call_paths::CallPathDialog;
 use self::contents::ComparisonState;
 use self::dialogs::{AnnotationField, WorkspaceDialog};
 use self::firmware_view::FirmwareUi;
+use self::keymap::KeymapPreset;
 use self::search::WorkspaceSearch;
 use self::theme::*;
+use self::workstation::WorkstationState;
 use eframe::egui::{self, Align, Context, Id, Key, Layout, Modifiers, Ui};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -35,7 +40,9 @@ use zeus_analysis::{
 use zeus_core::{
     APP_NAME,
     arch::{Architecture, RawOptions},
+    patch::PatchLayer,
     project::{self, Annotation, Project},
+    undo::UndoStack,
 };
 use zeus_decompiler as decompiler;
 use zeus_firmware::{self as firmware, Mapping as FirmwareMapping};
@@ -190,6 +197,10 @@ struct Zeus {
     graph: Option<(u64, Result<Graph, &'static str>)>,
     decompile_result: BTreeMap<u64, DecompileResult>,
     decompile_job: Option<(u64, mpsc::Receiver<DecompileResult>)>,
+    patches: PatchLayer,
+    undo_stack: UndoStack,
+    keymap: KeymapPreset,
+    workstation: WorkstationState,
     capture: Option<Capture>,
 }
 
@@ -231,6 +242,10 @@ impl Zeus {
             graph: None,
             decompile_result: BTreeMap::new(),
             decompile_job: None,
+            patches: PatchLayer::new(),
+            undo_stack: UndoStack::default(),
+            keymap: KeymapPreset::default(),
+            workstation: WorkstationState::default(),
             document: Arc::new(opened.document),
             capture,
         };
@@ -297,6 +312,9 @@ impl Zeus {
         self.assistant_setup = None;
         self.search = None;
         self.firmware_ui.reset(&self.document);
+        self.patches = PatchLayer::default();
+        self.undo_stack.clear();
+        self.workstation.reset_document_caches();
         self.decompile_result.clear();
         self.decompile_job = None;
         self.output.clear();
@@ -844,8 +862,17 @@ impl Zeus {
         let (tx, rx) = mpsc::channel();
         let doc = Arc::clone(&self.document);
         let ctx = ctx.clone();
+        let use_ssa = self.workstation.use_ssa_decompiler;
+        let types = self.workstation.type_library.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(decompiler::decompile(&doc.analysis, address));
+            let output = if use_ssa {
+                decompiler::decompile_ssa(&doc.analysis, address, Some(&types))
+                    .map(|res| res.pseudocode)
+                    .map_err(|_| "SSA decompilation could not lift this function.")
+            } else {
+                decompiler::decompile(&doc.analysis, address)
+            };
+            let _ = tx.send(output);
             ctx.request_repaint();
         });
         self.decompile_job = Some((address, rx));
@@ -1002,17 +1029,21 @@ impl Zeus {
             return;
         }
         let code = !self.document.image_only();
-        if plain(Key::G) {
+        if plain(self.keymap.jump_key()) {
             self.open_jump();
-        } else if code && plain(Key::X) {
+        } else if code && plain(self.keymap.xref_key()) {
             if let Some(address) = self.selected_address() {
                 self.open_references(address);
             }
-        } else if plain(Key::N) {
+        } else if plain(self.keymap.rename_key()) {
             if let Some(address) = self.selected_address() {
                 self.open_annotation(address, AnnotationField::Name);
             }
-        } else if plain(Key::Colon) || shift(Key::Colon) || shift(Key::Semicolon) {
+        } else if plain(self.keymap.comment_key())
+            || plain(Key::Colon)
+            || shift(Key::Colon)
+            || shift(Key::Semicolon)
+        {
             if let Some(address) = self.selected_address() {
                 self.open_annotation(address, AnnotationField::Comment);
             }
@@ -1110,6 +1141,7 @@ impl Zeus {
     fn draw_desktop(&mut self, ctx: &Context) {
         let document = Arc::clone(&self.document);
         self.command_bar(ctx, &document);
+        self.navigation_band(ctx, &document);
         self.status_bar(ctx, &document.analysis);
         self.output_pane(ctx);
         if !document.image_only() && !matches!(self.view, View::Firmware | View::Contents) {
@@ -1128,7 +1160,30 @@ impl Zeus {
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(CANVAS))
-            .show(ctx, |ui| self.workspace(ui, &document));
+            .show(ctx, |ui| {
+                if self.workstation.split_view
+                    && !document.image_only()
+                    && (self.view.is_code() || self.view == View::Pseudocode)
+                {
+                    let half = (ui.available_width() * 0.5).max(240.0);
+                    egui::SidePanel::left("split-assembly")
+                        .resizable(true)
+                        .default_width(half)
+                        .show_inside(ui, |ui| {
+                            if self.graph_mode {
+                                self.control_flow(ui, &document.analysis);
+                            } else {
+                                self.disassembly(ui, &document.analysis);
+                            }
+                        });
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        self.prepare_pseudocode(ctx, false);
+                        self.pseudocode(ui, &document.analysis);
+                    });
+                } else {
+                    self.workspace(ui, &document);
+                }
+            });
 
         self.raw_window(ctx);
         self.firmware_mapping_window(ctx);
@@ -1136,6 +1191,9 @@ impl Zeus {
         self.comparison_window(ctx);
         self.capabilities_window(ctx);
         self.assistant_window(ctx);
+        self.patch_manager_window(ctx);
+        self.security_forensics_window(ctx);
+        self.types_editor_window(ctx);
         self.search_window(ctx);
         self.workspace_dialog(ctx);
     }

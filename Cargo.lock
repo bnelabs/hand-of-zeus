@@ -6690,6 +6690,7 @@ dependencies = [
  "zeus-decompiler",
  "zeus-firmware",
  "zeus-formats",
+ "zeus-types",
 ]
 
 [[package]]

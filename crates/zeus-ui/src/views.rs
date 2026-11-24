@@ -450,7 +450,7 @@ impl Zeus {
         }
     }
 
-    fn disassembly(&mut self, ui: &mut Ui, analysis: &Analysis) {
+    pub(super) fn disassembly(&mut self, ui: &mut Ui, analysis: &Analysis) {
         let range = if let Some(section) = analysis.layout.section(self.address) {
             analysis.instruction_range(
                 section.address,
@@ -649,7 +649,7 @@ impl Zeus {
         }
     }
 
-    fn control_flow(&mut self, ui: &mut Ui, analysis: &Analysis) {
+    pub(super) fn control_flow(&mut self, ui: &mut Ui, analysis: &Analysis) {
         let Some(function) = analysis.function(self.address) else {
             empty_work_area(
                 ui,

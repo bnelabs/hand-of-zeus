@@ -510,6 +510,12 @@ impl ZirEmulator {
                     u64::from(sign_extend(in0(), sz) <= sign_extend(in1(), sz)),
                 )
             }
+            Op::Select => {
+                let cond = in0() != 0;
+                let t = in1();
+                let f = insn.inputs.get(2).map(|v| self.read_var(v)).unwrap_or(0);
+                self.write_arith(insn, if cond { t } else { f })
+            }
             Op::Branch => {
                 let target = in0();
                 if let Some(&dst) = addr_to_block.get(&target) {

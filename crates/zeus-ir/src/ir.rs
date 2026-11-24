@@ -136,6 +136,7 @@ pub enum Op {
     ULe,
     SLt,
     SLe,
+    Select,
     Branch,
     CBranch,
     BranchInd,

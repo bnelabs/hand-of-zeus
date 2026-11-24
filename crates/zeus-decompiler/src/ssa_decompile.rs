@@ -1,10 +1,12 @@
 //! Multi-stage SSA + Structured Control-Flow Decompiler built atop `zeus-ir` and `zeus-types`.
 
 use crate::{Line, LineKind, Pseudocode, identifier};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zeus_analysis::analysis::{Analysis, EdgeKind, Graph};
 use zeus_ir::{DomTree, Op, Space, VarNode, ZirFunction, ZirInsn, lift_blocks, optimize, to_ssa};
-use zeus_types::{TypeLibrary, default_convention, param_registers};
+use zeus_types::{TypeKind, TypeLibrary, compute_layout, default_convention, param_registers};
+
+type SsaKey = (Space, u64, u32);
 
 #[derive(Clone, Debug)]
 pub struct SsaDecompileResult {
@@ -16,7 +18,14 @@ pub struct SsaDecompileResult {
     pub ssa_eliminated: usize,
 }
 
-/// Decompile a recognized function through ZIR -> SSA -> optimization passes -> structured C AST.
+#[derive(Clone)]
+struct NaturalLoop {
+    header: usize,
+    body: BTreeSet<usize>,
+    exit: Option<usize>,
+}
+
+/// Decompile a recognized function through ZIR -> SSA -> optimization -> expression folding -> structured C.
 pub fn decompile_ssa(
     analysis: &Analysis,
     address: u64,
@@ -28,12 +37,10 @@ pub fn decompile_ssa(
     let graph = Graph::for_pseudocode(analysis, function).map_err(str::to_owned)?;
     let arch = analysis.layout.architecture;
 
-    // Build `(start_address, &[Instruction], successors)` blocks for ZIR lifting
     let mut raw_blocks = Vec::with_capacity(graph.nodes.len());
     for (idx, node) in graph.nodes.iter().enumerate() {
         let first = graph.edges.partition_point(|e| e.from < idx);
         let mut succs: Vec<usize> = Vec::new();
-        // Order: fallthrough first (index 0), taken second (index 1) for predictable structuring
         let mut fallthrough = None;
         let mut taken = Vec::new();
         for edge in graph.edges[first..].iter().take_while(|e| e.from == idx) {
@@ -66,14 +73,23 @@ pub fn decompile_ssa(
 
     let conv = default_convention(arch, analysis.layout.format);
     let abi_regs = param_registers(conv);
+    let ptr_bytes = u64::from(arch.bits() / 8).max(4);
 
-    // Map entry-version ABI parameter registers (`version == 0`) to signature param names or `argN`
     let mut param_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut param_structs: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
     let signature = if let Some(sig) = types.and_then(|t| t.get_function(&function.name)) {
         let mut param_list = Vec::new();
-        for (i, (pname, _)) in sig.params.iter().enumerate() {
+        for (i, (pname, pty)) in sig.params.iter().enumerate() {
             if let Some(&reg) = abi_regs.get(i) {
                 param_map.insert(reg.to_owned(), pname.clone());
+            }
+            if let Some(lib) = types
+                && let Some(fields) = struct_fields_for_type(pty, lib, ptr_bytes)
+            {
+                param_structs.insert(pname.clone(), fields);
+                if let Some(&reg) = abi_regs.get(i) {
+                    param_structs.insert(reg.to_owned(), param_structs[pname].clone());
+                }
             }
             param_list.push(pname.clone());
         }
@@ -89,18 +105,26 @@ pub fn decompile_ssa(
         Pseudocode::signature(&function.name)
     };
 
+    let use_counts = count_ssa_uses(&zir);
+    let loops = find_natural_loops(&zir, &dom);
+
     let mut ctx = Emitter {
         analysis,
         zir: &zir,
         dom: &dom,
+        types,
+        abi_regs,
         param_map,
+        param_structs,
+        use_counts,
+        loops,
+        active_loops: BTreeSet::new(),
         emitted: BTreeSet::new(),
         lines: Vec::new(),
         review: 0,
     };
     ctx.emit_region(zir.entry, None, 1);
 
-    // Emit any remaining unreachable/unstructured blocks cleanly with block labels
     for id in 0..zir.blocks.len() {
         if !ctx.emitted.contains(&id) {
             ctx.emit_labeled_block(id, 1);
@@ -123,11 +147,144 @@ pub fn decompile_ssa(
     })
 }
 
+fn struct_fields_for_type(
+    ty: &TypeKind,
+    lib: &TypeLibrary,
+    ptr_bytes: u64,
+) -> Option<BTreeMap<u64, String>> {
+    let TypeKind::Pointer(inner) = ty else {
+        return None;
+    };
+    let resolved = match inner.as_ref() {
+        TypeKind::Named(name) => lib.get(name)?,
+        other => other,
+    };
+    let layout = compute_layout(resolved, lib, ptr_bytes).ok()?;
+    if layout.fields.is_empty() {
+        return None;
+    }
+    let map = layout
+        .fields
+        .into_iter()
+        .map(|f| (f.offset, f.name))
+        .collect();
+    Some(map)
+}
+
+fn count_ssa_uses(zir: &ZirFunction) -> BTreeMap<SsaKey, usize> {
+    let mut counts = BTreeMap::new();
+    for block in &zir.blocks {
+        for insn in &block.insns {
+            for input in &insn.inputs {
+                if input.is_ssa_trackable() && input.version > 0 {
+                    *counts
+                        .entry((input.space, input.offset, input.version))
+                        .or_default() += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
+fn find_natural_loops(zir: &ZirFunction, dom: &DomTree) -> BTreeMap<usize, NaturalLoop> {
+    let mut loops: BTreeMap<usize, NaturalLoop> = BTreeMap::new();
+    for latch_block in &zir.blocks {
+        for &header in &latch_block.successors {
+            if header == latch_block.id || !dom.dominates(header, latch_block.id) {
+                continue;
+            }
+            let mut body = BTreeSet::from([header]);
+            let mut work = VecDeque::from([latch_block.id]);
+            while let Some(node) = work.pop_front() {
+                if body.insert(node)
+                    && let Some(blk) = zir.blocks.get(node)
+                {
+                    for &pred in &blk.predecessors {
+                        if !body.contains(&pred) {
+                            work.push_back(pred);
+                        }
+                    }
+                }
+            }
+            if let Some(existing) = loops.get_mut(&header) {
+                existing.body.extend(body);
+            } else {
+                let exit = zir.blocks[header]
+                    .successors
+                    .iter()
+                    .copied()
+                    .find(|s| !body.contains(s));
+                loops.insert(header, NaturalLoop { header, body, exit });
+            }
+        }
+    }
+    loops
+}
+
+fn is_pure_foldable(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Copy
+            | Op::Load
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::UDiv
+            | Op::SDiv
+            | Op::URem
+            | Op::SRem
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::Not
+            | Op::Neg
+            | Op::Shl
+            | Op::LShr
+            | Op::AShr
+            | Op::ZExt
+            | Op::SExt
+            | Op::Trunc
+            | Op::Eq
+            | Op::Ne
+            | Op::ULt
+            | Op::ULe
+            | Op::SLt
+            | Op::SLe
+            | Op::Select
+    )
+}
+
+#[derive(Clone)]
+enum FoldExpr {
+    Text(String),
+    FieldBase {
+        param: String,
+        offset: u64,
+        raw: String,
+    },
+}
+
+impl FoldExpr {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Text(s) => s,
+            Self::FieldBase { raw, .. } => raw,
+        }
+    }
+}
+
 struct Emitter<'a> {
     analysis: &'a Analysis,
     zir: &'a ZirFunction,
     dom: &'a DomTree,
+    types: Option<&'a TypeLibrary>,
+    abi_regs: &'static [&'static str],
     param_map: BTreeMap<String, String>,
+    param_structs: BTreeMap<String, BTreeMap<u64, String>>,
+    use_counts: BTreeMap<SsaKey, usize>,
+    loops: BTreeMap<usize, NaturalLoop>,
+    active_loops: BTreeSet<usize>,
     emitted: BTreeSet<usize>,
     lines: Vec<Line>,
     review: usize,
@@ -176,6 +333,40 @@ impl<'a> Emitter<'a> {
         stop_at: Option<usize>,
         indent: usize,
     ) -> Option<usize> {
+        // Check multi-block natural `while (cond) { ... }` loop before consuming `bid`
+        if let Some(lp) = self.loops.get(&bid).cloned()
+            && self.active_loops.insert(lp.header)
+        {
+            if let Some(exit) = lp.exit
+                && self.zir.blocks[bid].successors.len() == 2
+                && !self.emitted.contains(&bid)
+            {
+                self.emitted.insert(bid);
+                let fallthrough = self.zir.blocks[bid].successors[0];
+                let taken = self.zir.blocks[bid].successors[1];
+                let negate = taken == exit;
+                let inside = if negate { fallthrough } else { taken };
+                let header_addr = self.zir.blocks[bid].start_address;
+                let cond = self.extract_branch_condition(bid, negate);
+
+                // Emit any non-condition setup insns in header before loop header
+                self.emit_body(bid, indent, true);
+                self.push(
+                    header_addr,
+                    indent,
+                    format!("while ({cond}) {{"),
+                    LineKind::Control,
+                );
+                if inside != bid {
+                    self.emit_region(inside, Some(bid), indent + 1);
+                }
+                self.push(header_addr, indent, "}".into(), LineKind::Control);
+                self.active_loops.remove(&lp.header);
+                return Some(exit);
+            }
+            self.active_loops.remove(&lp.header);
+        }
+
         if !self.emitted.insert(bid) {
             return None;
         }
@@ -205,7 +396,44 @@ impl<'a> Emitter<'a> {
             return exit;
         }
 
-        // Case 2: Two-way conditional branch — try structured `if / else` diamond or `if` triangle
+        // Case 2: Switch/Case over Indirect Branch with multiple jump-table targets
+        if block.successors.len() >= 2
+            && let Some(branch_ind) = block.insns.last().filter(|i| i.op == Op::BranchInd)
+        {
+            let sel = branch_ind
+                .inputs
+                .first()
+                .map(|v| self.fmt_var(v))
+                .unwrap_or_else(|| "idx".into());
+            let succs = block.successors.clone();
+            let merge = self.find_multi_merge(bid, &succs, stop_at);
+            self.emit_body(bid, indent, true);
+            self.push(
+                branch_ind.address,
+                indent,
+                format!("switch ({sel}) {{"),
+                LineKind::Control,
+            );
+            for (case_idx, &succ) in succs.iter().enumerate() {
+                if Some(succ) == merge {
+                    continue;
+                }
+                let case_addr = self.zir.blocks[succ].start_address;
+                self.push(
+                    case_addr,
+                    indent + 1,
+                    format!("case {case_idx}: {{"),
+                    LineKind::Control,
+                );
+                self.emit_region(succ, merge, indent + 2);
+                self.push(case_addr, indent + 2, "break;".into(), LineKind::Control);
+                self.push(case_addr, indent + 1, "}".into(), LineKind::Control);
+            }
+            self.push(branch_ind.address, indent, "}".into(), LineKind::Control);
+            return merge;
+        }
+
+        // Case 3: Two-way conditional branch (`if` / `if-else`)
         if block.successors.len() == 2 {
             let fallthrough = block.successors[0];
             let taken = block.successors[1];
@@ -213,13 +441,10 @@ impl<'a> Emitter<'a> {
                 .insns
                 .last()
                 .map_or(block.start_address, |i| i.address);
-
-            // Find common merge block dominated by `bid` (not equal to `bid`)
             let merge = self.find_merge(bid, fallthrough, taken, stop_at);
 
             self.emit_body(bid, indent, true);
 
-            // Triangle: `if (cond) { fallthrough }` where `taken == merge`
             if Some(taken) == merge && fallthrough != taken && !self.emitted.contains(&fallthrough)
             {
                 let cond = self.extract_branch_condition(bid, true);
@@ -234,7 +459,6 @@ impl<'a> Emitter<'a> {
                 return merge;
             }
 
-            // Triangle: `if (cond) { taken }` where `fallthrough == merge`
             if Some(fallthrough) == merge && taken != fallthrough && !self.emitted.contains(&taken)
             {
                 let cond = self.extract_branch_condition(bid, false);
@@ -249,7 +473,6 @@ impl<'a> Emitter<'a> {
                 return merge;
             }
 
-            // Full Diamond: `if (cond) { taken } else { fallthrough }` converging at `merge`
             if let Some(m) = merge
                 && m != taken
                 && m != fallthrough
@@ -270,7 +493,6 @@ impl<'a> Emitter<'a> {
                 return Some(m);
             }
 
-            // Fallback: emit explicit conditional goto
             let cond = self.extract_branch_condition(bid, false);
             self.push(
                 term_addr,
@@ -281,9 +503,16 @@ impl<'a> Emitter<'a> {
             return Some(fallthrough);
         }
 
-        // Case 3: Single successor or terminal block
+        // Case 4: Single successor or terminal block
         self.emit_body(bid, indent, false);
-        block.successors.first().copied()
+        let next = block.successors.first().copied();
+        if let Some(nxt) = next
+            && self.active_loops.contains(&nxt)
+        {
+            // Implicit back-edge of an enclosing `while (...) { ... }` loop
+            return None;
+        }
+        next
     }
 
     fn find_merge(
@@ -295,9 +524,34 @@ impl<'a> Emitter<'a> {
     ) -> Option<usize> {
         let left_reach = self.reachable_within(left, stop_at);
         let right_reach = self.reachable_within(right, stop_at);
-        // Immediate merge: first node reachable from both arms, dominated by header
         for &cand in &left_reach {
             if cand != header && right_reach.contains(&cand) && self.dom.dominates(header, cand) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    fn find_multi_merge(
+        &self,
+        header: usize,
+        arms: &[usize],
+        stop_at: Option<usize>,
+    ) -> Option<usize> {
+        if arms.len() < 2 {
+            return None;
+        }
+        let mut sets: Vec<BTreeSet<usize>> = arms
+            .iter()
+            .map(|&a| self.reachable_within(a, stop_at).into_iter().collect())
+            .collect();
+        let first = sets.remove(0);
+        for cand in self.reachable_within(arms[0], stop_at) {
+            if cand != header
+                && first.contains(&cand)
+                && sets.iter().all(|s| s.contains(&cand))
+                && self.dom.dominates(header, cand)
+            {
                 return Some(cand);
             }
         }
@@ -307,7 +561,7 @@ impl<'a> Emitter<'a> {
     fn reachable_within(&self, start: usize, stop_at: Option<usize>) -> Vec<usize> {
         let mut seen = BTreeSet::new();
         let mut order = Vec::new();
-        let mut queue = std::collections::VecDeque::from([start]);
+        let mut queue = VecDeque::from([start]);
         while let Some(u) = queue.pop_front() {
             if !seen.insert(u) {
                 continue;
@@ -327,41 +581,25 @@ impl<'a> Emitter<'a> {
         order
     }
 
-    fn extract_branch_condition(&self, bid: usize, negate: bool) -> String {
+    fn prepare_block_folding(
+        &self,
+        bid: usize,
+        skip_cbranch: bool,
+    ) -> (
+        BTreeMap<usize, FoldExpr>,
+        BTreeSet<usize>,
+        BTreeMap<SsaKey, FoldExpr>,
+    ) {
         let block = &self.zir.blocks[bid];
-        if let Some(cbranch) = block.insns.iter().rev().find(|i| i.op == Op::CBranch)
-            && let Some(cond_var) = cbranch.inputs.first()
-        {
-            // Find the defining comparison instruction in the same block if present
-            if let Some(def) = block
-                .insns
-                .iter()
-                .rev()
-                .find(|i| i.output.as_ref() == Some(cond_var))
-                && def.inputs.len() == 2
-            {
-                let l = self.fmt_var(&def.inputs[0]);
-                let r = self.fmt_var(&def.inputs[1]);
-                let op = match (def.op, negate) {
-                    (Op::Eq, false) | (Op::Ne, true) => "==",
-                    (Op::Ne, false) | (Op::Eq, true) => "!=",
-                    (Op::SLt | Op::ULt, false) => "<",
-                    (Op::SLt | Op::ULt, true) => ">=",
-                    (Op::SLe | Op::ULe, false) => "<=",
-                    (Op::SLe | Op::ULe, true) => ">",
-                    _ => "!=",
-                };
-                return format!("{l} {op} {r}");
-            }
-            let v = self.fmt_var(cond_var);
-            return if negate { format!("!({v})") } else { v };
-        }
-        "cond".into()
-    }
+        let mut env: BTreeMap<SsaKey, FoldExpr> = BTreeMap::new();
+        let mut inline_at_def: BTreeSet<usize> = BTreeSet::new();
+        let mut def_index_map: BTreeMap<SsaKey, (usize, Op)> = BTreeMap::new();
 
-    fn emit_body(&mut self, bid: usize, indent: usize, skip_cbranch: bool) {
-        let block = &self.zir.blocks[bid];
-        // Identify condition temp consumed by CBranch so we don't print a redundant temp line
+        // Track last side effect index so we never fold a Load across a Store/Call
+        let mut last_mem_effect = 0usize;
+        let mut def_mem_epoch: BTreeMap<SsaKey, usize> = BTreeMap::new();
+        let mut folded_inputs_by_insn: BTreeMap<usize, FoldExpr> = BTreeMap::new();
+
         let skipped_cond_var = if skip_cbranch {
             block
                 .insns
@@ -374,26 +612,322 @@ impl<'a> Emitter<'a> {
             None
         };
 
-        for insn in &block.insns {
-            if insn.op == Op::Nop {
-                continue;
-            }
-            if skip_cbranch && insn.op == Op::CBranch {
-                continue;
+        for (idx, insn) in block.insns.iter().enumerate() {
+            if matches!(insn.op, Op::Store | Op::Call | Op::CallInd) {
+                last_mem_effect = idx + 1;
             }
             if let Some(ref cond) = skipped_cond_var
                 && insn.output.as_ref() == Some(cond)
             {
+                inline_at_def.insert(idx);
+            }
+
+            // Resolve this instruction's inputs using in-block single-use expressions when valid
+            let resolved: Vec<FoldExpr> = insn
+                .inputs
+                .iter()
+                .map(|v| {
+                    if v.is_ssa_trackable()
+                        && v.version > 0
+                        && let Some(&(def_idx, def_op)) =
+                            def_index_map.get(&(v.space, v.offset, v.version))
+                        && let Some(expr) = env.get(&(v.space, v.offset, v.version))
+                    {
+                        let safe_load = def_op != Op::Load
+                            || def_mem_epoch.get(&(v.space, v.offset, v.version))
+                                == Some(&last_mem_effect);
+                        if safe_load {
+                            inline_at_def.insert(def_idx);
+                            return expr.clone();
+                        }
+                    }
+                    self.var_to_fold_expr(v)
+                })
+                .collect();
+
+            if !resolved.is_empty() {
+                for (slot_i, r) in resolved.iter().enumerate() {
+                    let _ = folded_inputs_by_insn.insert(idx * 16 + slot_i, r.clone());
+                }
+            }
+
+            if let Some(out) = &insn.output
+                && out.is_ssa_trackable()
+                && out.version > 0
+                && is_pure_foldable(insn.op)
+            {
+                let key = (out.space, out.offset, out.version);
+                let total_uses = self.use_counts.get(&key).copied().unwrap_or(0);
+                // Only auto-inline temps or single-use SSA variables inside the same block
+                if total_uses == 1 || out.space == Space::Temp {
+                    if let Some(rhs_expr) = self.build_pure_expr(insn, &resolved) {
+                        def_index_map.insert(key, (idx, insn.op));
+                        def_mem_epoch.insert(key, last_mem_effect);
+                        env.insert(key, rhs_expr);
+                    }
+                }
+            }
+        }
+        (folded_inputs_by_insn, inline_at_def, env)
+    }
+
+    fn var_to_fold_expr(&self, var: &VarNode) -> FoldExpr {
+        let raw = self.fmt_var(var);
+        if var.space == Space::Register && var.version == 0 && self.param_structs.contains_key(&raw)
+        {
+            return FoldExpr::FieldBase {
+                param: raw.clone(),
+                offset: 0,
+                raw,
+            };
+        }
+        if var.space == Space::Register
+            && let Some(name) = &var.name
+            && let Some(param) = self.param_map.get(name)
+            && var.version == 0
+            && self.param_structs.contains_key(param)
+        {
+            return FoldExpr::FieldBase {
+                param: param.clone(),
+                offset: 0,
+                raw,
+            };
+        }
+        FoldExpr::Text(raw)
+    }
+
+    fn build_pure_expr(&self, insn: &ZirInsn, inputs: &[FoldExpr]) -> Option<FoldExpr> {
+        let arg = |i: usize| inputs.get(i).map(|e| e.as_str()).unwrap_or("0");
+        match insn.op {
+            Op::Copy => inputs.first().cloned(),
+            Op::ZExt => {
+                let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
+                Some(FoldExpr::Text(format!("(uint{bits}_t)({})", arg(0))))
+            }
+            Op::SExt => {
+                let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
+                Some(FoldExpr::Text(format!("(int{bits}_t)({})", arg(0))))
+            }
+            Op::Trunc => {
+                let bits = insn.output.as_ref().map_or(32, |v| u32::from(v.size) * 8);
+                Some(FoldExpr::Text(format!("(uint{bits}_t)({})", arg(0))))
+            }
+            Op::Neg => Some(FoldExpr::Text(format!("-({})", arg(0)))),
+            Op::Not => Some(FoldExpr::Text(format!("~({})", arg(0)))),
+            Op::Load => {
+                let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
+                let text = self.format_load_target(inputs.first()?, bits);
+                Some(FoldExpr::Text(text))
+            }
+            Op::Select if inputs.len() >= 3 => Some(FoldExpr::Text(format!(
+                "({} ? {} : {})",
+                arg(0),
+                arg(1),
+                arg(2)
+            ))),
+            Op::Add | Op::Sub if inputs.len() >= 2 => {
+                if let Some(FoldExpr::FieldBase { param, offset, .. }) = inputs.first()
+                    && let Some(const_node) = insn.inputs.get(1)
+                    && const_node.space == Space::Constant
+                {
+                    let new_off = if insn.op == Op::Add {
+                        offset.saturating_add(const_node.offset)
+                    } else {
+                        offset.saturating_sub(const_node.offset)
+                    };
+                    let sym = if insn.op == Op::Add { "+" } else { "-" };
+                    return Some(FoldExpr::FieldBase {
+                        param: param.clone(),
+                        offset: new_off,
+                        raw: format!("{} {sym} {}", arg(0), arg(1)),
+                    });
+                }
+                let sym = if insn.op == Op::Add { "+" } else { "-" };
+                Some(FoldExpr::Text(format!("({} {sym} {})", arg(0), arg(1))))
+            }
+            Op::Mul
+            | Op::UDiv
+            | Op::SDiv
+            | Op::URem
+            | Op::SRem
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::Shl
+            | Op::LShr
+            | Op::AShr
+            | Op::Eq
+            | Op::Ne
+            | Op::ULt
+            | Op::ULe
+            | Op::SLt
+            | Op::SLe
+                if inputs.len() >= 2 =>
+            {
+                let sym = binop_sym(insn.op);
+                Some(FoldExpr::Text(format!("({} {sym} {})", arg(0), arg(1))))
+            }
+            _ => None,
+        }
+    }
+
+    fn format_load_target(&self, ptr: &FoldExpr, bits: u32) -> String {
+        if let FoldExpr::FieldBase { param, offset, .. } = ptr
+            && let Some(fields) = self.param_structs.get(param)
+            && let Some(field_name) = fields.get(offset)
+        {
+            return format!("{param}->{field_name}");
+        }
+        format!("load{bits}({})", ptr.as_str())
+    }
+
+    fn format_store_stmt(&self, ptr: &FoldExpr, val: &str, bits: u32) -> String {
+        if let FoldExpr::FieldBase { param, offset, .. } = ptr
+            && let Some(fields) = self.param_structs.get(param)
+            && let Some(field_name) = fields.get(offset)
+        {
+            return format!("{param}->{field_name} = {val};");
+        }
+        format!("store{bits}({}, {val});", ptr.as_str())
+    }
+
+    fn extract_branch_condition(&self, bid: usize, negate: bool) -> String {
+        let block = &self.zir.blocks[bid];
+        let (folded_inputs, _, env) = self.prepare_block_folding(bid, true);
+        let fmt_node = |node: &VarNode| -> String {
+            if node.is_ssa_trackable()
+                && node.version > 0
+                && let Some(expr) = env.get(&(node.space, node.offset, node.version))
+            {
+                return expr
+                    .as_str()
+                    .trim_matches(|c| c == '(' || c == ')')
+                    .to_owned();
+            }
+            self.fmt_var(node)
+        };
+        if let Some((cb_idx, cbranch)) = block
+            .insns
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, i)| i.op == Op::CBranch)
+            && let Some(cond_var) = cbranch.inputs.first()
+        {
+            if let Some((def_idx, def)) = block
+                .insns
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, i)| i.output.as_ref() == Some(cond_var))
+                && def.inputs.len() == 2
+            {
+                let l = folded_inputs
+                    .get(&(def_idx * 16))
+                    .map(|e| e.as_str().to_owned())
+                    .unwrap_or_else(|| fmt_node(&def.inputs[0]));
+                let r = folded_inputs
+                    .get(&(def_idx * 16 + 1))
+                    .map(|e| e.as_str().to_owned())
+                    .unwrap_or_else(|| fmt_node(&def.inputs[1]));
+                let op = match (def.op, negate) {
+                    (Op::Eq, false) | (Op::Ne, true) => "==",
+                    (Op::Ne, false) | (Op::Eq, true) => "!=",
+                    (Op::SLt | Op::ULt, false) => "<",
+                    (Op::SLt | Op::ULt, true) => ">=",
+                    (Op::SLe | Op::ULe, false) => "<=",
+                    (Op::SLe | Op::ULe, true) => ">",
+                    _ => "!=",
+                };
+                return format!("{l} {op} {r}");
+            }
+            let _ = cb_idx;
+            let v = fmt_node(cond_var);
+            return if negate { format!("!({v})") } else { v };
+        }
+        "cond".into()
+    }
+
+    fn emit_body(&mut self, bid: usize, indent: usize, skip_terminator: bool) {
+        let (folded_inputs, inline_defs, _) = self.prepare_block_folding(bid, skip_terminator);
+        let insns = &self.zir.blocks[bid].insns;
+        let last_idx = insns.len().saturating_sub(1);
+
+        // Seed ABI argument register tracking from entry parameter names
+        let mut live_arg_exprs: BTreeMap<String, String> = self.param_map.clone();
+
+        for (idx, insn) in insns.iter().enumerate() {
+            if insn.op == Op::Nop {
                 continue;
             }
-            if let Some((text, kind)) = self.render_insn(insn) {
+            if skip_terminator
+                && (insn.op == Op::CBranch || (idx == last_idx && matches!(insn.op, Op::BranchInd)))
+            {
+                continue;
+            }
+            let input_expr = |slot: usize| -> String {
+                folded_inputs
+                    .get(&(idx * 16 + slot))
+                    .map(|e| e.as_str().to_owned())
+                    .unwrap_or_else(|| {
+                        insn.inputs
+                            .get(slot)
+                            .map(|v| self.fmt_var(v))
+                            .unwrap_or_default()
+                    })
+            };
+
+            if let Some(out) = &insn.output
+                && out.space == Space::Register
+                && let Some(reg_name) = &out.name
+                && self.abi_regs.contains(&reg_name.as_str())
+                && !matches!(insn.op, Op::Call | Op::CallInd)
+            {
+                let rhs = match insn.op {
+                    Op::Copy => input_expr(0),
+                    Op::ZExt => format!("(uint{}_t){}", out.size * 8, input_expr(0)),
+                    Op::SExt => format!("(int{}_t){}", out.size * 8, input_expr(0)),
+                    Op::Load => folded_inputs
+                        .get(&(idx * 16))
+                        .map(|p| self.format_load_target(p, u32::from(out.size) * 8))
+                        .unwrap_or_else(|| format!("load{}({})", out.size * 8, input_expr(0))),
+                    _ => self.fmt_var(out),
+                };
+                live_arg_exprs.insert(reg_name.clone(), rhs);
+            }
+
+            if inline_defs.contains(&idx) {
+                continue;
+            }
+
+            if let Some((text, kind)) =
+                self.render_insn(idx, insn, &folded_inputs, &mut live_arg_exprs)
+            {
                 self.push(insn.address, indent, text, kind);
             }
         }
     }
 
-    fn render_insn(&self, insn: &ZirInsn) -> Option<(String, LineKind)> {
+    fn render_insn(
+        &self,
+        idx: usize,
+        insn: &ZirInsn,
+        folded: &BTreeMap<usize, FoldExpr>,
+        live_args: &mut BTreeMap<String, String>,
+    ) -> Option<(String, LineKind)> {
         let out = insn.output.as_ref().map(|v| self.fmt_var(v));
+        let arg = |slot: usize| -> String {
+            folded
+                .get(&(idx * 16 + slot))
+                .map(|e| e.as_str().to_owned())
+                .unwrap_or_else(|| {
+                    insn.inputs
+                        .get(slot)
+                        .map(|v| self.fmt_var(v))
+                        .unwrap_or_default()
+                })
+        };
+
         match insn.op {
             Op::Phi => {
                 let dst = out?;
@@ -405,20 +939,50 @@ impl<'a> Emitter<'a> {
             }
             Op::Copy => {
                 let dst = out?;
-                let src = self.fmt_var(insn.inputs.first()?);
+                let raw = arg(0);
+                let src = strip_outer_parens(&raw);
                 Some((format!("{dst} = {src};"), LineKind::Statement))
+            }
+            Op::ZExt | Op::SExt | Op::Trunc => {
+                let dst = out?;
+                let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
+                let cast = if insn.op == Op::SExt {
+                    format!("int{bits}_t")
+                } else {
+                    format!("uint{bits}_t")
+                };
+                Some((
+                    format!("{dst} = ({cast})({});", arg(0)),
+                    LineKind::Statement,
+                ))
             }
             Op::Load => {
                 let dst = out?;
-                let ptr = self.fmt_var(insn.inputs.first()?);
                 let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
-                Some((format!("{dst} = load{bits}({ptr});"), LineKind::Statement))
+                let rhs = if let Some(ptr) = folded.get(&(idx * 16)) {
+                    self.format_load_target(ptr, bits)
+                } else {
+                    format!("load{bits}({})", arg(0))
+                };
+                Some((format!("{dst} = {rhs};"), LineKind::Statement))
             }
             Op::Store => {
-                let ptr = self.fmt_var(insn.inputs.first()?);
-                let val = self.fmt_var(insn.inputs.get(1)?);
+                let raw = arg(1);
+                let val = strip_outer_parens(&raw);
                 let bits = insn.inputs.get(1).map_or(64, |v| u32::from(v.size) * 8);
-                Some((format!("store{bits}({ptr}, {val});"), LineKind::Statement))
+                let stmt = if let Some(ptr) = folded.get(&(idx * 16)) {
+                    self.format_store_stmt(ptr, val, bits)
+                } else {
+                    format!("store{bits}({}, {val});", arg(0))
+                };
+                Some((stmt, LineKind::Statement))
+            }
+            Op::Select => {
+                let dst = out?;
+                Some((
+                    format!("{dst} = {} ? {} : {};", arg(0), arg(1), arg(2)),
+                    LineKind::Statement,
+                ))
             }
             Op::Add
             | Op::Sub
@@ -440,55 +1004,41 @@ impl<'a> Emitter<'a> {
             | Op::SLt
             | Op::SLe => {
                 let dst = out?;
-                let l = self.fmt_var(insn.inputs.first()?);
-                let r = self.fmt_var(insn.inputs.get(1)?);
-                let sym = match insn.op {
-                    Op::Add => "+",
-                    Op::Sub => "-",
-                    Op::Mul => "*",
-                    Op::UDiv | Op::SDiv => "/",
-                    Op::URem | Op::SRem => "%",
-                    Op::And => "&",
-                    Op::Or => "|",
-                    Op::Xor => "^",
-                    Op::Shl => "<<",
-                    Op::LShr | Op::AShr => ">>",
-                    Op::Eq => "==",
-                    Op::Ne => "!=",
-                    Op::ULt | Op::SLt => "<",
-                    Op::ULe | Op::SLe => "<=",
-                    _ => "?",
-                };
-                Some((format!("{dst} = {l} {sym} {r};"), LineKind::Statement))
+                let sym = binop_sym(insn.op);
+                Some((
+                    format!("{dst} = {} {sym} {};", arg(0), arg(1)),
+                    LineKind::Statement,
+                ))
             }
             Op::Neg => {
                 let dst = out?;
-                let v = self.fmt_var(insn.inputs.first()?);
-                Some((format!("{dst} = -({v});"), LineKind::Statement))
+                Some((format!("{dst} = -({});", arg(0)), LineKind::Statement))
             }
             Op::Not => {
                 let dst = out?;
-                let v = self.fmt_var(insn.inputs.first()?);
-                Some((format!("{dst} = ~({v});"), LineKind::Statement))
+                Some((format!("{dst} = ~({});", arg(0)), LineKind::Statement))
             }
             Op::Call => {
                 let target_addr = insn.inputs.first()?.offset;
-                let callee = self
-                    .analysis
-                    .display_name(target_addr)
+                let raw_name = self.analysis.display_name(target_addr);
+                let callee = raw_name
                     .map(identifier)
                     .unwrap_or_else(|| format!("sub_{target_addr:X}"));
+                let args = self.collect_call_args(raw_name, live_args);
+                if let Some(&r0) = self.abi_regs.first() {
+                    if let Some(ref d) = out {
+                        live_args.insert(r0.to_owned(), d.clone());
+                    }
+                }
+                let call_expr = format!("{callee}({})", args.join(", "));
                 let line = match out {
-                    Some(dst) => format!("{dst} = {callee}();"),
-                    None => format!("{callee}();"),
+                    Some(dst) => format!("{dst} = {call_expr};"),
+                    None => format!("{call_expr};"),
                 };
                 Some((line, LineKind::Statement))
             }
             Op::CallInd => {
-                let target = insn
-                    .note
-                    .clone()
-                    .unwrap_or_else(|| self.fmt_var(insn.inputs.first().unwrap()));
+                let target = insn.note.clone().unwrap_or_else(|| arg(0));
                 let line = match out {
                     Some(dst) => format!("{dst} = call_indirect({target:?});"),
                     None => format!("call_indirect({target:?});"),
@@ -497,11 +1047,13 @@ impl<'a> Emitter<'a> {
             }
             Op::Branch => {
                 let target = insn.inputs.first()?.offset;
-                let label = self
-                    .zir
-                    .blocks
-                    .iter()
-                    .find(|b| b.start_address == target)
+                let block_hit = self.zir.blocks.iter().find(|b| b.start_address == target);
+                if let Some(b) = block_hit
+                    && self.active_loops.contains(&b.id)
+                {
+                    return Some(("continue;".into(), LineKind::Control));
+                }
+                let label = block_hit
                     .map(|b| format!("block_{}", b.id + 1))
                     .unwrap_or_else(|| format!("0x{target:X}"));
                 Some((format!("goto {label};"), LineKind::Control))
@@ -511,15 +1063,49 @@ impl<'a> Emitter<'a> {
                 Some((format!("jump_indirect({note:?});"), LineKind::Review))
             }
             Op::Return => {
-                let val = self.fmt_var(insn.inputs.first()?);
+                let raw = arg(0);
+                let val = strip_outer_parens(&raw);
                 Some((format!("return {val};"), LineKind::Control))
             }
             Op::Unimplemented => {
                 let note = insn.note.clone().unwrap_or_else(|| "op".into());
                 Some((format!("unlifted({note:?});"), LineKind::Review))
             }
-            Op::CBranch | Op::Nop | Op::ZExt | Op::SExt | Op::Trunc => None,
+            Op::CBranch | Op::Nop => None,
         }
+    }
+
+    fn collect_call_args(
+        &self,
+        callee_name: Option<&str>,
+        live_args: &BTreeMap<String, String>,
+    ) -> Vec<String> {
+        if let Some(lib) = self.types
+            && let Some(cname) = callee_name
+            && let Some(sig) = lib.get_function(cname)
+        {
+            return self
+                .abi_regs
+                .iter()
+                .take(sig.params.len())
+                .map(|&r| live_args.get(r).cloned().unwrap_or_else(|| r.to_owned()))
+                .collect();
+        }
+        // Without an explicit prototype, include contiguous leading ABI regs written locally
+        let mut out = Vec::new();
+        for &r in self.abi_regs.iter().take(4) {
+            if !self.param_map.contains_key(r) && !live_args.contains_key(r) {
+                break;
+            }
+            if let Some(expr) = live_args.get(r)
+                && !self.param_map.get(r).is_some_and(|p| p == expr)
+            {
+                out.push(strip_outer_parens(expr).to_owned());
+            } else {
+                break;
+            }
+        }
+        out
     }
 
     fn fmt_var(&self, var: &VarNode) -> String {
@@ -534,23 +1120,55 @@ impl<'a> Emitter<'a> {
     }
 }
 
+fn binop_sym(op: Op) -> &'static str {
+    match op {
+        Op::Add => "+",
+        Op::Sub => "-",
+        Op::Mul => "*",
+        Op::UDiv | Op::SDiv => "/",
+        Op::URem | Op::SRem => "%",
+        Op::And => "&",
+        Op::Or => "|",
+        Op::Xor => "^",
+        Op::Shl => "<<",
+        Op::LShr | Op::AShr => ">>",
+        Op::Eq => "==",
+        Op::Ne => "!=",
+        Op::ULt | Op::SLt => "<",
+        Op::ULe | Op::SLe => "<=",
+        _ => "?",
+    }
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    if s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        let mut depth = 0usize;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < s.len() {
+                        return s;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return &s[1..s.len() - 1];
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
     use zeus_core::arch::{Architecture, RawOptions};
+    use zeus_ir::{ZirBlock, ZirFunction, ZirInsn};
 
     #[test]
     fn ssa_decompiler_structures_diamond_if_else_and_folds_constants() {
-        // x86-64:
-        //   cmp edi, 0
-        //   je  else_branch
-        //   mov eax, 10
-        //   add eax, 5
-        //   ret
-        // else_branch:
-        //   mov eax, 1
-        //   ret
         let code: &[u8] = &[
             0x83, 0xff, 0x00, // cmp edi, 0
             0x74, 0x09, // je +9 (0x400E)
@@ -593,7 +1211,9 @@ mod tests {
         .unwrap();
         let mut types = TypeLibrary::default();
         types
-            .load_c_header("int summarize_readings(const int *samples, unsigned int count);")
+            .load_c_header(
+                "int summarize_readings(const int *samples, unsigned int count); int normalize_sample(int raw);",
+            )
             .unwrap();
         let addr = analysis.by_name("_summarize_readings").unwrap();
         let result = decompile_ssa(&analysis, addr, Some(&types)).unwrap();
@@ -603,6 +1223,125 @@ mod tests {
         );
         let text = result.pseudocode.text("_summarize_readings");
         assert!(text.contains("samples"), "{text}");
-        assert!(text.contains("_normalize_sample()"), "{text}");
+        assert!(
+            text.contains("_normalize_sample(") && !text.contains("_normalize_sample()"),
+            "expected recovered ABI call argument:\n{text}"
+        );
+
+        // Verify `_main` now lifts cleanly with ZERO unlifted lines!
+        let main_addr = analysis.by_name("_main").unwrap();
+        let main_res = decompile_ssa(&analysis, main_addr, Some(&types)).unwrap();
+        let main_text = main_res.pseudocode.text("_main");
+        assert!(
+            !main_text.contains("unlifted("),
+            "expected 0 unlifted lines in _main:\n{main_text}"
+        );
+    }
+
+    #[test]
+    fn ssa_decompiler_recovers_struct_pointer_fields() {
+        // x86-64:
+        //   mov rax, qword ptr [rdi + 8]  ; 48 8B 47 08
+        //   ret                           ; C3
+        let code: &[u8] = &[0x48, 0x8B, 0x47, 0x08, 0xC3];
+        let analysis = Analysis::analyze(
+            Arc::from(code),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::X86_64,
+                base: 0x6000,
+            }),
+        )
+        .unwrap();
+        let fn_name = &analysis.functions[0].name;
+        let mut types = TypeLibrary::default();
+        types
+            .load_c_header(&format!(
+                "struct packet {{ uint32_t tag; uint64_t payload; }}; uint64_t {fn_name}(struct packet *pkt);"
+            ))
+            .unwrap();
+        let res = decompile_ssa(&analysis, 0x6000, Some(&types)).unwrap();
+        let rendered = res.pseudocode.text(fn_name);
+        assert!(
+            rendered.contains("pkt->payload"),
+            "expected struct field deref `pkt->payload`, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn natural_loop_finder_identifies_multi_block_while_loop() {
+        let mut zir = ZirFunction {
+            name: "sum_loop".into(),
+            architecture: Architecture::X86_64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![
+                // block 0: header checks rcx < rdx else exit block 2
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x1000,
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1000,
+                            op: Op::ULt,
+                            output: Some(VarNode::temp(1, 1)),
+                            inputs: vec![VarNode::reg("rcx", 8), VarNode::reg("rdx", 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1004,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![VarNode::temp(1, 1), VarNode::constant(0x1010, 8)],
+                            note: None,
+                        },
+                    ],
+                    predecessors: vec![1],
+                    successors: vec![2, 1],
+                },
+                // block 1: body increments rcx, jumps back to block 0
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x1010,
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1010,
+                            op: Op::Add,
+                            output: Some(VarNode::reg("rcx", 8)),
+                            inputs: vec![VarNode::reg("rcx", 8), VarNode::constant(1, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1014,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x1000, 8)],
+                            note: None,
+                        },
+                    ],
+                    predecessors: vec![0],
+                    successors: vec![0],
+                },
+                // block 2: exit returns rax
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x1020,
+                    insns: vec![ZirInsn {
+                        address: 0x1020,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![VarNode::reg("rax", 8)],
+                        note: None,
+                    }],
+                    predecessors: vec![0],
+                    successors: vec![],
+                },
+            ],
+        };
+        let dom = to_ssa(&mut zir);
+        let loops = find_natural_loops(&zir, &dom);
+        assert!(loops.contains_key(&0));
+        assert_eq!(loops[&0].exit, Some(2));
+        assert!(loops[&0].body.contains(&1));
     }
 }

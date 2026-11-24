@@ -471,6 +471,18 @@ pub fn analyze_intervals(
                         Some(Interval::range(0, 1))
                     }
                 }
+                Op::Select => {
+                    let c = insn
+                        .inputs
+                        .get(2)
+                        .map(|v| eval(&env, v))
+                        .unwrap_or(Interval::TOP);
+                    match a.is_singleton() {
+                        Some(0) => Some(c),
+                        Some(_) => Some(b),
+                        None => Some(b.join(c)),
+                    }
+                }
                 Op::CBranch => {
                     if let Some(cond_val) = a.is_singleton() {
                         opaque_predicates.push(OpaquePredicate {

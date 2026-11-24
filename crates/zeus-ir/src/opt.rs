@@ -45,6 +45,26 @@ fn constant_fold_and_simplify(func: &mut ZirFunction) -> usize {
                 changes += 1;
                 continue;
             }
+            if insn.op == Op::Select && insn.inputs.len() == 3 {
+                if insn.inputs[0].space == Space::Constant {
+                    let chosen = if insn.inputs[0].offset != 0 {
+                        insn.inputs[1].clone()
+                    } else {
+                        insn.inputs[2].clone()
+                    };
+                    insn.op = Op::Copy;
+                    insn.inputs = vec![chosen];
+                    changes += 1;
+                    continue;
+                }
+                if insn.inputs[1] == insn.inputs[2] {
+                    let single = insn.inputs[1].clone();
+                    insn.op = Op::Copy;
+                    insn.inputs = vec![single];
+                    changes += 1;
+                    continue;
+                }
+            }
             if insn.inputs.len() == 2 {
                 let a = &insn.inputs[0];
                 let b = &insn.inputs[1];

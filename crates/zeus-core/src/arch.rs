@@ -10,11 +10,14 @@ pub enum Architecture {
     X86_64,
     RiscV32,
     RiscV64,
+    Mips32,
+    Mips64,
+    Avr,
     Other(u32),
 }
 
 impl Architecture {
-    pub const RAW: [Self; 7] = [
+    pub const RAW: [Self; 10] = [
         Self::Arm64,
         Self::Arm,
         Self::Thumb,
@@ -22,6 +25,9 @@ impl Architecture {
         Self::X86_64,
         Self::RiscV32,
         Self::RiscV64,
+        Self::Mips32,
+        Self::Mips64,
+        Self::Avr,
     ];
 
     pub fn label(self) -> &'static str {
@@ -33,13 +39,17 @@ impl Architecture {
             Self::X86_64 => "x86-64",
             Self::RiscV32 => "RISC-V 32",
             Self::RiscV64 => "RISC-V 64",
+            Self::Mips32 => "MIPS32",
+            Self::Mips64 => "MIPS64",
+            Self::Avr => "AVR",
             Self::Other(_) => "Unknown CPU",
         }
     }
 
     pub fn bits(self) -> u8 {
         match self {
-            Self::Arm64 | Self::X86_64 | Self::RiscV64 => 64,
+            Self::Arm64 | Self::X86_64 | Self::RiscV64 | Self::Mips64 => 64,
+            Self::Avr => 16,
             _ => 32,
         }
     }

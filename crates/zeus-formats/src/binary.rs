@@ -411,8 +411,11 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
         .ok_or("Truncated ELF header.")?;
     let architecture = match header.u16(18).unwrap() {
         3 => Architecture::X86,
+        8 if wide => Architecture::Mips64,
+        8 => Architecture::Mips32,
         40 => Architecture::Arm,
         62 => Architecture::X86_64,
+        83 => Architecture::Avr,
         183 => Architecture::Arm64,
         243 if wide => Architecture::RiscV64,
         243 => Architecture::RiscV32,
@@ -643,6 +646,37 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
             }
         }
     }
+    // Harvest stripped function starts from `.eh_frame` (pure-Rust gimli) and embedded DWARF.
+    let mut eh_starts = Vec::new();
+    for section in &layout.sections {
+        if section.name == ".eh_frame" {
+            let bytes = section.bytes(data);
+            eh_starts.extend(crate::debuginfo::parse_eh_frame_starts(
+                bytes,
+                section.address,
+                endian,
+                if wide { 8 } else { 4 },
+            ));
+        }
+    }
+    for addr in eh_starts {
+        if layout.section(addr).is_some_and(|s| s.executable) {
+            layout.function_starts.push(addr);
+        }
+    }
+    if let Some(dwarf) = crate::debuginfo::parse_dwarf_from_layout(data, &layout) {
+        for func in dwarf.functions {
+            if layout.section(func.low_pc).is_some_and(|s| s.executable) {
+                layout.function_starts.push(func.low_pc);
+                layout.symbols.push(Symbol {
+                    name: func.demangled.unwrap_or(func.name),
+                    address: Some(func.low_pc),
+                    size: func.high_pc.map_or(0, |hi| hi.saturating_sub(func.low_pc)),
+                    kind: SymbolKind::Function,
+                });
+            }
+        }
+    }
     Ok(layout)
 }
 
@@ -840,6 +874,67 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
                                 },
                             });
                         }
+                    }
+                }
+            }
+        }
+    }
+    // Harvest stripped Win64 function starts from Exception Directory (`.pdata`, index 3).
+    if wide && directory_count > 3 {
+        let pdata_rva = optional.u32(directories + 24).unwrap_or(0);
+        let pdata_size = optional.u32(directories + 28).unwrap_or(0) as usize;
+        if pdata_rva != 0
+            && pdata_size >= 12
+            && let Some(offset) = rva_offset(pdata_rva, &layout.sections)
+        {
+            let count = (pdata_size / 12).min(500_000);
+            for idx in 0..count {
+                let Some(entry) = file.record(offset + idx * 12, 12) else {
+                    break;
+                };
+                let begin_rva = entry.u32(0).unwrap();
+                let end_rva = entry.u32(4).unwrap();
+                if begin_rva == 0 || end_rva <= begin_rva {
+                    continue;
+                }
+                if let Some(addr) = base.checked_add(u64::from(begin_rva))
+                    && layout.section(addr).is_some_and(|s| s.executable)
+                {
+                    layout.function_starts.push(addr);
+                }
+            }
+        }
+    }
+    // Harvest TLS callback addresses (Directory index 9) so pre-entry callbacks are never missed.
+    if directory_count > 9 {
+        let tls_rva = optional.u32(directories + 72).unwrap_or(0);
+        let tls_entry_size = if wide { 40 } else { 24 };
+        if tls_rva != 0
+            && let Some(offset) = rva_offset(tls_rva, &layout.sections)
+            && let Some(tls) = file.record(offset, tls_entry_size)
+        {
+            let callbacks_va = tls.word(if wide { 24 } else { 12 }, wide).unwrap_or(0);
+            if let Some(rva) = callbacks_va
+                .checked_sub(base)
+                .and_then(|d| u32::try_from(d).ok())
+                && let Some(cb_offset) = rva_offset(rva, &layout.sections)
+            {
+                let word_len = if wide { 8 } else { 4 };
+                for idx in 0..64 {
+                    let Some(cb_va) = file
+                        .word(cb_offset + idx * word_len, wide)
+                        .filter(|&v| v != 0)
+                    else {
+                        break;
+                    };
+                    if layout.section(cb_va).is_some_and(|s| s.executable) {
+                        layout.function_starts.push(cb_va);
+                        layout.symbols.push(Symbol {
+                            name: format!("tls_callback_{idx}"),
+                            address: Some(cb_va),
+                            size: 0,
+                            kind: SymbolKind::Function,
+                        });
                     }
                 }
             }

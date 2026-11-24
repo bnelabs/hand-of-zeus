@@ -354,7 +354,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                         "region": {"type": "integer", "minimum": 0, "description": "Reported region index for region mode."},
                         "file_offset": {"type": "integer", "minimum": 0, "description": "Start of the range in raw mode."},
                         "length": {"type": "integer", "minimum": 1, "description": "Range size in bytes in raw mode."},
-                        "architecture": {"enum": ["Arm64", "Arm", "Thumb", "X86", "X86_64", "RiscV32", "RiscV64"]},
+                        "architecture": {"enum": ["Arm64", "Arm", "Thumb", "X86", "X86_64", "RiscV32", "RiscV64", "Mips32", "Mips64", "Avr"]},
                         "base": {"type": "string", "description": "0x-prefixed virtual load address in raw mode."},
                         "code_start": {"type": "integer", "minimum": 0, "description": "Optional offset from the range start where instructions begin."},
                         "entry": {"type": "integer", "minimum": 0, "description": "Optional entry offset from the range start. Defaults to code_start."}

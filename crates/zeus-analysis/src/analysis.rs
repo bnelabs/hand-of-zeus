@@ -1,3 +1,6 @@
+use crate::signatures::{self, BinaryFingerprint, SignatureHit, SignatureRule};
+use crate::yara::{self, YaraHit};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry},
@@ -7,11 +10,11 @@ use std::{
 };
 use zeus_arch::decode::{Decoder, Flow, Instruction, immediate};
 use zeus_core::arch::{Architecture, Layout, SymbolKind};
-use zeus_formats::binary;
+use zeus_formats::{binary, demangle};
 
 pub const DEFAULT_STRING_LENGTH: usize = 5;
 pub const MAX_FILE_BYTES: usize = zeus_core::MAX_FILE_BYTES;
-const MAX_INSTRUCTIONS: usize = 550_000;
+const MAX_INSTRUCTIONS: usize = 4_000_000;
 const MAX_STRINGS: usize = 100_000;
 
 pub struct Function {
@@ -60,6 +63,9 @@ pub struct Analysis {
     pub functions: Vec<Function>,
     pub strings: Vec<TextString>,
     pub warnings: Vec<String>,
+    pub fingerprint: BinaryFingerprint,
+    pub noreturn_functions: BTreeSet<u64>,
+    pub demangled_names: BTreeMap<u64, String>,
     incoming: BTreeMap<u64, Vec<Reference>>,
     outgoing: Vec<Reference>,
     names: BTreeMap<u64, String>,
@@ -88,28 +94,46 @@ impl Analysis {
         let payload = &bytes[layout.slice.clone()];
         let mut warnings = Vec::new();
         let mut instructions = Vec::new();
-        let mut executable_sections = layout
+        let exec_sections: Vec<_> = layout
             .sections
             .iter()
             .filter(|section| section.executable)
-            .peekable();
-        if executable_sections.peek().is_some() {
+            .collect();
+        if !exec_sections.is_empty() {
             stage("decode_instructions");
-            match Decoder::new(layout.architecture, layout.endian) {
-                Ok(mut decoder) => {
-                    for section in executable_sections {
-                        if !decoder.section(
-                            section.bytes(payload),
-                            section.address,
-                            MAX_INSTRUCTIONS,
-                            &mut instructions,
-                        ) {
-                            warnings.push(format!("Instruction decoding stopped in {}. The file and its bytes are still available.", section.name));
-                            break;
-                        }
+            if let Err(error) = Decoder::new(layout.architecture, layout.endian) {
+                warnings.push(error);
+            } else {
+                let per_section_cap = (MAX_INSTRUCTIONS / exec_sections.len().max(1)).max(65_536);
+                let decoded_sections: Vec<(String, bool, Vec<Instruction>)> = exec_sections
+                    .par_iter()
+                    .map(|section| {
+                        let mut local = Vec::new();
+                        let complete = Decoder::new(layout.architecture, layout.endian)
+                            .map(|mut dec| {
+                                dec.section(
+                                    section.bytes(payload),
+                                    section.address,
+                                    per_section_cap,
+                                    &mut local,
+                                )
+                            })
+                            .unwrap_or(false);
+                        (section.name.clone(), complete, local)
+                    })
+                    .collect();
+                for (name, complete, mut chunk) in decoded_sections {
+                    if !complete {
+                        warnings.push(format!(
+                            "Instruction decoding stopped in {name}. The file and its bytes are still available."
+                        ));
                     }
+                    let remaining = MAX_INSTRUCTIONS.saturating_sub(instructions.len());
+                    if chunk.len() > remaining {
+                        chunk.truncate(remaining);
+                    }
+                    instructions.extend(chunk);
                 }
-                Err(error) => warnings.push(error),
             }
             if instructions.is_empty() {
                 warnings.push("No mapped instructions were found.".into());
@@ -120,9 +144,17 @@ impl Analysis {
 
         stage("index_code");
         let mut names = BTreeMap::new();
+        let mut demangled_names = BTreeMap::new();
+        let mut noreturn_functions = BTreeSet::new();
         for symbol in &layout.symbols {
             if let Some(address) = symbol.address {
                 names.entry(address).or_insert_with(|| symbol.name.clone());
+                if let Some(pretty) = demangle::demangle(&symbol.name) {
+                    demangled_names.entry(address).or_insert(pretty);
+                }
+                if is_noreturn_symbol(&symbol.name) {
+                    noreturn_functions.insert(address);
+                }
             }
         }
 
@@ -144,6 +176,7 @@ impl Analysis {
         }
         stage("fingerprint_file");
         let hash = format!("{:x}", Sha256::digest(&bytes));
+        let fingerprint = signatures::fingerprint_binary(&bytes, &layout);
 
         Self {
             bytes,
@@ -153,11 +186,42 @@ impl Analysis {
             functions,
             strings,
             warnings,
+            fingerprint,
+            noreturn_functions,
+            demangled_names,
             incoming,
             outgoing,
             names,
             function_index,
         }
+    }
+
+    pub fn display_name(&self, address: u64) -> Option<&str> {
+        self.demangled_names
+            .get(&address)
+            .or_else(|| self.names.get(&address))
+            .map(String::as_str)
+    }
+
+    pub fn is_noreturn(&self, address: u64) -> bool {
+        self.noreturn_functions.contains(&address)
+    }
+
+    pub fn scan_signatures_builtin(&self) -> Vec<SignatureHit> {
+        let rules = signatures::builtin_signatures();
+        signatures::scan_signatures(&self.bytes, Some(&self.layout), &rules, 512)
+    }
+
+    pub fn scan_signatures(&self, rules: &[SignatureRule], max_hits: usize) -> Vec<SignatureHit> {
+        signatures::scan_signatures(&self.bytes, Some(&self.layout), rules, max_hits)
+    }
+
+    pub fn scan_yara_builtin(&self) -> Result<Vec<YaraHit>, String> {
+        yara::scan_builtin(&self.bytes, Some(&self.layout))
+    }
+
+    pub fn scan_yara_custom(&self, source: &str) -> Result<Vec<YaraHit>, String> {
+        yara::scan_custom(&self.bytes, Some(&self.layout), source)
     }
 
     pub fn default_address(&self) -> u64 {
@@ -276,6 +340,30 @@ impl Analysis {
             .get(offset..offset.saturating_add(count))
             .unwrap_or_default()
     }
+}
+
+fn is_noreturn_symbol(name: &str) -> bool {
+    let clean = name.trim_start_matches('_');
+    matches!(
+        clean,
+        "abort"
+            | "exit"
+            | "Exit"
+            | "quick_exit"
+            | "stack_chk_fail"
+            | "assert_fail"
+            | "assert_rtn"
+            | "cxa_throw"
+            | "cxa_rethrow"
+            | "rust_begin_unwind"
+            | "ExitProcess"
+            | "TerminateProcess"
+            | "longjmp"
+            | "siglongjmp"
+            | "err"
+            | "errx"
+            | "panic"
+    ) || name.contains("panicking::panic")
 }
 
 fn collect_functions(instructions: &[Instruction], layout: &Layout) -> Vec<Function> {
@@ -844,7 +932,7 @@ mod tests {
 
     #[test]
     fn all_raw_processor_modes_decode_an_instruction() {
-        let fixtures: [(Architecture, &[u8], &str); 7] = [
+        let fixtures: [(Architecture, &[u8], &str); 10] = [
             (Architecture::Arm64, &[0xc0, 0x03, 0x5f, 0xd6], "ret"),
             (Architecture::Arm, &[0x1e, 0xff, 0x2f, 0xe1], "bx"),
             (Architecture::Thumb, &[0x70, 0x47], "bx"),
@@ -852,6 +940,9 @@ mod tests {
             (Architecture::X86_64, &[0xc3], "ret"),
             (Architecture::RiscV32, &[0x13, 0x05, 0x15, 0x00], "addi"),
             (Architecture::RiscV64, &[0x13, 0x05, 0x15, 0x00], "addi"),
+            (Architecture::Mips32, &[0x08, 0x00, 0xe0, 0x03], "jr"),
+            (Architecture::Mips64, &[0x08, 0x00, 0xe0, 0x03], "jr"),
+            (Architecture::Avr, &[0x08, 0x95], "ret"),
         ];
         assert_eq!(
             fixtures.map(|(architecture, _, _)| architecture),

@@ -223,6 +223,8 @@ fn statement(
                 Architecture::X86 => "eax",
                 Architecture::X86_64 => "rax",
                 Architecture::RiscV32 | Architecture::RiscV64 => "a0",
+                Architecture::Mips32 | Architecture::Mips64 => "$v0",
+                Architecture::Avr => "r24",
                 Architecture::Other(_) => return unlifted(),
             };
             match row.mnemonic.as_str() {

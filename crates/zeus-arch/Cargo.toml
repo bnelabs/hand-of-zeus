@@ -3,7 +3,15 @@ name = "zeus-arch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Multi-architecture instruction decoders, encoders, and CPU semantics for Hand of Zeus"
+description = "100% pure-Rust multi-architecture instruction decoders, encoders, and CPU semantics for Hand of Zeus"
 
 [dependencies]
+disarm64.workspace = true
+iced-x86.workspace = true
+raki.workspace = true
+yaxpeax-arch.workspace = true
+yaxpeax-arch-02 = { package = "yaxpeax-arch", version = "0.2" }
+yaxpeax-arm.workspace = true
+yaxpeax-avr.workspace = true
+yaxpeax-mips.workspace = true
 zeus-core.workspace = true

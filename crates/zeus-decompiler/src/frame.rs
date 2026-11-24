@@ -217,7 +217,8 @@ fn registers(arch: Architecture) -> (&'static str, Option<&'static str>) {
         Architecture::X86 => ("esp", Some("ebp")),
         Architecture::X86_64 => ("rsp", Some("rbp")),
         Architecture::RiscV32 | Architecture::RiscV64 => ("sp", Some("s0")),
-        Architecture::Other(_) => ("", None),
+        Architecture::Mips32 | Architecture::Mips64 => ("$sp", Some("$fp")),
+        Architecture::Avr | Architecture::Other(_) => ("", None),
     }
 }
 

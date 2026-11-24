@@ -3,11 +3,16 @@ name = "zeus-analysis"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Static analysis, control-flow, cross-references, signatures, YARA, and document workspace"
+description = "Parallel static analysis, control-flow, cross-references, .zsig signatures, YARA-X, and document workspace"
 
 [dependencies]
+aho-corasick.workspace = true
+memchr.workspace = true
+rayon.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+yara-x.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true
 zeus-firmware.workspace = true

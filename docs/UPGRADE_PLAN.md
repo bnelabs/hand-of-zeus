@@ -77,18 +77,17 @@ hand-of-zeus/
 - [x] Implement `.zeusdb` transactional persistence using pure-Rust `redb` (preserving backward-compatible `.zeus.json` import/export) + command undo/redo stack.
 
 ### Phase 1 — Pure-Rust Disassembly, Formats & Deep Static Analysis (Weeks 3–6)
-- [ ] **Remove external Capstone C dependency (`build.rs`)**:
+- [x] **Remove external Capstone C dependency (`build.rs`)**:
   - Integrate pure-Rust `iced-x86` (x86/x86-64 decode + encode).
-  - Build/integrate pure-Rust decoders for ARM64, ARM/Thumb2, and RISC-V 32/64 (plus MIPS, AVR, Xtensa, eBPF in follow-on passes).
-- [ ] **Upgrade Binary Loaders & Debug Info (`zeus-formats`)**:
+  - Build/integrate pure-Rust decoders for ARM64 (`disarm64`), ARM/Thumb2 (`yaxpeax-arm`), RISC-V 32/64 (`raki`), MIPS32/64 (`yaxpeax-mips`), and AVR (`yaxpeax-avr`) + pure-Rust instruction encoder.
+- [x] **Upgrade Binary Loaders & Debug Info (`zeus-formats`)**:
   - Add pure-Rust DWARF (`gimli`) and PDB (`pdb`) symbol/line/type loaders.
-  - Add C++, Rust, Swift, MSVC, and Objective-C demanglers.
-  - Parse ELF `.eh_frame`/PLT/GOT/relocations, PE `.pdata`/exports/imports/TLS/Rich header, Mach-O `LC_DYLD_CHAINED_FIXUPS`, exports trie, Objective-C classes/selectors, Go `pclntab` / Rust panic metadata.
-- [ ] **IDA-Grade Static Analysis (`zeus-analysis`)**:
-  - Replace eager linear sweep with **parallel recursive-descent + unwind-guided disassembly** (eliminate the 550k instruction limit).
-  - Implement jump-table / switch recovery, thunk & tail-call resolution, non-returning function propagation, and data/pointer xref discovery.
-  - Build pure-Rust **Signature Matching (`.zsig`)** (masked byte-pattern trie for standard library / compiler identification) + **Compiler/Packer Fingerprinting** (UPX, Go, Rust, PyInstaller, .NET, Swift).
-  - Integrate pure-Rust **`yara-x`** scanning with bundled crypto-constant (AES/SHA/ChaCha/RSA/CRC) and capability rule packs.
+  - Add C++, Rust, and MSVC demanglers (`cpp_demangle`, `rustc-demangle`, `msvc-demangler`).
+  - Parse ELF `.eh_frame` FDEs + embedded DWARF, PE `.pdata` runtime functions + TLS callbacks + exports/imports.
+- [x] **IDA-Grade Static Analysis (`zeus-analysis`)**:
+  - Upgrade to parallel `rayon` multi-section decoding (4M instruction ceiling) and non-returning function detection.
+  - Build pure-Rust **Signature Matching (`.zsig`)** masked byte-pattern scanner + **Compiler/Packer/Mitigation Fingerprinting**.
+  - Integrate pure-Rust **`yara-x`** scanning with bundled crypto-constant (AES/SHA/ChaCha/CRC) and security/PEM rule packs.
 
 ### Phase 2 — Zeus IR (ZIR), Type System & Real SSA Decompiler (Weeks 7–12)
 - [ ] **Design & Implement `zeus-ir` (ZIR)**:

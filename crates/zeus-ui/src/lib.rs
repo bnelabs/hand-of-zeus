@@ -325,6 +325,7 @@ impl Zeus {
         self.live_patched_ranges.clear();
         self.patches = PatchLayer::default();
         self.workstation.type_library = zeus_types::TypeLibrary::default();
+        self.workstation.local_vars.clear();
         if let Some(path) = loaded_path.as_deref().filter(|p| project::is_zeusdb(p))
             && let Ok(db) = ZeusDb::open(path)
         {
@@ -335,6 +336,11 @@ impl Zeus {
                 && let Ok(lib) = serde_json::from_str(&raw_types)
             {
                 self.workstation.type_library = lib;
+            }
+            if let Ok(Some(raw_lvars)) = db.get_kv("local_vars")
+                && let Ok(lvars) = serde_json::from_str(&raw_lvars)
+            {
+                self.workstation.local_vars = lvars;
             }
             if let Ok(Some(raw_overrides)) = db.get_kv("data_overrides")
                 && let Ok(overrides) = serde_json::from_str::<BTreeMap<u64, u8>>(&raw_overrides)
@@ -1042,6 +1048,12 @@ impl Zeus {
                         self.notify(err, true);
                         return false;
                     }
+                    if let Ok(encoded_lvars) = serde_json::to_string(&self.workstation.local_vars)
+                        && let Err(err) = db.set_kv("local_vars", Some(&encoded_lvars))
+                    {
+                        self.notify(err, true);
+                        return false;
+                    }
                 }
                 self.dirty = false;
                 self.project_path = Some(path);
@@ -1123,19 +1135,42 @@ impl Zeus {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some((address, pending_vars)) = &self.workstation.decompile_vars_job {
+            match pending_vars.try_recv() {
+                Ok(vars) => {
+                    self.workstation.decompile_vars.insert(*address, vars);
+                    self.workstation.decompile_vars_job = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.workstation.decompile_vars_job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     fn begin_decompile(&mut self, ctx: &Context, address: u64) {
         let (tx, rx) = mpsc::channel();
+        let (vtx, vrx) = mpsc::channel();
         let doc = Arc::clone(&self.document);
         let ctx = ctx.clone();
         let use_ssa = self.workstation.use_ssa_decompiler;
         let types = self.workstation.type_library.clone();
+        let overrides = self.workstation.local_vars.get(&address).cloned();
         std::thread::spawn(move || {
             let output = if use_ssa {
-                decompiler::decompile_ssa(&doc.analysis, address, Some(&types))
-                    .map(|res| res.pseudocode)
-                    .map_err(|_| "SSA decompilation could not lift this function.")
+                match decompiler::decompile_ssa_with_overrides(
+                    &doc.analysis,
+                    address,
+                    Some(&types),
+                    overrides.as_ref(),
+                ) {
+                    Ok(res) => {
+                        let _ = vtx.send(res.local_vars);
+                        Ok(res.pseudocode)
+                    }
+                    Err(_) => Err("SSA decompilation could not lift this function."),
+                }
             } else {
                 decompiler::decompile(&doc.analysis, address)
             };
@@ -1143,6 +1178,7 @@ impl Zeus {
             ctx.request_repaint();
         });
         self.decompile_job = Some((address, rx));
+        self.workstation.decompile_vars_job = Some((address, vrx));
     }
 
     fn show_pseudocode(&mut self, ctx: &Context, retry: bool) {
@@ -1329,6 +1365,15 @@ impl Zeus {
             if let Some(func) = self.document.analysis.function(self.address) {
                 let name = func.name.clone();
                 self.open_prototype_editor(name);
+            }
+        } else if self.view == View::Pseudocode && plain(Key::L) {
+            if let Some(func) = self.document.analysis.function(self.address) {
+                let start = func.start;
+                let name = self
+                    .name_at(&self.document.analysis, start)
+                    .unwrap_or(&func.name)
+                    .to_owned();
+                self.open_local_vars_editor(start, name);
             }
         } else if self.view.is_code() && code && plain(Key::C) {
             let addr = self.address;

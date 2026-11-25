@@ -6756,6 +6756,7 @@ dependencies = [
 name = "zeus-decompiler"
 version = "0.2.0"
 dependencies = [
+ "serde",
  "zeus-analysis",
  "zeus-arch",
  "zeus-core",

@@ -37,6 +37,9 @@ pub(super) struct WorkstationState {
     pub c_header_input: String,
     pub type_feedback: Option<String>,
     pub type_library: TypeLibrary,
+    pub local_vars: BTreeMap<u64, BTreeMap<String, decompiler::LocalVarOverride>>,
+    pub decompile_vars: BTreeMap<u64, Vec<decompiler::LocalVarInfo>>,
+    pub decompile_vars_job: Option<(u64, mpsc::Receiver<Vec<decompiler::LocalVarInfo>>)>,
     // P2: Emulator, Taint & Trace Overlay
     pub emu_regs_input: String,
     pub emu_mem_input: String,
@@ -93,6 +96,9 @@ impl Default for WorkstationState {
             c_header_input: String::new(),
             type_feedback: None,
             type_library: TypeLibrary::default(),
+            local_vars: BTreeMap::new(),
+            decompile_vars: BTreeMap::new(),
+            decompile_vars_job: None,
             emu_regs_input: "x0=0x1000, x1=4".into(),
             emu_mem_input: String::new(),
             emu_max_steps_input: "20000".into(),
@@ -137,6 +143,8 @@ impl WorkstationState {
         self.taint_report = None;
         self.interval_report = None;
         self.trace_overlay = None;
+        self.decompile_vars.clear();
+        self.decompile_vars_job = None;
         self.script_output = None;
         self.wasm_output = None;
         self.bindiff_other_title = None;

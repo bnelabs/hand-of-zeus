@@ -67,8 +67,13 @@ fn constant_fold_and_simplify(func: &mut ZirFunction) -> usize {
             }
             if insn.inputs.len() == 1
                 && insn.inputs[0].space == Space::Constant
-                && let Some(res) =
-                    eval_const_unop(insn.op, insn.inputs[0].offset, insn.inputs[0].size)
+                && let Some(res) = eval_const_unop(
+                    insn.op,
+                    insn.inputs[0].offset,
+                    insn.inputs[0].size,
+                    insn.output.as_ref().map_or(insn.inputs[0].size, |o| o.size),
+                    insn.note.as_deref(),
+                )
             {
                 let size = insn.output.as_ref().map_or(insn.inputs[0].size, |o| o.size);
                 insn.op = Op::Copy;
@@ -82,7 +87,14 @@ fn constant_fold_and_simplify(func: &mut ZirFunction) -> usize {
                 // Constant folding
                 if a.space == Space::Constant
                     && b.space == Space::Constant
-                    && let Some(res) = eval_const_binop(insn.op, a.offset, b.offset)
+                    && let Some(res) = eval_const_binop(
+                        insn.op,
+                        a.offset,
+                        b.offset,
+                        insn.output.as_ref().map_or(a.size, |o| o.size),
+                        a.size,
+                        insn.note.as_deref(),
+                    )
                 {
                     let size = insn.output.as_ref().map_or(a.size, |o| o.size);
                     insn.op = Op::Copy;
@@ -102,7 +114,13 @@ fn constant_fold_and_simplify(func: &mut ZirFunction) -> usize {
     changes
 }
 
-fn eval_const_unop(op: Op, a: u64, src_size: u16) -> Option<u64> {
+fn eval_const_unop(
+    op: Op,
+    a: u64,
+    src_size: u16,
+    dst_size: u16,
+    note: Option<&str>,
+) -> Option<u64> {
     Some(match op {
         Op::ZExt | Op::Trunc => mask_width(a, src_size),
         Op::SExt => match src_size {
@@ -113,11 +131,55 @@ fn eval_const_unop(op: Op, a: u64, src_size: u16) -> Option<u64> {
         },
         Op::Not => !a,
         Op::Neg => a.wrapping_neg(),
+        Op::IntToFloat => {
+            let signed = note != Some("unsigned");
+            let val = if signed {
+                match src_size {
+                    1 => f64::from(a as i8),
+                    2 => f64::from(a as i16),
+                    4 => f64::from(a as i32),
+                    _ => a as i64 as f64,
+                }
+            } else {
+                mask_width(a, src_size) as f64
+            };
+            if !val.is_finite() {
+                return None;
+            }
+            if dst_size == 4 {
+                u64::from((val as f32).to_bits())
+            } else {
+                val.to_bits()
+            }
+        }
+        Op::FloatToInt => {
+            let signed = note != Some("unsigned");
+            let fval = if src_size == 4 {
+                f64::from(f32::from_bits(a as u32))
+            } else {
+                f64::from_bits(a)
+            };
+            if !fval.is_finite() {
+                return None;
+            }
+            if signed {
+                (fval as i64) as u64
+            } else {
+                fval.max(0.0) as u64
+            }
+        }
         _ => return None,
     })
 }
 
-fn eval_const_binop(op: Op, a: u64, b: u64) -> Option<u64> {
+fn eval_const_binop(
+    op: Op,
+    a: u64,
+    b: u64,
+    dst_size: u16,
+    operand_size: u16,
+    note: Option<&str>,
+) -> Option<u64> {
     Some(match op {
         Op::Add => a.wrapping_add(b),
         Op::Sub => a.wrapping_sub(b),
@@ -126,6 +188,50 @@ fn eval_const_binop(op: Op, a: u64, b: u64) -> Option<u64> {
         Op::URem if b != 0 => a % b,
         Op::SDiv if b != 0 => ((a as i64).wrapping_div(b as i64)) as u64,
         Op::SRem if b != 0 => ((a as i64).wrapping_rem(b as i64)) as u64,
+        Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => {
+            let (fa, fb) = if dst_size == 4 {
+                (
+                    f64::from(f32::from_bits(a as u32)),
+                    f64::from(f32::from_bits(b as u32)),
+                )
+            } else {
+                (f64::from_bits(a), f64::from_bits(b))
+            };
+            let res = match op {
+                Op::FAdd => fa + fb,
+                Op::FSub => fa - fb,
+                Op::FMul => fa * fb,
+                Op::FDiv => fa / fb,
+                _ => unreachable!(),
+            };
+            if !res.is_finite() {
+                return None;
+            }
+            if dst_size == 4 {
+                u64::from((res as f32).to_bits())
+            } else {
+                res.to_bits()
+            }
+        }
+        Op::FCmp => {
+            let (fa, fb) = if operand_size == 4 {
+                (
+                    f64::from(f32::from_bits(a as u32)),
+                    f64::from(f32::from_bits(b as u32)),
+                )
+            } else {
+                (f64::from_bits(a), f64::from_bits(b))
+            };
+            u64::from(match note {
+                Some("==") => fa == fb,
+                Some("!=") => fa != fb,
+                Some("<") => fa < fb,
+                Some("<=") => fa <= fb,
+                Some(">") => fa > fb,
+                Some(">=") => fa >= fb,
+                _ => fa == fb,
+            })
+        }
         Op::And => a & b,
         Op::Or => a | b,
         Op::Xor => a ^ b,
@@ -347,5 +453,67 @@ mod tests {
         assert_eq!(func.blocks[0].insns.len(), 1);
         assert_eq!(func.blocks[0].insns[0].op, Op::Return);
         assert_eq!(func.blocks[0].insns[0].inputs[0].offset, 42);
+    }
+
+    #[test]
+    fn ssa_optimizer_folds_ieee754_float_ops() {
+        let f1 = VarNode::reg("v0", 8);
+        let f2 = VarNode::reg("v1", 8);
+        let res = VarNode::reg("v2", 8);
+        let cmp = VarNode::temp(7, 1);
+        let mut func = ZirFunction {
+            name: "fp_fold".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x2000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x2000,
+                        op: Op::IntToFloat,
+                        output: Some(f1.clone()),
+                        inputs: vec![VarNode::constant(3, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x2004,
+                        op: Op::Copy,
+                        output: Some(f2.clone()),
+                        inputs: vec![VarNode::constant(2.5f64.to_bits(), 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x2008,
+                        op: Op::FMul,
+                        output: Some(res.clone()),
+                        inputs: vec![f1.clone(), f2.clone()],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x200c,
+                        op: Op::FCmp,
+                        output: Some(cmp.clone()),
+                        inputs: vec![res.clone(), VarNode::constant(7.5f64.to_bits(), 8)],
+                        note: Some("==".into()),
+                    },
+                    ZirInsn {
+                        address: 0x2010,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![cmp],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+        to_ssa(&mut func);
+        optimize(&mut func);
+        assert_eq!(func.blocks[0].insns.len(), 1);
+        assert_eq!(func.blocks[0].insns[0].op, Op::Return);
+        assert_eq!(func.blocks[0].insns[0].inputs[0].offset, 1);
     }
 }

@@ -12,6 +12,7 @@ enum Action {
     Rename(u64),
     Comment(u64),
     EditPrototype(String),
+    EditLocalVars(u64, String),
     Assembly,
     Retry,
 }
@@ -79,6 +80,13 @@ impl Zeus {
                             .clicked()
                         {
                             action = Some(Action::EditPrototype(raw_fn_name.clone()));
+                        }
+                        if ui
+                            .button("Variables (L)")
+                            .on_hover_text("Rename and retype local variables")
+                            .clicked()
+                        {
+                            action = Some(Action::EditLocalVars(address, name.clone()));
                         }
                         if ui
                             .button("Rename (N)")
@@ -178,6 +186,9 @@ impl Zeus {
             Some(Action::Rename(addr)) => self.open_annotation(addr, AnnotationField::Name),
             Some(Action::Comment(addr)) => self.open_annotation(addr, AnnotationField::Comment),
             Some(Action::EditPrototype(fn_name)) => self.open_prototype_editor(fn_name),
+            Some(Action::EditLocalVars(fn_addr, fn_name)) => {
+                self.open_local_vars_editor(fn_addr, fn_name)
+            }
             Some(Action::Assembly) => self.set_graph_mode(false),
             Some(Action::Retry) => self.prepare_pseudocode(ui.ctx(), true),
             None => {}

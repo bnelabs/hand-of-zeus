@@ -1,5 +1,5 @@
 use crate::ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeus_arch::decode::{Flow, Instruction, immediate};
 use zeus_core::arch::Architecture;
 
@@ -8,6 +8,31 @@ struct FrameOffsets {
     sp_delta: i64,
     fp_delta: Option<i64>,
     min_sp_delta: i64,
+}
+
+#[derive(Clone)]
+struct CmpState {
+    lhs: VarNode,
+    rhs: VarNode,
+    is_fp: bool,
+}
+
+impl CmpState {
+    fn int(lhs: VarNode, rhs: VarNode) -> Self {
+        Self {
+            lhs,
+            rhs,
+            is_fp: false,
+        }
+    }
+
+    fn fp(lhs: VarNode, rhs: VarNode) -> Self {
+        Self {
+            lhs,
+            rhs,
+            is_fp: true,
+        }
+    }
 }
 
 /// Lift a CFG of decoded basic blocks `(start_address, instructions, successors)` into ZIR.
@@ -30,7 +55,7 @@ pub fn lift_blocks(
             }
         };
         let mut lifted = Vec::with_capacity(insns.len());
-        let mut last_cmp: Option<(VarNode, VarNode)> = None;
+        let mut last_cmp: Option<CmpState> = None;
         for insn in *insns {
             lift_instruction(architecture, insn, &mut last_cmp, &mut frame, &mut lifted);
         }
@@ -73,6 +98,17 @@ pub fn attach_call_arguments(
     func: &mut ZirFunction,
     abi_regs: &[&str],
     callee_arities: &BTreeMap<u64, usize>,
+) {
+    attach_call_arguments_with_varargs(func, abi_regs, callee_arities, &BTreeSet::new());
+}
+
+/// Like `attach_call_arguments`, also folding preceding `[sp + 0/8/16/...]` stack-passed variadic
+/// stores on `vararg_targets` directly into the `Op::Call` argument list.
+pub fn attach_call_arguments_with_varargs(
+    func: &mut ZirFunction,
+    abi_regs: &[&str],
+    callee_arities: &BTreeMap<u64, usize>,
+    vararg_targets: &BTreeSet<u64>,
 ) {
     if abi_regs.is_empty() || func.blocks.is_empty() {
         return;
@@ -159,14 +195,19 @@ pub fn attach_call_arguments(
 
     for (bid, block) in func.blocks.iter_mut().enumerate() {
         let mut cur = mask_in[bid].unwrap_or(0);
-        for insn in &mut block.insns {
-            match insn.op {
+        let insn_len = block.insns.len();
+        let mut to_nop: Vec<usize> = Vec::new();
+        for idx in 0..insn_len {
+            let op = block.insns[idx].op;
+            match op {
                 Op::Call => {
-                    let arity = insn
+                    let target_addr = block.insns[idx]
                         .inputs
                         .first()
                         .filter(|v| v.space == Space::Constant)
-                        .and_then(|v| callee_arities.get(&v.offset).copied())
+                        .map(|v| v.offset);
+                    let arity = target_addr
+                        .and_then(|addr| callee_arities.get(&addr).copied())
                         .map(|n| n.min(max_tracked));
                     let arg_count = match arity {
                         Some(known) => known,
@@ -174,9 +215,52 @@ pub fn attach_call_arguments(
                             .take_while(|&i| (cur & (1u16 << i)) != 0)
                             .count(),
                     };
-                    if insn.inputs.len() == 1 && arg_count > 0 {
+                    if block.insns[idx].inputs.len() == 1 && arg_count > 0 {
                         for reg in &canon_abi[..arg_count] {
-                            insn.inputs.push(VarNode::reg(reg.clone(), w));
+                            block.insns[idx].inputs.push(VarNode::reg(reg.clone(), w));
+                        }
+                    }
+                    if let Some(addr) = target_addr
+                        && vararg_targets.contains(&addr)
+                    {
+                        // Collect immediate preceding `sp_arg:{off}` stores belonging to this call
+                        let mut stack_args: Vec<(i64, usize, VarNode)> = Vec::new();
+                        let min_j = idx.saturating_sub(16);
+                        for j in (min_j..idx).rev() {
+                            let prev = &block.insns[j];
+                            if matches!(
+                                prev.op,
+                                Op::Call
+                                    | Op::CallInd
+                                    | Op::Branch
+                                    | Op::CBranch
+                                    | Op::BranchInd
+                                    | Op::Return
+                            ) {
+                                break;
+                            }
+                            if prev.op == Op::Store
+                                && prev.inputs.len() >= 2
+                                && let Some(off) = prev
+                                    .note
+                                    .as_deref()
+                                    .and_then(|n| n.strip_prefix("sp_arg:"))
+                                    .and_then(|s| s.parse::<i64>().ok())
+                                && !stack_args.iter().any(|(o, _, _)| *o == off)
+                            {
+                                stack_args.push((off, j, prev.inputs[1].clone()));
+                            }
+                        }
+                        stack_args.sort_by_key(|a| a.0);
+                        // Require contiguous 8-byte slots starting at sp+0 so unrelated stack spills aren't swallowed
+                        let mut expected = 0i64;
+                        for (off, store_idx, val_var) in stack_args {
+                            if off != expected {
+                                break;
+                            }
+                            block.insns[idx].inputs.push(val_var);
+                            to_nop.push(store_idx);
+                            expected += 8;
                         }
                     }
                     cur = 0;
@@ -185,15 +269,15 @@ pub fn attach_call_arguments(
                     let arg_count = (0..max_tracked.min(4))
                         .take_while(|&i| (cur & (1u16 << i)) != 0)
                         .count();
-                    if insn.inputs.len() == 1 && arg_count > 0 {
+                    if block.insns[idx].inputs.len() == 1 && arg_count > 0 {
                         for reg in &canon_abi[..arg_count] {
-                            insn.inputs.push(VarNode::reg(reg.clone(), w));
+                            block.insns[idx].inputs.push(VarNode::reg(reg.clone(), w));
                         }
                     }
                     cur = 0;
                 }
                 _ => {
-                    if let Some(out) = &insn.output
+                    if let Some(out) = &block.insns[idx].output
                         && let Some(slot) = reg_slot(out)
                     {
                         cur |= 1u16 << slot;
@@ -201,7 +285,58 @@ pub fn attach_call_arguments(
                 }
             }
         }
+        for store_idx in to_nop {
+            block.insns[store_idx].op = Op::Nop;
+            block.insns[store_idx].inputs.clear();
+            block.insns[store_idx].note = None;
+        }
     }
+}
+
+/// Infer an internal callee's parameter count (`0..=6`) by lifting its entry block
+/// (up to 32 instructions) and tracking which ABI parameter registers are read before overwritten.
+pub fn infer_entry_arity(arch: Architecture, insns: &[Instruction], abi_regs: &[&str]) -> usize {
+    if abi_regs.is_empty() || insns.is_empty() {
+        return 0;
+    }
+    let cap = abi_regs.len().min(6);
+    let canon_abi: Vec<String> = abi_regs[..cap]
+        .iter()
+        .map(|&r| canonical_reg_name(arch, r))
+        .collect();
+    let sample = &insns[..insns.len().min(32)];
+    let func = lift_blocks("callee", arch, &[(sample[0].address, sample, vec![])]);
+    let mut overwritten = vec![false; cap];
+    let mut live_in = vec![false; cap];
+    if let Some(block) = func.blocks.first() {
+        for z in &block.insns {
+            for inp in &z.inputs {
+                if inp.space == Space::Register
+                    && let Some(name) = inp.name.as_deref()
+                {
+                    let canon = canonical_reg_name(arch, name);
+                    if let Some(slot) = canon_abi.iter().position(|r| r == &canon)
+                        && !overwritten[slot]
+                    {
+                        live_in[slot] = true;
+                    }
+                }
+            }
+            if let Some(out) = &z.output
+                && out.space == Space::Register
+                && let Some(name) = out.name.as_deref()
+            {
+                let canon = canonical_reg_name(arch, name);
+                if let Some(slot) = canon_abi.iter().position(|r| r == &canon) {
+                    overwritten[slot] = true;
+                }
+            }
+        }
+    }
+    live_in
+        .iter()
+        .rposition(|&used| used)
+        .map_or(0, |idx| idx + 1)
 }
 
 fn word_bytes(arch: Architecture) -> u16 {
@@ -278,7 +413,8 @@ fn parse_atom(arch: Architecture, text: &str) -> VarNode {
     if matches!(trimmed, "xzr" | "zero") {
         return VarNode::constant(0, w);
     }
-    if let Some(neg) = trimmed.trim_start_matches('#').strip_prefix('-')
+    let no_hash = trimmed.trim_start_matches('#');
+    if let Some(neg) = no_hash.strip_prefix('-')
         && let Some(val) = immediate(neg)
     {
         return VarNode::constant((-(val as i64)) as u64, w);
@@ -286,25 +422,51 @@ fn parse_atom(arch: Architecture, text: &str) -> VarNode {
     if let Some(val) = immediate(trimmed) {
         return VarNode::constant(val, w);
     }
+    if no_hash.contains('.')
+        && let Ok(fval) = no_hash.parse::<f64>()
+    {
+        return VarNode::constant(fval.to_bits(), 8);
+    }
     let reg_size = guess_reg_bytes(trimmed).unwrap_or(w);
     let canonical = canonical_reg_name(arch, trimmed);
     VarNode::reg(canonical, reg_size)
 }
 
+fn parse_fp_atom(arch: Architecture, text: &str, fp_bytes: u16) -> VarNode {
+    let trimmed = text.trim();
+    let no_hash = trimmed.trim_start_matches('#');
+    if no_hash.contains('.')
+        && let Ok(fval) = no_hash.parse::<f64>()
+    {
+        let bits = if fp_bytes == 4 {
+            u64::from((fval as f32).to_bits())
+        } else {
+            fval.to_bits()
+        };
+        return VarNode::constant(bits, fp_bytes);
+    }
+    let mut node = parse_atom(arch, text);
+    if node.space == Space::Register {
+        node.size = fp_bytes;
+    }
+    node
+}
+
 fn canonical_reg_name(arch: Architecture, reg: &str) -> String {
     let lower = reg.trim().to_ascii_lowercase();
     match arch {
-        Architecture::X86_64 => match lower.as_str() {
-            "eax" | "ax" | "al" | "ah" => "rax".into(),
-            "ebx" | "bx" | "bl" | "bh" => "rbx".into(),
-            "ecx" | "cx" | "cl" | "ch" => "rcx".into(),
-            "edx" | "dx" | "dl" | "dh" => "rdx".into(),
-            "esi" | "si" | "sil" => "rsi".into(),
-            "edi" | "di" | "dil" => "rdi".into(),
-            "ebp" | "bp" | "bpl" => "rbp".into(),
-            "esp" | "sp" | "spl" => "rsp".into(),
+        Architecture::X86 | Architecture::X86_64 => match lower.as_str() {
+            "eax" | "ax" | "al" | "ah" if arch == Architecture::X86_64 => "rax".into(),
+            "ebx" | "bx" | "bl" | "bh" if arch == Architecture::X86_64 => "rbx".into(),
+            "ecx" | "cx" | "cl" | "ch" if arch == Architecture::X86_64 => "rcx".into(),
+            "edx" | "dx" | "dl" | "dh" if arch == Architecture::X86_64 => "rdx".into(),
+            "esi" | "si" | "sil" if arch == Architecture::X86_64 => "rsi".into(),
+            "edi" | "di" | "dil" if arch == Architecture::X86_64 => "rdi".into(),
+            "ebp" | "bp" | "bpl" if arch == Architecture::X86_64 => "rbp".into(),
+            "esp" | "sp" | "spl" if arch == Architecture::X86_64 => "rsp".into(),
             other
-                if other.starts_with('r')
+                if arch == Architecture::X86_64
+                    && other.starts_with('r')
                     && matches!(other.as_bytes().last(), Some(b'd' | b'w' | b'b')) =>
             {
                 let prefix = &other[..other.len() - 1];
@@ -316,6 +478,12 @@ fn canonical_reg_name(arch: Architecture, reg: &str) -> String {
                 } else {
                     other.to_owned()
                 }
+            }
+            other
+                if (other.starts_with("ymm") || other.starts_with("zmm"))
+                    && other[3..].parse::<u8>().is_ok() =>
+            {
+                format!("xmm{}", &other[3..])
             }
             _ => lower,
         },
@@ -362,6 +530,14 @@ fn guess_reg_bytes(reg: &str) -> Option<u16> {
         return Some(4);
     }
     if let Some(num) = lower.strip_prefix('q')
+        && num.parse::<u8>().is_ok_and(|n| n <= 31)
+    {
+        return Some(8);
+    }
+    if let Some(num) = lower
+        .strip_prefix("xmm")
+        .or_else(|| lower.strip_prefix("ymm"))
+        .or_else(|| lower.strip_prefix("zmm"))
         && num.parse::<u8>().is_ok_and(|n| n <= 31)
     {
         return Some(8);
@@ -572,6 +748,48 @@ fn mem_expr_ir(
     (parse_atom(arch, operand), None)
 }
 
+fn mem_operand_bytes(op: &str, default_w: u16) -> u16 {
+    let lower = op.to_ascii_lowercase();
+    if lower.contains("byte ptr") {
+        1
+    } else if lower.contains("word ptr") && !lower.contains("dword") && !lower.contains("qword") {
+        2
+    } else if lower.contains("dword ptr") {
+        4
+    } else if lower.contains("qword ptr") {
+        8
+    } else {
+        default_w
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_operand(
+    arch: Architecture,
+    addr: u64,
+    seq: &mut u64,
+    op_str: &str,
+    data_target: Option<u64>,
+    default_size: u16,
+    frame: &mut FrameOffsets,
+    out: &mut Vec<ZirInsn>,
+) -> VarNode {
+    if !op_str.contains('[') {
+        return parse_atom(arch, op_str);
+    }
+    let width = mem_operand_bytes(op_str, default_size);
+    let (addr_node, _) = mem_expr_ir(arch, addr, seq, op_str, data_target, frame, out);
+    let tmp = next_temp(addr, seq, width);
+    out.push(ZirInsn {
+        address: addr,
+        op: Op::Load,
+        output: Some(tmp.clone()),
+        inputs: vec![addr_node],
+        note: None,
+    });
+    tmp
+}
+
 fn emit_writeback(addr: u64, base: VarNode, delta: i64, w: u16, out: &mut Vec<ZirInsn>) {
     if delta == 0 {
         return;
@@ -638,7 +856,7 @@ fn adjust_sp_frame(frame: &mut FrameOffsets, delta: i64) {
 fn lift_instruction(
     arch: Architecture,
     insn: &Instruction,
-    last_cmp: &mut Option<(VarNode, VarNode)>,
+    last_cmp: &mut Option<CmpState>,
     frame: &mut FrameOffsets,
     out: &mut Vec<ZirInsn>,
 ) {
@@ -709,7 +927,7 @@ fn lift_instruction(
         }
         Flow::Conditional => {
             let cond_var = next_temp(addr, &mut seq, 1);
-            let (cmp_op, lhs, rhs) = if matches!(mnem, "tbz" | "tbnz") && ops.len() >= 2 {
+            let (cmp_op, lhs, rhs, cmp_note) = if matches!(mnem, "tbz" | "tbnz") && ops.len() >= 2 {
                 let reg = parse_atom(arch, ops[0]);
                 let bit = immediate(ops[1]).unwrap_or(0).min(63);
                 let masked = next_temp(addr, &mut seq, reg.size);
@@ -724,6 +942,7 @@ fn lift_instruction(
                     if mnem == "tbz" { Op::Eq } else { Op::Ne },
                     masked,
                     VarNode::constant(0, w),
+                    None,
                 )
             } else {
                 derive_branch_condition(arch, mnem, &ops, last_cmp.as_ref())
@@ -733,7 +952,7 @@ fn lift_instruction(
                 op: cmp_op,
                 output: Some(cond_var.clone()),
                 inputs: vec![lhs, rhs],
-                note: None,
+                note: cmp_note,
             });
             let target_node = VarNode::constant(insn.target.unwrap_or(addr), w);
             out.push(ZirInsn {
@@ -760,41 +979,98 @@ fn lift_instruction(
                 note: None,
             });
         }
-        "cmp" | "cmn" | "subs" | "fcmp" | "ucomiss" | "ucomisd" | "ccmp" | "ccmn"
+        "cmp" | "cmn" | "subs" | "fcmp" | "fcmpe" | "ucomiss" | "ucomisd" | "comiss" | "comisd"
+        | "ccmp" | "ccmn"
             if ops.len() >= 2 =>
         {
-            let (l, r) = if mnem == "subs" && ops.len() >= 3 {
-                let dst = parse_atom(arch, ops[0]);
-                let a = parse_atom(arch, ops[1]);
-                let b = parse_atom(arch, ops[2]);
-                out.push(ZirInsn {
-                    address: addr,
-                    op: Op::Sub,
-                    output: Some(dst.clone()),
-                    inputs: vec![a, b],
-                    note: None,
-                });
-                (dst, VarNode::constant(0, w))
-            } else if matches!(mnem, "cmn" | "ccmn") {
-                let neg = next_temp(addr, &mut seq, w);
-                out.push(ZirInsn {
-                    address: addr,
-                    op: Op::Neg,
-                    output: Some(neg.clone()),
-                    inputs: vec![parse_atom(arch, ops[1])],
-                    note: None,
-                });
-                (parse_atom(arch, ops[0]), neg)
+            if matches!(
+                mnem,
+                "fcmp" | "fcmpe" | "ucomiss" | "ucomisd" | "comiss" | "comisd"
+            ) {
+                let first_atom = parse_atom(arch, ops[0]);
+                let fp_bytes = if matches!(mnem, "ucomiss" | "comiss") {
+                    4
+                } else if matches!(mnem, "ucomisd" | "comisd") {
+                    8
+                } else {
+                    first_atom.size.max(4)
+                };
+                let l = parse_fp_atom(arch, ops[0], fp_bytes);
+                let r = parse_fp_atom(arch, ops[1], fp_bytes);
+                *last_cmp = Some(CmpState::fp(l, r));
             } else {
-                (parse_atom(arch, ops[0]), parse_atom(arch, ops[1]))
-            };
-            *last_cmp = Some((l, r));
+                let (l, r) = if mnem == "subs" && ops.len() >= 3 {
+                    let dst = parse_atom(arch, ops[0]);
+                    let a = parse_atom(arch, ops[1]);
+                    let b = parse_atom(arch, ops[2]);
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::Sub,
+                        output: Some(dst.clone()),
+                        inputs: vec![a, b],
+                        note: None,
+                    });
+                    (dst, VarNode::constant(0, w))
+                } else if matches!(mnem, "cmn" | "ccmn") {
+                    let neg = next_temp(addr, &mut seq, w);
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::Neg,
+                        output: Some(neg.clone()),
+                        inputs: vec![parse_atom(arch, ops[1])],
+                        note: None,
+                    });
+                    (parse_atom(arch, ops[0]), neg)
+                } else {
+                    (
+                        eval_operand(
+                            arch,
+                            addr,
+                            &mut seq,
+                            ops[0],
+                            insn.data_target,
+                            w,
+                            frame,
+                            out,
+                        ),
+                        eval_operand(
+                            arch,
+                            addr,
+                            &mut seq,
+                            ops[1],
+                            insn.data_target,
+                            w,
+                            frame,
+                            out,
+                        ),
+                    )
+                };
+                *last_cmp = Some(CmpState::int(l, r));
+            }
         }
         "test" | "tst" if ops.len() >= 2 => {
-            let l = parse_atom(arch, ops[0]);
-            let r = parse_atom(arch, ops[1]);
+            let l = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[0],
+                insn.data_target,
+                w,
+                frame,
+                out,
+            );
+            let r = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[1],
+                insn.data_target,
+                w,
+                frame,
+                out,
+            );
             if l == r {
-                *last_cmp = Some((l, VarNode::constant(0, w)));
+                *last_cmp = Some(CmpState::int(l, VarNode::constant(0, w)));
             } else {
                 let tmp = next_temp(addr, &mut seq, l.size);
                 out.push(ZirInsn {
@@ -804,12 +1080,12 @@ fn lift_instruction(
                     inputs: vec![l, r],
                     note: None,
                 });
-                *last_cmp = Some((tmp, VarNode::constant(0, w)));
+                *last_cmp = Some(CmpState::int(tmp, VarNode::constant(0, w)));
             }
         }
         "mov" | "movs" | "movz" | "movzx" | "movsx" | "movsxd" | "movw" | "movn" | "fmov"
-        | "movaps" | "movups" | "movss" | "movsd" | "movd" | "movq" | "adr" | "adrp" | "auipc"
-        | "lui"
+        | "movaps" | "movups" | "movapd" | "movupd" | "movss" | "movsd" | "movd" | "movq"
+        | "adr" | "adrp" | "auipc" | "lui"
             if ops.len() >= 2 =>
         {
             let dst = ops[0];
@@ -820,12 +1096,13 @@ fn lift_instruction(
                 if let Some((base, delta)) = pre {
                     emit_writeback(addr, base, delta, w, out);
                 }
+                let sp_arg_note = parse_sp_arg_offset(dst).map(|off| format!("sp_arg:{off}"));
                 out.push(ZirInsn {
                     address: addr,
                     op: Op::Store,
                     output: None,
                     inputs: vec![addr_node, parse_atom(arch, src)],
-                    note: None,
+                    note: sp_arg_note,
                 });
             } else if src.contains('[') {
                 let (addr_node, pre) =
@@ -915,12 +1192,13 @@ fn lift_instruction(
             let dst = parse_atom(arch, ops[0]);
             let (addr_node, _) =
                 mem_expr_ir(arch, addr, &mut seq, ops[1], insn.data_target, frame, out);
+            let note = (addr_node.space == Space::Stack).then(|| "addr_of".to_owned());
             out.push(ZirInsn {
                 address: addr,
                 op: Op::Copy,
                 output: Some(dst),
                 inputs: vec![addr_node],
-                note: None,
+                note,
             });
         }
         "ldr" | "ldrb" | "ldrh" | "ldur" | "ldurb" | "ldurh" | "ldrsw" | "ldursw" | "ldrsb"
@@ -1008,12 +1286,16 @@ fn lift_instruction(
             if let Some((base, delta)) = pre {
                 emit_writeback(addr, base, delta, w, out);
             }
+            let sp_arg_note = (!ops[1].trim().ends_with('!'))
+                .then(|| parse_sp_arg_offset(ops[1]))
+                .flatten()
+                .map(|off| format!("sp_arg:{off}"));
             out.push(ZirInsn {
                 address: addr,
                 op: Op::Store,
                 output: None,
                 inputs: vec![addr_node, val],
-                note: None,
+                note: sp_arg_note,
             });
             if ops.len() >= 3
                 && let Some(post_off) = signed_imm(ops[2])
@@ -1039,19 +1321,25 @@ fn lift_instruction(
                 emit_writeback(addr, base, delta, w, out);
             }
             let slot1 = mem_slot_with_offset(arch, addr, &mut seq, &slot0, stride, out);
+            let sp_off0 = (!mem_op.trim().ends_with('!'))
+                .then(|| parse_sp_arg_offset(mem_op))
+                .flatten();
             out.push(ZirInsn {
                 address: addr,
                 op: Op::Store,
                 output: None,
                 inputs: vec![slot0, v0],
-                note: None,
+                note: sp_off0.map(|off| format!("sp_arg:{off}")),
             });
             out.push(ZirInsn {
                 address: addr,
                 op: Op::Store,
                 output: None,
                 inputs: vec![slot1, v1],
-                note: None,
+                note: sp_off0
+                    .and_then(|off| off.checked_add(stride))
+                    .filter(|&off| (0..64).contains(&off) && off % 8 == 0)
+                    .map(|off| format!("sp_arg:{off}")),
             });
         }
         "ldp" | "ldnp" | "ldpsw" if ops.len() >= 3 => {
@@ -1346,14 +1634,14 @@ fn lift_instruction(
         "cset" | "csetm" if ops.len() >= 2 => {
             let dst = parse_atom(arch, ops[0]);
             let suffix = ops[1].to_ascii_lowercase();
-            let (cmp_op, l, r) = condition_from_suffix(&suffix, last_cmp.as_ref());
+            let (cmp_op, l, r, cmp_note) = condition_from_suffix(&suffix, last_cmp.as_ref());
             let cond = next_temp(addr, &mut seq, 1);
             out.push(ZirInsn {
                 address: addr,
                 op: cmp_op,
                 output: Some(cond.clone()),
                 inputs: vec![l, r],
-                note: None,
+                note: cmp_note,
             });
             let true_val = if mnem == "csetm" { u64::MAX } else { 1 };
             out.push(ZirInsn {
@@ -1409,14 +1697,14 @@ fn lift_instruction(
                 _ => rm,
             };
             let suffix = ops[3].to_ascii_lowercase();
-            let (cmp_op, l, r) = condition_from_suffix(&suffix, last_cmp.as_ref());
+            let (cmp_op, l, r, cmp_note) = condition_from_suffix(&suffix, last_cmp.as_ref());
             let cond = next_temp(addr, &mut seq, 1);
             out.push(ZirInsn {
                 address: addr,
                 op: cmp_op,
                 output: Some(cond.clone()),
                 inputs: vec![l, r],
-                note: None,
+                note: cmp_note,
             });
             out.push(ZirInsn {
                 address: addr,
@@ -1444,14 +1732,14 @@ fn lift_instruction(
                 parse_atom(arch, ops[1])
             };
             let suffix = m.strip_prefix("cmov").unwrap_or("");
-            let (cmp_op, l, r) = condition_from_suffix(suffix, last_cmp.as_ref());
+            let (cmp_op, l, r, cmp_note) = condition_from_suffix(suffix, last_cmp.as_ref());
             let cond = next_temp(addr, &mut seq, 1);
             out.push(ZirInsn {
                 address: addr,
                 op: cmp_op,
                 output: Some(cond.clone()),
                 inputs: vec![l, r],
-                note: None,
+                note: cmp_note,
             });
             out.push(ZirInsn {
                 address: addr,
@@ -1464,14 +1752,14 @@ fn lift_instruction(
         m if m.starts_with("set") && ops.len() == 1 && !matches!(m, "setend") => {
             let dst = parse_atom(arch, ops[0]);
             let suffix = m.strip_prefix("set").unwrap_or("");
-            let (cmp_op, l, r) = condition_from_suffix(suffix, last_cmp.as_ref());
+            let (cmp_op, l, r, cmp_note) = condition_from_suffix(suffix, last_cmp.as_ref());
             let cond = next_temp(addr, &mut seq, 1);
             out.push(ZirInsn {
                 address: addr,
                 op: cmp_op,
                 output: Some(cond.clone()),
                 inputs: vec![l, r],
-                note: None,
+                note: cmp_note,
             });
             out.push(ZirInsn {
                 address: addr,
@@ -1532,7 +1820,7 @@ fn lift_instruction(
                 note: None,
             });
             if mnem == "rsbs" {
-                *last_cmp = Some((dst, VarNode::constant(0, w)));
+                *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
             }
         }
         "bic" | "bics" | "orn" | "eon" if ops.len() >= 2 => {
@@ -1563,7 +1851,7 @@ fn lift_instruction(
                 note: None,
             });
             if mnem == "bics" {
-                *last_cmp = Some((dst, VarNode::constant(0, w)));
+                *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
             }
         }
         "slt" | "slti" | "sltu" | "sltiu" if ops.len() >= 3 => {
@@ -1618,12 +1906,15 @@ fn lift_instruction(
             if ops.len() >= 2 =>
         {
             let op = match mnem {
-                "add" | "adds" | "addi" | "addw" | "addiw" | "c.addi" | "c.add" | "fadd"
-                | "addss" | "addsd" => Op::Add,
-                "sub" | "subw" | "c.sub" | "fsub" | "subss" | "subsd" => Op::Sub,
-                "mul" | "imul" | "fmul" | "mulss" | "mulsd" => Op::Mul,
-                "sdiv" | "fdiv" | "divss" | "divsd" => Op::SDiv,
+                "add" | "adds" | "addi" | "addw" | "addiw" | "c.addi" | "c.add" => Op::Add,
+                "sub" | "subw" | "c.sub" => Op::Sub,
+                "mul" | "imul" => Op::Mul,
+                "sdiv" => Op::SDiv,
                 "udiv" => Op::UDiv,
+                "fadd" | "addss" | "addsd" => Op::FAdd,
+                "fsub" | "subss" | "subsd" => Op::FSub,
+                "fmul" | "mulss" | "mulsd" => Op::FMul,
+                "fdiv" | "divss" | "divsd" => Op::FDiv,
                 "rem" => Op::SRem,
                 "remu" => Op::URem,
                 "and" | "ands" | "andi" => Op::And,
@@ -1633,10 +1924,33 @@ fn lift_instruction(
                 "shr" | "lsr" | "srl" | "srli" => Op::LShr,
                 _ => Op::AShr,
             };
-            let dst = parse_atom(arch, ops[0]);
-            let (lhs, rhs) = if ops.len() >= 4 {
-                let lhs = parse_atom(arch, ops[1]);
-                let mut rhs = parse_atom(arch, ops[2]);
+            let mut dst = parse_atom(arch, ops[0]);
+            if matches!(mnem, "addss" | "subss" | "mulss" | "divss") {
+                dst.size = 4;
+            } else if matches!(mnem, "addsd" | "subsd" | "mulsd" | "divsd") {
+                dst.size = 8;
+            }
+            let (mut lhs, mut rhs) = if ops.len() >= 4 {
+                let lhs = eval_operand(
+                    arch,
+                    addr,
+                    &mut seq,
+                    ops[1],
+                    insn.data_target,
+                    w,
+                    frame,
+                    out,
+                );
+                let mut rhs = eval_operand(
+                    arch,
+                    addr,
+                    &mut seq,
+                    ops[2],
+                    insn.data_target,
+                    w,
+                    frame,
+                    out,
+                );
                 if let Some(sh) = parse_lsl_shift(&ops[3..])
                     && sh > 0
                     && rhs.space == crate::ir::Space::Constant
@@ -1645,9 +1959,39 @@ fn lift_instruction(
                 }
                 (lhs, rhs)
             } else if ops.len() == 3 && parse_lsl_shift(&ops[2..]).is_none() {
-                (parse_atom(arch, ops[1]), parse_atom(arch, ops[2]))
+                (
+                    eval_operand(
+                        arch,
+                        addr,
+                        &mut seq,
+                        ops[1],
+                        insn.data_target,
+                        w,
+                        frame,
+                        out,
+                    ),
+                    eval_operand(
+                        arch,
+                        addr,
+                        &mut seq,
+                        ops[2],
+                        insn.data_target,
+                        w,
+                        frame,
+                        out,
+                    ),
+                )
             } else if ops.len() == 3 {
-                let mut rhs = parse_atom(arch, ops[1]);
+                let mut rhs = eval_operand(
+                    arch,
+                    addr,
+                    &mut seq,
+                    ops[1],
+                    insn.data_target,
+                    w,
+                    frame,
+                    out,
+                );
                 if let Some(sh) = parse_lsl_shift(&ops[2..])
                     && sh > 0
                     && rhs.space == crate::ir::Space::Constant
@@ -1656,8 +2000,47 @@ fn lift_instruction(
                 }
                 (dst.clone(), rhs)
             } else {
-                (dst.clone(), parse_atom(arch, ops[1]))
+                (
+                    dst.clone(),
+                    eval_operand(
+                        arch,
+                        addr,
+                        &mut seq,
+                        ops[1],
+                        insn.data_target,
+                        dst.size,
+                        frame,
+                        out,
+                    ),
+                )
             };
+            if matches!(mnem, "addss" | "subss" | "mulss" | "divss") {
+                if lhs.space == Space::Register {
+                    lhs.size = 4;
+                }
+                if rhs.space == Space::Register {
+                    rhs.size = 4;
+                }
+            } else if matches!(mnem, "addsd" | "subsd" | "mulsd" | "divsd") {
+                if lhs.space == Space::Register {
+                    lhs.size = 8;
+                }
+                if rhs.space == Space::Register {
+                    rhs.size = 8;
+                }
+            }
+
+            if matches!(mnem, "xorps" | "xorpd" | "pxor") && lhs == rhs {
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(dst),
+                    inputs: vec![VarNode::constant(0, w)],
+                    note: None,
+                });
+                return;
+            }
+
             // Track stack-pointer / frame-pointer frame offsets cleanly across basic blocks
             if is_stack_pointer(&dst) && is_stack_pointer(&lhs) && rhs.space == Space::Constant {
                 let delta = match op {
@@ -1678,6 +2061,33 @@ fn lift_instruction(
                     _ => 0,
                 };
                 frame.fp_delta = Some(frame.sp_delta.saturating_add(delta));
+            } else if matches!(mnem, "add" | "sub" | "addi" | "c.addi")
+                && !is_stack_pointer(&dst)
+                && !is_frame_pointer(&dst)
+                && rhs.space == Space::Constant
+            {
+                let delta = match op {
+                    Op::Add => rhs.offset as i64,
+                    Op::Sub => -(rhs.offset as i64),
+                    _ => 0,
+                };
+                let eff = if is_stack_pointer(&lhs) {
+                    Some(frame.sp_delta.saturating_add(delta))
+                } else if is_frame_pointer(&lhs) {
+                    frame.fp_delta.map(|fp| fp.saturating_add(delta))
+                } else {
+                    None
+                };
+                if let Some(eff_off) = eff {
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::Copy,
+                        output: Some(dst),
+                        inputs: vec![VarNode::stack(eff_off, w)],
+                        note: Some("addr_of".into()),
+                    });
+                    return;
+                }
             }
 
             out.push(ZirInsn {
@@ -1690,29 +2100,47 @@ fn lift_instruction(
             let x86_flag_update = matches!(arch, Architecture::X86 | Architecture::X86_64)
                 && matches!(mnem, "add" | "sub" | "and" | "or" | "xor");
             if matches!(mnem, "adds" | "ands" | "orrs" | "eors") || x86_flag_update {
-                *last_cmp = Some((dst, VarNode::constant(0, w)));
+                *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
             }
         }
         "bswap" | "bsf" | "bsr" | "tzcnt" | "lzcnt" | "cbw" | "fneg" | "fabs" | "scvtf"
-        | "ucvtf" | "fcvtzs" | "fcvtzu" | "fcvt" | "cvtsi2sd" | "cvttsd2si"
+        | "ucvtf" | "fcvtzs" | "fcvtzu" | "fcvt" | "cvtsi2ss" | "cvtsi2sd" | "cvttss2si"
+        | "cvttsd2si" | "cvtss2si" | "cvtsd2si"
             if !ops.is_empty() =>
         {
-            let dst = parse_atom(arch, ops[0]);
-            let src = ops
+            let mut dst = parse_atom(arch, ops[0]);
+            let mut src = ops
                 .get(1)
                 .map_or_else(|| dst.clone(), |s| parse_atom(arch, s));
-            let op = match mnem {
-                "fneg" => Op::Neg,
-                "scvtf" | "fcvtzs" | "cvtsi2sd" | "cvttsd2si" => Op::SExt,
-                "ucvtf" | "fcvtzu" => Op::ZExt,
-                _ => Op::Copy,
+            if matches!(mnem, "cvtsi2ss" | "cvttss2si" | "cvtss2si") {
+                if mnem == "cvtsi2ss" {
+                    dst.size = 4;
+                } else if src.space == Space::Register {
+                    src.size = 4;
+                }
+            } else if matches!(mnem, "cvtsi2sd" | "cvttsd2si" | "cvtsd2si") {
+                if mnem == "cvtsi2sd" {
+                    dst.size = 8;
+                } else if src.space == Space::Register {
+                    src.size = 8;
+                }
+            }
+            let (op, note) = match mnem {
+                "fneg" => (Op::Neg, None),
+                "scvtf" | "cvtsi2ss" | "cvtsi2sd" => (Op::IntToFloat, None),
+                "ucvtf" => (Op::IntToFloat, Some("unsigned".to_owned())),
+                "fcvtzs" | "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si" => {
+                    (Op::FloatToInt, None)
+                }
+                "fcvtzu" => (Op::FloatToInt, Some("unsigned".to_owned())),
+                _ => (Op::Copy, None),
             };
             out.push(ZirInsn {
                 address: addr,
                 op,
                 output: Some(dst),
                 inputs: vec![src],
-                note: None,
+                note,
             });
         }
         "bt" | "bts" | "btr" if ops.len() >= 2 => {
@@ -1727,7 +2155,7 @@ fn lift_instruction(
                 inputs: vec![l.clone(), VarNode::constant(mask, l.size)],
                 note: None,
             });
-            *last_cmp = Some((t, VarNode::constant(0, w)));
+            *last_cmp = Some(CmpState::int(t, VarNode::constant(0, w)));
             if mnem == "bts" {
                 out.push(ZirInsn {
                     address: addr,
@@ -1756,7 +2184,7 @@ fn lift_instruction(
                 inputs: vec![dst.clone(), VarNode::constant(1, dst.size)],
                 note: None,
             });
-            *last_cmp = Some((dst, VarNode::constant(0, w)));
+            *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
         }
         "neg" | "negs" | "not" | "mvn" if !ops.is_empty() => {
             let dst = parse_atom(arch, ops[0]);
@@ -1776,7 +2204,7 @@ fn lift_instruction(
                 note: None,
             });
             if mnem == "negs" {
-                *last_cmp = Some((dst, VarNode::constant(0, w)));
+                *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
             }
         }
         _ => {
@@ -1793,6 +2221,35 @@ fn lift_instruction(
             });
         }
     }
+}
+
+fn parse_sp_arg_offset(operand: &str) -> Option<i64> {
+    let trimmed = operand.trim();
+    let start = trimmed.find('[')?;
+    let end = trimmed[start + 1..].find(']')?;
+    let inner = trimmed[start + 1..start + 1 + end].trim();
+    let normalized = inner.replace(',', " ");
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let &base = tokens.first()?;
+    if !matches!(base, "rsp" | "esp" | "sp" | "$sp") {
+        return None;
+    }
+    let off = if tokens.len() == 1 {
+        0
+    } else if tokens.len() == 3 && matches!(tokens[1], "+" | "-") {
+        let mag = immediate(tokens[2])? as i64;
+        if tokens[1] == "-" { -mag } else { mag }
+    } else if tokens.len() == 2 {
+        let cleaned = tokens[1].trim_start_matches('#');
+        if let Some(neg) = cleaned.strip_prefix('-') {
+            -(immediate(neg)? as i64)
+        } else {
+            immediate(cleaned)? as i64
+        }
+    } else {
+        return None;
+    };
+    ((0..64).contains(&off) && off % 8 == 0).then_some(off)
 }
 
 fn parse_stack_slot(inner: &str, w: u16, frame: FrameOffsets) -> Option<VarNode> {
@@ -1833,12 +2290,26 @@ fn parse_stack_slot(inner: &str, w: u16, frame: FrameOffsets) -> Option<VarNode>
 
 fn condition_from_suffix(
     suffix: &str,
-    last_cmp: Option<&(VarNode, VarNode)>,
-) -> (Op, VarNode, VarNode) {
-    let (l, r) = last_cmp
+    last_cmp: Option<&CmpState>,
+) -> (Op, VarNode, VarNode, Option<String>) {
+    let cmp = last_cmp
         .cloned()
-        .unwrap_or_else(|| (VarNode::reg("flags", 1), VarNode::constant(0, 1)));
-    match suffix {
+        .unwrap_or_else(|| CmpState::int(VarNode::reg("flags", 1), VarNode::constant(0, 1)));
+    let l = cmp.lhs;
+    let r = cmp.rhs;
+    if cmp.is_fp {
+        let sym = match suffix {
+            "eq" | "e" | "z" => "==",
+            "ne" | "nz" => "!=",
+            "lt" | "l" | "nge" | "mi" | "lo" | "cc" | "b" | "c" | "nae" => "<",
+            "le" | "ng" | "ls" | "be" | "na" => "<=",
+            "gt" | "g" | "nle" | "hi" | "a" | "nbe" => ">",
+            "ge" | "nl" | "pl" | "hs" | "cs" | "ae" | "nb" | "nc" => ">=",
+            _ => "!=",
+        };
+        return (Op::FCmp, l, r, Some(sym.to_owned()));
+    }
+    let (op, a, b) = match suffix {
         "eq" | "e" | "z" => (Op::Eq, l, r),
         "ne" | "nz" => (Op::Ne, l, r),
         "lt" | "l" | "nge" | "mi" => (Op::SLt, l, r),
@@ -1850,29 +2321,66 @@ fn condition_from_suffix(
         "hi" | "a" | "nbe" => (Op::ULt, r, l),
         "hs" | "cs" | "ae" | "nb" | "nc" => (Op::ULe, r, l),
         _ => (Op::Ne, l, r),
-    }
+    };
+    (op, a, b, None)
 }
 
 fn derive_branch_condition(
     arch: Architecture,
     mnem: &str,
     ops: &[&str],
-    last_cmp: Option<&(VarNode, VarNode)>,
-) -> (Op, VarNode, VarNode) {
+    last_cmp: Option<&CmpState>,
+) -> (Op, VarNode, VarNode, Option<String>) {
     let w = word_bytes(arch);
     match mnem {
-        "cbz" | "c.beqz" if !ops.is_empty() => {
-            (Op::Eq, parse_atom(arch, ops[0]), VarNode::constant(0, w))
-        }
-        "cbnz" | "c.bnez" if !ops.is_empty() => {
-            (Op::Ne, parse_atom(arch, ops[0]), VarNode::constant(0, w))
-        }
-        "beq" if ops.len() >= 2 => (Op::Eq, parse_atom(arch, ops[0]), parse_atom(arch, ops[1])),
-        "bne" if ops.len() >= 2 => (Op::Ne, parse_atom(arch, ops[0]), parse_atom(arch, ops[1])),
-        "blt" if ops.len() >= 2 => (Op::SLt, parse_atom(arch, ops[0]), parse_atom(arch, ops[1])),
-        "bltu" if ops.len() >= 2 => (Op::ULt, parse_atom(arch, ops[0]), parse_atom(arch, ops[1])),
-        "bge" if ops.len() >= 2 => (Op::SLe, parse_atom(arch, ops[1]), parse_atom(arch, ops[0])),
-        "bgeu" if ops.len() >= 2 => (Op::ULe, parse_atom(arch, ops[1]), parse_atom(arch, ops[0])),
+        "cbz" | "c.beqz" if !ops.is_empty() => (
+            Op::Eq,
+            parse_atom(arch, ops[0]),
+            VarNode::constant(0, w),
+            None,
+        ),
+        "cbnz" | "c.bnez" if !ops.is_empty() => (
+            Op::Ne,
+            parse_atom(arch, ops[0]),
+            VarNode::constant(0, w),
+            None,
+        ),
+        "beq" if ops.len() >= 2 => (
+            Op::Eq,
+            parse_atom(arch, ops[0]),
+            parse_atom(arch, ops[1]),
+            None,
+        ),
+        "bne" if ops.len() >= 2 => (
+            Op::Ne,
+            parse_atom(arch, ops[0]),
+            parse_atom(arch, ops[1]),
+            None,
+        ),
+        "blt" if ops.len() >= 2 => (
+            Op::SLt,
+            parse_atom(arch, ops[0]),
+            parse_atom(arch, ops[1]),
+            None,
+        ),
+        "bltu" if ops.len() >= 2 => (
+            Op::ULt,
+            parse_atom(arch, ops[0]),
+            parse_atom(arch, ops[1]),
+            None,
+        ),
+        "bge" if ops.len() >= 2 => (
+            Op::SLe,
+            parse_atom(arch, ops[1]),
+            parse_atom(arch, ops[0]),
+            None,
+        ),
+        "bgeu" if ops.len() >= 2 => (
+            Op::ULe,
+            parse_atom(arch, ops[1]),
+            parse_atom(arch, ops[0]),
+            None,
+        ),
         _ => {
             let suffix = mnem
                 .strip_prefix("b.")
@@ -1880,5 +2388,70 @@ fn derive_branch_condition(
                 .unwrap_or(mnem);
             condition_from_suffix(suffix, last_cmp)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_insn(address: u64, mnemonic: &str, operands: &str, flow: Flow) -> Instruction {
+        Instruction {
+            address,
+            size: 4,
+            mnemonic: mnemonic.into(),
+            operands: operands.into(),
+            flow,
+            target: None,
+            data_target: None,
+        }
+    }
+
+    #[test]
+    fn infer_entry_arity_detects_live_in_abi_parameters() {
+        let insns = vec![
+            mk_insn(0x1000, "add", "w0, w0, w1", Flow::Linear),
+            mk_insn(0x1004, "mov", "x2, #0", Flow::Linear),
+            mk_insn(0x1008, "ret", "", Flow::Return),
+        ];
+        assert_eq!(
+            infer_entry_arity(Architecture::Arm64, &insns, &["x0", "x1", "x2", "x3"]),
+            2
+        );
+    }
+
+    #[test]
+    fn arm64_frame_pointer_offset_and_vararg_sp_store_lift_cleanly() {
+        let mut call = mk_insn(0x1010, "bl", "0x2000", Flow::Call);
+        call.target = Some(0x2000);
+        let insns = vec![
+            mk_insn(0x1000, "sub", "sp, sp, #0x40", Flow::Linear),
+            mk_insn(0x1004, "add", "x29, sp, #0x30", Flow::Linear),
+            mk_insn(0x1008, "sub", "x8, x29, #0x20", Flow::Linear),
+            mk_insn(0x100c, "str", "x8, [sp]", Flow::Linear),
+            call,
+        ];
+        let mut zir = lift_blocks("caller", Architecture::Arm64, &[(0x1000, &insns, vec![])]);
+        assert!(
+            zir.blocks[0]
+                .insns
+                .iter()
+                .any(|i| i.op == Op::Copy && i.note.as_deref() == Some("addr_of"))
+        );
+        let arities = BTreeMap::from([(0x2000u64, 1usize)]);
+        let varargs = BTreeSet::from([0x2000u64]);
+        attach_call_arguments_with_varargs(&mut zir, &["x0", "x1", "x2", "x3"], &arities, &varargs);
+        let call_insn = zir.blocks[0]
+            .insns
+            .iter()
+            .find(|i| i.op == Op::Call)
+            .unwrap();
+        assert_eq!(call_insn.inputs.len(), 3); // target + x0 + vararg sp+0
+        assert!(
+            zir.blocks[0]
+                .insns
+                .iter()
+                .all(|i| i.op != Op::Store || i.note.as_deref() != Some("sp_arg:0"))
+        );
     }
 }

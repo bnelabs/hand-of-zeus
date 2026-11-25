@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure-Rust pseudocode lifter and multi-stage SSA decompiler for Hand of Zeus"
 
 [dependencies]
+serde.workspace = true
 zeus-analysis.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true

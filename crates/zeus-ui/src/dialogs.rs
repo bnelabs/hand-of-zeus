@@ -48,6 +48,11 @@ pub(super) enum WorkspaceDialog {
         focus: bool,
         error: Option<String>,
     },
+    LocalVars {
+        func_addr: u64,
+        func_name: String,
+        rows: Vec<(String, String, String)>,
+    },
 }
 
 impl Zeus {
@@ -109,6 +114,47 @@ impl Zeus {
         });
     }
 
+    pub(super) fn open_local_vars_editor(&mut self, func_addr: u64, func_name: String) {
+        if self.pending.is_some() {
+            return;
+        }
+        let ov_map = self.workstation.local_vars.get(&func_addr);
+        let mut rows: Vec<(String, String, String)> = self
+            .workstation
+            .decompile_vars
+            .get(&func_addr)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|info| {
+                let ov = ov_map.and_then(|m| m.get(&info.key));
+                let name = ov
+                    .and_then(|o| o.name.clone())
+                    .unwrap_or_else(|| info.display_name.clone());
+                let c_type = ov
+                    .and_then(|o| o.c_type.clone())
+                    .unwrap_or_else(|| info.c_type.clone());
+                (info.key, name, c_type)
+            })
+            .collect();
+        if rows.is_empty()
+            && let Some(ov) = ov_map
+        {
+            for (k, v) in ov {
+                rows.push((
+                    k.clone(),
+                    v.name.clone().unwrap_or_else(|| k.clone()),
+                    v.c_type.clone().unwrap_or_else(|| "int64_t".into()),
+                ));
+            }
+        }
+        self.workspace_dialog = Some(WorkspaceDialog::LocalVars {
+            func_addr,
+            func_name,
+            rows,
+        });
+    }
+
     pub(super) fn workspace_dialog(&mut self, ctx: &Context) {
         let Some(mut dialog) = self.workspace_dialog.take() else {
             return;
@@ -136,6 +182,11 @@ impl Zeus {
                 focus,
                 error,
             } => self.prototype_dialog(ctx, func_name, header, focus, error),
+            WorkspaceDialog::LocalVars {
+                func_addr,
+                func_name,
+                rows,
+            } => self.local_vars_dialog(ctx, *func_addr, func_name, rows),
         };
         if !close {
             self.workspace_dialog = Some(dialog);
@@ -509,6 +560,88 @@ impl Zeus {
                     false
                 }
             }
+        } else {
+            modal.should_close()
+        }
+    }
+
+    fn local_vars_dialog(
+        &mut self,
+        ctx: &Context,
+        func_addr: u64,
+        func_name: &str,
+        rows: &mut [(String, String, String)],
+    ) -> bool {
+        let enter = shortcut(ctx, Modifiers::NONE, Key::Enter);
+        let modal = Modal::new(Id::new("local-vars-dialog")).show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.heading("Rename & retype local variables");
+            mono(ui, func_name, palette().accent);
+            small(
+                ui,
+                "Example C types: struct packet *, const char *, uint32_t, double",
+            );
+            ui.add_space(6.0);
+            if rows.is_empty() {
+                small(ui, "No local SSA variables in this function.");
+            } else {
+                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (key, name, c_type) in rows.iter_mut() {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [72.0, 20.0],
+                                Label::new(RichText::new(key.as_str()).monospace()),
+                            );
+                            ui.add_sized(
+                                [160.0, 22.0],
+                                TextEdit::singleline(name).font(TextStyle::Monospace),
+                            );
+                            ui.add(
+                                TextEdit::singleline(c_type)
+                                    .font(TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                primary(ui, "Apply & Re-decompile").clicked() || enter
+            })
+            .inner
+        });
+        if modal.inner {
+            let entry = self.workstation.local_vars.entry(func_addr).or_default();
+            for (key, name, c_type) in rows {
+                let n = name.trim();
+                let t = c_type.trim();
+                let custom_name = (!n.is_empty() && n != key).then(|| n.to_owned());
+                let custom_type = (!t.is_empty()).then(|| t.to_owned());
+                if custom_name.is_some() || custom_type.is_some() {
+                    entry.insert(
+                        key.clone(),
+                        decompiler::LocalVarOverride {
+                            name: custom_name,
+                            c_type: custom_type,
+                        },
+                    );
+                } else {
+                    entry.remove(key);
+                }
+            }
+            if entry.is_empty() {
+                self.workstation.local_vars.remove(&func_addr);
+            }
+            self.decompile_result.remove(&func_addr);
+            self.decompile_job = None;
+            self.workstation.decompile_vars_job = None;
+            self.dirty = true;
+            self.notify(format!("Updated local variables for {func_name}."), false);
+            true
         } else {
             modal.should_close()
         }

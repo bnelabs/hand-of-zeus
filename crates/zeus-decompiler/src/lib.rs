@@ -2,7 +2,9 @@ mod frame;
 mod lift;
 pub mod ssa_decompile;
 
-pub use ssa_decompile::{SsaDecompileResult, decompile_ssa};
+pub use ssa_decompile::{
+    LocalVarInfo, LocalVarOverride, SsaDecompileResult, decompile_ssa, decompile_ssa_with_overrides,
+};
 
 use frame::Frame;
 use lift::{condition, lower};

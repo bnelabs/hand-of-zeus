@@ -446,7 +446,13 @@ impl ZirEmulator {
                 StepControl::Next
             }
             Op::Copy => {
-                let v = in0();
+                let v = if insn.note.as_deref() == Some("addr_of")
+                    && insn.inputs.first().is_some_and(|n| n.space == Space::Stack)
+                {
+                    self.resolve_address(&insn.inputs[0])
+                } else {
+                    in0()
+                };
                 if let Some(out) = &insn.output {
                     self.write_var(out, v);
                 }
@@ -494,6 +500,78 @@ impl ZirEmulator {
                 let a = sign_extend(in0(), out_size);
                 let b = sign_extend(in1(), out_size);
                 let res = if b == 0 { 0 } else { a.wrapping_rem(b) as u64 };
+                self.write_arith(insn, res)
+            }
+            Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => {
+                let (fa, fb) = if out_size == 4 {
+                    (
+                        f64::from(f32::from_bits(in0() as u32)),
+                        f64::from(f32::from_bits(in1() as u32)),
+                    )
+                } else {
+                    (f64::from_bits(in0()), f64::from_bits(in1()))
+                };
+                let res = match insn.op {
+                    Op::FAdd => fa + fb,
+                    Op::FSub => fa - fb,
+                    Op::FMul => fa * fb,
+                    Op::FDiv => fa / fb,
+                    _ => unreachable!(),
+                };
+                let bits = if out_size == 4 {
+                    u64::from((res as f32).to_bits())
+                } else {
+                    res.to_bits()
+                };
+                self.write_arith(insn, bits)
+            }
+            Op::FCmp => {
+                let sz = insn.inputs.first().map_or(8, |v| v.size);
+                let (fa, fb) = if sz == 4 {
+                    (
+                        f64::from(f32::from_bits(in0() as u32)),
+                        f64::from(f32::from_bits(in1() as u32)),
+                    )
+                } else {
+                    (f64::from_bits(in0()), f64::from_bits(in1()))
+                };
+                let cmp = match insn.note.as_deref() {
+                    Some("==") => fa == fb,
+                    Some("!=") => fa != fb,
+                    Some("<") => fa < fb,
+                    Some("<=") => fa <= fb,
+                    Some(">") => fa > fb,
+                    Some(">=") => fa >= fb,
+                    _ => fa == fb,
+                };
+                self.write_arith(insn, u64::from(cmp))
+            }
+            Op::IntToFloat => {
+                let src_sz = insn.inputs.first().map_or(8, |v| v.size);
+                let val = if insn.note.as_deref() == Some("unsigned") {
+                    mask_size(in0(), src_sz) as f64
+                } else {
+                    sign_extend(in0(), src_sz) as f64
+                };
+                let bits = if out_size == 4 {
+                    u64::from((val as f32).to_bits())
+                } else {
+                    val.to_bits()
+                };
+                self.write_arith(insn, bits)
+            }
+            Op::FloatToInt => {
+                let src_sz = insn.inputs.first().map_or(8, |v| v.size);
+                let fval = if src_sz == 4 {
+                    f64::from(f32::from_bits(in0() as u32))
+                } else {
+                    f64::from_bits(in0())
+                };
+                let res = if insn.note.as_deref() == Some("unsigned") {
+                    fval.max(0.0) as u64
+                } else {
+                    (fval as i64) as u64
+                };
                 self.write_arith(insn, res)
             }
             Op::And => self.write_arith(insn, in0() & in1()),

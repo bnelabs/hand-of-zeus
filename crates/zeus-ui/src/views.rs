@@ -579,8 +579,7 @@ impl Zeus {
                         let is_bp = self
                             .workstation
                             .live_debugger
-                            .gdb_breakpoints
-                            .contains(&instruction.address)
+                            .has_breakpoint_at(instruction.address)
                             || self.workstation.emu_session.as_ref().is_some_and(|s| {
                                 s.breakpoints()
                                     .iter()

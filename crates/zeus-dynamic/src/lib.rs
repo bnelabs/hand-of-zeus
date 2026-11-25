@@ -10,7 +10,8 @@ pub use emu::{
     lift_analysis_function,
 };
 pub use gdb_rsp::{
-    GdbRspClient, RegisterDesc, StopReply, decode_g_packet, parse_target_xml_registers,
+    GdbRspClient, RegisterDesc, StackFrame, StopReply, decode_g_packet, eval_watch_expr,
+    parse_target_xml_registers, unwind_backtrace,
 };
 pub use native::{
     EmulatedDebugSession, NativePlatformInfo, NativeProcessHandle, TraceOverlay,

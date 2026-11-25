@@ -5,11 +5,12 @@
 
 use crate::{BreakpointKind, CpuState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
-use zeus_core::arch::Endian;
+use zeus_analysis::analysis::Analysis;
+use zeus_core::arch::{Architecture, Endian};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum StopReply {
@@ -331,6 +332,67 @@ impl GdbRspClient {
         Ok(parse_stop_reply(&self.read_packet()?))
     }
 
+    /// Clone a write-only socket handle so a UI thread can inject `0x03` interrupts while
+    /// a background worker thread blocks on `continue_exec()`.
+    pub fn clone_interrupt_stream(&self) -> Result<TcpStream, String> {
+        self.stream
+            .try_clone()
+            .map_err(|e| format!("Failed to clone RSP socket: {e}"))
+    }
+
+    /// Inject a raw `0x03` interrupt byte onto a previously cloned RSP stream without reading the reply.
+    pub fn send_interrupt_on(stream: &mut TcpStream) -> Result<(), String> {
+        stream
+            .write_all(&[0x03])
+            .map_err(|e| format!("RSP interrupt failed: {e}"))?;
+        let _ = stream.flush();
+        Ok(())
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) {
+        let _ = self.stream.set_read_timeout(timeout);
+    }
+
+    /// Query active thread IDs via `qfThreadInfo` / `qsThreadInfo`.
+    pub fn list_threads(&mut self) -> Result<Vec<u64>, String> {
+        let mut threads = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut reply = self.command("qfThreadInfo")?;
+        for _ in 0..64 {
+            if reply.is_empty() || reply == "l" || reply.starts_with('E') {
+                break;
+            }
+            if let Some(rest) = reply.strip_prefix('m') {
+                for tok in rest.split(',') {
+                    let clean = tok.trim().strip_prefix('p').unwrap_or(tok.trim());
+                    let tid_str = clean.split('.').next_back().unwrap_or(clean);
+                    if let Ok(tid) = u64::from_str_radix(tid_str, 16)
+                        && seen.insert(tid)
+                    {
+                        threads.push(tid);
+                    }
+                }
+            } else {
+                break;
+            }
+            reply = self.command("qsThreadInfo")?;
+        }
+        Ok(threads)
+    }
+
+    /// Select the active thread (`Hg<tid>` / `Hc<tid>`) for register & step commands.
+    pub fn select_thread(&mut self, tid: u64) -> Result<(), String> {
+        let reply_g = self.command(&format!("Hg{tid:x}"))?;
+        if reply_g.starts_with('E') {
+            return Err(format!("Stub rejected Hg{tid:x}: {reply_g}"));
+        }
+        let reply_c = self.command(&format!("Hc{tid:x}"))?;
+        if reply_c.starts_with('E') {
+            return Err(format!("Stub rejected Hc{tid:x}: {reply_c}"));
+        }
+        Ok(())
+    }
+
     /// Fetch the GDB target description XML via paginated `qXfer:features:read:target.xml`.
     pub fn read_target_xml(&mut self) -> Result<String, String> {
         let mut xml = String::new();
@@ -452,6 +514,289 @@ pub fn decode_g_packet(g_bytes: &[u8], layout: &[RegisterDesc], endian: Endian) 
     CpuState { pc, registers }
 }
 
+/// One frame in a reconstructed call stack backtrace.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StackFrame {
+    pub index: usize,
+    pub pc: u64,
+    pub fp: u64,
+    pub symbol: Option<String>,
+}
+
+fn read_word_from_bytes(bytes: &[u8], endian: Endian) -> u64 {
+    let mut buf = [0u8; 8];
+    let len = bytes.len().min(8);
+    match endian {
+        Endian::Little => {
+            buf[..len].copy_from_slice(&bytes[..len]);
+            u64::from_le_bytes(buf)
+        }
+        Endian::Big => {
+            buf[8 - len..].copy_from_slice(&bytes[..len]);
+            u64::from_be_bytes(buf)
+        }
+    }
+}
+
+fn resolve_frame_symbol(pc: u64, analysis: Option<&Analysis>) -> Option<String> {
+    let analysis = analysis?;
+    if let Some(name) = analysis.display_name(pc) {
+        return Some(name.to_owned());
+    }
+    let clean = pc & 0x0000_FFFF_FFFF_FFFF;
+    let addr = if analysis.function(pc).is_some() {
+        pc
+    } else if clean != pc && analysis.function(clean).is_some() {
+        clean
+    } else {
+        return None;
+    };
+    analysis.function(addr).map(|f| {
+        let delta = addr.saturating_sub(f.start);
+        if delta == 0 {
+            f.name.clone()
+        } else {
+            format!("{}+0x{delta:X}", f.name)
+        }
+    })
+}
+
+/// Unwind a live callstack by walking frame pointers (`fp`/`x29`, `rbp`, `ebp`, `s0`) using a caller memory reader.
+pub fn unwind_backtrace<F>(
+    mut read_mem: F,
+    regs: &BTreeMap<String, u64>,
+    pc: u64,
+    arch: Architecture,
+    endian: Endian,
+    analysis: Option<&Analysis>,
+    max_frames: usize,
+) -> Vec<StackFrame>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>, String>,
+{
+    let ptr_size: usize = if arch.bits() <= 32 { 4 } else { 8 };
+    let mut fp = match arch {
+        Architecture::Arm64 => regs.get("fp").or_else(|| regs.get("x29")).copied(),
+        Architecture::X86_64 => regs.get("rbp").copied(),
+        Architecture::X86 => regs.get("ebp").copied(),
+        Architecture::RiscV32 | Architecture::RiscV64 => {
+            regs.get("fp").or_else(|| regs.get("s0")).copied()
+        }
+        _ => regs
+            .get("fp")
+            .or_else(|| regs.get("rbp"))
+            .or_else(|| regs.get("r11"))
+            .copied(),
+    }
+    .unwrap_or(0);
+
+    let mut frames = Vec::new();
+    let cur_pc = if pc != 0 {
+        pc
+    } else {
+        regs.get("pc")
+            .or_else(|| regs.get("rip"))
+            .or_else(|| regs.get("eip"))
+            .copied()
+            .unwrap_or(0)
+    };
+    if cur_pc != 0 {
+        frames.push(StackFrame {
+            index: 0,
+            pc: cur_pc,
+            fp,
+            symbol: resolve_frame_symbol(cur_pc, analysis),
+        });
+    }
+
+    let limit = max_frames.clamp(1, 64);
+    for idx in 1..limit {
+        if fp == 0 || !fp.is_multiple_of(ptr_size as u64) {
+            break;
+        }
+        let read_at = if matches!(arch, Architecture::RiscV32 | Architecture::RiscV64) {
+            fp.saturating_sub((ptr_size * 2) as u64)
+        } else {
+            fp
+        };
+        let Ok(bytes) = read_mem(read_at, ptr_size * 2) else {
+            break;
+        };
+        if bytes.len() < ptr_size * 2 {
+            break;
+        }
+        let next_fp = read_word_from_bytes(&bytes[..ptr_size], endian);
+        let ret_addr = read_word_from_bytes(&bytes[ptr_size..ptr_size * 2], endian);
+        if ret_addr == 0 || next_fp <= fp || next_fp.saturating_sub(fp) > 1024 * 1024 {
+            // Still record frame 1 if leaf LR is valid even when caller FP terminates
+            if ret_addr != 0 && next_fp == 0 {
+                frames.push(StackFrame {
+                    index: idx,
+                    pc: ret_addr,
+                    fp: next_fp,
+                    symbol: resolve_frame_symbol(ret_addr, analysis),
+                });
+            }
+            break;
+        }
+        frames.push(StackFrame {
+            index: idx,
+            pc: ret_addr,
+            fp: next_fp,
+            symbol: resolve_frame_symbol(ret_addr, analysis),
+        });
+        fp = next_fp;
+    }
+    frames
+}
+
+/// Evaluate a debugger watch expression (`x0`, `fp - 0x10`, `*x0`, `*(uint32_t *)(rbp - 8)`) against live registers & memory.
+pub fn eval_watch_expr<F>(
+    expr: &str,
+    regs: &BTreeMap<String, u64>,
+    pc: u64,
+    mut read_mem: F,
+    endian: Endian,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>, String>,
+{
+    eval_watch_inner(expr.trim(), regs, pc, &mut read_mem, endian, 0)
+}
+
+fn eval_watch_inner<F>(
+    expr: &str,
+    regs: &BTreeMap<String, u64>,
+    pc: u64,
+    read_mem: &mut F,
+    endian: Endian,
+    depth: u8,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, usize) -> Result<Vec<u8>, String>,
+{
+    if depth >= 4 {
+        return Err("Watch dereference depth exceeded.".into());
+    }
+    let mut s = expr.trim();
+    if s.is_empty() {
+        return Err("Empty watch expression.".into());
+    }
+    while s.starts_with('(') && s.ends_with(')') && is_outer_balanced(s) {
+        s = s[1..s.len() - 1].trim();
+    }
+
+    if let Some(after_star) = s.strip_prefix('*') {
+        let rest = after_star.trim();
+        let (width, inner) = if let Some(after_cast) = rest.strip_prefix('(')
+            && let Some((cast, tail)) = after_cast.split_once(')')
+            && cast.contains('*')
+        {
+            let c = cast.to_ascii_lowercase();
+            let w = if c.contains("uint8")
+                || c.contains("u8")
+                || c.contains("int8")
+                || c.contains("char")
+            {
+                1usize
+            } else if c.contains("uint16") || c.contains("u16") || c.contains("int16") {
+                2usize
+            } else if c.contains("uint32") || c.contains("u32") || c.contains("int32") {
+                4usize
+            } else {
+                8usize
+            };
+            (w, tail.trim())
+        } else {
+            (8usize, rest)
+        };
+        let addr = eval_watch_inner(inner, regs, pc, read_mem, endian, depth + 1)?;
+        let bytes = read_mem(addr, width)?;
+        return Ok(read_word_from_bytes(&bytes, endian));
+    }
+
+    let norm = s.replace('+', " + ").replace('-', " - ");
+    let mut acc: u64 = 0;
+    let mut sign: i64 = 1;
+    let mut saw_term = false;
+    for tok in norm.split_whitespace() {
+        match tok {
+            "+" => sign = 1,
+            "-" => sign = -1,
+            atom => {
+                let val = eval_watch_atom(atom, regs, pc)?;
+                acc = if sign >= 0 {
+                    acc.wrapping_add(val)
+                } else {
+                    acc.wrapping_sub(val)
+                };
+                sign = 1;
+                saw_term = true;
+            }
+        }
+    }
+    if saw_term {
+        Ok(acc)
+    } else {
+        Err(format!("Could not parse expression `{expr}`"))
+    }
+}
+
+fn eval_watch_atom(tok: &str, regs: &BTreeMap<String, u64>, pc: u64) -> Result<u64, String> {
+    let clean = tok.trim();
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex, 16).map_err(|_| format!("Invalid hex literal `{clean}`"));
+    }
+    if clean.chars().all(|c| c.is_ascii_digit()) {
+        return clean
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid integer `{clean}`"));
+    }
+    let lower = clean.to_ascii_lowercase();
+    if let Some(&v) = regs.get(&lower) {
+        return Ok(v);
+    }
+    if matches!(lower.as_str(), "pc" | "rip" | "eip") && pc != 0 {
+        return Ok(pc);
+    }
+    if lower == "x29"
+        && let Some(&v) = regs.get("fp")
+    {
+        return Ok(v);
+    }
+    if lower == "x30"
+        && let Some(&v) = regs.get("lr")
+    {
+        return Ok(v);
+    }
+    for (k, &v) in regs {
+        if k.eq_ignore_ascii_case(clean) {
+            return Ok(v);
+        }
+    }
+    Err(format!("Unknown register `{clean}`"))
+}
+
+fn is_outer_balanced(s: &str) -> bool {
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < s.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,7 +848,11 @@ mod tests {
                     "T05thread:01;"
                 } else if cmd == "c" {
                     "W00"
-                } else if cmd == "D" {
+                } else if cmd == "qfThreadInfo" {
+                    "m1,2"
+                } else if cmd == "qsThreadInfo" {
+                    "l"
+                } else if cmd == "Hg2" || cmd == "Hc2" || cmd == "D" {
                     "OK"
                 } else {
                     ""
@@ -550,9 +899,64 @@ mod tests {
         client
             .remove_breakpoint(BreakpointKind::Software, 0x1000, 1)
             .unwrap();
+        assert!(client.list_threads().unwrap() == vec![1, 2]);
+        client.select_thread(2).unwrap();
+        client.write_memory(0x1000, &[0x90, 0x90]).unwrap();
         assert_eq!(client.continue_exec().unwrap(), StopReply::Exited(0));
         client.detach().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn unwind_backtrace_and_eval_watch_expr_work() {
+        let mut regs = BTreeMap::new();
+        regs.insert("fp".into(), 0x2000);
+        regs.insert("x0".into(), 0x3000);
+        let mut mem: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        // Frame #1 at fp=0x2000: next_fp=0x2020, lr=0x10040
+        let mut f0 = Vec::new();
+        f0.extend_from_slice(&0x2020u64.to_le_bytes());
+        f0.extend_from_slice(&0x10040u64.to_le_bytes());
+        mem.insert(0x2000, f0);
+        // Frame #2 at fp=0x2020: next_fp=0 (end), lr=0x10000
+        let mut f1 = Vec::new();
+        f1.extend_from_slice(&0u64.to_le_bytes());
+        f1.extend_from_slice(&0x10000u64.to_le_bytes());
+        mem.insert(0x2020, f1);
+        mem.insert(0x3004, 0x1234_5678u32.to_le_bytes().to_vec());
+
+        let reader = |addr: u64, len: usize| -> Result<Vec<u8>, String> {
+            mem.get(&addr)
+                .map(|b| b[..len.min(b.len())].to_vec())
+                .ok_or_else(|| format!("unmapped 0x{addr:x}"))
+        };
+        let frames = unwind_backtrace(
+            reader,
+            &regs,
+            0x10088,
+            Architecture::Arm64,
+            Endian::Little,
+            None,
+            16,
+        );
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].pc, 0x10088);
+        assert_eq!(frames[1].pc, 0x10040);
+        assert_eq!(frames[2].pc, 0x10000);
+
+        let val = eval_watch_expr(
+            "*(uint32_t *)(x0 + 4)",
+            &regs,
+            0x10088,
+            reader,
+            Endian::Little,
+        )
+        .unwrap();
+        assert_eq!(val, 0x1234_5678);
+        assert_eq!(
+            eval_watch_expr("fp - 0x10", &regs, 0x10088, reader, Endian::Little).unwrap(),
+            0x1FF0
+        );
     }
 
     #[test]
@@ -577,5 +981,60 @@ mod tests {
         assert_eq!(state.pc, 0x0000_0001_0000_4000);
         assert_eq!(state.registers["x0"], 0x1122_3344_5566_7788);
         assert_eq!(state.registers["cpsr"], 0x6000_0000);
+    }
+
+    #[test]
+    fn gdb_rsp_async_interrupt_breaks_blocking_continue() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (running_tx, running_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let mut acc = Vec::new();
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                assert!(n > 0);
+                acc.extend_from_slice(&buf[..n]);
+                if let Some(pos) = acc.iter().position(|&b| b == b'$')
+                    && let Ok(cmd) = decode_packet(&acc[pos..])
+                    && cmd == "c"
+                {
+                    sock.write_all(b"+").unwrap();
+                    let _ = sock.flush();
+                    let _ = running_tx.send(());
+                    break;
+                }
+            }
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                if buf[..n].contains(&0x03) {
+                    let mut reply = vec![b'+'];
+                    reply.extend_from_slice(&encode_packet("S02"));
+                    sock.write_all(&reply).unwrap();
+                    let _ = sock.flush();
+                    break;
+                }
+            }
+        });
+
+        let mut client = GdbRspClient::connect(addr, Duration::from_secs(2)).unwrap();
+        let mut intr_stream = client.clone_interrupt_stream().unwrap();
+        let worker = thread::spawn(move || client.continue_exec());
+        running_rx.recv().unwrap();
+        GdbRspClient::send_interrupt_on(&mut intr_stream).unwrap();
+        let stop = worker.join().unwrap().unwrap();
+        assert_eq!(
+            stop,
+            StopReply::Signal {
+                signal: 2,
+                detail: String::new(),
+            }
+        );
+        server.join().unwrap();
     }
 }

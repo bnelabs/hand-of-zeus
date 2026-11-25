@@ -1,10 +1,12 @@
 //! Unified Pure-Rust Debugging Session, Runtime Trace Overlay, and Native OS Debug Capabilities.
 
 use crate::emu::{EmuSnapshot, EmuStopReason, StepControl, ZirEmulator};
+use crate::gdb_rsp::{StackFrame, unwind_backtrace};
 use crate::{Breakpoint, BreakpointKind, CpuState, TraceStep};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zeus_analysis::analysis::Analysis;
+use zeus_core::arch::{Architecture, Endian};
 use zeus_ir::ZirFunction;
 
 /// Runtime execution trace mapped onto static instructions, basic blocks, and functions.
@@ -273,8 +275,11 @@ pub struct NativeProcessHandle {
     pid: u32,
     #[cfg(target_os = "macos")]
     task_port: mach2::port::mach_port_name_t,
+    #[cfg(target_os = "macos")]
+    exception_port: Option<mach2::port::mach_port_t>,
     #[cfg(target_os = "linux")]
     nix_pid: nix::unistd::Pid,
+    breakpoints: BTreeMap<u64, Vec<u8>>,
     detached: bool,
 }
 
@@ -301,6 +306,8 @@ impl NativeProcessHandle {
             Ok(Self {
                 pid,
                 task_port,
+                exception_port: None,
+                breakpoints: BTreeMap::new(),
                 detached: false,
             })
         }
@@ -319,6 +326,7 @@ impl NativeProcessHandle {
             Ok(Self {
                 pid,
                 nix_pid,
+                breakpoints: BTreeMap::new(),
                 detached: false,
             })
         }
@@ -327,6 +335,70 @@ impl NativeProcessHandle {
         {
             let _ = pid;
             Err("Native live OS attach is supported on macOS and Linux; use GdbRspClient on this platform.".into())
+        }
+    }
+
+    /// Spawn a local target process under explicit user consent and attach immediately.
+    pub fn spawn_traced(
+        path: &str,
+        args: &[String],
+        explicit_user_consent: bool,
+    ) -> Result<Self, String> {
+        if !explicit_user_consent {
+            return Err(
+                "Refusing to launch/debug local process without explicit user consent.".into(),
+            );
+        }
+        let clean_path = path.trim();
+        if clean_path.is_empty() {
+            return Err("Executable path cannot be empty.".into());
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::ptrace;
+            use nix::sys::wait::waitpid;
+            use nix::unistd::Pid;
+            use std::os::unix::process::CommandExt;
+
+            let mut cmd = std::process::Command::new(clean_path);
+            cmd.args(args);
+            unsafe {
+                cmd.pre_exec(|| {
+                    ptrace::traceme()
+                        .map_err(|e| std::io::Error::other(format!("PTRACE_TRACEME failed: {e}")))
+                });
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to spawn `{clean_path}`: {e}"))?;
+            let pid = child.id();
+            let nix_pid = Pid::from_raw(pid as i32);
+            let _ = waitpid(nix_pid, None);
+            Ok(Self {
+                pid,
+                nix_pid,
+                breakpoints: BTreeMap::new(),
+                detached: false,
+            })
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let child = std::process::Command::new(clean_path)
+                .args(args)
+                .spawn()
+                .map_err(|e| format!("Failed to launch `{clean_path}`: {e}"))?;
+            let pid = child.id();
+            let handle = Self::attach(pid, explicit_user_consent)?;
+            let _ = handle.suspend();
+            Ok(handle)
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (args, clean_path);
+            Err("Local traced spawn unsupported on this platform; use GdbRspClient.".into())
         }
     }
 
@@ -500,6 +572,11 @@ impl NativeProcessHandle {
 
     /// Read live CPU registers from the attached process's primary thread.
     pub fn read_registers(&self) -> Result<CpuState, String> {
+        self.read_registers_for_thread(None)
+    }
+
+    /// Read live CPU registers from a specific thread ID / Mach thread port (or primary if `None`).
+    pub fn read_registers_for_thread(&self, thread_id: Option<u32>) -> Result<CpuState, String> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             use mach2::kern_return::KERN_SUCCESS;
@@ -521,12 +598,14 @@ impl NativeProcessHandle {
                 return Err(format!("task_threads failed (kern_return={kr})"));
             }
             let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
-            let first = threads[0];
+            let target = thread_id
+                .and_then(|wanted| threads.iter().copied().find(|&tp| tp == wanted))
+                .unwrap_or(threads[0]);
             let mut state = arm_thread_state64_t::new();
             let mut state_cnt = arm_thread_state64_t::count();
             let reg_kr = unsafe {
                 thread_get_state(
-                    first,
+                    target,
                     ARM_THREAD_STATE64,
                     (&mut state as *mut arm_thread_state64_t).cast::<u32>() as thread_state_t,
                     &mut state_cnt,
@@ -582,12 +661,14 @@ impl NativeProcessHandle {
                 return Err(format!("task_threads failed (kern_return={kr})"));
             }
             let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
-            let first = threads[0];
+            let target = thread_id
+                .and_then(|wanted| threads.iter().copied().find(|&tp| tp == wanted))
+                .unwrap_or(threads[0]);
             let mut state = x86_thread_state64_t::new();
             let mut state_cnt = x86_thread_state64_t::count();
             let reg_kr = unsafe {
                 thread_get_state(
-                    first,
+                    target,
                     x86_THREAD_STATE64,
                     (&mut state as *mut x86_thread_state64_t).cast::<u32>() as thread_state_t,
                     &mut state_cnt,
@@ -642,6 +723,7 @@ impl NativeProcessHandle {
             any(target_env = "gnu", target_env = "musl")
         ))]
         {
+            let _ = thread_id;
             use nix::sys::ptrace;
             let ur = ptrace::getregs(self.nix_pid)
                 .map_err(|e| format!("ptrace(PTRACE_GETREGS) failed: {e}"))?;
@@ -678,10 +760,12 @@ impl NativeProcessHandle {
             not(all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")))
         ))]
         {
+            let _ = thread_id;
             Err("Native ptrace register reading requires Linux x86_64 gnu/musl; use GdbRspClient on this architecture.".into())
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
+            let _ = thread_id;
             Err("Native live register reading unsupported on this target.".into())
         }
     }
@@ -750,8 +834,166 @@ impl NativeProcessHandle {
         }
     }
 
-    /// Execute one hardware single-step on the attached OS process (Linux ptrace).
-    pub fn single_step(&self) -> Result<(), String> {
+    /// Enable Mach exception port for hardware single-step & software breakpoints (macOS).
+    pub fn enable_exception_port(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            if self.exception_port.is_some() {
+                return Ok(());
+            }
+            use mach2::exception_types::{
+                EXC_MASK_BAD_ACCESS, EXC_MASK_BREAKPOINT, EXCEPTION_DEFAULT, exception_behavior_t,
+            };
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::{mach_port_allocate, mach_port_destroy, mach_port_insert_right};
+            use mach2::message::MACH_MSG_TYPE_MAKE_SEND;
+            use mach2::port::{MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE, mach_port_t};
+            use mach2::task::task_set_exception_ports;
+            use mach2::thread_status::THREAD_STATE_NONE;
+            use mach2::traps::mach_task_self;
+
+            let mut port: mach_port_t = MACH_PORT_NULL;
+            let kr =
+                unsafe { mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &mut port) };
+            if kr != KERN_SUCCESS || port == MACH_PORT_NULL {
+                return Err(format!("mach_port_allocate failed (kern_return={kr})"));
+            }
+            let ir = unsafe {
+                mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND)
+            };
+            if ir != KERN_SUCCESS {
+                unsafe { mach_port_destroy(mach_task_self(), port) };
+                return Err(format!("mach_port_insert_right failed (kern_return={ir})"));
+            }
+            let sr = unsafe {
+                task_set_exception_ports(
+                    self.task_port,
+                    EXC_MASK_BREAKPOINT | EXC_MASK_BAD_ACCESS,
+                    port,
+                    EXCEPTION_DEFAULT as exception_behavior_t,
+                    THREAD_STATE_NONE,
+                )
+            };
+            if sr != KERN_SUCCESS {
+                unsafe { mach_port_destroy(mach_task_self(), port) };
+                return Err(format!(
+                    "task_set_exception_ports failed (kern_return={sr})"
+                ));
+            }
+            self.exception_port = Some(port);
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(())
+        }
+    }
+
+    /// Insert a native OS software breakpoint (`brk #0` on arm64, `0xCC` on x86-64) saving original bytes.
+    pub fn set_software_breakpoint(&mut self, addr: u64) -> Result<(), String> {
+        if self.breakpoints.contains_key(&addr) {
+            return Ok(());
+        }
+        let trap: &[u8] = if cfg!(target_arch = "aarch64") {
+            &[0x00, 0x00, 0x20, 0xD4]
+        } else {
+            &[0xCC]
+        };
+        let orig = self.read_memory(addr, trap.len())?;
+        #[cfg(target_os = "macos")]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::vm::mach_vm_protect;
+            use mach2::vm_prot::{VM_PROT_COPY, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            let kr_w = unsafe {
+                mach_vm_protect(
+                    self.task_port,
+                    addr as mach_vm_address_t,
+                    trap.len() as mach_vm_size_t,
+                    0,
+                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+                )
+            };
+            if kr_w != KERN_SUCCESS {
+                return Err(format!(
+                    "mach_vm_protect(RW) at 0x{addr:x} failed (kern_return={kr_w})"
+                ));
+            }
+            self.write_memory(addr, trap)?;
+            let _ = unsafe {
+                mach_vm_protect(
+                    self.task_port,
+                    addr as mach_vm_address_t,
+                    trap.len() as mach_vm_size_t,
+                    0,
+                    VM_PROT_READ | VM_PROT_EXECUTE,
+                )
+            };
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.write_memory(addr, trap)?;
+        }
+        self.breakpoints.insert(addr, orig);
+        Ok(())
+    }
+
+    /// Restore original instruction bytes for a native software breakpoint at `addr`.
+    pub fn remove_software_breakpoint(&mut self, addr: u64) -> Result<(), String> {
+        let Some(orig) = self.breakpoints.remove(&addr) else {
+            return Err(format!("No active native breakpoint at 0x{addr:X}."));
+        };
+        #[cfg(target_os = "macos")]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::vm::mach_vm_protect;
+            use mach2::vm_prot::{VM_PROT_COPY, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            let kr_w = unsafe {
+                mach_vm_protect(
+                    self.task_port,
+                    addr as mach_vm_address_t,
+                    orig.len() as mach_vm_size_t,
+                    0,
+                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+                )
+            };
+            if kr_w != KERN_SUCCESS {
+                self.breakpoints.insert(addr, orig);
+                return Err(format!(
+                    "mach_vm_protect(RW) at 0x{addr:x} failed (kern_return={kr_w})"
+                ));
+            }
+            if let Err(err) = self.write_memory(addr, &orig) {
+                self.breakpoints.insert(addr, orig);
+                return Err(err);
+            }
+            let _ = unsafe {
+                mach_vm_protect(
+                    self.task_port,
+                    addr as mach_vm_address_t,
+                    orig.len() as mach_vm_size_t,
+                    0,
+                    VM_PROT_READ | VM_PROT_EXECUTE,
+                )
+            };
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.write_memory(addr, &orig)
+        }
+    }
+
+    pub fn breakpoints(&self) -> Vec<u64> {
+        self.breakpoints.keys().copied().collect()
+    }
+
+    /// Execute one hardware single-step on the attached OS process (`ptrace` on Linux, Mach debug state + exception port on macOS).
+    pub fn single_step(&mut self) -> Result<CpuState, String> {
         #[cfg(target_os = "linux")]
         {
             use nix::sys::ptrace;
@@ -762,11 +1004,318 @@ impl NativeProcessHandle {
                 .map_err(|e| format!("ptrace(PTRACE_SINGLESTEP) failed: {e}"))?;
             waitpid(self.nix_pid, None)
                 .map_err(|e| format!("waitpid after single_step failed: {e}"))?;
-            Ok(())
+            self.read_registers()
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            Err("Single-step on macOS requires Mach exception ports; use GdbRspClient or suspend/resume.".into())
+            use core::ffi::c_int;
+            use mach2::exc::{__Reply__exception_raise_t, __Request__exception_raise_t};
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_types::thread_act_t;
+            use mach2::message::{
+                MACH_MSG_SUCCESS, MACH_MSG_TYPE_MOVE_SEND_ONCE, MACH_MSGH_BITS, MACH_RCV_MSG,
+                MACH_RCV_TIMEOUT, MACH_SEND_MSG, mach_msg, mach_msg_header_t,
+                mach_msg_type_number_t,
+            };
+            use mach2::ndr::NDR_record;
+            use mach2::port::MACH_PORT_NULL;
+            use mach2::task::{task_resume, task_suspend, task_threads};
+            use mach2::thread_act::{thread_get_state, thread_set_state};
+            use mach2::thread_status::{ARM_DEBUG_STATE64, thread_state_t};
+            use mach2::traps::mach_task_self;
+            use mach2::vm::mach_vm_deallocate;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            #[repr(C)]
+            #[derive(Copy, Clone)]
+            struct ArmDebugState64 {
+                bvr: [u64; 16],
+                bcr: [u64; 16],
+                wvr: [u64; 16],
+                wcr: [u64; 16],
+                mdscr_el1: u64,
+            }
+
+            self.enable_exception_port()?;
+            let exc_port = self.exception_port.expect("exception port set");
+
+            let mut list: *mut thread_act_t = core::ptr::null_mut();
+            let mut count: mach_msg_type_number_t = 0;
+            let kr = unsafe { task_threads(self.task_port, &mut list, &mut count) };
+            if kr != KERN_SUCCESS || list.is_null() || count == 0 {
+                return Err(format!("task_threads failed (kern_return={kr})"));
+            }
+            let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
+            let primary = threads[0];
+
+            let mut dbg = ArmDebugState64 {
+                bvr: [0; 16],
+                bcr: [0; 16],
+                wvr: [0; 16],
+                wcr: [0; 16],
+                mdscr_el1: 0,
+            };
+            let mut dbg_cnt = (core::mem::size_of::<ArmDebugState64>()
+                / core::mem::size_of::<c_int>())
+                as mach_msg_type_number_t;
+            let g_kr = unsafe {
+                thread_get_state(
+                    primary,
+                    ARM_DEBUG_STATE64,
+                    (&mut dbg as *mut ArmDebugState64).cast::<u32>() as thread_state_t,
+                    &mut dbg_cnt,
+                )
+            };
+            if g_kr != KERN_SUCCESS {
+                for &tp in threads {
+                    unsafe { mach_port_deallocate(mach_task_self(), tp) };
+                }
+                unsafe {
+                    mach_vm_deallocate(
+                        mach_task_self(),
+                        list as mach_vm_address_t,
+                        (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                    );
+                }
+                return Err(format!(
+                    "thread_get_state(ARM_DEBUG_STATE64) failed (kern_return={g_kr})"
+                ));
+            }
+            dbg.mdscr_el1 |= 1;
+            let s_kr = unsafe {
+                thread_set_state(
+                    primary,
+                    ARM_DEBUG_STATE64,
+                    (&mut dbg as *mut ArmDebugState64).cast::<u32>() as thread_state_t,
+                    dbg_cnt,
+                )
+            };
+            if s_kr != KERN_SUCCESS {
+                for &tp in threads {
+                    unsafe { mach_port_deallocate(mach_task_self(), tp) };
+                }
+                unsafe {
+                    mach_vm_deallocate(
+                        mach_task_self(),
+                        list as mach_vm_address_t,
+                        (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                    );
+                }
+                return Err(format!(
+                    "thread_set_state(ARM_DEBUG_STATE64) failed (kern_return={s_kr})"
+                ));
+            }
+
+            let _ = unsafe { task_resume(self.task_port) };
+
+            #[repr(C)]
+            struct ExcBuf {
+                req: __Request__exception_raise_t,
+                trailer: [u8; 128],
+            }
+            let mut buf: ExcBuf = unsafe { core::mem::zeroed() };
+            let mr = unsafe {
+                mach_msg(
+                    &mut buf.req.Head,
+                    MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                    0,
+                    core::mem::size_of::<ExcBuf>() as u32,
+                    exc_port,
+                    2_000,
+                    MACH_PORT_NULL,
+                )
+            };
+            let _ = unsafe { task_suspend(self.task_port) };
+            dbg.mdscr_el1 &= !1;
+            let _ = unsafe {
+                thread_set_state(
+                    primary,
+                    ARM_DEBUG_STATE64,
+                    (&mut dbg as *mut ArmDebugState64).cast::<u32>() as thread_state_t,
+                    dbg_cnt,
+                )
+            };
+
+            if mr == MACH_MSG_SUCCESS {
+                let mut reply = __Reply__exception_raise_t {
+                    Head: mach_msg_header_t {
+                        msgh_bits: MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+                        msgh_size: core::mem::size_of::<__Reply__exception_raise_t>() as u32,
+                        msgh_remote_port: buf.req.Head.msgh_remote_port,
+                        msgh_local_port: MACH_PORT_NULL,
+                        msgh_voucher_port: 0,
+                        msgh_id: buf.req.Head.msgh_id + 100,
+                    },
+                    NDR: unsafe { NDR_record },
+                    RetCode: KERN_SUCCESS,
+                };
+                let _ = unsafe {
+                    mach_msg(
+                        &mut reply.Head,
+                        MACH_SEND_MSG,
+                        core::mem::size_of::<__Reply__exception_raise_t>() as u32,
+                        0,
+                        MACH_PORT_NULL,
+                        0,
+                        MACH_PORT_NULL,
+                    )
+                };
+            }
+
+            for &tp in threads {
+                unsafe { mach_port_deallocate(mach_task_self(), tp) };
+            }
+            unsafe {
+                mach_vm_deallocate(
+                    mach_task_self(),
+                    list as mach_vm_address_t,
+                    (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                );
+            }
+            if mr != MACH_MSG_SUCCESS {
+                return Err(format!(
+                    "Timed out waiting for single-step exception (mach_msg=0x{mr:x})"
+                ));
+            }
+            self.read_registers()
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            use mach2::exc::{__Reply__exception_raise_t, __Request__exception_raise_t};
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_types::thread_act_t;
+            use mach2::message::{
+                MACH_MSG_SUCCESS, MACH_MSG_TYPE_MOVE_SEND_ONCE, MACH_MSGH_BITS, MACH_RCV_MSG,
+                MACH_RCV_TIMEOUT, MACH_SEND_MSG, mach_msg, mach_msg_header_t,
+                mach_msg_type_number_t,
+            };
+            use mach2::ndr::NDR_record;
+            use mach2::port::MACH_PORT_NULL;
+            use mach2::structs::x86_thread_state64_t;
+            use mach2::task::{task_resume, task_suspend, task_threads};
+            use mach2::thread_act::{thread_get_state, thread_set_state};
+            use mach2::thread_status::{thread_state_t, x86_THREAD_STATE64};
+            use mach2::traps::mach_task_self;
+            use mach2::vm::mach_vm_deallocate;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            self.enable_exception_port()?;
+            let exc_port = self.exception_port.expect("exception port set");
+
+            let mut list: *mut thread_act_t = core::ptr::null_mut();
+            let mut count: mach_msg_type_number_t = 0;
+            let kr = unsafe { task_threads(self.task_port, &mut list, &mut count) };
+            if kr != KERN_SUCCESS || list.is_null() || count == 0 {
+                return Err(format!("task_threads failed (kern_return={kr})"));
+            }
+            let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
+            let primary = threads[0];
+
+            let mut st = x86_thread_state64_t::new();
+            let mut st_cnt = x86_thread_state64_t::count();
+            let g_kr = unsafe {
+                thread_get_state(
+                    primary,
+                    x86_THREAD_STATE64,
+                    (&mut st as *mut x86_thread_state64_t).cast::<u32>() as thread_state_t,
+                    &mut st_cnt,
+                )
+            };
+            if g_kr != KERN_SUCCESS {
+                for &tp in threads {
+                    unsafe { mach_port_deallocate(mach_task_self(), tp) };
+                }
+                unsafe {
+                    mach_vm_deallocate(
+                        mach_task_self(),
+                        list as mach_vm_address_t,
+                        (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                    );
+                }
+                return Err(format!(
+                    "thread_get_state(x86_64) failed (kern_return={g_kr})"
+                ));
+            }
+            st.__rflags |= 0x100;
+            let _ = unsafe {
+                thread_set_state(
+                    primary,
+                    x86_THREAD_STATE64,
+                    (&mut st as *mut x86_thread_state64_t).cast::<u32>() as thread_state_t,
+                    st_cnt,
+                )
+            };
+            let _ = unsafe { task_resume(self.task_port) };
+            #[repr(C)]
+            struct ExcBuf {
+                req: __Request__exception_raise_t,
+                trailer: [u8; 128],
+            }
+            let mut buf: ExcBuf = unsafe { core::mem::zeroed() };
+            let mr = unsafe {
+                mach_msg(
+                    &mut buf.req.Head,
+                    MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                    0,
+                    core::mem::size_of::<ExcBuf>() as u32,
+                    exc_port,
+                    2_000,
+                    MACH_PORT_NULL,
+                )
+            };
+            let _ = unsafe { task_suspend(self.task_port) };
+            st.__rflags &= !0x100;
+            let _ = unsafe {
+                thread_set_state(
+                    primary,
+                    x86_THREAD_STATE64,
+                    (&mut st as *mut x86_thread_state64_t).cast::<u32>() as thread_state_t,
+                    st_cnt,
+                )
+            };
+            if mr == MACH_MSG_SUCCESS {
+                let mut reply = __Reply__exception_raise_t {
+                    Head: mach_msg_header_t {
+                        msgh_bits: MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+                        msgh_size: core::mem::size_of::<__Reply__exception_raise_t>() as u32,
+                        msgh_remote_port: buf.req.Head.msgh_remote_port,
+                        msgh_local_port: MACH_PORT_NULL,
+                        msgh_voucher_port: 0,
+                        msgh_id: buf.req.Head.msgh_id + 100,
+                    },
+                    NDR: unsafe { NDR_record },
+                    RetCode: KERN_SUCCESS,
+                };
+                let _ = unsafe {
+                    mach_msg(
+                        &mut reply.Head,
+                        MACH_SEND_MSG,
+                        core::mem::size_of::<__Reply__exception_raise_t>() as u32,
+                        0,
+                        MACH_PORT_NULL,
+                        0,
+                        MACH_PORT_NULL,
+                    )
+                };
+            }
+            for &tp in threads {
+                unsafe { mach_port_deallocate(mach_task_self(), tp) };
+            }
+            unsafe {
+                mach_vm_deallocate(
+                    mach_task_self(),
+                    list as mach_vm_address_t,
+                    (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                );
+            }
+            if mr != MACH_MSG_SUCCESS {
+                return Err(format!(
+                    "Timed out waiting for single-step exception (mach_msg=0x{mr:x})"
+                ));
+            }
+            self.read_registers()
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -774,17 +1323,49 @@ impl NativeProcessHandle {
         }
     }
 
+    /// Reconstruct call stack frames from the attached process using its live registers & stack memory.
+    pub fn backtrace(&self, analysis: Option<&Analysis>) -> Result<Vec<StackFrame>, String> {
+        let state = self.read_registers()?;
+        let arch = if cfg!(target_arch = "aarch64") {
+            Architecture::Arm64
+        } else if cfg!(target_arch = "x86_64") {
+            Architecture::X86_64
+        } else {
+            Architecture::X86
+        };
+        Ok(unwind_backtrace(
+            |addr, len| self.read_memory(addr, len),
+            &state.registers,
+            state.pc,
+            arch,
+            Endian::Little,
+            analysis,
+            24,
+        ))
+    }
+
     fn detach_inner(&mut self) -> Result<(), String> {
         if self.detached {
             return Ok(());
+        }
+        let bp_addrs: Vec<u64> = self.breakpoints.keys().copied().collect();
+        for addr in bp_addrs {
+            let _ = self.remove_software_breakpoint(addr);
         }
         self.detached = true;
 
         #[cfg(target_os = "macos")]
         {
-            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_port::{mach_port_deallocate, mach_port_destroy};
             use mach2::port::MACH_PORT_NULL;
             use mach2::traps::mach_task_self;
+            if let Some(ep) = self.exception_port.take()
+                && ep != MACH_PORT_NULL
+            {
+                unsafe {
+                    mach_port_destroy(mach_task_self(), ep);
+                }
+            }
             if self.task_port != MACH_PORT_NULL {
                 unsafe {
                     mach_port_deallocate(mach_task_self(), self.task_port);
@@ -868,17 +1449,21 @@ mod tests {
         {
             let marker: [u8; 4] = [0xDE, 0xAD, 0xC0, 0xDE];
             let self_pid = std::process::id();
-            if let Ok(handle) = NativeProcessHandle::attach(self_pid, true) {
+            if let Ok(mut handle) = NativeProcessHandle::attach(self_pid, true) {
                 assert_eq!(handle.pid(), self_pid);
                 let threads = handle.threads().unwrap();
                 assert!(!threads.is_empty());
                 let regs = handle.read_registers().unwrap();
                 assert!(!regs.registers.is_empty());
+                let frames = handle.backtrace(None).unwrap();
+                assert!(!frames.is_empty());
                 let ptr = marker.as_ptr() as u64;
                 let mem = handle.read_memory(ptr, marker.len()).unwrap();
                 assert_eq!(mem, marker);
+                let _ = handle.enable_exception_port();
                 handle.detach().unwrap();
             }
+            assert!(NativeProcessHandle::spawn_traced("/bin/echo", &[], false).is_err());
         }
     }
 }

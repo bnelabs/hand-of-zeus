@@ -51,6 +51,7 @@ struct Stage {
 
 struct Case {
     document: Arc<Document>,
+    original_bytes: Arc<[u8]>,
     original: Selection,
     revision: u64,
     draft: Draft,
@@ -255,7 +256,17 @@ impl Session {
             }
             "zeus_script" => {
                 stage("execute_script");
-                suite_tools::run_script(Arc::clone(&case.document), &case.types, inputs(arguments)?)
+                let args: suite_tools::ScriptArgs = inputs(arguments)?;
+                suite_tools::run_script(
+                    &mut case.document,
+                    &mut case.draft.notes,
+                    &mut case.types,
+                    &mut case.patches,
+                    &case.original_bytes,
+                    &mut case.revision,
+                    &mut case.cached_code,
+                    args,
+                )
             }
             "zeus_metadata" => {
                 stage("read_runtime_metadata");
@@ -308,8 +319,10 @@ impl Case {
             (document, draft)
         };
         let original = document.selection();
+        let original_bytes = Arc::clone(&document.analysis.bytes);
         Ok(Self {
             document: Arc::new(document),
+            original_bytes,
             original,
             revision: 1,
             draft,
@@ -562,6 +575,7 @@ impl Case {
                     self.drafts.push((current, old));
                 }
                 self.document = Arc::new(candidate);
+                self.original_bytes = Arc::clone(&self.document.analysis.bytes);
                 self.revision += 1;
                 self.cached_code = None;
                 self.patches = PatchLayer::new();

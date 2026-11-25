@@ -53,6 +53,13 @@ pub(super) enum WorkspaceDialog {
         func_name: String,
         rows: Vec<(String, String, String)>,
     },
+    StructOverlay {
+        address: u64,
+        type_name: String,
+        count: String,
+        error: Option<String>,
+        focus: bool,
+    },
 }
 
 impl Zeus {
@@ -155,6 +162,36 @@ impl Zeus {
         });
     }
 
+    pub(super) fn open_struct_overlay(&mut self, address: u64) {
+        if self.pending.is_some() || self.document.analysis.layout.section(address).is_none() {
+            return;
+        }
+        let (type_name, count) = self
+            .document
+            .analysis
+            .struct_overlays
+            .get(&address)
+            .map(|ov| (ov.type_name.clone(), ov.count.to_string()))
+            .unwrap_or_else(|| {
+                let first = self
+                    .workstation
+                    .type_library
+                    .definitions
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_default();
+                (first, "1".into())
+            });
+        self.workspace_dialog = Some(WorkspaceDialog::StructOverlay {
+            address,
+            type_name,
+            count,
+            error: None,
+            focus: true,
+        });
+    }
+
     pub(super) fn workspace_dialog(&mut self, ctx: &Context) {
         let Some(mut dialog) = self.workspace_dialog.take() else {
             return;
@@ -187,6 +224,13 @@ impl Zeus {
                 func_name,
                 rows,
             } => self.local_vars_dialog(ctx, *func_addr, func_name, rows),
+            WorkspaceDialog::StructOverlay {
+                address,
+                type_name,
+                count,
+                error,
+                focus,
+            } => self.struct_overlay_dialog(ctx, *address, type_name, count, error, focus),
         };
         if !close {
             self.workspace_dialog = Some(dialog);
@@ -644,6 +688,170 @@ impl Zeus {
             true
         } else {
             modal.should_close()
+        }
+    }
+
+    fn struct_overlay_dialog(
+        &mut self,
+        ctx: &Context,
+        address: u64,
+        type_name: &mut String,
+        count: &mut String,
+        error: &mut Option<String>,
+        focus: &mut bool,
+    ) -> bool {
+        let enter = shortcut(ctx, Modifiers::NONE, Key::Enter);
+        let type_names: Vec<String> = self
+            .workstation
+            .type_library
+            .definitions
+            .keys()
+            .cloned()
+            .collect();
+        let has_existing = self
+            .document
+            .analysis
+            .struct_overlays
+            .contains_key(&address);
+        let ptr_bytes = u64::from(self.document.analysis.layout.architecture.bits() / 8).max(4);
+        enum Outcome {
+            None,
+            Apply,
+            Clear,
+        }
+        let modal = Modal::new(Id::new("struct-overlay-dialog")).show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.heading("Apply Struct / Type Overlay");
+            mono(ui, address_text(address), palette().accent);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Type:");
+                let input = ui.add(
+                    TextEdit::singleline(type_name)
+                        .font(TextStyle::Monospace)
+                        .hint_text("packet_hdr")
+                        .desired_width(220.0),
+                );
+                if *focus {
+                    input.request_focus();
+                    *focus = false;
+                }
+                ui.label("Count:");
+                ui.add(
+                    TextEdit::singleline(count)
+                        .font(TextStyle::Monospace)
+                        .desired_width(64.0),
+                );
+            });
+            let clean_name = type_name.trim().to_owned();
+            let cnt = count.trim().parse::<usize>().ok().filter(|&c| c >= 1);
+            if let Some(ty) = self.workstation.type_library.get(&clean_name)
+                && let Ok(layout) =
+                    zeus_types::compute_layout(ty, &self.workstation.type_library, ptr_bytes)
+            {
+                let total = layout.size.saturating_mul(cnt.unwrap_or(1) as u64);
+                small(
+                    ui,
+                    format!(
+                        "Layout: {} B × {} = {} B ({} fields)",
+                        layout.size,
+                        cnt.unwrap_or(1),
+                        total,
+                        layout.fields.len().max(1)
+                    ),
+                );
+            } else if type_names.is_empty() {
+                small(
+                    ui,
+                    "No structs/typedefs loaded yet — add definitions in Types & C Headers.",
+                );
+            }
+            if !type_names.is_empty() {
+                ui.add_space(4.0);
+                small(ui, "Loaded types (click to select):");
+                ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for candidate in type_names.iter().take(48) {
+                            let selected = *candidate == clean_name;
+                            if ui.selectable_label(selected, candidate.as_str()).clicked() {
+                                *type_name = candidate.clone();
+                                *error = None;
+                            }
+                        }
+                    });
+                });
+            }
+            if let Some(err) = error {
+                ui.colored_label(palette().warm, err.as_str());
+            }
+            ui.add_space(6.0);
+            let mut outcome = Outcome::None;
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                if has_existing && ui.button("Clear overlay").clicked() {
+                    outcome = Outcome::Clear;
+                }
+                if primary(ui, "Apply").clicked() || enter {
+                    outcome = Outcome::Apply;
+                }
+            });
+            outcome
+        });
+        match modal.inner {
+            Outcome::Clear => {
+                if Arc::make_mut(&mut self.document)
+                    .analysis
+                    .clear_struct_overlay(address)
+                {
+                    self.graph = None;
+                    self.decompile_result.clear();
+                    self.decompile_job = None;
+                    self.dirty = true;
+                    self.notify(
+                        format!("Cleared struct overlay at {}", address_text(address)),
+                        false,
+                    );
+                }
+                true
+            }
+            Outcome::Apply => {
+                let clean = type_name.trim().to_owned();
+                match count.trim().parse::<usize>() {
+                    Ok(cnt) if (1..=256).contains(&cnt) => {
+                        let lib = self.workstation.type_library.clone();
+                        match Arc::make_mut(&mut self.document)
+                            .analysis
+                            .define_struct_overlay(address, &clean, cnt, &lib)
+                        {
+                            Ok(rows) => {
+                                self.graph = None;
+                                self.decompile_result.clear();
+                                self.decompile_job = None;
+                                self.dirty = true;
+                                self.notify(
+                                    format!(
+                                        "Applied `{clean}` ({rows} rows) at {}",
+                                        address_text(address)
+                                    ),
+                                    false,
+                                );
+                                true
+                            }
+                            Err(e) => {
+                                *error = Some(e);
+                                false
+                            }
+                        }
+                    }
+                    _ => {
+                        *error = Some("Count must be an integer between 1 and 256.".into());
+                        false
+                    }
+                }
+            }
+            Outcome::None => modal.should_close(),
         }
     }
 }

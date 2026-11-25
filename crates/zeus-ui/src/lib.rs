@@ -351,6 +351,22 @@ impl Zeus {
                     let _ = doc.analysis.define_data(addr, width);
                 }
             }
+            if let Ok(Some(raw_structs)) = db.get_kv("struct_overlays")
+                && let Ok(structs) = serde_json::from_str::<
+                    BTreeMap<u64, zeus_analysis::StructOverlay>,
+                >(&raw_structs)
+                && !structs.is_empty()
+            {
+                let doc = Arc::make_mut(&mut self.document);
+                for (addr, ov) in structs {
+                    let _ = doc.analysis.define_struct_overlay(
+                        addr,
+                        &ov.type_name,
+                        ov.count,
+                        &self.workstation.type_library,
+                    );
+                }
+            }
         }
         if self.patches.active_count() > 0 {
             self.sync_live_patches();
@@ -605,6 +621,11 @@ impl Zeus {
         document
             .analysis
             .redecode_patched(patched_bytes, &changed_ranges);
+        if !document.analysis.struct_overlays.is_empty() {
+            document
+                .analysis
+                .reapply_struct_overlays(&self.workstation.type_library);
+        }
         self.live_patched_ranges = new_ranges;
         self.graph = None;
         self.decompile_result.clear();
@@ -1048,6 +1069,13 @@ impl Zeus {
                         self.notify(err, true);
                         return false;
                     }
+                    if let Ok(encoded_structs) =
+                        serde_json::to_string(&self.document.analysis.struct_overlays)
+                        && let Err(err) = db.set_kv("struct_overlays", Some(&encoded_structs))
+                    {
+                        self.notify(err, true);
+                        return false;
+                    }
                     if let Ok(encoded_lvars) = serde_json::to_string(&self.workstation.local_vars)
                         && let Err(err) = db.set_kv("local_vars", Some(&encoded_lvars))
                     {
@@ -1387,6 +1415,9 @@ impl Zeus {
                 self.dirty = true;
                 self.notify(format!("Defined code at {}", address_text(addr)), false);
             }
+        } else if self.view.is_code() && code && shift(Key::D) {
+            let addr = self.address;
+            self.open_struct_overlay(addr);
         } else if self.view.is_code() && code && plain(Key::D) {
             let addr = self.address;
             let next_width = match self.document.analysis.data_overrides.get(&addr).copied() {

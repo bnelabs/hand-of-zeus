@@ -341,6 +341,88 @@ fn mcp_session_persists_types_into_ssa_decompiler_and_manages_patches() {
 }
 
 #[test]
+fn mcp_zeus_script_applies_mutations_statefully_into_decompiler() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zeus"))
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut id = 0u64;
+
+    let mut send_msg = |msg: Value| {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let mut read_reply = |target_id: u64| -> Value {
+        loop {
+            let mut line = String::new();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == target_id {
+                return msg;
+            }
+        }
+    };
+
+    id += 1;
+    send_msg(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "suite", "version": "1"}}
+    }));
+    let init = read_reply(id);
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    send_msg(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let mut rpc = |method: &str, params: Value| -> Value {
+        id += 1;
+        send_msg(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        read_reply(id)
+    };
+
+    let script = rpc(
+        "tools/call",
+        json!({
+            "name": "zeus_script",
+            "arguments": {
+                "language": "rhai",
+                "source": r#"
+                    let target = find("_normalize_sample");
+                    rename(target, "scripted_entry");
+                    define_types("int scripted_entry(int count);");
+                    "ok"
+                "#
+            }
+        }),
+    );
+    let sc = &script["result"]["structuredContent"];
+    assert_eq!(sc["applied_mutations"], 2, "{sc}");
+    assert_eq!(sc["return_value"], "ok");
+
+    let decomp = rpc(
+        "tools/call",
+        json!({
+            "name": "zeus_decompile_ssa",
+            "arguments": {"location": "scripted_entry"}
+        }),
+    );
+    let dsc = &decomp["result"]["structuredContent"];
+    let sig = dsc["signature"].as_str().unwrap_or("");
+    assert!(sig.contains("scripted_entry"), "{dsc}");
+    assert!(sig.contains("count"), "{dsc}");
+
+    drop(rpc);
+    drop(send_msg);
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
 fn cli_debug_info_and_loopback_gdb_rsp_work_end_to_end() {
     use std::io::Read as _;
     use std::net::TcpListener;

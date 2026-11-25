@@ -685,7 +685,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_script",
-            "Execute a bounded pure-Rust Rhai automation script or WAT/Wasm analysis plugin against the open binary.",
+            "Execute a bounded pure-Rust Rhai automation script (mutations update session notes, types, functions, and patches) or WAT/Wasm analysis plugin against the open binary.",
             json!({
                 "language": {"enum": ["rhai", "wat"], "default": "rhai"},
                 "source": {"type": "string"},
@@ -693,7 +693,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "max_operations": {"type": "integer", "minimum": 1}
             }),
             &["source"],
-            true,
+            false,
         ),
         tool(
             "zeus_metadata",

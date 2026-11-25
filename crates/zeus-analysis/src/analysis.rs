@@ -60,6 +60,12 @@ pub struct Reference {
     pub kind: ReferenceKind,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StructOverlay {
+    pub type_name: String,
+    pub count: usize,
+}
+
 #[derive(Clone)]
 pub struct Analysis {
     pub bytes: Arc<[u8]>,
@@ -74,6 +80,7 @@ pub struct Analysis {
     pub noreturn_functions: BTreeSet<u64>,
     pub demangled_names: BTreeMap<u64, String>,
     pub data_overrides: BTreeMap<u64, u8>,
+    pub struct_overlays: BTreeMap<u64, StructOverlay>,
     incoming: BTreeMap<u64, Vec<Reference>>,
     outgoing: Vec<Reference>,
     names: BTreeMap<u64, String>,
@@ -229,6 +236,7 @@ impl Analysis {
             noreturn_functions,
             demangled_names,
             data_overrides: BTreeMap::new(),
+            struct_overlays: BTreeMap::new(),
             incoming,
             outgoing,
             names,
@@ -245,6 +253,26 @@ impl Analysis {
 
     pub fn is_noreturn(&self, address: u64) -> bool {
         self.noreturn_functions.contains(&address)
+    }
+
+    /// Assign or update a user-visible symbol/function name at `address`.
+    pub fn rename_symbol(&mut self, address: u64, name: String) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            self.names.remove(&address);
+            self.demangled_names.remove(&address);
+        } else {
+            self.names.insert(address, trimmed.to_owned());
+            if let Some(pretty) = demangle::demangle(trimmed) {
+                self.demangled_names.insert(address, pretty);
+            } else {
+                self.demangled_names.remove(&address);
+            }
+            if let Some(&idx) = self.function_index.get(&address) {
+                self.functions[idx].name = trimmed.to_owned();
+                self.functions[idx].source = "User";
+            }
+        }
     }
 
     pub fn scan_signatures_builtin(&self) -> Vec<SignatureHit> {
@@ -358,6 +386,115 @@ impl Analysis {
                 continue;
             }
             let sec_bytes = section.bytes(payload);
+            let fixed_step = match self.layout.architecture {
+                Architecture::Arm64
+                | Architecture::Arm
+                | Architecture::RiscV32
+                | Architecture::RiscV64
+                | Architecture::Mips32
+                | Architecture::Mips64 => Some(4usize),
+                _ => None,
+            };
+
+            if sec_bytes.len() > 65_536 {
+                let mut sec_ranges: Vec<Range<usize>> = overlapping
+                    .iter()
+                    .filter_map(|r| {
+                        let start = r.start.saturating_sub(sec_file_start).min(sec_bytes.len());
+                        let end = r
+                            .end
+                            .min(sec_file_end)
+                            .saturating_sub(sec_file_start)
+                            .min(sec_bytes.len());
+                        (end > start).then_some(start..end)
+                    })
+                    .collect();
+                sec_ranges.sort_by_key(|r| r.start);
+                for patch_rel in sec_ranges {
+                    if let Some(step) = fixed_step {
+                        let win_rel_start = (patch_rel.start / step) * step;
+                        let win_rel_end = patch_rel
+                            .end
+                            .div_ceil(step)
+                            .saturating_mul(step)
+                            .min(sec_bytes.len());
+                        if win_rel_end > win_rel_start {
+                            let win_va_start = section.address + win_rel_start as u64;
+                            let win_va_end = section.address + win_rel_end as u64;
+                            let mut local = Vec::new();
+                            let cap = ((win_rel_end - win_rel_start) / step).max(1) + 4;
+                            let _ = decoder.section(
+                                &sec_bytes[win_rel_start..win_rel_end],
+                                win_va_start,
+                                cap,
+                                &mut local,
+                            );
+                            touched_addr_ranges.push(win_va_start..win_va_end);
+                            replacement_insns.extend(local);
+                        }
+                    } else {
+                        let patch_va_start = section.address + patch_rel.start as u64;
+                        let patch_va_end = section.address + patch_rel.end as u64;
+                        let prev_idx = self
+                            .instructions
+                            .partition_point(|ins| ins.address <= patch_va_start);
+                        let win_va_start = prev_idx
+                            .checked_sub(1)
+                            .map(|i| self.instructions[i].address)
+                            .filter(|&a| a >= section.address && a <= patch_va_start)
+                            .unwrap_or(patch_va_start);
+                        let mut rel = (win_va_start - section.address) as usize;
+                        let mut local = Vec::new();
+                        let invalid_stride = decoder.invalid_stride();
+                        for _ in 0..512 {
+                            if rel >= sec_bytes.len() {
+                                break;
+                            }
+                            let va = section.address + rel as u64;
+                            if va >= patch_va_end
+                                && self
+                                    .instructions
+                                    .binary_search_by_key(&va, |ins| ins.address)
+                                    .is_ok()
+                            {
+                                break;
+                            }
+                            if let Some(insn) = decoder.decode_one(&sec_bytes[rel..], va)
+                                && insn.size > 0
+                                && usize::from(insn.size) <= sec_bytes.len() - rel
+                            {
+                                let sz = usize::from(insn.size);
+                                local.push(insn);
+                                rel += sz;
+                            } else {
+                                let sz = invalid_stride.min(sec_bytes.len() - rel).max(1);
+                                let operands = sec_bytes[rel..rel + sz]
+                                    .iter()
+                                    .map(|byte| format!("0x{byte:02X}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                local.push(Instruction {
+                                    address: va,
+                                    size: sz as u8,
+                                    mnemonic: ".byte".into(),
+                                    operands,
+                                    flow: Flow::Linear,
+                                    target: None,
+                                    data_target: None,
+                                });
+                                rel += sz;
+                            }
+                        }
+                        let win_va_end = section.address + rel as u64;
+                        if win_va_end > win_va_start {
+                            touched_addr_ranges.push(win_va_start..win_va_end);
+                            replacement_insns.extend(local);
+                        }
+                    }
+                }
+                continue;
+            }
+
             let proportional = ((MAX_INSTRUCTIONS as u128 * sec_bytes.len() as u128)
                 / total_exec_bytes as u128) as usize;
             let existing_start = self
@@ -612,9 +749,158 @@ impl Analysis {
         true
     }
 
-    /// Clear code or data definition at `address` back to raw `.byte` rows.
+    fn define_struct_overlay_inner(
+        &mut self,
+        address: u64,
+        type_name: &str,
+        count: usize,
+        types: &zeus_types::TypeLibrary,
+    ) -> Result<usize, String> {
+        let ty = types
+            .get(type_name)
+            .ok_or_else(|| format!("Type `{type_name}` is not defined in the type library."))?;
+        let ptr_bytes = u64::from(self.layout.bits / 8).max(4);
+        let layout = zeus_types::compute_layout(ty, types, ptr_bytes)?;
+        let elem_size = usize::try_from(layout.size)
+            .ok()
+            .filter(|&sz| sz > 0)
+            .ok_or_else(|| format!("Type `{type_name}` has zero byte size."))?;
+        let count = count.clamp(1, 256);
+        let total_bytes = elem_size
+            .checked_mul(count)
+            .ok_or_else(|| "Struct array byte size overflow.".to_owned())?;
+        if self.bytes_at(address, elem_size).len() < elem_size {
+            return Err(format!(
+                "Insufficient mapped bytes at 0x{address:X} for `{type_name}` ({elem_size} B)."
+            ));
+        }
+        let end_addr = address.saturating_add(total_bytes as u64);
+        let stale_data: Vec<u64> = self
+            .data_overrides
+            .range(address..end_addr)
+            .map(|(&a, _)| a)
+            .collect();
+        for a in stale_data {
+            self.data_overrides.remove(&a);
+        }
+        let stale_overlays: Vec<u64> = self
+            .struct_overlays
+            .range(address..end_addr)
+            .map(|(&a, _)| a)
+            .collect();
+        for a in stale_overlays {
+            self.struct_overlays.remove(&a);
+        }
+        self.instructions.retain(|ins| {
+            let ins_end = ins.address.saturating_add(u64::from(ins.size));
+            ins_end <= address || ins.address >= end_addr
+        });
+
+        let big = self.layout.endian == binary::Endian::Big;
+        let mut emitted = 0usize;
+        for idx in 0..count {
+            let elem_base = address.saturating_add((idx * elem_size) as u64);
+            let idx_prefix = if count > 1 {
+                format!("[{idx}]")
+            } else {
+                String::new()
+            };
+            if layout.fields.is_empty() {
+                let raw = self.bytes_at(elem_base, elem_size);
+                if raw.is_empty() {
+                    break;
+                }
+                let (mnemonic, val) = format_overlay_value(raw, big);
+                self.instructions.push(Instruction {
+                    address: elem_base,
+                    size: raw.len().clamp(1, 255) as u8,
+                    mnemonic: mnemonic.into(),
+                    operands: format!("{val} ; {type_name}{idx_prefix}"),
+                    flow: Flow::Linear,
+                    target: None,
+                    data_target: None,
+                });
+                emitted += 1;
+            } else {
+                for field in &layout.fields {
+                    let fsize = usize::try_from(field.size).unwrap_or(1).max(1);
+                    let faddr = elem_base.saturating_add(field.offset);
+                    let raw = self.bytes_at(faddr, fsize);
+                    if raw.is_empty() {
+                        break;
+                    }
+                    let (mnemonic, val) = format_overlay_value(raw, big);
+                    self.instructions.push(Instruction {
+                        address: faddr,
+                        size: raw.len().clamp(1, 255) as u8,
+                        mnemonic: mnemonic.into(),
+                        operands: format!("{val} ; {type_name}{idx_prefix}.{}", field.name),
+                        flow: Flow::Linear,
+                        target: None,
+                        data_target: None,
+                    });
+                    emitted += 1;
+                }
+            }
+        }
+        if emitted == 0 {
+            return Err("No bytes available to emit struct overlay.".into());
+        }
+        self.struct_overlays.insert(
+            address,
+            StructOverlay {
+                type_name: type_name.to_owned(),
+                count,
+            },
+        );
+        self.instructions.sort_by_key(|ins| ins.address);
+        self.instructions.dedup_by_key(|ins| ins.address);
+        Ok(emitted)
+    }
+
+    /// Apply a typed struct/typedef (or array of `count` elements) at `address`.
+    pub fn define_struct_overlay(
+        &mut self,
+        address: u64,
+        type_name: &str,
+        count: usize,
+        types: &zeus_types::TypeLibrary,
+    ) -> Result<usize, String> {
+        let emitted = self.define_struct_overlay_inner(address, type_name, count, types)?;
+        self.refresh_graph_and_refs();
+        Ok(emitted)
+    }
+
+    /// Clear a typed struct/array overlay starting at `address` back to raw `.byte` rows.
+    pub fn clear_struct_overlay(&mut self, address: u64) -> bool {
+        if self.struct_overlays.contains_key(&address) {
+            self.undefine_at(address)
+        } else {
+            false
+        }
+    }
+
+    /// Re-apply all stored struct/array overlays (e.g., after live patching or `.zeusdb` load).
+    pub fn reapply_struct_overlays(&mut self, types: &zeus_types::TypeLibrary) {
+        if self.struct_overlays.is_empty() {
+            return;
+        }
+        let saved: Vec<(u64, StructOverlay)> = self
+            .struct_overlays
+            .iter()
+            .map(|(&addr, ov)| (addr, ov.clone()))
+            .collect();
+        for (addr, ov) in saved {
+            let _ = self.define_struct_overlay_inner(addr, &ov.type_name, ov.count, types);
+        }
+        self.refresh_graph_and_refs();
+    }
+
+    /// Clear code or data/struct definition at `address` back to raw `.byte` rows.
     pub fn undefine_at(&mut self, address: u64) -> bool {
-        let had_override = self.data_overrides.remove(&address).is_some();
+        let mut had_override = self.data_overrides.remove(&address).is_some();
+        let removed_overlay = self.struct_overlays.remove(&address);
+        had_override |= removed_overlay.is_some();
         self.functions
             .retain(|f| !(f.source == "User" && f.start == address));
         let Some(idx) = self.instruction_index(address) else {
@@ -623,18 +909,49 @@ impl Analysis {
             }
             return had_override;
         };
-        let ins = self.instructions.remove(idx);
-        let bytes = self.bytes_at(ins.address, usize::from(ins.size)).to_vec();
-        for (offset, b) in bytes.into_iter().enumerate() {
-            self.instructions.push(Instruction {
-                address: ins.address.saturating_add(offset as u64),
-                size: 1,
-                mnemonic: ".byte".into(),
-                operands: format!("0x{b:02X}"),
-                flow: Flow::Linear,
-                target: None,
-                data_target: None,
-            });
+        if let Some(ov) = removed_overlay {
+            let prefix_single = format!("; {}", ov.type_name);
+            let prefix_dot = format!("; {}.", ov.type_name);
+            let prefix_arr = format!("; {}[", ov.type_name);
+            let to_clear: Vec<(u64, u8)> = self.instructions[idx..]
+                .iter()
+                .take_while(|row| {
+                    row.operands.contains(&prefix_dot)
+                        || row.operands.contains(&prefix_arr)
+                        || row.operands.ends_with(&prefix_single)
+                })
+                .map(|row| (row.address, row.size))
+                .collect();
+            self.instructions
+                .retain(|row| !to_clear.iter().any(|&(a, _)| a == row.address));
+            for (row_addr, row_size) in to_clear {
+                let bytes = self.bytes_at(row_addr, usize::from(row_size)).to_vec();
+                for (offset, b) in bytes.into_iter().enumerate() {
+                    self.instructions.push(Instruction {
+                        address: row_addr.saturating_add(offset as u64),
+                        size: 1,
+                        mnemonic: ".byte".into(),
+                        operands: format!("0x{b:02X}"),
+                        flow: Flow::Linear,
+                        target: None,
+                        data_target: None,
+                    });
+                }
+            }
+        } else {
+            let ins = self.instructions.remove(idx);
+            let bytes = self.bytes_at(ins.address, usize::from(ins.size)).to_vec();
+            for (offset, b) in bytes.into_iter().enumerate() {
+                self.instructions.push(Instruction {
+                    address: ins.address.saturating_add(offset as u64),
+                    size: 1,
+                    mnemonic: ".byte".into(),
+                    operands: format!("0x{b:02X}"),
+                    flow: Flow::Linear,
+                    target: None,
+                    data_target: None,
+                });
+            }
         }
         self.instructions.sort_by_key(|row| row.address);
         self.instructions.dedup_by_key(|row| row.address);
@@ -757,6 +1074,43 @@ impl Analysis {
         self.bytes
             .get(offset..offset.saturating_add(count))
             .unwrap_or_default()
+    }
+}
+
+fn format_overlay_value(bytes: &[u8], big: bool) -> (&'static str, String) {
+    match bytes.len() {
+        1 => ("db", format!("0x{:02X}", bytes[0])),
+        2 => {
+            let val = if big {
+                u16::from_be_bytes([bytes[0], bytes[1]])
+            } else {
+                u16::from_le_bytes([bytes[0], bytes[1]])
+            };
+            ("dw", format!("0x{val:04X}"))
+        }
+        4 => {
+            let arr: [u8; 4] = bytes[..4].try_into().unwrap();
+            let val = if big {
+                u32::from_be_bytes(arr)
+            } else {
+                u32::from_le_bytes(arr)
+            };
+            ("dd", format!("0x{val:08X}"))
+        }
+        8 => {
+            let arr: [u8; 8] = bytes[..8].try_into().unwrap();
+            let val = if big {
+                u64::from_be_bytes(arr)
+            } else {
+                u64::from_le_bytes(arr)
+            };
+            ("dq", format!("0x{val:016X}"))
+        }
+        _ => {
+            let hex: Vec<String> = bytes.iter().take(8).map(|b| format!("{b:02X}")).collect();
+            let suffix = if bytes.len() > 8 { " …" } else { "" };
+            (".bytes", format!("[{}{}]", hex.join(" "), suffix))
+        }
     }
 }
 
@@ -2025,5 +2379,100 @@ mod tests {
                 .map(|i| analysis.instructions[i].mnemonic.as_str()),
             Some("nop")
         );
+    }
+
+    #[test]
+    fn redecode_patched_localizes_large_section_patches() {
+        use zeus_core::patch::PatchLayer;
+
+        // 256 KiB ARM64 section (> 65_536 B triggers localized window redecode)
+        let mut raw = Vec::with_capacity(65_536 * 4);
+        for _ in 0..65_536 {
+            raw.extend_from_slice(&[0x1F, 0x20, 0x03, 0xD5]); // nop
+        }
+        let original: Arc<[u8]> = Arc::from(raw);
+        let mut analysis = Analysis::analyze(
+            Arc::clone(&original),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Arm64,
+                base: 0x10000,
+            }),
+        )
+        .unwrap();
+        assert_eq!(analysis.instructions.len(), 65_536);
+
+        let mut layer = PatchLayer::new();
+        layer
+            .record(
+                &original,
+                0x20000,
+                Some(0x30000),
+                vec![0xC0, 0x03, 0x5F, 0xD6], // ret
+                "patch ret in large section",
+            )
+            .unwrap();
+        let patched: Arc<[u8]> = Arc::from(layer.apply_to(&original));
+        analysis.redecode_patched(patched, &layer.active_ranges());
+
+        let hit = analysis.instruction_index(0x30000).unwrap();
+        assert_eq!(analysis.instructions[hit].mnemonic, "ret");
+        let prev = analysis.instruction_index(0x2FFFC).unwrap();
+        assert_eq!(analysis.instructions[prev].mnemonic, "nop");
+        let next = analysis.instruction_index(0x30004).unwrap();
+        assert_eq!(analysis.instructions[next].mnemonic, "nop");
+    }
+
+    #[test]
+    fn struct_overlay_emits_typed_field_rows_and_clears_cleanly() {
+        let mut lib = zeus_types::TypeLibrary::default();
+        lib.load_c_header("struct pkt { uint32_t magic; uint16_t len; uint16_t flags; };")
+            .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0xDEADBEEF_u32.to_le_bytes());
+        raw.extend_from_slice(&0x0040_u16.to_le_bytes());
+        raw.extend_from_slice(&0x0001_u16.to_le_bytes());
+        raw.extend_from_slice(&0xCAFEBABE_u32.to_le_bytes());
+        raw.extend_from_slice(&0x0080_u16.to_le_bytes());
+        raw.extend_from_slice(&0x0002_u16.to_le_bytes());
+        let mut analysis = Analysis::analyze(
+            raw.into(),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Arm64,
+                base: 0x10000,
+            }),
+        )
+        .unwrap();
+
+        let emitted = analysis
+            .define_struct_overlay(0x10000, "pkt", 2, &lib)
+            .unwrap();
+        assert_eq!(emitted, 6);
+        assert_eq!(
+            analysis.struct_overlays.get(&0x10000),
+            Some(&StructOverlay {
+                type_name: "pkt".into(),
+                count: 2
+            })
+        );
+        let idx0 = analysis.instruction_index(0x10000).unwrap();
+        assert!(analysis.instructions[idx0].operands.contains("0xDEADBEEF"));
+        assert!(
+            analysis.instructions[idx0]
+                .operands
+                .contains("pkt[0].magic")
+        );
+        let idx5 = analysis.instruction_index(0x1000E).unwrap();
+        assert!(
+            analysis.instructions[idx5]
+                .operands
+                .contains("pkt[1].flags")
+        );
+
+        assert!(analysis.undefine_at(0x10000));
+        assert!(analysis.struct_overlays.is_empty());
+        let idx0_after = analysis.instruction_index(0x10000).unwrap();
+        assert_eq!(analysis.instructions[idx0_after].mnemonic, ".byte");
     }
 }

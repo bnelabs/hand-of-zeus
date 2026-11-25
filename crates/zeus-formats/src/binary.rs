@@ -307,6 +307,7 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
             _ => {}
         }
     }
+    layout.image_base = text_address;
     layout.entry = text_address
         .zip(main_offset)
         .and_then(|(base, offset)| base.checked_add(offset));

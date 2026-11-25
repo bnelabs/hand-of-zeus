@@ -17,3 +17,4 @@ zeus-arch.workspace = true
 zeus-core.workspace = true
 zeus-firmware.workspace = true
 zeus-formats.workspace = true
+zeus-types.workspace = true

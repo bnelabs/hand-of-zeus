@@ -508,24 +508,130 @@ pub(crate) struct ScriptArgs {
     pub max_operations: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_script(
-    document: Arc<Document>,
-    types: &TypeLibrary,
+    document: &mut Arc<Document>,
+    notes: &mut BTreeMap<u64, zeus_core::project::Annotation>,
+    types: &mut TypeLibrary,
+    patches: &mut PatchLayer,
+    original_bytes: &[u8],
+    revision: &mut u64,
+    cached_code: &mut Option<(u64, Result<zeus_decompiler::Pseudocode, &'static str>)>,
     args: ScriptArgs,
 ) -> ToolResult {
     let lang = args.language.as_deref().unwrap_or("rhai");
     match lang {
         "rhai" => {
-            let mut engine = ZeusScript::with_types(document, Arc::new(types.clone()));
+            let mut engine = ZeusScript::with_types(Arc::clone(document), Arc::new(types.clone()));
             if let Some(ops) = args.max_operations {
                 engine.set_max_operations(ops);
             }
             let res = engine.run(&args.source)?;
+            let mut applied = 0_usize;
+            let mut sync_patches = false;
+            let prev_ranges = patches.active_ranges();
+            let arch = document.analysis.layout.architecture;
+            for mutation in &res.mutations {
+                match mutation.clone() {
+                    zeus_script::ScriptMutation::Rename { address, name } => {
+                        let entry = notes.entry(address).or_default();
+                        entry.label = name.clone();
+                        if entry.is_empty() {
+                            notes.remove(&address);
+                        }
+                        Arc::make_mut(document)
+                            .analysis
+                            .rename_symbol(address, name);
+                        applied += 1;
+                    }
+                    zeus_script::ScriptMutation::SetComment { address, note } => {
+                        let entry = notes.entry(address).or_default();
+                        entry.note = note;
+                        if entry.is_empty() {
+                            notes.remove(&address);
+                        }
+                        applied += 1;
+                    }
+                    zeus_script::ScriptMutation::SetBookmark {
+                        address,
+                        bookmarked,
+                    } => {
+                        let entry = notes.entry(address).or_default();
+                        entry.bookmarked = bookmarked;
+                        if entry.is_empty() {
+                            notes.remove(&address);
+                        }
+                        applied += 1;
+                    }
+                    zeus_script::ScriptMutation::PatchBytes {
+                        file_offset,
+                        address,
+                        bytes,
+                        description,
+                    } => {
+                        if patches
+                            .record(original_bytes, file_offset, address, bytes, description)
+                            .is_ok()
+                        {
+                            sync_patches = true;
+                            applied += 1;
+                        }
+                    }
+                    zeus_script::ScriptMutation::PatchAsm { address, asm } => {
+                        if let Ok(bytes) = assemble_line(arch, address, &asm)
+                            && let Some(off) = document.analysis.layout.file_offset(address)
+                            && patches
+                                .record(
+                                    original_bytes,
+                                    off,
+                                    Some(address),
+                                    bytes,
+                                    format!("script asm: {asm}"),
+                                )
+                                .is_ok()
+                        {
+                            sync_patches = true;
+                            applied += 1;
+                        }
+                    }
+                    zeus_script::ScriptMutation::DefineTypes { c_header } => {
+                        if types.load_c_header(&c_header).is_ok() {
+                            applied += 1;
+                        }
+                    }
+                    zeus_script::ScriptMutation::CreateFunction { address, name } => {
+                        if Arc::make_mut(document)
+                            .analysis
+                            .define_code(address, 512, name)
+                        {
+                            applied += 1;
+                        }
+                    }
+                }
+            }
+            if sync_patches {
+                let mut changed = prev_ranges;
+                changed.extend(patches.active_ranges());
+                let patched: Arc<[u8]> = if patches.active_ranges().is_empty() {
+                    Arc::from(original_bytes.to_vec())
+                } else {
+                    Arc::from(patches.apply_to(original_bytes))
+                };
+                Arc::make_mut(document)
+                    .analysis
+                    .redecode_patched(patched, &changed);
+            }
+            if applied > 0 {
+                *revision += 1;
+                *cached_code = None;
+            }
             Ok(json!({
                 "language": "rhai",
                 "stdout": res.stdout,
                 "return_value": res.return_value,
-                "mutations": res.mutations
+                "mutations": res.mutations,
+                "applied_mutations": applied,
+                "mapping_revision": *revision
             }))
         }
         "wat" => {
@@ -538,7 +644,9 @@ pub(crate) fn run_script(
                 "func": func,
                 "result": value,
                 "logs": plugin.logs(),
-                "fuel_consumed": plugin.fuel_consumed()
+                "fuel_consumed": plugin.fuel_consumed(),
+                "applied_mutations": 0,
+                "mapping_revision": *revision
             }))
         }
         other => Err(format!(

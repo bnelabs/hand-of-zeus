@@ -6725,6 +6725,7 @@ dependencies = [
  "zeus-core",
  "zeus-firmware",
  "zeus-formats",
+ "zeus-types",
 ]
 
 [[package]]

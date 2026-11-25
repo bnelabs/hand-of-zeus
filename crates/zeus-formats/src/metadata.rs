@@ -3,7 +3,7 @@
 
 use crate::demangle;
 use serde::{Deserialize, Serialize};
-use zeus_core::arch::{Endian, Layout};
+use zeus_core::arch::{Architecture, Endian, Layout};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObjcClassInfo {
@@ -85,22 +85,49 @@ fn normalize_ptr(raw: u64, layout: &Layout) -> Option<u64> {
     if layout.file_offset(raw).is_some() {
         return Some(raw);
     }
-    let low48 = raw & 0x0000_FFFF_FFFF_FFFF;
-    if low48 != 0 && layout.file_offset(low48).is_some() {
-        return Some(low48);
-    }
-    if let Some(text_base) = layout
-        .sections
-        .iter()
-        .find(|s| s.group == "__TEXT" || s.name == ".text")
-        .map(|s| s.address)
-    {
-        let low36 = raw & 0x0000_000F_FFFF_FFFF;
-        if let Some(candidate) = text_base.checked_add(low36)
+    let image_base = layout.image_base.or_else(|| {
+        layout
+            .sections
+            .iter()
+            .find(|s| s.group == "__TEXT" || s.name == ".text")
+            .map(|s| s.address)
+    });
+    if layout.architecture == Architecture::Arm64 {
+        let auth = (raw >> 63) & 1 != 0;
+        let bind = (raw >> 62) & 1 != 0;
+        if bind && layout.image_base.is_some() {
+            return None;
+        }
+        let target = if auth {
+            raw & 0xFFFF_FFFF
+        } else {
+            raw & 0x0000_07FF_FFFF_FFFF
+        };
+        if let Some(base) = image_base
+            && let Some(candidate) = base.checked_add(target)
             && layout.file_offset(candidate).is_some()
         {
             return Some(candidate);
         }
+        if target != 0 && layout.file_offset(target).is_some() {
+            return Some(target);
+        }
+    } else {
+        if (raw >> 63) != 0 && layout.image_base.is_some() {
+            return None;
+        }
+        if let Some(base) = image_base {
+            let low36 = raw & 0x0000_000F_FFFF_FFFF;
+            if let Some(candidate) = base.checked_add(low36)
+                && layout.file_offset(candidate).is_some()
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    let low48 = raw & 0x0000_FFFF_FFFF_FFFF;
+    if low48 != 0 && layout.file_offset(low48).is_some() {
+        return Some(low48);
     }
     None
 }
@@ -503,5 +530,93 @@ mod tests {
         assert_eq!(meta.swift_types, vec!["PacketParser".to_owned()]);
         assert_eq!(meta.cpp_vtables.len(), 1);
         assert_eq!(meta.cpp_vtables[0].0, 0x30000);
+    }
+
+    #[test]
+    fn extracts_arm64e_chained_objc_classes() {
+        let mut blob = vec![0u8; 0x600];
+        let mut layout = Layout::new("Mach-O", Architecture::Arm64, Endian::Little, 64);
+        layout.slice = 0..blob.len();
+        layout.image_base = Some(0x1_0000_0000);
+
+        layout.sections = vec![
+            Section {
+                group: "__TEXT".into(),
+                name: "__text".into(),
+                address: 0x1_0000_2000,
+                size: 0x100,
+                offset: 0x0,
+                file_size: 0x100,
+                executable: true,
+                writable: false,
+            },
+            Section {
+                group: "__TEXT".into(),
+                name: "__objc_methname".into(),
+                address: 0x1_0000_3000,
+                size: 0x100,
+                offset: 0x100,
+                file_size: 0x100,
+                executable: false,
+                writable: false,
+            },
+            Section {
+                group: "__TEXT".into(),
+                name: "__objc_classname".into(),
+                address: 0x1_0000_3100,
+                size: 0x100,
+                offset: 0x200,
+                file_size: 0x100,
+                executable: false,
+                writable: false,
+            },
+            Section {
+                group: "__DATA_CONST".into(),
+                name: "__objc_classlist".into(),
+                address: 0x1_0000_4000,
+                size: 8,
+                offset: 0x300,
+                file_size: 8,
+                executable: false,
+                writable: false,
+            },
+            Section {
+                group: "__DATA".into(),
+                name: "__objc_data".into(),
+                address: 0x1_0000_5000,
+                size: 0x200,
+                offset: 0x400,
+                file_size: 0x200,
+                executable: false,
+                writable: true,
+            },
+        ];
+
+        blob[0x100..0x10b].copy_from_slice(b"calculate:\0");
+        blob[0x200..0x20b].copy_from_slice(b"CalcEngine\0");
+        // __objc_classlist[0] -> unauth rebase offset 0x5000 -> VA 0x1_0000_5000
+        blob[0x300..0x308].copy_from_slice(&0x0008_0000_0000_5000_u64.to_le_bytes());
+        // objc_class at 0x400: superclass = auth bind (must decode as None), data = auth rebase 0x5080 | 0x2
+        blob[0x408..0x410].copy_from_slice(&0xC00D_B5AB_0000_0819_u64.to_le_bytes());
+        blob[0x420..0x428].copy_from_slice(&0x8025_61F8_0000_5082_u64.to_le_bytes());
+        // class_ro_t at 0x480: name -> 0x3100, baseMethods -> 0x5100
+        blob[0x480 + 24..0x480 + 32].copy_from_slice(&0x0008_0000_0000_3100_u64.to_le_bytes());
+        blob[0x480 + 32..0x480 + 40].copy_from_slice(&0x0008_0000_0000_5100_u64.to_le_bytes());
+        // relative direct-selector method list at 0x500 (VA 0x1_0000_5100)
+        blob[0x500..0x504].copy_from_slice(&0xC000_000C_u32.to_le_bytes());
+        blob[0x504..0x508].copy_from_slice(&1_u32.to_le_bytes());
+        let name_rel: i32 = -0x2108;
+        let imp_rel: i32 = -0x30D0;
+        blob[0x508..0x50c].copy_from_slice(&name_rel.to_le_bytes());
+        blob[0x510..0x514].copy_from_slice(&imp_rel.to_le_bytes());
+
+        let meta = extract_runtime_metadata(&blob, &layout);
+        assert_eq!(meta.objc_classes.len(), 1);
+        assert_eq!(meta.objc_classes[0].name, "CalcEngine");
+        assert_eq!(meta.objc_classes[0].superclass, None);
+        assert_eq!(
+            meta.objc_classes[0].methods,
+            vec![("calculate:".into(), Some(0x1_0000_2040))]
+        );
     }
 }

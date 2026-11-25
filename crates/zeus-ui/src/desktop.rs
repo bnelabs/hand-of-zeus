@@ -456,6 +456,9 @@ impl Zeus {
         if menu_action(ui, "Edit note…", ":", editable) {
             self.open_annotation(address, AnnotationField::Comment);
         }
+        if menu_action(ui, "Apply struct/type…", "Shift+D", editable) {
+            self.open_struct_overlay(address);
+        }
         let bookmarked = self
             .annotations
             .get(&address)

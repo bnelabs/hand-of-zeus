@@ -2,6 +2,7 @@ use super::views::filter_match;
 use super::*;
 use eframe::egui::{Label, Modal, RichText, ScrollArea, TextEdit, TextStyle};
 use std::collections::BTreeSet;
+use zeus_analysis::{Reference, ReferenceKind};
 
 #[derive(Clone, Copy)]
 pub(super) enum AnnotationField {
@@ -25,6 +26,34 @@ impl AnnotationField {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum XrefFilter {
+    All,
+    Calls,
+    Branches,
+    Data,
+}
+
+impl XrefFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Calls => "Calls",
+            Self::Branches => "Branches",
+            Self::Data => "Data",
+        }
+    }
+
+    fn matches(self, kind: ReferenceKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Calls => matches!(kind, ReferenceKind::Call),
+            Self::Branches => matches!(kind, ReferenceKind::Branch),
+            Self::Data => matches!(kind, ReferenceKind::Data),
+        }
+    }
+}
+
 pub(super) enum WorkspaceDialog {
     Jump {
         query: String,
@@ -34,6 +63,7 @@ pub(super) enum WorkspaceDialog {
     References {
         address: u64,
         incoming: bool,
+        filter: XrefFilter,
         selected: usize,
     },
     Annotate {
@@ -85,6 +115,7 @@ impl Zeus {
         self.workspace_dialog = Some(WorkspaceDialog::References {
             address,
             incoming,
+            filter: XrefFilter::All,
             selected: 0,
         });
     }
@@ -205,8 +236,9 @@ impl Zeus {
             WorkspaceDialog::References {
                 address,
                 incoming,
+                filter,
                 selected,
-            } => self.references_dialog(ctx, *address, incoming, selected),
+            } => self.references_dialog(ctx, *address, incoming, filter, selected),
             WorkspaceDialog::Annotate {
                 address,
                 field,
@@ -363,6 +395,7 @@ impl Zeus {
         ctx: &Context,
         address: u64,
         incoming: &mut bool,
+        filter: &mut XrefFilter,
         selected: &mut usize,
     ) -> bool {
         let up = shortcut(ctx, Modifiers::NONE, Key::ArrowUp);
@@ -400,7 +433,29 @@ impl Zeus {
                     *selected = 0;
                 }
             });
-            let refs = if *incoming { to } else { from };
+            let raw_refs = if *incoming { to } else { from };
+            ui.horizontal(|ui| {
+                for kind in [
+                    XrefFilter::All,
+                    XrefFilter::Calls,
+                    XrefFilter::Branches,
+                    XrefFilter::Data,
+                ] {
+                    let count = raw_refs.iter().filter(|r| kind.matches(r.kind)).count();
+                    if ui
+                        .selectable_label(*filter == kind, format!("{} ({count})", kind.label()))
+                        .clicked()
+                    {
+                        *filter = kind;
+                        *selected = 0;
+                    }
+                }
+            });
+            let refs: Vec<Reference> = raw_refs
+                .iter()
+                .copied()
+                .filter(|r| filter.matches(r.kind))
+                .collect();
             choose_row(selected, refs.len(), up, down);
             let destination = |index: usize| {
                 refs.get(index).map(|reference| {
@@ -416,7 +471,7 @@ impl Zeus {
                 small(ui, "No direct references found.");
             } else {
                 let mut scroll = ScrollArea::vertical()
-                    .id_salt(("xref-list", *incoming))
+                    .id_salt(("xref-list", *incoming, *filter as u8))
                     .max_height(275.0);
                 if up || down {
                     let row = *selected;

@@ -59,21 +59,65 @@ pub(crate) struct SignaturesArgs {
     pub name: Option<String>,
     #[serde(default)]
     pub max_hits: Option<usize>,
+    #[serde(default)]
+    pub pat_source: Option<String>,
+    #[serde(default)]
+    pub flirt: Option<bool>,
+    #[serde(default)]
+    pub apply_flirt: Option<bool>,
 }
 
-pub(crate) fn run_signatures(document: &Document, args: SignaturesArgs) -> ToolResult {
-    let analysis = &document.analysis;
+pub(crate) fn run_signatures(
+    document: &mut Arc<Document>,
+    revision: &mut u64,
+    cached_code: &mut Option<(u64, Result<zeus_decompiler::Pseudocode, &'static str>)>,
+    args: SignaturesArgs,
+) -> ToolResult {
     let limit = args.max_hits.unwrap_or(256).clamp(1, 2048);
     let hits = if let Some(pat) = args.pattern.as_deref() {
         let rule = SignatureRule::parse(args.name.as_deref().unwrap_or("custom"), "custom", pat)?;
-        scan_signatures(&analysis.bytes, Some(&analysis.layout), &[rule], limit)
+        scan_signatures(
+            &document.analysis.bytes,
+            Some(&document.analysis.layout),
+            &[rule],
+            limit,
+        )
     } else {
-        analysis.scan_signatures_builtin()
+        document.analysis.scan_signatures_builtin()
     };
+    let run_flirt = args.pat_source.is_some()
+        || args.flirt.unwrap_or(false)
+        || args.apply_flirt.unwrap_or(false);
+    if !run_flirt {
+        return Ok(json!({
+            "fingerprint": document.analysis.fingerprint,
+            "hit_count": hits.len(),
+            "hits": hits
+        }));
+    }
+    let patterns = match args.pat_source.as_deref() {
+        Some(src) => zeus_analysis::flirt::parse_pat_file(src)?,
+        None => zeus_analysis::flirt::builtin_flirt_patterns(),
+    };
+    let flirt_hits =
+        zeus_analysis::flirt::match_flirt_patterns(&document.analysis, &patterns, limit);
+    let mut flirt_applied = 0usize;
+    if args.apply_flirt.unwrap_or(false) && !flirt_hits.is_empty() {
+        flirt_applied = Arc::make_mut(document)
+            .analysis
+            .apply_flirt_names(&flirt_hits);
+        if flirt_applied > 0 {
+            *revision += 1;
+            *cached_code = None;
+        }
+    }
     Ok(json!({
-        "fingerprint": analysis.fingerprint,
+        "fingerprint": document.analysis.fingerprint,
         "hit_count": hits.len(),
-        "hits": hits
+        "hits": hits,
+        "flirt_hit_count": flirt_hits.len(),
+        "flirt_applied": flirt_applied,
+        "flirt_hits": flirt_hits
     }))
 }
 

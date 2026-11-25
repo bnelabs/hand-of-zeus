@@ -1,3 +1,4 @@
+use crate::flirt::{self, FlirtMatch};
 use crate::signatures::{self, BinaryFingerprint, SignatureHit, SignatureRule};
 use crate::yara::{self, YaraHit};
 use rayon::prelude::*;
@@ -282,6 +283,45 @@ impl Analysis {
 
     pub fn scan_signatures(&self, rules: &[SignatureRule], max_hits: usize) -> Vec<SignatureHit> {
         signatures::scan_signatures(&self.bytes, Some(&self.layout), rules, max_hits)
+    }
+
+    /// Match IDA FLIRT `.pat` text signatures against recognized functions.
+    pub fn match_flirt_pat(
+        &mut self,
+        pat_source: &str,
+        apply_names: bool,
+        max_hits: usize,
+    ) -> Result<Vec<FlirtMatch>, String> {
+        let patterns = flirt::parse_pat_file(pat_source)?;
+        let hits = flirt::match_flirt_patterns(self, &patterns, max_hits);
+        if apply_names {
+            self.apply_flirt_names(&hits);
+        }
+        Ok(hits)
+    }
+
+    /// Match the built-in pure-Rust FLIRT database against recognized functions.
+    pub fn match_flirt_builtin(&mut self, apply_names: bool, max_hits: usize) -> Vec<FlirtMatch> {
+        let patterns = flirt::builtin_flirt_patterns();
+        let hits = flirt::match_flirt_patterns(self, &patterns, max_hits);
+        if apply_names {
+            self.apply_flirt_names(&hits);
+        }
+        hits
+    }
+
+    /// Rename unnamed `sub_*` / `fn_*` functions using matched FLIRT symbol names.
+    pub fn apply_flirt_names(&mut self, hits: &[FlirtMatch]) -> usize {
+        let mut renamed = 0usize;
+        for hit in hits {
+            if let Some(func) = self.function(hit.address)
+                && (func.name.starts_with("sub_") || func.name.starts_with("fn_"))
+            {
+                self.rename_symbol(hit.address, hit.matched_symbol.clone());
+                renamed += 1;
+            }
+        }
+        renamed
     }
 
     pub fn scan_yara_builtin(&self) -> Result<Vec<YaraHit>, String> {

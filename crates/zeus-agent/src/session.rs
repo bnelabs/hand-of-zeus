@@ -212,7 +212,13 @@ impl Session {
             }
             "zeus_signatures" => {
                 stage("scan_signatures");
-                suite_tools::run_signatures(&case.document, inputs(arguments)?)
+                let args: suite_tools::SignaturesArgs = inputs(arguments)?;
+                suite_tools::run_signatures(
+                    &mut case.document,
+                    &mut case.revision,
+                    &mut case.cached_code,
+                    args,
+                )
             }
             "zeus_types" => {
                 stage("manage_type_library");

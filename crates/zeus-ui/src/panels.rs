@@ -398,6 +398,20 @@ impl Zeus {
     }
 
     pub(super) fn bindiff_window(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.workstation.bindiff_job {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.workstation.bindiff_result = Some(res);
+                    self.workstation.bindiff_job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.workstation.bindiff_job = None;
+                }
+            }
+        }
         if !self.workstation.show_bindiff_panel {
             return;
         }
@@ -409,21 +423,36 @@ impl Zeus {
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if primary(ui, "Compare with Second Binary…").clicked()
+                    let idle = self.workstation.bindiff_job.is_none();
+                    if ui
+                        .add_enabled_ui(idle, |ui| primary(ui, "Compare with Second Binary…"))
+                        .inner
+                        .clicked()
                         && let Some(path) = rfd::FileDialog::new()
                             .set_title("Choose binary revision to diff against")
                             .pick_file()
                     {
                         self.workstation.bindiff_other_title = Some(file_title(&path));
                         self.workstation.bindiff_selected = None;
-                        self.workstation.bindiff_result = Some(
-                            Document::read(&path, Selection::default(), true, &mut |_| {}).map(
-                                |other| diff_analyses(&self.document.analysis, &other.analysis),
-                            ),
-                        );
+                        self.workstation.bindiff_result = None;
+                        let base = self.document.analysis.clone();
+                        let ctx_clone = ctx.clone();
+                        let (tx, rx) = mpsc::channel();
+                        self.workstation.bindiff_job = Some(rx);
+                        std::thread::spawn(move || {
+                            let res =
+                                Document::read(&path, Selection::default(), true, &mut |_| {})
+                                    .map(|other| diff_analyses(&base, &other.analysis));
+                            let _ = tx.send(res);
+                            ctx_clone.request_repaint();
+                        });
                     }
                     if let Some(name) = &self.workstation.bindiff_other_title {
                         small(ui, format!("{} vs {name}", self.document.title));
+                    }
+                    if self.workstation.bindiff_job.is_some() {
+                        ui.spinner();
+                        small(ui, "Comparing binaries in background…");
                     }
                 });
 
@@ -503,11 +532,27 @@ impl Zeus {
     }
 
     pub(super) fn firmware_forensics_window(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.workstation.extraction_job {
+            match rx.try_recv() {
+                Ok(tree) => {
+                    self.workstation.extraction_tree = Some(tree);
+                    self.workstation.extraction_job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.workstation.extraction_job = None;
+                }
+            }
+        }
         if !self.workstation.show_firmware_forensics_panel {
             return;
         }
         let mut open = self.workstation.show_firmware_forensics_panel;
-        let bytes = &self.document.analysis.bytes;
+        let bytes_arc = Arc::clone(&self.document.analysis.bytes);
+        let bytes = bytes_arc.as_ref();
+        let doc_title = self.document.title.clone();
 
         egui::Window::new("Firmware Extraction Tree, DTB & CMSIS-SVD")
             .open(&mut open)
@@ -515,13 +560,27 @@ impl Zeus {
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if primary(ui, "Extract Recursive Tree").clicked() {
-                        self.workstation.extraction_tree = Some(extract_recursive(
-                            self.document.title.clone(),
-                            bytes,
-                            4,
-                            16 * 1024 * 1024,
-                        ));
+                    let idle = self.workstation.extraction_job.is_none();
+                    if ui
+                        .add_enabled_ui(idle, |ui| primary(ui, "Extract Recursive Tree"))
+                        .inner
+                        .clicked()
+                    {
+                        self.workstation.extraction_tree = None;
+                        let bg_bytes = Arc::clone(&bytes_arc);
+                        let bg_title = doc_title.clone();
+                        let ctx_clone = ctx.clone();
+                        let (tx, rx) = mpsc::channel();
+                        self.workstation.extraction_job = Some(rx);
+                        std::thread::spawn(move || {
+                            let tree = extract_recursive(bg_title, &bg_bytes, 4, 16 * 1024 * 1024);
+                            let _ = tx.send(tree);
+                            ctx_clone.request_repaint();
+                        });
+                    }
+                    if self.workstation.extraction_job.is_some() {
+                        ui.spinner();
+                        small(ui, "Extracting payloads…");
                     }
                     ui.label("DTB offset:");
                     ui.add(

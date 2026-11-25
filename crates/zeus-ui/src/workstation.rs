@@ -5,7 +5,7 @@
 
 use super::*;
 use eframe::egui::{Align2, Color32, Rect, RichText, ScrollArea, TextEdit, pos2, vec2};
-use zeus_analysis::{BinaryDiff, SignatureHit, YaraHit};
+use zeus_analysis::{BinaryDiff, FlirtMatch, SignatureHit, YaraHit};
 use zeus_dynamic::{EmuResult, EmulatedDebugSession, IntervalReport, TaintReport, TraceOverlay};
 use zeus_firmware::{
     ByteClass, ExtractionTree, HilbertMap, SvdMap, TriageFinding, hilbert_map, triage_bytes,
@@ -32,6 +32,7 @@ pub(super) struct WorkstationState {
     pub yara_custom_rule: String,
     pub yara_hits: Option<Result<Vec<YaraHit>, String>>,
     pub sig_hits: Option<Vec<SignatureHit>>,
+    pub flirt_hits: Option<Result<Vec<FlirtMatch>, String>>,
     pub triage_hits: Option<Vec<TriageFinding>>,
     pub hilbert: Option<HilbertMap>,
     pub c_header_input: String,
@@ -59,10 +60,12 @@ pub(super) struct WorkstationState {
     // P2: Structural BinDiff Viewer
     pub bindiff_other_title: Option<String>,
     pub bindiff_result: Option<Result<BinaryDiff, String>>,
+    pub bindiff_job: Option<mpsc::Receiver<Result<BinaryDiff, String>>>,
     pub bindiff_filter: String,
     pub bindiff_selected: Option<usize>,
     // P2: Firmware Extraction Tree, DTB->DTS & CMSIS-SVD
     pub extraction_tree: Option<ExtractionTree>,
+    pub extraction_job: Option<mpsc::Receiver<ExtractionTree>>,
     pub dtb_offset_input: String,
     pub dts_output: Option<Result<String, String>>,
     pub svd_map: Option<Result<SvdMap, String>>,
@@ -91,6 +94,7 @@ impl Default for WorkstationState {
             yara_custom_rule: String::new(),
             yara_hits: None,
             sig_hits: None,
+            flirt_hits: None,
             triage_hits: None,
             hilbert: None,
             c_header_input: String::new(),
@@ -117,9 +121,11 @@ impl Default for WorkstationState {
             wasm_output: None,
             bindiff_other_title: None,
             bindiff_result: None,
+            bindiff_job: None,
             bindiff_filter: String::new(),
             bindiff_selected: None,
             extraction_tree: None,
+            extraction_job: None,
             dtb_offset_input: "0".into(),
             dts_output: None,
             svd_map: None,
@@ -135,6 +141,7 @@ impl WorkstationState {
         self.pending_hex_patch = None;
         self.yara_hits = None;
         self.sig_hits = None;
+        self.flirt_hits = None;
         self.triage_hits = None;
         self.hilbert = None;
         self.emu_status = None;
@@ -149,8 +156,10 @@ impl WorkstationState {
         self.wasm_output = None;
         self.bindiff_other_title = None;
         self.bindiff_result = None;
+        self.bindiff_job = None;
         self.bindiff_selected = None;
         self.extraction_tree = None;
+        self.extraction_job = None;
         self.dts_output = None;
         self.live_debugger.gdb_pc = None;
         self.live_debugger.gdb_mem_dump = None;
@@ -340,9 +349,11 @@ impl Zeus {
             return;
         }
         let mut open = self.workstation.show_security_panel;
+        let mut jump_to: Option<u64> = None;
+        let mut apply_flirt = false;
         let analysis = &self.document.analysis;
 
-        egui::Window::new("Security, YARA-X & 2D Hilbert Forensics")
+        egui::Window::new("Security, YARA-X, FLIRT & 2D Hilbert Forensics")
             .open(&mut open)
             .default_width(640.0)
             .show(ctx, |ui| {
@@ -365,12 +376,35 @@ impl Zeus {
                 });
                 ui.separator();
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if primary(ui, "Run Built-in YARA-X").clicked() {
                         self.workstation.yara_hits = Some(analysis.scan_yara_builtin());
                     }
                     if ui.button("Scan .zsig Signatures").clicked() {
                         self.workstation.sig_hits = Some(analysis.scan_signatures_builtin());
+                    }
+                    if ui.button("Match FLIRT").clicked() {
+                        let pats = zeus_analysis::builtin_flirt_patterns();
+                        self.workstation.flirt_hits =
+                            Some(Ok(zeus_analysis::match_flirt_patterns(analysis, &pats, 256)));
+                    }
+                    if ui.button("Load .pat…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Open IDA FLIRT .pat file")
+                            .add_filter("FLIRT Pattern File", &["pat", "txt"])
+                            .pick_file()
+                    {
+                        let res = std::fs::read_to_string(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|src| zeus_analysis::parse_pat_file(&src))
+                            .map(|pats| zeus_analysis::match_flirt_patterns(analysis, &pats, 512));
+                        self.workstation.flirt_hits = Some(res);
+                    }
+                    if let Some(Ok(hits)) = &self.workstation.flirt_hits
+                        && !hits.is_empty()
+                        && ui.button("Apply Matched Names").clicked()
+                    {
+                        apply_flirt = true;
                     }
                     if ui.button("Firmware Secret Triage").clicked() {
                         self.workstation.triage_hits = Some(triage_bytes(&analysis.bytes, 128));
@@ -446,6 +480,41 @@ impl Zeus {
                         }
                     }
 
+                    if let Some(flirt_res) = &self.workstation.flirt_hits {
+                        ui.separator();
+                        match flirt_res {
+                            Ok(hits) => {
+                                ui.label(
+                                    RichText::new(format!("FLIRT Matches ({})", hits.len()))
+                                        .strong(),
+                                );
+                                for hit in hits.iter().take(64) {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button(format!("0x{:X}", hit.address))
+                                            .clicked()
+                                        {
+                                            jump_to = Some(hit.address);
+                                        }
+                                        let crc_tag =
+                                            if hit.crc_verified { " [CRC16]" } else { "" };
+                                        mono(
+                                            ui,
+                                            format!(
+                                                "{} -> {}{crc_tag}",
+                                                hit.function_name, hit.matched_symbol
+                                            ),
+                                            palette().teal,
+                                        );
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                ui.label(RichText::new(e).color(palette().warm));
+                            }
+                        }
+                    }
+
                     if let Some(findings) = &self.workstation.triage_hits {
                         ui.separator();
                         ui.label(RichText::new(format!("Triage Findings ({})", findings.len())).strong());
@@ -459,6 +528,20 @@ impl Zeus {
                 });
             });
         self.workstation.show_security_panel = open;
+        if apply_flirt && let Some(Ok(hits)) = self.workstation.flirt_hits.clone() {
+            let renamed = Arc::make_mut(&mut self.document)
+                .analysis
+                .apply_flirt_names(&hits);
+            if renamed > 0 {
+                self.dirty = true;
+                self.decompile_result.clear();
+                self.decompile_job = None;
+                self.notify(format!("Applied {renamed} FLIRT symbol names."), false);
+            }
+        }
+        if let Some(addr) = jump_to {
+            self.jump(addr, None);
+        }
     }
 
     pub(super) fn types_editor_window(&mut self, ctx: &Context) {

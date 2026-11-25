@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod bindiff;
 pub mod document;
+pub mod flirt;
 pub mod signatures;
 pub mod yara;
 
@@ -9,5 +10,9 @@ pub use analysis::{
 };
 pub use bindiff::{BinaryDiff, DiffInstruction, FunctionDiff, MatchStatus, diff_analyses};
 pub use document::{DEMO, Document, FirmwareDocument, Selection, file_title, is_project};
+pub use flirt::{
+    FlirtMatch, FlirtPattern, builtin_flirt_patterns, flirt_crc16, match_flirt_patterns,
+    parse_pat_file,
+};
 pub use signatures::{BinaryFingerprint, SignatureHit, SignatureRule};
 pub use yara::{YaraHit, YaraOccurrence};

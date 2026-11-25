@@ -573,14 +573,17 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_signatures",
-            "Match masked byte signatures (.zsig) and return language/compiler/packer/mitigation fingerprints.",
+            "Match masked byte signatures (.zsig) and optional IDA FLIRT .pat function signatures, and return language/compiler/packer/mitigation fingerprints.",
             json!({
                 "pattern": {"type": "string", "description": "Optional masked hex signature such as '55 48 89 E5 ?? ??'."},
                 "name": {"type": "string"},
-                "max_hits": {"type": "integer", "minimum": 1, "maximum": 2048}
+                "max_hits": {"type": "integer", "minimum": 1, "maximum": 2048},
+                "pat_source": {"type": "string", "description": "Optional IDA FLIRT .pat text signature database to match against functions."},
+                "flirt": {"type": "boolean", "description": "Set true to match the built-in FLIRT .pat database."},
+                "apply_flirt": {"type": "boolean", "description": "Rename unnamed sub_*/fn_* functions from matched FLIRT symbols."}
             }),
             &[],
-            true,
+            false,
         ),
         tool(
             "zeus_types",

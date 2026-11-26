@@ -1,4 +1,5 @@
 use crate::{
+    ByteSource,
     arch::{Layout, Section},
     patch::PatchLayer,
 };
@@ -83,13 +84,17 @@ impl Segment {
 /// Unified virtual + file address space backed by immutable binary bytes and a CoW PatchLayer.
 #[derive(Clone, Debug)]
 pub struct AddressSpace {
-    bytes: Arc<[u8]>,
+    bytes: ByteSource,
     segments: Vec<Segment>,
     patches: PatchLayer,
 }
 
 impl AddressSpace {
     pub fn from_layout(bytes: Arc<[u8]>, layout: &Layout) -> Self {
+        Self::from_source(bytes.into(), layout)
+    }
+
+    pub fn from_source(bytes: ByteSource, layout: &Layout) -> Self {
         let segments = layout
             .sections
             .iter()
@@ -123,7 +128,7 @@ impl AddressSpace {
         &self.segments
     }
 
-    pub fn raw_bytes(&self) -> &Arc<[u8]> {
+    pub fn raw_bytes(&self) -> &ByteSource {
         &self.bytes
     }
 

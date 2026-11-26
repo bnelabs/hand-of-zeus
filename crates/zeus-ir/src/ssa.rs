@@ -1,5 +1,6 @@
 //! Cooper–Harvey–Kennedy Dominator Tree + Cytron et al. Minimal SSA construction.
 
+use crate::arm64::{FlagOperation, nzcv};
 use crate::ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -123,7 +124,7 @@ impl DomTree {
     }
 }
 
-fn compute_rpo(func: &ZirFunction) -> Vec<usize> {
+pub(crate) fn compute_rpo(func: &ZirFunction) -> Vec<usize> {
     let mut visited = vec![false; func.blocks.len()];
     let mut postorder = Vec::with_capacity(func.blocks.len());
     fn dfs(func: &ZirFunction, u: usize, visited: &mut [bool], postorder: &mut Vec<usize>) {
@@ -145,13 +146,57 @@ fn compute_rpo(func: &ZirFunction) -> Vec<usize> {
 
 /// Convert `func` into minimal Static Single Assignment (SSA) form in place.
 pub fn to_ssa(func: &mut ZirFunction) -> DomTree {
+    let flag_clobber =
+        func.blocks
+            .iter()
+            .flat_map(|block| &block.insns)
+            .find_map(|insn| match insn.op {
+                Op::Arm64Condition(_) => Some((Op::Arm64Flags(FlagOperation::Unknown), nzcv())),
+                Op::X86Condition(_) => Some((
+                    Op::X86Flags(crate::x86::FlagOperation::Unknown),
+                    crate::x86::flags(),
+                )),
+                _ => None,
+            });
+    if let Some((op, flags)) = flag_clobber {
+        // Calls in the middle IR abstract over their bodies. The ABI does not preserve these flags.
+        for block in &mut func.blocks {
+            let mut index = 0;
+            while index < block.insns.len() {
+                let instruction = &block.insns[index];
+                index += 1;
+                if matches!(instruction.op, Op::Call | Op::CallInd) {
+                    block.insns.insert(
+                        index,
+                        ZirInsn {
+                            address: instruction.address,
+                            op,
+                            output: Some(flags.clone()),
+                            inputs: vec![],
+                            note: None,
+                        },
+                    );
+                    index += 1;
+                }
+            }
+        }
+    }
     let dom = DomTree::compute(func);
     if func.blocks.is_empty() {
         func.is_ssa = true;
         return dom;
     }
 
-    // 1. Collect all trackable persistent variable definitions per block (skip intra-block Temps)
+    if dom.frontiers.iter().any(|frontier| !frontier.is_empty()) {
+        insert_phis(func, &dom);
+    }
+    rename_block(func.entry, func, &dom, &mut BTreeMap::new());
+    func.is_ssa = true;
+    dom
+}
+
+fn insert_phis(func: &mut ZirFunction, dom: &DomTree) {
+    // Collect persistent variable definitions per block. Temporaries are local to a block.
     let mut defs_by_var: BTreeMap<(Space, u64), (VarNode, BTreeSet<usize>)> = BTreeMap::new();
     for block in &func.blocks {
         for insn in &block.insns {
@@ -169,7 +214,7 @@ pub fn to_ssa(func: &mut ZirFunction) -> DomTree {
         }
     }
 
-    // 2. Insert Phi nodes at iterated dominance frontiers
+    // Insert phi nodes at iterated dominance frontiers.
     let mut phi_placed: BTreeSet<(usize, Space, u64)> = BTreeSet::new();
     for (&(space, offset), (prototype, def_blocks)) in &defs_by_var {
         let mut worklist: Vec<usize> = def_blocks.iter().copied().collect();
@@ -195,21 +240,19 @@ pub fn to_ssa(func: &mut ZirFunction) -> DomTree {
             }
         }
     }
+}
 
-    // 3. Rename definitions and uses via dominator tree DFS
-    let mut counters: BTreeMap<(Space, u64), u32> = BTreeMap::new();
-    let mut stacks: BTreeMap<(Space, u64), Vec<u32>> = BTreeMap::new();
-    rename_block(func.entry, func, &dom, &mut counters, &mut stacks);
-    func.is_ssa = true;
-    dom
+#[derive(Default)]
+struct Versions {
+    last_allocated: u32,
+    reaching: u32,
 }
 
 fn rename_block(
     block_id: usize,
     func: &mut ZirFunction,
     dom: &DomTree,
-    counters: &mut BTreeMap<(Space, u64), u32>,
-    stacks: &mut BTreeMap<(Space, u64), Vec<u32>>,
+    versions: &mut BTreeMap<(Space, u64), Versions>,
 ) {
     let mut pushed_keys = Vec::new();
 
@@ -218,11 +261,9 @@ fn rename_block(
         if insn.op != Op::Phi {
             for input in &mut insn.inputs {
                 if input.is_ssa_trackable() {
-                    let ver = stacks
+                    input.version = versions
                         .get(&input.base_key())
-                        .and_then(|s| s.last().copied())
-                        .unwrap_or(0);
-                    input.version = ver;
+                        .map_or(0, |entry| entry.reaching);
                 }
             }
         }
@@ -231,12 +272,11 @@ fn rename_block(
             && output.is_ssa_trackable()
         {
             let key = output.base_key();
-            let next = counters.entry(key).or_insert(0);
-            *next += 1;
-            let version = *next;
-            output.version = version;
-            stacks.entry(key).or_default().push(version);
-            pushed_keys.push(key);
+            let entry = versions.entry(key).or_default();
+            pushed_keys.push((key, entry.reaching));
+            entry.last_allocated += 1;
+            entry.reaching = entry.last_allocated;
+            output.version = entry.reaching;
         }
     }
 
@@ -256,11 +296,9 @@ fn rename_block(
                     break;
                 }
                 if let Some(slot) = insn.inputs.get_mut(pred_idx) {
-                    let ver = stacks
+                    slot.version = versions
                         .get(&slot.base_key())
-                        .and_then(|s| s.last().copied())
-                        .unwrap_or(0);
-                    slot.version = ver;
+                        .map_or(0, |entry| entry.reaching);
                 }
             }
         }
@@ -268,14 +306,12 @@ fn rename_block(
 
     // Recurse on dominator-tree children
     for &child in &dom.children[block_id] {
-        rename_block(child, func, dom, counters, stacks);
+        rename_block(child, func, dom, versions);
     }
 
-    // Pop versions defined in this block
-    for key in pushed_keys {
-        if let Some(stack) = stacks.get_mut(&key) {
-            stack.pop();
-        }
+    // Restore the incoming versions, including multiple definitions of one register.
+    for (key, previous) in pushed_keys.into_iter().rev() {
+        versions.get_mut(&key).expect("renamed definition").reaching = previous;
     }
 }
 
@@ -286,6 +322,9 @@ pub fn eliminate_phis(func: &mut ZirFunction) {
     let mut temp_seq = 0x00F0_0000_u64;
 
     for bid in 0..orig_block_count {
+        if !func.blocks[bid].insns.iter().any(|insn| insn.op == Op::Phi) {
+            continue;
+        }
         let mut phis = Vec::new();
         let mut remaining = Vec::with_capacity(func.blocks[bid].insns.len());
         for insn in std::mem::take(&mut func.blocks[bid].insns) {

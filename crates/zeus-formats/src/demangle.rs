@@ -51,6 +51,22 @@ pub fn display_name(symbol: &str) -> String {
     demangle(symbol).unwrap_or_else(|| symbol.to_owned())
 }
 
+/// Decode the C++ type embedded in an MSVC RTTI descriptor name.
+pub(crate) fn msvc_descriptor_name(decorated: &str) -> Option<String> {
+    // The RTTI symbol grammar includes a top-level qualifier even when
+    // the descriptor's embedded fundamental or pointer type omits it.
+    let qualifier = if decorated.starts_with('?') { "" } else { "?A" };
+    let name = demangle(&format!("??_R0{qualifier}{decorated}@8"))?;
+    let name = name.strip_suffix("::`RTTI Type Descriptor'")?;
+    Some(
+        ["class ", "struct ", "union ", "enum "]
+            .into_iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .unwrap_or(name)
+            .to_owned(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

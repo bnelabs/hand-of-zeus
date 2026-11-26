@@ -6,8 +6,11 @@ pub mod patch;
 pub mod project;
 pub mod undo;
 
+mod byte_source;
+pub use byte_source::ByteSource;
+
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path, sync::Arc};
+use std::{fmt::Write, fs::File, io::Read, path::Path, sync::Arc};
 
 pub const APP_NAME: &str = "Hand of Zeus (HoZ)";
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -39,5 +42,29 @@ pub fn file_title(path: &Path) -> String {
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    digest_hex(&Sha256::digest(bytes))
+}
+
+pub fn sha256_reader(source: impl Read) -> std::io::Result<String> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::with_capacity(1024 * 1024, source);
+    let mut digest = Sha256::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        digest.update(chunk);
+        let length = chunk.len();
+        reader.consume(length);
+    }
+    Ok(digest_hex(&digest.finalize()))
+}
+
+fn digest_hex(digest: &[u8]) -> String {
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }

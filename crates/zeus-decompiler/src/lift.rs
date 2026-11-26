@@ -2,10 +2,9 @@ mod arm;
 mod riscv;
 mod x86;
 
-use super::frame::Frame;
-pub use x86::width as x86_width;
-use zeus_arch::decode::Instruction;
+use zeus_arch::decode::{Instruction, signed_immediate as integer, split_operands};
 use zeus_core::arch::Architecture;
+use zeus_ir::frame::Frame;
 
 pub struct Operands<'a> {
     pub parts: Vec<&'a str>,
@@ -13,24 +12,9 @@ pub struct Operands<'a> {
 
 impl<'a> Operands<'a> {
     pub fn new(text: &'a str) -> Self {
-        let mut pieces = Vec::new();
-        let mut start = 0;
-        let mut depth = 0_usize;
-        for (index, ch) in text.char_indices() {
-            match ch {
-                '[' | '{' | '(' => depth += 1,
-                ']' | '}' | ')' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    pieces.push(text[start..index].trim());
-                    start = index + 1;
-                }
-                _ => {}
-            }
+        Self {
+            parts: split_operands(text),
         }
-        if !text.is_empty() {
-            pieces.push(text[start..].trim());
-        }
-        Self { parts: pieces }
     }
 
     pub fn get(&self, index: usize) -> &'a str {
@@ -38,20 +22,11 @@ impl<'a> Operands<'a> {
     }
 }
 
-pub fn integer(text: &str) -> Option<i64> {
-    let text = text.trim().trim_start_matches('#');
-    let (sign, digits) = if let Some(rest) = text.strip_prefix('-') {
-        (-1_i128, rest)
-    } else {
-        (1_i128, text.trim_start_matches('+'))
-    };
-    let digits = digits.trim();
-    let magnitude = if let Some(hex) = digits.strip_prefix("0x") {
-        u64::from_str_radix(hex, 16).ok()?
-    } else {
-        digits.parse::<u64>().ok()?
-    };
-    i64::try_from(i128::from(magnitude) * sign).ok()
+fn frame_address(frame: Frame, arch: Architecture, register: &str, offset: i64) -> String {
+    frame.relative_offset(arch, register, offset).map_or_else(
+        || add_offset(register, offset),
+        |relative| add_offset("entry_sp", relative),
+    )
 }
 
 pub fn add_offset(base: &str, offset: i64) -> String {

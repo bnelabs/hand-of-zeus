@@ -6,8 +6,10 @@ pub mod native;
 pub mod taint;
 
 pub use emu::{
-    EmuResult, EmuSnapshot, EmuStopReason, ZirEmulator, emulate_analysis_function,
-    lift_analysis_function,
+    EmuResult, EmuSnapshot, EmuStopReason, MAX_WINDOWS_MODULES, WindowsModule, ZirEmulator,
+    emulate_analysis_function, emulate_analysis_function_with_loader,
+    emulate_analysis_function_with_modules, lift_analysis_function, load_windows_dependencies,
+    load_windows_dependencies_with_search, load_windows_modules,
 };
 pub use gdb_rsp::{
     GdbRspClient, RegisterDesc, StackFrame, StopReply, decode_g_packet, eval_watch_expr,

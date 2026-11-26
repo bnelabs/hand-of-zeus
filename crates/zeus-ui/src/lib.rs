@@ -40,7 +40,7 @@ use zeus_analysis::{
     document::{Document, Selection, file_title, is_project},
 };
 use zeus_core::{
-    APP_NAME,
+    APP_NAME, ByteSource,
     arch::{Architecture, RawOptions},
     db::ZeusDb,
     patch::PatchLayer,
@@ -174,6 +174,7 @@ struct Zeus {
     graph_mode: bool,
     function_filter: String,
     subview_filter: String,
+    indexed_strings: Option<views::IndexedStrings>,
     bookmarks_only: bool,
     focus_search: bool,
     scroll_code: bool,
@@ -185,6 +186,7 @@ struct Zeus {
     annotations: BTreeMap<u64, Annotation>,
     dirty: bool,
     project_path: Option<PathBuf>,
+    saved_types: Option<String>,
     output: VecDeque<(String, bool)>,
     show_output: bool,
     show_inspector: Option<bool>,
@@ -200,7 +202,7 @@ struct Zeus {
     graph: Option<(u64, Result<Graph, &'static str>)>,
     decompile_result: BTreeMap<u64, DecompileResult>,
     decompile_job: Option<(u64, mpsc::Receiver<DecompileResult>)>,
-    original_bytes: Arc<[u8]>,
+    original_bytes: ByteSource,
     live_patched_ranges: Vec<std::ops::Range<usize>>,
     patches: PatchLayer,
     undo_stack: UndoStack,
@@ -212,7 +214,7 @@ struct Zeus {
 impl Zeus {
     fn new(ctx: &Context, opened: Opened, capture: Option<Capture>) -> Self {
         configure(ctx);
-        let original_bytes = Arc::clone(&opened.document.analysis.bytes);
+        let original_bytes = opened.document.analysis.bytes.clone();
         let mut zeus = Self {
             icon: icon::toolbar(ctx),
             address: 0,
@@ -222,6 +224,7 @@ impl Zeus {
             graph_mode: true,
             function_filter: String::new(),
             subview_filter: String::new(),
+            indexed_strings: None,
             bookmarks_only: false,
             focus_search: false,
             scroll_code: true,
@@ -233,6 +236,7 @@ impl Zeus {
             annotations: BTreeMap::new(),
             dirty: false,
             project_path: None,
+            saved_types: None,
             output: VecDeque::new(),
             show_output: false,
             show_inspector: None,
@@ -281,6 +285,11 @@ impl Zeus {
                 address = project.address;
             }
         }
+        if self.document.analysis.is_on_demand() {
+            Arc::make_mut(&mut self.document)
+                .analysis
+                .ensure_decoded_at(address, 4_096);
+        }
         self.address = address;
         self.hex_offset = self
             .document
@@ -306,6 +315,7 @@ impl Zeus {
         self.history_position = 0;
         self.function_filter.clear();
         self.subview_filter.clear();
+        self.indexed_strings = None;
         self.focus_search = false;
         self.bookmarks_only = false;
         self.scroll_code = true;
@@ -321,10 +331,11 @@ impl Zeus {
         self.search = None;
         self.firmware_ui.reset(&self.document);
         let loaded_path = self.project_path.clone();
-        self.original_bytes = Arc::clone(&self.document.analysis.bytes);
+        self.original_bytes = self.document.analysis.bytes.clone();
         self.live_patched_ranges.clear();
         self.patches = PatchLayer::default();
         self.workstation.type_library = zeus_types::TypeLibrary::default();
+        self.saved_types = None;
         self.workstation.local_vars.clear();
         if let Some(path) = loaded_path.as_deref().filter(|p| project::is_zeusdb(p))
             && let Ok(db) = ZeusDb::open(path)
@@ -332,10 +343,11 @@ impl Zeus {
             if let Ok(patches) = db.load_patches() {
                 self.patches = patches;
             }
-            if let Ok(Some(raw_types)) = db.get_kv("type_library")
+            if let Ok(Some(raw_types)) = db.get_kv(project::TYPE_LIBRARY_KEY)
                 && let Ok(lib) = serde_json::from_str(&raw_types)
             {
                 self.workstation.type_library = lib;
+                self.saved_types = Some(raw_types);
             }
             if let Ok(Some(raw_lvars)) = db.get_kv("local_vars")
                 && let Ok(lvars) = serde_json::from_str(&raw_lvars)
@@ -607,15 +619,15 @@ impl Zeus {
         let new_ranges = self.patches.active_ranges();
         let mut changed_ranges = self.live_patched_ranges.clone();
         changed_ranges.extend(new_ranges.iter().cloned());
-        if changed_ranges.is_empty()
-            && Arc::ptr_eq(&self.document.analysis.bytes, &self.original_bytes)
-        {
+        if changed_ranges.is_empty() && self.document.analysis.bytes.ptr_eq(&self.original_bytes) {
             return;
         }
-        let patched_bytes: Arc<[u8]> = if new_ranges.is_empty() {
-            Arc::clone(&self.original_bytes)
-        } else {
-            Arc::from(self.patches.apply_to(&self.original_bytes))
+        let patched_bytes = match self.original_bytes.with_patches(&self.patches) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.notify(format!("Could not update patch preview. {error}"), true);
+                return;
+            }
         };
         let document = Arc::make_mut(&mut self.document);
         document
@@ -671,13 +683,8 @@ impl Zeus {
         else {
             return;
         };
-        let Ok(pdb_bytes) = zeus_core::read_bounded_file(&pdb_path).map_err(|e| {
-            self.notify(e, true);
-        }) else {
-            return;
-        };
         let doc = Arc::make_mut(&mut self.document);
-        match zeus_formats::debuginfo::apply_pdb_to_layout(&mut doc.analysis.layout, &pdb_bytes) {
+        match zeus_formats::debuginfo::apply_pdb_file(&mut doc.analysis.layout, &pdb_path, true) {
             Ok(info) => {
                 doc.analysis.sync_symbols_from_layout();
                 let types_added =
@@ -711,7 +718,8 @@ impl Zeus {
             );
             return;
         }
-        if self.document.analysis.instruction_index(address).is_none()
+        if (self.document.analysis.is_on_demand()
+            || self.document.analysis.instruction_index(address).is_none())
             && self
                 .document
                 .analysis
@@ -724,6 +732,7 @@ impl Zeus {
         {
             self.graph = None;
             self.decompile_result.clear();
+            self.decompile_job = None;
         }
         let analysis = &self.document.analysis;
         let view = view.unwrap_or_else(|| {
@@ -1019,6 +1028,13 @@ impl Zeus {
                 .save_file()
         };
         let Some(path) = path else { return false };
+        if self.project_path.as_deref() == Some(&path)
+            && path.is_file()
+            && let Err(error) = self.refresh_saved_types()
+        {
+            self.notify(error, true);
+            return false;
+        }
         let binary = self.document.path.as_ref();
         if binary.is_some_and(|binary| {
             *binary == path
@@ -1047,13 +1063,11 @@ impl Zeus {
                 if project::is_zeusdb(&path)
                     && let Ok(db) = ZeusDb::open_or_create(&path)
                 {
-                    if let Err(err) = db.save_patches(&self.patches) {
+                    if let Err(err) = self.save_project_types(&db, &path) {
                         self.notify(err, true);
                         return false;
                     }
-                    if let Ok(encoded) = serde_json::to_string(&self.workstation.type_library)
-                        && let Err(err) = db.set_kv("type_library", Some(&encoded))
-                    {
+                    if let Err(err) = db.save_patches(&self.patches) {
                         self.notify(err, true);
                         return false;
                     }
@@ -1093,6 +1107,56 @@ impl Zeus {
                 false
             }
         }
+    }
+
+    fn save_project_types(&mut self, db: &ZeusDb, path: &std::path::Path) -> Result<(), String> {
+        let current = if self.project_path.as_deref() == Some(path) {
+            self.saved_types.clone()
+        } else {
+            db.get_kv(project::TYPE_LIBRARY_KEY)?
+        };
+        let encoded = serde_json::to_string(&self.workstation.type_library)
+            .map_err(|error| error.to_string())?;
+        if !db.compare_exchange_kv(project::TYPE_LIBRARY_KEY, current.as_deref(), &encoded)? {
+            return Err("The saved types changed in another session. Reopen the project to see those edits, or use Save As to keep your edits in a separate project.".into());
+        }
+        self.saved_types = Some(encoded);
+        Ok(())
+    }
+
+    fn refresh_saved_types(&mut self) -> Result<(), String> {
+        let Some(path) = self
+            .project_path
+            .as_deref()
+            .filter(|path| project::is_zeusdb(path))
+        else {
+            return Ok(());
+        };
+        let stored = ZeusDb::read_saved_kv(path, project::TYPE_LIBRARY_KEY)?;
+        if stored == self.saved_types {
+            return Ok(());
+        }
+        let decode = |value: Option<&str>| {
+            value
+                .map(serde_json::from_str::<zeus_types::TypeLibrary>)
+                .transpose()
+                .map(Option::unwrap_or_default)
+                .map_err(|error| format!("Invalid saved project types. {error}"))
+        };
+        if self.workstation.type_library != decode(self.saved_types.as_deref())? {
+            return Err("Saved types changed while you were editing local types. Use Save As to preserve your local edits.".into());
+        }
+        self.workstation.type_library = decode(stored.as_deref())?;
+        self.saved_types = stored;
+        if !self.document.analysis.struct_overlays.is_empty() {
+            Arc::make_mut(&mut self.document)
+                .analysis
+                .reapply_struct_overlays(&self.workstation.type_library);
+        }
+        self.decompile_result.clear();
+        self.decompile_job = None;
+        self.workstation.reset_document_caches();
+        Ok(())
     }
 
     fn switch_slice(&mut self, ctx: &Context, index: usize) {
@@ -1178,6 +1242,14 @@ impl Zeus {
     }
 
     fn begin_decompile(&mut self, ctx: &Context, address: u64) {
+        if let Err(error) = self.refresh_saved_types() {
+            self.notify(error, true);
+        }
+        if self.document.analysis.is_on_demand() {
+            Arc::make_mut(&mut self.document)
+                .analysis
+                .ensure_function_decoded(address);
+        }
         let (tx, rx) = mpsc::channel();
         let (vtx, vrx) = mpsc::channel();
         let doc = Arc::clone(&self.document);
@@ -1219,6 +1291,9 @@ impl Zeus {
             || self.decompile_job.is_some()
         {
             return;
+        }
+        if retry && let Err(error) = self.refresh_saved_types() {
+            self.notify(error, true);
         }
         let analysis = &self.document.analysis;
         if let Some(function) = analysis.function(self.address)
@@ -2124,6 +2199,51 @@ mod tests {
     }
 
     #[test]
+    fn desktop_jump_decodes_a_late_window_in_a_large_raw_mapping() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let offset = 17 * 1024 * 1024;
+        file.write_all(&[0xc3]).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[0x31, 0xc0, 0xc3]).unwrap();
+        let base = 0x1000;
+        let document = Document::open(
+            file.path().to_owned(),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::X86_64,
+                base,
+            }),
+            None,
+        )
+        .unwrap();
+        let late = base + offset;
+        assert!(document.analysis.is_on_demand());
+        assert!(document.analysis.instruction_index(late).is_none());
+
+        let context = Context::default();
+        let mut app = Zeus::new(
+            &context,
+            Opened {
+                document,
+                project: None,
+            },
+            None,
+        );
+        app.jump(late, None);
+        desktop_frame(&context, &mut app, vec![]);
+        let analysis = &app.document.analysis;
+        let row = &analysis.instructions[analysis.instruction_index(late).unwrap()];
+        assert_eq!(row.mnemonic, "xor");
+        assert_eq!(
+            analysis.layout.file_offset(row.address),
+            Some(offset as usize)
+        );
+        assert_eq!(app.view, View::Disassembly);
+    }
+
+    #[test]
     fn firmware_open_map_navigation_and_projects_preserve_original_offsets() {
         let temp = tempfile::tempdir().unwrap();
         let image = temp.path().join("sensor.img");
@@ -2256,11 +2376,41 @@ mod tests {
         assert!(app.save_project(false));
         assert!(!app.dirty);
 
-        let reopened = open_project(db_path, &mut |_| {}).unwrap();
-        let restored = Zeus::new(&context, reopened, None);
+        let reopened = open_project(db_path.clone(), &mut |_| {}).unwrap();
+        let mut restored = Zeus::new(&context, reopened, None);
         assert_eq!(restored.patches.active_count(), 1);
         assert_eq!(restored.patches.patches()[0].description, "nop main");
         assert!(restored.workstation.type_library.get("Frame").is_some());
+        let db = ZeusDb::open(&db_path).unwrap();
+        let initial = db.get_kv(project::TYPE_LIBRARY_KEY).unwrap().unwrap();
+        let mut remote = restored.workstation.type_library.clone();
+        remote
+            .load_c_header("int external_type_edit(int value);")
+            .unwrap();
+        let updated = serde_json::to_string(&remote).unwrap();
+        assert!(
+            db.compare_exchange_kv(project::TYPE_LIBRARY_KEY, Some(&initial), &updated)
+                .unwrap()
+        );
+        restored.refresh_saved_types().unwrap();
+        assert_eq!(restored.workstation.type_library, remote);
+
+        restored
+            .workstation
+            .type_library
+            .load_c_header("int local_type_edit(int value);")
+            .unwrap();
+        remote
+            .load_c_header("int another_edit(int value);")
+            .unwrap();
+        let later = serde_json::to_string(&remote).unwrap();
+        assert!(
+            db.compare_exchange_kv(project::TYPE_LIBRARY_KEY, Some(&updated), &later)
+                .unwrap()
+        );
+        assert!(restored.refresh_saved_types().is_err());
+        assert!(restored.save_project_types(&db, &db_path).is_err());
+        assert_eq!(db.get_kv(project::TYPE_LIBRARY_KEY).unwrap(), Some(later));
     }
 
     #[test]

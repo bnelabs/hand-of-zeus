@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeus_core::arch::Architecture;
 
+use crate::arm64::{Condition, FlagOperation};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum Space {
     Register,
@@ -152,22 +154,43 @@ pub enum Op {
     Return,
     Phi,
     Nop,
+    /// An ABI or an opaque effect leaves the output without a known value.
+    Clobber,
     Unimplemented,
+    Arm64Flags(FlagOperation),
+    Arm64Condition(Condition),
+    X86Flags(crate::x86::FlagOperation),
+    X86Condition(crate::x86::Condition),
+    /// Divide a double-width x86 dividend. Packs quotient then remainder, or traps.
+    X86Divide {
+        signed: bool,
+    },
+    X86InvalidOpcode,
+    UAddCarry,
+    /// Insert a fixed-width slice at a bit offset into the old output value.
+    InsertBits,
+    Vector(crate::simd::VectorOp),
 }
 
 impl Op {
-    pub fn has_side_effects(self) -> bool {
+    pub fn may_write_memory(self) -> bool {
         matches!(
             self,
-            Self::Store
-                | Self::Branch
-                | Self::CBranch
-                | Self::BranchInd
-                | Self::Call
-                | Self::CallInd
-                | Self::Return
-                | Self::Unimplemented
+            Self::Store | Self::Call | Self::CallInd | Self::Unimplemented
         )
+    }
+
+    pub fn has_side_effects(self) -> bool {
+        self.may_write_memory()
+            || matches!(
+                self,
+                Self::Branch
+                    | Self::CBranch
+                    | Self::BranchInd
+                    | Self::Return
+                    | Self::X86Divide { .. }
+                    | Self::X86InvalidOpcode
+            )
     }
 }
 

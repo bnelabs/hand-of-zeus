@@ -10,5 +10,6 @@ serde.workspace = true
 zeus-analysis.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true
+zeus-formats.workspace = true
 zeus-ir.workspace = true
 zeus-types.workspace = true

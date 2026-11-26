@@ -9,6 +9,7 @@ description = "100% pure-Rust multi-architecture instruction decoders, encoders,
 disarm64.workspace = true
 iced-x86.workspace = true
 raki.workspace = true
+serde.workspace = true
 yaxpeax-arch.workspace = true
 yaxpeax-arch-02 = { package = "yaxpeax-arch", version = "0.2" }
 yaxpeax-arm.workspace = true

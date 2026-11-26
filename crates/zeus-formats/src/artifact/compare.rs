@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::path::Path;
-use zeus_core::{file_title, read_bounded_file, sha256_hex};
+use zeus_core::{ByteSource, file_title, sha256_hex};
 
 const MAX_RANGES: usize = 128;
 
@@ -35,7 +35,8 @@ impl Comparison {
         before_sha256: Option<&str>,
         after_path: &Path,
     ) -> Result<Self, String> {
-        let after = read_bounded_file(after_path)?;
+        let after = ByteSource::open(after_path)
+            .map_err(|error| format!("Could not open {}. {error}", after_path.display()))?;
         let overlap = before.len().min(after.len());
         let mut result = Self {
             before: FileIdentity {
@@ -46,7 +47,9 @@ impl Comparison {
             after: FileIdentity {
                 name: file_title(after_path),
                 size: after.len(),
-                sha256: sha256_hex(&after),
+                sha256: after
+                    .sha256()
+                    .map_err(|error| format!("Could not hash the comparison file. {error}"))?,
             },
             identical: false,
             changed_positions: 0,

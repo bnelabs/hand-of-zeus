@@ -1,7 +1,8 @@
 use crate::{arm64, armv7, mips_avr, riscv, x86};
+use serde::{Deserialize, Serialize};
 use zeus_core::arch::{Architecture, Endian};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Flow {
     Linear,
     Call,
@@ -10,7 +11,7 @@ pub enum Flow {
     Return,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Instruction {
     pub address: u64,
     pub size: u8,
@@ -135,13 +136,35 @@ pub fn immediate(text: &str) -> Option<u64> {
     }
 }
 
-pub(crate) fn signed_immediate(text: &str) -> Option<i64> {
-    let text = text.trim().trim_start_matches('#');
+pub fn signed_immediate(text: &str) -> Option<i64> {
+    let text = text.trim().trim_start_matches(['#', '$']).trim();
     if let Some(negative) = text.strip_prefix('-') {
-        i64::try_from(immediate(negative)?).ok()?.checked_neg()
+        i64::try_from(-i128::from(immediate(negative)?)).ok()
     } else {
         i64::try_from(immediate(text)?).ok()
     }
+}
+
+/// Split a decoded operand list without splitting a memory expression or register list.
+pub fn split_operands(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '[' | '{' | '(' => depth += 1,
+            ']' | '}' | ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if !text.trim().is_empty() {
+        parts.push(text[start..].trim());
+    }
+    parts
 }
 
 pub(crate) fn arm_address_target(

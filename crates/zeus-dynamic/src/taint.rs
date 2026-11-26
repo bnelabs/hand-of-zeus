@@ -441,6 +441,7 @@ pub fn analyze_intervals(
 
     let mut opaque_predicates = Vec::new();
     for block in &func.blocks {
+        let mut subtract_flags = None;
         for insn in &block.insns {
             let a = insn
                 .inputs
@@ -453,6 +454,34 @@ pub fn analyze_intervals(
                 .map(|v| eval(&env, v))
                 .unwrap_or(Interval::TOP);
             let res = match insn.op {
+                Op::X86Flags(kind) => {
+                    subtract_flags =
+                        (kind == zeus_ir::x86::FlagOperation::Subtract).then_some((a, b));
+                    Some(Interval::TOP)
+                }
+                Op::X86Condition(condition) => {
+                    let proof = subtract_flags
+                        .zip(condition.subtraction_comparison())
+                        .and_then(|((left, right), (operation, swap))| {
+                            let (a, b) = if swap { (right, left) } else { (left, right) };
+                            match operation {
+                                Op::ULt if a.max < b.min => Some(true),
+                                Op::ULt if a.min >= b.max => Some(false),
+                                Op::ULe if a.max <= b.min => Some(true),
+                                Op::ULe if a.min > b.max => Some(false),
+                                Op::Eq if a.max < b.min || b.max < a.min => Some(false),
+                                Op::Ne if a.max < b.min || b.max < a.min => Some(true),
+                                _ => None,
+                            }
+                        });
+                    Some(proof.map_or(Interval::range(0, 1), |value| {
+                        Interval::singleton(u64::from(value))
+                    }))
+                }
+                Op::Call | Op::CallInd => {
+                    subtract_flags = None;
+                    insn.output.as_ref().map(|_| Interval::TOP)
+                }
                 Op::Copy | Op::ZExt | Op::Trunc => Some(a),
                 Op::Add => Some(a.add(b)),
                 Op::Sub => Some(a.sub(b)),

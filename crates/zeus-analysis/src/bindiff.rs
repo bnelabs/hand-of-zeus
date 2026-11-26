@@ -37,6 +37,7 @@ pub struct FunctionDiff {
 pub struct BinaryDiff {
     pub before_sha256: String,
     pub after_sha256: String,
+    pub partial: bool,
     pub identical: usize,
     pub modified: usize,
     pub added: usize,
@@ -60,15 +61,20 @@ struct FuncFeatures {
 
 /// Perform structural multi-pass function diffing between two analyzed binaries.
 pub fn diff_analyses(before: &Analysis, after: &Analysis) -> BinaryDiff {
+    let has_code = |analysis: &Analysis, function: &Function| {
+        !analysis.is_on_demand() || analysis.has_loaded_body(function.start)
+    };
     let left: Vec<FuncFeatures> = before
         .functions
         .iter()
+        .filter(|function| has_code(before, function))
         .enumerate()
         .map(|(i, f)| extract_features(before, i, f))
         .collect();
     let right: Vec<FuncFeatures> = after
         .functions
         .iter()
+        .filter(|function| has_code(after, function))
         .enumerate()
         .map(|(i, f)| extract_features(after, i, f))
         .collect();
@@ -207,6 +213,7 @@ pub fn diff_analyses(before: &Analysis, after: &Analysis) -> BinaryDiff {
     BinaryDiff {
         before_sha256: before.hash.clone(),
         after_sha256: after.hash.clone(),
+        partial: before.is_on_demand() || after.is_on_demand(),
         identical,
         modified,
         added,

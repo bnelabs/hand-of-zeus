@@ -1,7 +1,8 @@
-use super::{Operands, Test, assign, atom};
-use crate::frame::{Frame, intel_base};
+use super::{Operands, Test, assign, atom, frame_address};
 use zeus_arch::decode::Instruction;
+use zeus_arch::x86::operand_width as width;
 use zeus_core::arch::Architecture;
+use zeus_ir::frame::{Frame, intel_base};
 
 pub(super) fn lower(
     arch: Architecture,
@@ -170,7 +171,7 @@ fn location(arch: Architecture, row: &Instruction, frame: Frame, operand: &str) 
     let address = if inner.starts_with("rip") {
         format!("0x{:X}", row.data_target?)
     } else if let Some((base, offset)) = intel_base(address) {
-        frame.address(arch, base, offset)
+        frame_address(frame, arch, base, offset)
     } else {
         inner.to_string()
     };
@@ -181,44 +182,5 @@ fn location(arch: Architecture, row: &Instruction, frame: Frame, operand: &str) 
         Some(format!("{segment}_base + ({address})"))
     } else {
         Some(address)
-    }
-}
-
-pub fn width(operand: &str) -> Option<u16> {
-    if operand.contains('[') {
-        return match operand.split_whitespace().next()? {
-            "byte" => Some(8),
-            "word" => Some(16),
-            "dword" => Some(32),
-            "qword" => Some(64),
-            "xmmword" | "oword" => Some(128),
-            "ymmword" => Some(256),
-            "zmmword" => Some(512),
-            _ => None,
-        };
-    }
-    match operand {
-        "al" | "ah" | "bl" | "bh" | "cl" | "ch" | "dl" | "dh" | "sil" | "dil" | "bpl" | "spl" => {
-            Some(8)
-        }
-        "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" | "sp" => Some(16),
-        "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp" => Some(32),
-        "rax" | "rbx" | "rcx" | "rdx" | "rsi" | "rdi" | "rbp" | "rsp" => Some(64),
-        _ => {
-            let register = operand.strip_prefix('r')?;
-            let digits = register
-                .find(|ch: char| !ch.is_ascii_digit())
-                .unwrap_or(register.len());
-            if !(8..=15).contains(&register[..digits].parse::<u8>().ok()?) {
-                return None;
-            }
-            match &register[digits..] {
-                "b" => Some(8),
-                "w" => Some(16),
-                "d" => Some(32),
-                "" => Some(64),
-                _ => None,
-            }
-        }
     }
 }

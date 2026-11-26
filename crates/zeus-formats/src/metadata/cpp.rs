@@ -1,0 +1,720 @@
+use super::{read_cstr, read_u32_at, read_word_at};
+use crate::demangle;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+};
+use zeus_core::arch::{Endian, Layout};
+
+const MAX_CLASSES: usize = 32_768;
+const MAX_BASES: usize = 512;
+const MAX_VTABLE_WORDS: usize = 4096;
+const MAX_PE_RELOCATIONS: usize = 2_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CppAbi {
+    Itanium,
+    Msvc,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CppClass {
+    pub name: String,
+    pub abi: CppAbi,
+    pub type_info: u64,
+    pub file_offset: usize,
+    pub bases: Vec<CppBase>,
+    pub vtables: Vec<CppVtable>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CppBase {
+    pub name: String,
+    pub type_info: u64,
+    pub public: bool,
+    pub location: CppBaseLocation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CppBaseLocation {
+    Object {
+        offset: i64,
+    },
+    ItaniumVirtual {
+        vtable_offset: i64,
+    },
+    MsvcVirtual {
+        member_offset: i32,
+        vbptr_offset: i32,
+        vbtable_offset: i32,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CppVtable {
+    pub address_point: u64,
+    pub file_offset: usize,
+    pub offset_to_top: i64,
+    pub slots: Vec<CppVirtualSlot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CppVirtualSlot {
+    pub offset: u64,
+    pub target: Option<u64>,
+    pub symbol: Option<String>,
+}
+
+pub(super) fn recover(bytes: &[u8], layout: &Layout) -> Vec<CppClass> {
+    let width = u64::from(layout.bits / 8);
+    if !matches!(width, 4 | 8) {
+        return Vec::new();
+    }
+    let image = Image {
+        bytes,
+        layout,
+        width,
+        imports: ChainedImports::new(bytes, layout),
+    };
+    match layout.format {
+        "Mach-O" | "ELF" => itanium_classes(&image),
+        "PE" => msvc_classes(&image),
+        _ => Vec::new(),
+    }
+}
+
+struct Image<'a> {
+    bytes: &'a [u8],
+    layout: &'a Layout,
+    width: u64,
+    imports: Option<ChainedImports<'a>>,
+}
+
+/// Resolve a chained import ordinal at a compiler-generated Mach-O GOT slot.
+pub(crate) fn macho_got_import(file: &[u8], layout: &Layout, address: u64) -> Option<String> {
+    let section = layout.section(address)?;
+    if layout.format != "Mach-O"
+        || layout.bits != 64
+        || !matches!(
+            section.name.as_str(),
+            "__got" | "__auth_got" | "__la_symbol_ptr"
+        )
+        || !(address - section.address).is_multiple_of(8)
+    {
+        return None;
+    }
+    let image = Image {
+        bytes: file,
+        layout,
+        width: 8,
+        imports: ChainedImports::new(file, layout),
+    };
+    let word = image.word(address)?;
+    image.import(word).map(str::to_owned)
+}
+
+impl Image<'_> {
+    fn data(&self, address: u64, length: usize) -> Option<&[u8]> {
+        let section = self
+            .layout
+            .sections
+            .iter()
+            .find(|section| section.contains_file_address(address))?;
+        let delta = usize::try_from(address - section.address).ok()?;
+        let max = section.file_size.checked_sub(delta)?;
+        if length > max {
+            return None;
+        }
+        let offset = self
+            .layout
+            .slice
+            .start
+            .checked_add(section.offset)?
+            .checked_add(delta)?;
+        self.bytes.get(offset..offset.checked_add(length)?)
+    }
+
+    fn u32(&self, address: u64) -> Option<u32> {
+        read_u32_at(self.data(address, 4)?, 0, self.layout.endian)
+    }
+
+    fn word(&self, address: u64) -> Option<u64> {
+        read_word_at(
+            self.data(address, self.width as usize)?,
+            0,
+            self.width as usize,
+            self.layout.endian,
+        )
+    }
+
+    fn signed(&self, word: u64) -> i64 {
+        if self.width == 8 {
+            word as i64
+        } else {
+            i64::from(word as i32)
+        }
+    }
+
+    fn pointer(&self, address: u64) -> Option<u64> {
+        let raw = self.word(address)?;
+        if raw == 0 || self.import(raw).is_some() {
+            return None;
+        }
+        if self.layout.file_offset(raw).is_some() {
+            return Some(raw);
+        }
+        if self.imports.is_some() {
+            let target = if self.arm64e() {
+                if raw >> 63 == 0 {
+                    raw & ((1 << 43) - 1)
+                } else {
+                    raw & 0xffff_ffff
+                }
+            } else {
+                raw & ((1 << 36) - 1)
+            };
+            let relative = self.layout.image_base?.checked_add(target);
+            return [Some(target), relative]
+                .into_iter()
+                .flatten()
+                .find(|&address| self.layout.file_offset(address).is_some());
+        }
+        None
+    }
+
+    fn arm64e(&self) -> bool {
+        self.layout
+            .subtype
+            .as_deref()
+            .is_some_and(|name| name.starts_with("arm64e"))
+    }
+
+    fn import(&self, word: u64) -> Option<&str> {
+        let imports = self.imports.as_ref()?;
+        let ordinal = if self.arm64e() {
+            if word & (1 << 62) == 0 {
+                return None;
+            }
+            // Bits 16–23 are zero in the 16-bit variant.
+            word & 0x00ff_ffff
+        } else {
+            if word & (1 << 63) == 0 {
+                return None;
+            }
+            word & 0x00ff_ffff
+        };
+        imports.name(ordinal as usize)
+    }
+
+    fn code(&self, address: u64) -> bool {
+        self.layout
+            .sections
+            .iter()
+            .any(|section| section.executable && section.contains_file_address(address))
+    }
+
+    fn string(&self, address: u64) -> Option<String> {
+        let section = self
+            .layout
+            .sections
+            .iter()
+            .find(|section| section.contains_file_address(address))?;
+        let length = (section.file_size as u64 - (address - section.address)).min(2048) as usize;
+        read_cstr(self.data(address, length)?, 0, length)
+    }
+
+    fn table(
+        &self,
+        address_point: u64,
+        offset_to_top: i64,
+        limit: u64,
+        symbols: &BTreeMap<u64, &str>,
+    ) -> Option<CppVtable> {
+        let mut slots = Vec::new();
+        for index in 0..MAX_VTABLE_WORDS as u64 {
+            let offset = index * self.width;
+            let Some(address) = address_point
+                .checked_add(offset)
+                .filter(|&addr| addr < limit)
+            else {
+                break;
+            };
+            let Some(word) = self.word(address) else {
+                break;
+            };
+            let target = self.pointer(address).filter(|&target| self.code(target));
+            let symbol = target
+                .and_then(|target| symbols.get(&target).copied())
+                .or_else(|| self.import(word));
+            if target.is_none() && symbol.is_none() {
+                break;
+            }
+            slots.push(CppVirtualSlot {
+                offset,
+                target,
+                symbol: symbol.map(demangle::display_name),
+            });
+        }
+        if slots.is_empty() {
+            return None;
+        }
+        Some(CppVtable {
+            address_point,
+            file_offset: self.layout.file_offset(address_point)?,
+            offset_to_top,
+            slots,
+        })
+    }
+}
+
+struct ChainedImports<'a> {
+    records: &'a [u8],
+    strings: &'a [u8],
+    stride: usize,
+    endian: Endian,
+}
+
+impl<'a> ChainedImports<'a> {
+    fn new(bytes: &'a [u8], layout: &Layout) -> Option<Self> {
+        let data = bytes
+            .get(layout.slice.clone())?
+            .get(layout.macho_chained_fixups.clone()?)?;
+        let word = |offset| read_u32_at(data, offset, layout.endian);
+        if word(0)? != 0 || word(24)? != 0 {
+            return None;
+        }
+        let offset = word(8)? as usize;
+        let strings = data.get(word(12)? as usize..)?;
+        let count = word(16)? as usize;
+        let stride = match word(20)? {
+            1 => 4,
+            2 => 8,
+            3 => 16,
+            _ => return None,
+        };
+        let records = data.get(offset..offset.checked_add(count.checked_mul(stride)?)?)?;
+        Some(Self {
+            records,
+            strings,
+            stride,
+            endian: layout.endian,
+        })
+    }
+
+    fn name(&self, ordinal: usize) -> Option<&'a str> {
+        let at = ordinal.checked_mul(self.stride)?;
+        let start = if self.stride == 16 {
+            (read_word_at(self.records, at, 8, self.endian)? >> 32) as usize
+        } else {
+            (read_u32_at(self.records, at, self.endian)? >> 9) as usize
+        };
+        let rest = self.strings.get(start..)?;
+        let end = rest.iter().take(4096).position(|&byte| byte == 0)?;
+        std::str::from_utf8(&rest[..end])
+            .ok()
+            .filter(|name| !name.is_empty())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ItaniumKind {
+    Class,
+    Single,
+    Multiple,
+}
+
+fn abi_type_info(symbol: &str) -> Option<ItaniumKind> {
+    match symbol.trim_start_matches('_') {
+        "ZTVN10__cxxabiv117__class_type_infoE" => Some(ItaniumKind::Class),
+        "ZTVN10__cxxabiv120__si_class_type_infoE" => Some(ItaniumKind::Single),
+        "ZTVN10__cxxabiv121__vmi_class_type_infoE" => Some(ItaniumKind::Multiple),
+        _ => None,
+    }
+}
+
+fn itanium_name(mangled: &str) -> Option<String> {
+    demangle::demangle(mangled)?
+        .strip_prefix("typeinfo for ")
+        .map(str::to_owned)
+}
+
+fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
+    let symbols: BTreeMap<_, _> = image
+        .layout
+        .symbols
+        .iter()
+        .filter_map(|symbol| Some((symbol.address?, symbol.name.as_str())))
+        .collect();
+    let type_symbols: BTreeMap<_, _> = image
+        .layout
+        .symbols
+        .iter()
+        .filter_map(|symbol| {
+            let name = symbol.name.trim_start_matches('_').strip_prefix("ZTI")?;
+            if !name.starts_with(|character: char| {
+                character.is_ascii_digit() || matches!(character, 'N' | 'Z')
+            }) {
+                return None;
+            }
+            Some((symbol.address?, symbol))
+        })
+        .collect();
+    let abi_tables: BTreeMap<_, _> = image
+        .layout
+        .symbols
+        .iter()
+        .filter_map(|symbol| {
+            Some((
+                symbol.address?.checked_add(2 * image.width)?,
+                abi_type_info(&symbol.name)?,
+            ))
+        })
+        .collect();
+    let name_at = |address| {
+        if let Some(symbol) = type_symbols.get(&address) {
+            return itanium_name(&symbol.name);
+        }
+        let name = image.string(image.pointer(address.checked_add(image.width)?)?)?;
+        itanium_name(&format!("_ZTI{}", name.trim_start_matches('*')))
+    };
+    let mut classes = BTreeMap::new();
+    for (&address, symbol) in type_symbols.iter().take(MAX_CLASSES) {
+        let Some(file_offset) = image.layout.file_offset(address) else {
+            continue;
+        };
+        let Some(name) = name_at(address) else {
+            continue;
+        };
+        let kind = image
+            .word(address)
+            .and_then(|word| image.import(word).and_then(abi_type_info))
+            .or_else(|| {
+                image
+                    .pointer(address)
+                    .and_then(|pointer| abi_tables.get(&pointer).copied())
+            })
+            .or_else(|| match symbol.size {
+                size if size == 2 * image.width => Some(ItaniumKind::Class),
+                size if image.layout.format == "ELF" && size == 3 * image.width => {
+                    Some(ItaniumKind::Single)
+                }
+                size if image.layout.format == "ELF" && size >= 4 * image.width + 8 => {
+                    Some(ItaniumKind::Multiple)
+                }
+                _ => None,
+            });
+        let Some(kind) = kind else { continue };
+        let bases = (|| -> Option<Vec<CppBase>> {
+            let extra = address.checked_add(2 * image.width)?;
+            match kind {
+                ItaniumKind::Class => Some(Vec::new()),
+                ItaniumKind::Single => {
+                    let base = image.pointer(extra)?;
+                    if address == base {
+                        return None;
+                    }
+                    Some(vec![CppBase {
+                        name: name_at(base)?,
+                        type_info: base,
+                        public: true,
+                        location: CppBaseLocation::Object { offset: 0 },
+                    }])
+                }
+                ItaniumKind::Multiple => {
+                    let count = image.u32(extra.checked_add(4)?)? as usize;
+                    if !(1..=MAX_BASES).contains(&count) {
+                        return None;
+                    }
+                    let length = 2 * image.width + 8 + count as u64 * 2 * image.width;
+                    if symbol.size != 0 && length > symbol.size {
+                        return None;
+                    }
+                    let mut entries = Vec::new();
+                    for i in 0..count as u64 {
+                        let field = extra.checked_add(8 + i * 2 * image.width)?;
+                        let base = image.pointer(field)?;
+                        if base == address {
+                            return None;
+                        }
+                        let flags = image.word(field.checked_add(image.width)?)?;
+                        let offset = image.signed(flags) >> 8;
+                        let location = if flags & 1 != 0 {
+                            CppBaseLocation::ItaniumVirtual {
+                                vtable_offset: offset,
+                            }
+                        } else {
+                            CppBaseLocation::Object { offset }
+                        };
+                        entries.push(CppBase {
+                            name: name_at(base)?,
+                            type_info: base,
+                            public: flags & 2 != 0,
+                            location,
+                        });
+                    }
+                    Some(entries)
+                }
+            }
+        })();
+        let Some(bases) = bases else { continue };
+        classes.insert(
+            address,
+            CppClass {
+                name,
+                abi: CppAbi::Itanium,
+                type_info: address,
+                file_offset,
+                bases,
+                vtables: Vec::new(),
+            },
+        );
+    }
+    for symbol in image
+        .layout
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.name.trim_start_matches('_').starts_with("ZTV"))
+    {
+        let Some(address) = symbol.address else {
+            continue;
+        };
+        let size = if symbol.size > 0 {
+            symbol.size
+        } else {
+            let section_end = image
+                .layout
+                .section(address)
+                .map(|section| section.address.saturating_add(section.file_size as u64));
+            let next = symbols
+                .range((Bound::Excluded(address), Bound::Unbounded))
+                .next()
+                .map(|(&next, _)| next);
+            let Some(end) = section_end.into_iter().chain(next).min() else {
+                continue;
+            };
+            end.saturating_sub(address)
+        };
+        let limit = address.saturating_add(size.min(MAX_VTABLE_WORDS as u64 * image.width));
+        let Some(expected) = demangle::demangle(&symbol.name)
+            .and_then(|name| name.strip_prefix("vtable for ").map(str::to_owned))
+        else {
+            continue;
+        };
+        for header in (address..limit).step_by(image.width as usize) {
+            let Some(type_slot) = header.checked_add(image.width) else {
+                break;
+            };
+            let Some(type_info) = image.pointer(type_slot) else {
+                continue;
+            };
+            let Some(class) = classes
+                .get_mut(&type_info)
+                .filter(|class| class.name == expected)
+            else {
+                continue;
+            };
+            let Some(offset) = image
+                .word(header)
+                .map(|offset| image.signed(offset))
+                .filter(|offset| (-0x1000_0000..=0).contains(offset))
+            else {
+                continue;
+            };
+            let Some(point) = type_slot.checked_add(image.width) else {
+                break;
+            };
+            if let Some(table) = image.table(point, offset, limit, &symbols) {
+                class.vtables.push(table);
+            }
+        }
+    }
+    classes.into_values().collect()
+}
+
+fn msvc_type_name(image: &Image<'_>, address: u64) -> Option<String> {
+    let decorated = image.string(address.checked_add(2 * image.width)?)?;
+    let kind = decorated.strip_prefix(".?")?.as_bytes().get(1).copied()?;
+    if !matches!(kind, b'U' | b'V' | b'T') {
+        return None;
+    }
+    demangle::msvc_descriptor_name(decorated.strip_prefix('.')?)
+}
+
+fn pe_slots(image: &Image<'_>, mut visit: impl FnMut(u64)) {
+    let Some((base, range)) = image
+        .layout
+        .image_base
+        .zip(image.layout.pe_base_relocations.clone())
+    else {
+        return;
+    };
+    let Some(data) = image
+        .bytes
+        .get(image.layout.slice.clone())
+        .and_then(|bytes| bytes.get(range))
+    else {
+        return;
+    };
+    let mut pos = 0;
+    let mut remaining = MAX_PE_RELOCATIONS;
+    while remaining > 0 {
+        let Some((rva, length)) =
+            read_u32_at(data, pos, Endian::Little).zip(read_u32_at(data, pos + 4, Endian::Little))
+        else {
+            break;
+        };
+        let len = length as usize;
+        if len < 8 || !len.is_multiple_of(2) {
+            break;
+        }
+        let Some(block) = data.get(pos..pos.saturating_add(len)) else {
+            break;
+        };
+        pos += len;
+        let (entries, _) = block[8..].as_chunks::<2>();
+        for &bytes in entries.iter().take(remaining) {
+            let word = u16::from_le_bytes(bytes);
+            let ty = word >> 12;
+            if ((image.width == 8 && ty == 10) || (image.width == 4 && ty == 3))
+                && let Some(address) = base.checked_add(u64::from(rva) + u64::from(word & 0xfff))
+            {
+                visit(address);
+            }
+        }
+        remaining = remaining.saturating_sub(entries.len());
+    }
+}
+
+fn msvc_classes(image: &Image<'_>) -> Vec<CppClass> {
+    let Some(base) = image.layout.image_base else {
+        return Vec::new();
+    };
+    let relative = image.width == 8;
+    let reference = |address| {
+        let word = u64::from(image.u32(address)?);
+        if word == 0 {
+            None
+        } else if relative {
+            base.checked_add(word)
+        } else {
+            Some(word)
+        }
+    };
+    let mut slots = BTreeSet::new();
+    let symbols: BTreeMap<_, _> = image
+        .layout
+        .symbols
+        .iter()
+        .filter_map(|symbol| Some((symbol.address?, symbol.name.as_str())))
+        .collect();
+    for (&address, name) in &symbols {
+        if name.starts_with("??_7") {
+            slots.extend(address.checked_sub(image.width));
+        }
+    }
+    pe_slots(image, |address| {
+        if !image.code(address)
+            && let Some(point) = address.checked_add(image.width)
+            && image
+                .pointer(point)
+                .is_some_and(|target| image.code(target))
+        {
+            slots.insert(address);
+        }
+    });
+    let mut classes = BTreeMap::<u64, CppClass>::new();
+    for slot in slots {
+        let found = (|| -> Option<(u64, i64, u64)> {
+            let point = slot.checked_add(image.width)?;
+            let col = image.pointer(slot)?;
+            if image.u32(col)? != u32::from(relative) {
+                return None;
+            }
+            if relative && reference(col.checked_add(20)?) != Some(col) {
+                return None;
+            }
+            let type_info = reference(col.checked_add(12)?)?;
+            if !classes.contains_key(&type_info) {
+                if classes.len() >= MAX_CLASSES {
+                    return None;
+                }
+                let name = msvc_type_name(image, type_info)?;
+                let hierarchy = reference(col.checked_add(16)?)?;
+                if image.u32(hierarchy)? != 0 {
+                    return None;
+                }
+                let count = image.u32(hierarchy.checked_add(8)?)? as usize;
+                if !(1..=MAX_BASES).contains(&count) {
+                    return None;
+                }
+                let array = reference(hierarchy.checked_add(12)?)?;
+                let own = reference(array)?;
+                if reference(own)? != type_info
+                    || image.u32(own.checked_add(4)?)? as usize != count - 1
+                {
+                    return None;
+                }
+                let mut bases = Vec::new();
+                let mut i = 1;
+                while i < count {
+                    let item = reference(array.checked_add(i as u64 * 4)?)?;
+                    let descriptor = reference(item)?;
+                    let nested = image.u32(item.checked_add(4)?)? as usize;
+                    if nested >= count - i || descriptor == type_info {
+                        return None;
+                    }
+                    let member = image.u32(item.checked_add(8)?)? as i32;
+                    let vbptr = image.u32(item.checked_add(12)?)? as i32;
+                    let vdisp = image.u32(item.checked_add(16)?)? as i32;
+                    let flags = image.u32(item.checked_add(20)?)?;
+                    let location = if vbptr == -1 {
+                        CppBaseLocation::Object {
+                            offset: i64::from(member),
+                        }
+                    } else {
+                        CppBaseLocation::MsvcVirtual {
+                            member_offset: member,
+                            vbptr_offset: vbptr,
+                            vbtable_offset: vdisp,
+                        }
+                    };
+                    bases.push(CppBase {
+                        name: msvc_type_name(image, descriptor)?,
+                        type_info: descriptor,
+                        public: flags & 5 == 0,
+                        location,
+                    });
+                    i += nested + 1;
+                }
+                classes.insert(
+                    type_info,
+                    CppClass {
+                        name,
+                        abi: CppAbi::Msvc,
+                        type_info,
+                        file_offset: image.layout.file_offset(type_info)?,
+                        bases,
+                        vtables: Vec::new(),
+                    },
+                );
+            }
+            Some((
+                type_info,
+                -i64::from(image.u32(col.checked_add(4)?)?),
+                point,
+            ))
+        })();
+        if let Some((type_info, offset, point)) = found
+            && let Some(table) = image.table(point, offset, u64::MAX, &symbols)
+        {
+            classes.get_mut(&type_info).unwrap().vtables.push(table);
+        }
+    }
+    classes
+        .into_values()
+        .filter(|class| !class.vtables.is_empty())
+        .collect()
+}

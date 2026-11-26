@@ -68,13 +68,14 @@ pub struct EmulatedDebugSession {
 }
 
 impl EmulatedDebugSession {
-    pub fn new(func: ZirFunction, emulator: ZirEmulator) -> Self {
+    pub fn new(func: ZirFunction, mut emulator: ZirEmulator) -> Self {
         let addr_to_block = func
             .blocks
             .iter()
             .map(|b| (b.start_address, b.id))
             .collect();
         let entry = func.entry;
+        emulator.reset_frame();
         Self {
             func,
             addr_to_block,

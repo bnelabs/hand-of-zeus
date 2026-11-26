@@ -11,6 +11,7 @@ serde.workspace = true
 zeus-analysis.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true
+zeus-formats.workspace = true
 zeus-ir.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

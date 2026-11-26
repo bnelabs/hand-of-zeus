@@ -1,10 +1,11 @@
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
+mod support;
 
 struct Client {
     child: Child,
@@ -15,7 +16,7 @@ struct Client {
 
 impl Client {
     fn start(args: &[&OsStr]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zeus"))
+        let mut child = Command::new(support::ZEUS_CLI)
             .arg("--mcp")
             .args(args)
             .stdin(Stdio::piped())
@@ -92,6 +93,173 @@ impl Drop for Client {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn opens_large_pe_and_materializes_a_late_unwind_function() {
+    const TEXT_OFFSET: usize = 256 * 1024 * 1024 + 0x1000;
+    const TEXT_RVA: u32 = 0x1000;
+    const PDATA_OFFSET: usize = 0x400;
+    const PDATA_RVA: u32 = 0x2000;
+    const FUNCTIONS: u32 = 24;
+    const IMAGE_BASE: u64 = 0x140000000;
+    let mut headers = [0u8; 0x600];
+    headers[..2].copy_from_slice(b"MZ");
+    headers[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+    headers[0x80..0x84].copy_from_slice(b"PE\0\0");
+    headers[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
+    headers[0x86..0x88].copy_from_slice(&2_u16.to_le_bytes());
+    headers[0x94..0x96].copy_from_slice(&0xf0_u16.to_le_bytes());
+    headers[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
+    headers[0xa8..0xac].copy_from_slice(&TEXT_RVA.to_le_bytes());
+    headers[0xb0..0xb8].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+    headers[0x104..0x108].copy_from_slice(&4_u32.to_le_bytes());
+    headers[0x120..0x124].copy_from_slice(&PDATA_RVA.to_le_bytes());
+    headers[0x124..0x128].copy_from_slice(&(FUNCTIONS * 12).to_le_bytes());
+
+    let mut section =
+        |index: usize, name: &[u8; 8], rva: u32, offset: usize, length: u32, flags: u32| {
+            let at = 0x188 + index * 40;
+            headers[at..at + 8].copy_from_slice(name);
+            headers[at + 8..at + 12].copy_from_slice(&length.to_le_bytes());
+            headers[at + 12..at + 16].copy_from_slice(&rva.to_le_bytes());
+            headers[at + 16..at + 20].copy_from_slice(&length.to_le_bytes());
+            headers[at + 20..at + 24].copy_from_slice(&(offset as u32).to_le_bytes());
+            headers[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
+        };
+    section(
+        0,
+        b".text\0\0\0",
+        TEXT_RVA,
+        TEXT_OFFSET,
+        FUNCTIONS * 16,
+        0x6000_0020,
+    );
+    section(
+        1,
+        b".pdata\0\0",
+        PDATA_RVA,
+        PDATA_OFFSET,
+        FUNCTIONS * 12,
+        0x4000_0040,
+    );
+
+    let mut text = Vec::new();
+    for index in 0..FUNCTIONS {
+        let at = PDATA_OFFSET + index as usize * 12;
+        let rva = TEXT_RVA + index * 16;
+        headers[at..at + 4].copy_from_slice(&rva.to_le_bytes());
+        headers[at + 4..at + 8].copy_from_slice(&(rva + 6).to_le_bytes());
+        if index == FUNCTIONS - 2 {
+            text.extend([0xe8, 11, 0, 0, 0, 0xc3]);
+        } else if index == FUNCTIONS - 1 {
+            // lea rax, [rcx + rdx + 0x7f]; ret. Reads two Win64 arguments.
+            text.extend([0x48, 0x8d, 0x44, 0x11, 0x7f, 0xc3]);
+        } else {
+            text.extend([0xb8, index as u8, 0, 0, 0, 0xc3]);
+        }
+        text.extend([0xcc; 10]);
+    }
+
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&headers).unwrap();
+    file.seek(SeekFrom::Start(TEXT_OFFSET as u64)).unwrap();
+    file.write_all(&text).unwrap();
+    let mut client = Client::start(&[file.path().as_os_str()]);
+    client.initialize("2025-11-25");
+
+    let initial = client.data("zeus_overview", json!({}));
+    assert_eq!(initial["format"], "PE");
+    assert_eq!(initial["file_bytes"], TEXT_OFFSET + text.len());
+    assert_eq!(initial["coverage"]["code_mode"], "on_demand");
+    assert_eq!(initial["coverage"]["functions"], FUNCTIONS);
+    assert!(initial["coverage"]["instructions"].as_u64().unwrap() < u64::from(FUNCTIONS * 2));
+
+    let offset = TEXT_OFFSET + (FUNCTIONS as usize - 1) * 16;
+    let location = format!(
+        "0x{:X}",
+        IMAGE_BASE + u64::from(TEXT_RVA + (FUNCTIONS - 1) * 16)
+    );
+    let assembly = client.data(
+        "zeus_function",
+        json!({"location": location, "view": "assembly"}),
+    );
+    assert_eq!(assembly["function"]["start"]["file_offset"], offset);
+    assert_eq!(assembly["items"].as_array().unwrap().len(), 2);
+    let original = client.data("zeus_bytes", json!({"file_offset": offset, "length": 6}));
+    assert_eq!(original["bytes_hex"], "488d44117fc3");
+    assert_eq!(original["address"], location);
+    drop(client);
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("large.zeusdb");
+    let indexed = Command::new(support::ZEUS_CLI)
+        .args([
+            OsStr::new("index"),
+            OsStr::new("--output"),
+            project.as_os_str(),
+            file.path().as_os_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        indexed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&indexed.stderr)
+    );
+    let indexed: Value = serde_json::from_slice(&indexed.stdout).unwrap();
+    assert_eq!(indexed["coverage"]["functions"], FUNCTIONS);
+    assert_eq!(indexed["coverage"]["instructions"], FUNCTIONS * 2);
+    let mut client = Client::start(&[OsStr::new("--project"), project.as_os_str()]);
+    client.initialize("2025-11-25");
+    let reopened = client.data("zeus_overview", json!({}));
+    assert_eq!(reopened["coverage"]["instructions"], 0);
+    assert_eq!(reopened["coverage"]["project_index"], indexed["coverage"]);
+    let caller = format!(
+        "0x{:X}",
+        IMAGE_BASE + u64::from(TEXT_RVA + (FUNCTIONS - 2) * 16)
+    );
+    let pseudocode = client.data("zeus_decompile_ssa", json!({"location": caller}));
+    let lines = pseudocode["lines"].as_array().unwrap();
+    assert!(
+        lines.iter().any(|line| {
+            line["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("(arg0, arg1)"))
+        }),
+        "{lines:?}"
+    );
+    let coverage = client.data("zeus_overview", json!({}));
+    assert_eq!(coverage["coverage"]["instructions"], 2);
+    let executed = client.data(
+        "zeus_emulate",
+        json!({"location": caller, "registers": {"rcx": 11, "rdx": 17}}),
+    );
+    assert_eq!(executed["stop_reason"], json!({"Returned": 155}));
+    assert_eq!(executed["unlifted_steps"], 0);
+    let coverage = client.data("zeus_overview", json!({}));
+    assert_eq!(coverage["coverage"]["instructions"], 2);
+    let structured = client.data(
+        "zeus_decompile_ssa",
+        json!({"location": caller, "hir_page": {"limit": 1}, "expression_page": {"limit": 1}}),
+    );
+    assert_eq!(structured["lines"], pseudocode["lines"]);
+    assert_eq!(
+        structured["hir"]["statements"]["items"][0]["parent"],
+        Value::Null
+    );
+    assert_eq!(structured["hir"]["statements"]["next_offset"], 1);
+    assert_eq!(structured["hir"]["expressions"]["items"][0]["id"], 0);
+    assert_eq!(structured["hir"]["expressions"]["next_offset"], 1);
+    let refs = client.data("zeus_references", json!({"location": location}));
+    assert_eq!(refs["total"], 1);
+    assert_eq!(refs["items"][0]["from"]["file_offset"], offset - 16);
+    let blocks = client.data(
+        "zeus_function",
+        json!({"location": location, "view": "blocks"}),
+    );
+    assert_eq!(blocks["scope"], "project_index");
+    assert_eq!(blocks["items"][0]["start"]["file_offset"], offset);
 }
 
 #[test]

@@ -9,10 +9,10 @@ bundle="$target/$bundle_name"
 cd "$app_dir"
 profile=${ZEUS_PROFILE:-release}
 if [ "$profile" = "debug" ]; then
-    cargo build -p zeus --bin zeus --target-dir "$target" >&2
+    cargo build -p zeus --bin zeus --bin zeus-headless --target-dir "$target" >&2
     binary="$target/debug/zeus"
 else
-    cargo build --release -p zeus --bin zeus --target-dir "$target" >&2
+    cargo build --release -p zeus --bin zeus --bin zeus-headless --target-dir "$target" >&2
     binary="$target/release/zeus"
 fi
 staging=$(mktemp -d "$target/hoz-bundle.XXXXXX")
@@ -44,8 +44,10 @@ destination.write_bytes(struct.pack(">4sI", b"icns", len(icon) + 8) + icon)
 PY
 cp macos/Info.plist "$contents/Info.plist"
 cp "$binary" "$contents/MacOS/zeus"
+cp "$(dirname "$binary")/zeus-headless" "$contents/MacOS/zeus-headless"
 cp CREDITS.md "$contents/Resources/Credits.txt"
 staged_bundle=$(dirname "$contents")
+codesign --force --sign - "$contents/MacOS/zeus-headless" >&2
 codesign --force --sign - "$staged_bundle" >&2
 
 if [ -e "$bundle" ]; then

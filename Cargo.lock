@@ -6719,7 +6719,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "yara-x",
  "zeus-arch",
  "zeus-core",
@@ -6735,6 +6734,7 @@ dependencies = [
  "disarm64",
  "iced-x86",
  "raki",
+ "serde",
  "yaxpeax-arch 0.2.8",
  "yaxpeax-arch 0.3.3",
  "yaxpeax-arm",
@@ -6746,10 +6746,12 @@ dependencies = [
 name = "zeus-core"
 version = "0.2.0"
 dependencies = [
+ "memmap2",
  "redb",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "tempfile",
 ]
 
@@ -6761,6 +6763,7 @@ dependencies = [
  "zeus-analysis",
  "zeus-arch",
  "zeus-core",
+ "zeus-formats",
  "zeus-ir",
  "zeus-types",
 ]
@@ -6776,6 +6779,7 @@ dependencies = [
  "zeus-analysis",
  "zeus-arch",
  "zeus-core",
+ "zeus-formats",
  "zeus-ir",
 ]
 
@@ -6812,7 +6816,7 @@ dependencies = [
  "rustc-demangle",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "zeus-core",
 ]
 
@@ -6847,7 +6851,10 @@ dependencies = [
 name = "zeus-types"
 version = "0.2.0"
 dependencies = [
+ "redb",
  "serde",
+ "serde_json",
+ "tempfile",
  "zeus-core",
  "zeus-formats",
 ]

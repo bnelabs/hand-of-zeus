@@ -1,11 +1,13 @@
 use super::{Launch, TOOLS, session::Session, tools_list};
-use serde_json::{Value, json};
-use std::io::{self, BufRead, Read, Write};
+use serde::Serialize;
+use serde_json::{Value, json, value::RawValue};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
-pub fn serve(mut input: impl BufRead, mut output: impl Write, launch: Launch) -> io::Result<()> {
+pub fn serve(mut input: impl BufRead, output: impl Write, launch: Launch) -> io::Result<()> {
+    let mut output = BufWriter::new(output);
     let mut session = Session::new(launch);
     let mut version = None;
     let mut line = Vec::new();
@@ -137,23 +139,13 @@ fn request_result(
                 },
             );
             write_result?;
-            let result = match result {
-                Ok(value) => {
-                    let mut result = json!({
-                        "content": [{"type": "text", "text": value.to_string()}],
-                        "isError": false
-                    });
-                    if matches!(*version, Some("2025-06-18" | "2025-11-25")) {
-                        result["structuredContent"] = value;
-                    }
-                    result
-                }
-                Err(message) => json!({
-                    "content": [{"type": "text", "text": message}],
-                    "isError": true
-                }),
-            };
-            success(id, result)
+            send_tool_result(
+                output,
+                id,
+                result,
+                matches!(*version, Some("2025-06-18" | "2025-11-25")),
+            )?;
+            return Ok(None);
         }
         _ => error(id, -32601, "Method not supported."),
     };
@@ -165,15 +157,112 @@ fn token(value: &Value) -> bool {
 }
 
 fn success(id: &Value, result: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "result": result})
+    let mut response = json!({"jsonrpc": "2.0", "id": id});
+    response["result"] = result;
+    response
 }
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn send(output: &mut impl Write, message: &Value) -> io::Result<()> {
+#[derive(Serialize)]
+struct ToolReply<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: ToolContent<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolContent<'a> {
+    content: [TextContent<'a>; 1],
+    is_error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_content: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct TextContent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+fn send_tool_result(
+    output: &mut impl Write,
+    id: &Value,
+    result: Result<impl Serialize, String>,
+    structured: bool,
+) -> io::Result<()> {
+    // Serialize the evidence once. Older clients read the text content, while
+    // structured clients receive the same JSON value without another tree walk.
+    let serialized = result
+        .as_ref()
+        .ok()
+        .map(serde_json::value::to_raw_value)
+        .transpose()?;
+    let text = serialized
+        .as_deref()
+        .map(RawValue::get)
+        .or_else(|| result.as_ref().err().map(String::as_str))
+        .expect("tool returned a value or a message");
+    send(
+        output,
+        &ToolReply {
+            jsonrpc: "2.0",
+            id,
+            result: ToolContent {
+                content: [TextContent { kind: "text", text }],
+                is_error: result.is_err(),
+                structured_content: serialized.as_deref().filter(|_| structured),
+            },
+        },
+    )
+}
+
+fn send(output: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *output, message)?;
     output.write_all(b"\n")?;
     output.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_reply_keeps_structured_and_legacy_text_equivalent() {
+        let payload = json!({"items": [{"address": "0x20", "text": "Σ = \"\\\"\n"}]});
+        for structured in [true, false] {
+            let mut output = Vec::new();
+            send_tool_result(&mut output, &json!(7), Ok(payload.clone()), structured).unwrap();
+            assert_eq!(output.iter().filter(|&&byte| byte == b'\n').count(), 1);
+            let reply: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(reply["id"], 7);
+            let result = &reply["result"];
+            assert_eq!(result["isError"], false);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), payload);
+            assert_eq!(
+                result.get("structuredContent"),
+                structured.then_some(&payload)
+            );
+        }
+
+        let mut output = Vec::new();
+        send_tool_result(
+            &mut output,
+            &json!("call"),
+            Err::<Value, _>("invalid input".into()),
+            true,
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_slice(&output).unwrap();
+        let result = &reply["result"];
+        assert_eq!(reply["id"], "call");
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][0]["text"], "invalid input");
+        assert!(result.get("structuredContent").is_none());
+    }
 }

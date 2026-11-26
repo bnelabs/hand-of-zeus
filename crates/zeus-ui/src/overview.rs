@@ -8,6 +8,11 @@ impl Zeus {
     pub(super) fn overview(&mut self, ui: &mut Ui, document: &Document) {
         let analysis = &document.analysis;
         let layout = &analysis.layout;
+        let strings = analysis
+            .project_index()
+            .map_or(analysis.strings.len() as u64, |index| {
+                index.metadata.counts.strings
+            });
         let stats = if let Some(artifact) = &document.artifact {
             [
                 ("File size", body_size(analysis.bytes.len() as u64)),
@@ -21,7 +26,7 @@ impl Zeus {
                         .count()
                         .to_string(),
                 ),
-                ("Readable strings", analysis.strings.len().to_string()),
+                ("Readable strings", strings.to_string()),
             ]
         } else if let Some(firmware) = &document.firmware {
             [
@@ -34,14 +39,14 @@ impl Zeus {
                     "Bytes in sized regions",
                     body_size(firmware.report.sized_bytes as u64),
                 ),
-                ("Readable strings", analysis.strings.len().to_string()),
+                ("Readable strings", strings.to_string()),
             ]
         } else {
             [
                 ("File size", body_size(analysis.bytes.len() as u64)),
                 ("Functions", analysis.functions.len().to_string()),
                 ("Instructions", analysis.instructions.len().to_string()),
-                ("Readable strings", analysis.strings.len().to_string()),
+                ("Readable strings", strings.to_string()),
             ]
         };
         ScrollArea::vertical()
@@ -188,6 +193,11 @@ impl Zeus {
                                 }
                                 for (addr, name) in meta.cpp_vtables.iter().take(4) {
                                     mono(ui, format!("0x{addr:X}  {name}"), palette().soft);
+                                }
+                                for class in meta.cpp_classes.iter().take(6) {
+                                    let bases = class.bases.iter().map(|base| base.name.as_str()).collect::<Vec<_>>().join(", ");
+                                    let label = if bases.is_empty() { class.name.clone() } else { format!("{} : {bases}", class.name) };
+                                    mono(ui, format!("{label} ({} virtual tables)", class.vtables.len()), palette().soft);
                                 }
                             });
                         }

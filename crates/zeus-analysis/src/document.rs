@@ -1,12 +1,14 @@
-use crate::analysis::Analysis;
+use crate::{analysis::Analysis, demand::LARGE_FILE_BYTES, index};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use zeus_core::{
+    ByteSource,
     arch::RawOptions,
-    project::{Annotation, Project, Sample},
+    db::ProjectIndex,
+    project::{Annotation, Project, Sample, is_zeusdb},
 };
 pub use zeus_core::{file_title, project::is_project};
 use zeus_firmware::{self as firmware, Mapping, MappingExt, Report};
@@ -35,6 +37,13 @@ pub struct Document {
 pub struct FirmwareDocument {
     pub report: Arc<Report>,
     pub mapping: Mapping,
+}
+
+#[derive(Clone, Copy)]
+enum Reuse<'a> {
+    None,
+    Mapping(&'a Document),
+    Project(&'a Path),
 }
 
 impl Document {
@@ -74,6 +83,21 @@ impl Document {
         path: &Path,
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<(Self, Project), String> {
+        Self::read_project(path, true, stage)
+    }
+
+    pub fn open_project_for_index(
+        path: &Path,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Result<(Self, Project), String> {
+        Self::read_project(path, false, stage)
+    }
+
+    fn read_project(
+        path: &Path,
+        reuse_index: bool,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Result<(Self, Project), String> {
         stage("read_project");
         let project = Project::load(path)?;
         let selection = Selection {
@@ -81,13 +105,19 @@ impl Document {
             raw: project.raw,
             firmware: project.firmware,
         };
+        let reuse = if reuse_index && is_zeusdb(path) {
+            Reuse::Project(path)
+        } else {
+            Reuse::None
+        };
         let document = match &project.binary {
-            Some(binary) => Self::read(binary, selection, false, stage)?,
+            Some(binary) => Self::read_with(binary, selection, false, reuse, stage)?,
             None => Self::from_sample(
                 project
                     .sample
                     .unwrap_or_else(|| Self::default_sample(selection)),
                 selection,
+                reuse,
                 stage,
             )?,
         };
@@ -102,14 +132,25 @@ impl Document {
 
     pub fn read(
         path: &Path,
+        selection: Selection,
+        recover_invalid_header: bool,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Result<Self, String> {
+        Self::read_with(path, selection, recover_invalid_header, Reuse::None, stage)
+    }
+
+    fn read_with(
+        path: &Path,
         mut selection: Selection,
         recover_invalid_header: bool,
+        reuse: Reuse<'_>,
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
         stage("read_file");
         let path = std::fs::canonicalize(path)
             .map_err(|error| format!("Could not find {}. {error}", path.display()))?;
-        let bytes = Analysis::read(&path)?;
+        let bytes = ByteSource::open(&path)
+            .map_err(|error| format!("Could not open {}. {error}", path.display()))?;
         if bytes.is_empty() {
             return Err("The selected file is empty.".into());
         }
@@ -123,30 +164,43 @@ impl Document {
                 title.clone(),
                 Some(path.clone()),
                 None,
-                Arc::clone(&bytes),
+                bytes.clone(),
                 selection,
-                None,
+                Reuse::None,
                 stage,
             ) {
                 Ok(document) => return Ok(document),
                 Err(error) => error,
             };
             selection.firmware = Some(Mapping::Image);
-            let mut document = Self::build(title, Some(path), None, bytes, selection, None, stage)?;
+            let mut document = Self::build(
+                title,
+                Some(path),
+                None,
+                bytes,
+                selection,
+                Reuse::None,
+                stage,
+            )?;
             document.analysis.warnings.insert(
                 0,
                 format!("The native mapping failed. The file was scanned as an image. {error}"),
             );
             return Ok(document);
         }
-        Self::build(title, Some(path), None, bytes, selection, None, stage)
+        Self::build(title, Some(path), None, bytes, selection, reuse, stage)
     }
 
     pub fn builtin(
         selection: Selection,
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
-        Self::from_sample(Self::default_sample(selection), selection, stage)
+        Self::from_sample(
+            Self::default_sample(selection),
+            selection,
+            Reuse::None,
+            stage,
+        )
     }
 
     fn default_sample(selection: Selection) -> Sample {
@@ -160,6 +214,7 @@ impl Document {
     fn from_sample(
         sample: Sample,
         selection: Selection,
+        reuse: Reuse<'_>,
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
         stage("load_sample");
@@ -171,9 +226,9 @@ impl Document {
             title.into(),
             None,
             Some(sample),
-            bytes,
+            bytes.into(),
             selection,
-            None,
+            reuse,
             stage,
         )
     }
@@ -182,11 +237,15 @@ impl Document {
         title: String,
         path: Option<PathBuf>,
         sample: Option<Sample>,
-        bytes: Arc<[u8]>,
+        bytes: ByteSource,
         selection: Selection,
-        cached: Option<&Self>,
+        reuse: Reuse<'_>,
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
+        let cached = match reuse {
+            Reuse::Mapping(document) => Some(document),
+            _ => None,
+        };
         let artifact = if let Some(document) = cached {
             document.artifact.clone()
         } else {
@@ -206,7 +265,14 @@ impl Document {
                     .map(|firmware| Arc::clone(&firmware.report))
                     .unwrap_or_else(|| {
                         stage("scan_firmware");
-                        Arc::new(Report::scan(&bytes))
+                        let length = if bytes.len() > LARGE_FILE_BYTES {
+                            16 * 1024 * 1024
+                        } else {
+                            bytes.len()
+                        };
+                        let mut report = Report::scan(&bytes[..length]);
+                        report.limited |= length < bytes.len();
+                        Arc::new(report)
                     });
                 (layout, Some(FirmwareDocument { report, mapping }))
             }
@@ -220,19 +286,49 @@ impl Document {
                     && let Some(bin_path) = path.as_deref()
                 {
                     let pdb_path = bin_path.with_extension("pdb");
-                    if let Ok(pdb_bytes) = std::fs::read(&pdb_path) {
-                        let _ =
-                            zeus_formats::debuginfo::apply_pdb_to_layout(&mut layout, &pdb_bytes);
-                    }
+                    let _ = zeus_formats::debuginfo::apply_pdb_file(&mut layout, &pdb_path, false);
                 }
                 (layout, None)
             }
         };
+        stage("fingerprint_file");
+        let hash = bytes
+            .sha256()
+            .map_err(|error| format!("Could not hash the input. {error}"))?;
+        let mut warning = None;
+        let store = if let Reuse::Project(project) = reuse {
+            stage("read_project_index");
+            match index::identity(&hash, &layout, mapping, path.as_deref())
+                .and_then(|identity| ProjectIndex::open(project, &identity))
+            {
+                Ok(store) => store,
+                Err(error) => {
+                    warning = Some(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut analysis = if let Some(store) = store {
+            let mut analysis =
+                Analysis::with_source(bytes.clone(), layout.clone(), hash.clone(), true, stage);
+            match analysis.attach_project_index(store) {
+                Ok(()) => analysis,
+                Err(error) => {
+                    warning = Some(error);
+                    Analysis::with_source(bytes, layout, hash, false, stage)
+                }
+            }
+        } else {
+            Analysis::with_source(bytes, layout, hash, false, stage)
+        };
+        analysis.warnings.extend(warning);
         Ok(Self {
             title,
             path,
             sample,
-            analysis: Analysis::with_layout(bytes, layout, stage),
+            analysis,
             firmware,
             artifact,
         })
@@ -255,9 +351,9 @@ impl Document {
             self.title.clone(),
             self.path.clone(),
             self.sample,
-            Arc::clone(&self.analysis.bytes),
+            self.analysis.bytes.clone(),
             selection,
-            Some(self),
+            Reuse::Mapping(self),
             stage,
         )
     }

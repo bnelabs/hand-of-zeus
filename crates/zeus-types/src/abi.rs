@@ -1,3 +1,4 @@
+use crate::{FunctionSignature, TypeKind, TypeLibrary};
 use serde::{Deserialize, Serialize};
 use zeus_core::arch::Architecture;
 
@@ -48,5 +49,207 @@ pub fn return_register(conv: CallingConvention) -> &'static str {
             "eax"
         }
         CallingConvention::Unknown => "ret",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AbiRegister {
+    pub name: &'static str,
+    pub bytes: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbiLocation {
+    Register(&'static str),
+    Stack(i64),
+}
+
+impl AbiLocation {
+    pub fn register(self) -> Option<&'static str> {
+        match self {
+            Self::Register(name) => Some(name),
+            Self::Stack(_) => None,
+        }
+    }
+
+    pub fn stack_offset(self) -> Option<i64> {
+        match self {
+            Self::Stack(offset) => Some(offset),
+            Self::Register(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AbiArgument {
+    pub location: AbiLocation,
+    pub bytes: u16,
+}
+
+impl AbiArgument {
+    pub fn in_register(name: &'static str, bytes: u16) -> Self {
+        Self {
+            location: AbiLocation::Register(name),
+            bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScalarAbi {
+    pub arguments: Vec<AbiArgument>,
+    pub result: Option<AbiRegister>,
+    pub variadic: bool,
+}
+
+pub fn floating_registers(conv: CallingConvention) -> &'static [&'static str] {
+    match conv {
+        CallingConvention::Aapcs64 => &["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"],
+        CallingConvention::SysVAmd64 => &[
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+        ],
+        CallingConvention::Win64 => &["xmm0", "xmm1", "xmm2", "xmm3"],
+        _ => &[],
+    }
+}
+
+impl ScalarAbi {
+    /// Classify the supported scalar arguments without guessing aggregate ABI classes.
+    pub fn classify(
+        signature: &FunctionSignature,
+        library: &TypeLibrary,
+        default: CallingConvention,
+    ) -> Option<Self> {
+        use CallingConvention as C;
+        let convention = match (default, signature.convention) {
+            (C::Aapcs64 | C::SysVAmd64 | C::Win64, C::Unknown) => default,
+            (C::Aapcs64, C::Aapcs64) => C::Aapcs64,
+            (C::SysVAmd64 | C::Win64, actual @ (C::SysVAmd64 | C::Win64)) => actual,
+            _ => return None,
+        };
+        if signature.variadic && convention != C::Win64 {
+            return None;
+        }
+        let gp = param_registers(convention);
+        let fp = floating_registers(convention);
+        let kind = |ty: &TypeKind| match library.resolve_alias(ty)? {
+            TypeKind::Bool => Some((false, 1)),
+            TypeKind::Int { bits, .. } | TypeKind::Enum { bits, .. }
+                if matches!(bits, 8 | 16 | 32 | 64) =>
+            {
+                Some((false, bits / 8))
+            }
+            TypeKind::Pointer(_) => Some((false, 8)),
+            TypeKind::Float {
+                bits: bits @ (32 | 64),
+            } => Some((true, bits / 8)),
+            _ => None,
+        };
+        let mut next_gp = 0;
+        let mut next_fp = 0;
+        // Both x64 conventions push the return address. Win64 also reserves four shadow slots.
+        let mut next_stack = if convention == C::Win64 { 40 } else { 8 };
+        let mut arguments = Vec::with_capacity(signature.params.len().min(gp.len() + fp.len()));
+        for (position, (_, ty)) in signature.params.iter().enumerate() {
+            let (floating, bytes) = kind(ty)?;
+            let (bank, next) = if floating {
+                (fp, &mut next_fp)
+            } else {
+                (gp, &mut next_gp)
+            };
+            let slot = if convention == C::Win64 {
+                position
+            } else {
+                *next
+            };
+            let location = if let Some(&name) = bank.get(slot) {
+                AbiLocation::Register(name)
+            } else if matches!(convention, C::Win64 | C::SysVAmd64) {
+                let offset = next_stack;
+                next_stack += 8;
+                AbiLocation::Stack(offset)
+            } else {
+                return None;
+            };
+            arguments.push(AbiArgument { location, bytes });
+            *next += 1;
+        }
+        let result = if *library.resolve_alias(&signature.return_type)? == TypeKind::Void {
+            None
+        } else {
+            let (floating, bytes) = kind(&signature.return_type)?;
+            let name = if floating {
+                fp[0]
+            } else {
+                return_register(convention)
+            };
+            Some(AbiRegister { name, bytes })
+        };
+        Some(Self {
+            arguments,
+            result,
+            variadic: signature.variadic,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_scalar_arguments_use_the_platform_register_positions() {
+        let mut library = TypeLibrary::default();
+        library
+            .load_c_header(
+                "typedef double Sample; Sample convert(float gain, uint32_t count, Sample bias, void *out);",
+            )
+            .unwrap();
+        let signature = library.get_function("convert").unwrap();
+        for (convention, names, output) in [
+            (CallingConvention::Aapcs64, ["v0", "x0", "v1", "x1"], "v0"),
+            (
+                CallingConvention::SysVAmd64,
+                ["xmm0", "rdi", "xmm1", "rsi"],
+                "xmm0",
+            ),
+            (
+                CallingConvention::Win64,
+                ["xmm0", "rdx", "xmm2", "r9"],
+                "xmm0",
+            ),
+        ] {
+            let layout = ScalarAbi::classify(signature, &library, convention).unwrap();
+            assert_eq!(
+                layout.arguments,
+                names
+                    .into_iter()
+                    .zip([4, 4, 8, 8])
+                    .map(|(name, bytes)| AbiArgument::in_register(name, bytes))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                layout.result,
+                Some(AbiRegister {
+                    name: output,
+                    bytes: 8
+                })
+            );
+        }
+        let mut stack = signature.clone();
+        stack
+            .params
+            .push(("stack".into(), TypeKind::Float { bits: 64 }));
+        assert_eq!(
+            ScalarAbi::classify(&stack, &library, CallingConvention::Win64)
+                .unwrap()
+                .arguments[4],
+            AbiArgument {
+                location: AbiLocation::Stack(40),
+                bytes: 8
+            }
+        );
+        stack.variadic = true;
+        assert!(ScalarAbi::classify(&stack, &library, CallingConvention::SysVAmd64).is_none());
     }
 }

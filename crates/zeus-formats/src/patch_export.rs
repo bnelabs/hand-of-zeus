@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use zeus_core::{patch::PatchLayer, sha256_hex};
+use zeus_core::{ByteSource, patch::PatchLayer, sha256_hex};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PatchExportReport {
@@ -20,22 +20,71 @@ pub struct PatchExportReport {
 /// Mach-O CodeDirectory SHA-256 code-page hashes), and return the patched bytes + report.
 pub fn build_patched_binary(original: &[u8], patches: &PatchLayer) -> (Vec<u8>, PatchExportReport) {
     let mut output = patches.apply_to(original);
-    let pe_checksum_updated = update_pe_checksum(&mut output);
-    let macho_signature_updated = update_macho_code_signature(&mut output);
+    let report = finalize_patch(original, &mut output, patches, sha256_hex(original));
+    (output, report)
+}
+
+fn finalize_patch(
+    original: &[u8],
+    output: &mut [u8],
+    patches: &PatchLayer,
+    before_sha256: String,
+) -> PatchExportReport {
+    let pe_checksum_updated = update_pe_checksum(output);
+    let macho_signature_updated = update_macho_code_signature(output);
     let bytes_changed = original
         .iter()
         .zip(output.iter())
         .filter(|(a, b)| a != b)
         .count();
-    let report = PatchExportReport {
+    PatchExportReport {
         patches_applied: patches.active_count(),
         bytes_changed,
-        before_sha256: sha256_hex(original),
-        after_sha256: sha256_hex(&output),
+        before_sha256,
+        after_sha256: sha256_hex(output),
         pe_checksum_updated,
         macho_signature_updated,
-    };
-    (output, report)
+    }
+}
+
+pub fn preview_patched_source(
+    original: &ByteSource,
+    patches: &PatchLayer,
+) -> Result<PatchExportReport, String> {
+    with_patched_source(original, patches, |_, report| Ok(report))
+}
+
+pub fn export_patched_source(
+    path: &Path,
+    original: &ByteSource,
+    patches: &PatchLayer,
+) -> Result<PatchExportReport, String> {
+    with_patched_source(original, patches, |bytes, report| {
+        std::fs::write(path, bytes).map_err(|error| {
+            format!(
+                "Could not write patched binary to {}: {error}",
+                path.display()
+            )
+        })?;
+        Ok(report)
+    })
+}
+
+fn with_patched_source<T>(
+    original: &ByteSource,
+    patches: &PatchLayer,
+    finish: impl FnOnce(&[u8], PatchExportReport) -> Result<T, String>,
+) -> Result<T, String> {
+    let before_sha256 = original
+        .sha256()
+        .map_err(|error| format!("Could not hash the original file. {error}"))?;
+    original
+        .with_mutable_copy(|output| {
+            patches.apply_in_place(output);
+            let report = finalize_patch(original, output, patches, before_sha256);
+            finish(output, report)
+        })
+        .map_err(|error| format!("Could not prepare a patched copy. {error}"))?
 }
 
 pub fn export_patched_file(

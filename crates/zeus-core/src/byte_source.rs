@@ -1,0 +1,310 @@
+use crate::{patch::PatchLayer, sha256_hex, sha256_reader};
+use memmap2::{Mmap, MmapMut, MmapOptions};
+use std::{
+    fmt,
+    fs::File,
+    io::{self, Read, Seek, Write},
+    ops::Deref,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+const OWNED_FILE_LIMIT: usize = 32 * 1024 * 1024;
+
+/// An immutable, cheaply cloned binary image. Large inputs use a private disk snapshot.
+#[derive(Clone)]
+pub struct ByteSource(Arc<Image>);
+
+struct Image {
+    storage: Storage,
+    sha256: OnceLock<String>,
+}
+
+enum Storage {
+    Owned(Arc<[u8]>),
+    Mapped {
+        bytes: Mmap,
+        snapshot: Arc<Mutex<File>>,
+        overlays: Vec<Arc<PatchLayer>>,
+    },
+}
+
+impl ByteSource {
+    fn new(storage: Storage) -> Self {
+        Self(Arc::new(Image {
+            storage,
+            sha256: OnceLock::new(),
+        }))
+    }
+
+    pub fn open(path: &Path) -> io::Result<Self> {
+        // Check before opening to avoid blocking on non-regular inputs such as pipes.
+        if !path.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Select a regular file.",
+            ));
+        }
+        let file = File::open(path)?;
+        let before = file.metadata()?;
+        if !before.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Select a regular file.",
+            ));
+        }
+        let len = usize::try_from(before.len())
+            .ok()
+            .filter(|&len| len <= isize::MAX as usize)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "File exceeds the addressable image size.",
+                )
+            })?;
+
+        let source = if len <= OWNED_FILE_LIMIT {
+            let mut data = Vec::with_capacity(len);
+            (&file).take(before.len() + 1).read_to_end(&mut data)?;
+            Self::from(Arc::from(data))
+        } else {
+            let snapshot = snapshot_file(&file, before.len())?;
+            if snapshot.metadata()?.len() != before.len() {
+                return Err(changed_input());
+            }
+            Self::map_snapshot(snapshot)?
+        };
+        let after = file.metadata()?;
+        if source.len() != len
+            || after.len() != before.len()
+            || before.modified().ok() != after.modified().ok()
+        {
+            return Err(changed_input());
+        }
+        Ok(source)
+    }
+
+    fn map_snapshot(snapshot: File) -> io::Result<Self> {
+        // SAFETY: The snapshot has no external path and we never modify or resize it.
+        let bytes = unsafe { MmapOptions::new().map(&snapshot)? };
+        Ok(Self::new(Storage::Mapped {
+            bytes,
+            snapshot: Arc::new(Mutex::new(snapshot)),
+            overlays: Vec::new(),
+        }))
+    }
+
+    pub fn from_chunks<'a>(
+        chunks: impl IntoIterator<Item = &'a [u8]>,
+        length: usize,
+    ) -> io::Result<Self> {
+        if length <= OWNED_FILE_LIMIT {
+            let mut output = Vec::with_capacity(length);
+            for chunk in chunks {
+                if chunk.len() > length - output.len() {
+                    return Err(changed_input());
+                }
+                output.extend_from_slice(chunk);
+            }
+            if output.len() != length {
+                return Err(changed_input());
+            }
+            return Ok(Self::from(Arc::from(output)));
+        }
+        if length > isize::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Byte view exceeds the addressable range.",
+            ));
+        }
+        let file = tempfile::tempfile()?;
+        let mut output = io::BufWriter::new(&file);
+        let mut remaining = length;
+        for chunk in chunks {
+            remaining = remaining
+                .checked_sub(chunk.len())
+                .ok_or_else(changed_input)?;
+            output.write_all(chunk)?;
+        }
+        if remaining != 0 {
+            return Err(changed_input());
+        }
+        output.flush()?;
+        drop(output);
+        Self::map_snapshot(file)
+    }
+
+    pub fn is_file_backed(&self) -> bool {
+        matches!(&self.0.storage, Storage::Mapped { .. })
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Hash a pristine disk snapshot through a bounded buffer to keep its pages out of the map's RSS.
+    pub fn sha256(&self) -> io::Result<String> {
+        if let Some(hash) = self.0.sha256.get() {
+            return Ok(hash.clone());
+        }
+        if let Storage::Mapped {
+            snapshot, overlays, ..
+        } = &self.0.storage
+            && overlays.is_empty()
+        {
+            let mut file = snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hash) = self.0.sha256.get() {
+                return Ok(hash.clone());
+            }
+            file.rewind()?;
+            let hash = sha256_reader(&mut *file)?;
+            let _ = self.0.sha256.set(hash.clone());
+            return Ok(hash);
+        }
+        Ok(self.0.sha256.get_or_init(|| sha256_hex(self)).clone())
+    }
+
+    /// Apply patches to a new image while sharing all unmodified file pages.
+    pub fn with_patches(&self, patches: &PatchLayer) -> io::Result<Self> {
+        if patches.active_count() == 0 {
+            return Ok(self.clone());
+        }
+        match &self.0.storage {
+            Storage::Owned(bytes) => Ok(Self::from(Arc::from(patches.apply_to(bytes)))),
+            Storage::Mapped {
+                snapshot, overlays, ..
+            } => {
+                let mut bytes = copy_mapping(snapshot, overlays)?;
+                patches.apply_in_place(&mut bytes);
+                let mut overlays = overlays.clone();
+                overlays.push(Arc::new(patches.clone()));
+                Ok(Self::new(Storage::Mapped {
+                    bytes: bytes.make_read_only()?,
+                    snapshot: Arc::clone(snapshot),
+                    overlays,
+                }))
+            }
+        }
+    }
+
+    /// Work on a private mutable copy without allocating the full file on the heap.
+    pub fn with_mutable_copy<T>(&self, edit: impl FnOnce(&mut [u8]) -> T) -> io::Result<T> {
+        match &self.0.storage {
+            Storage::Owned(bytes) => Ok(edit(&mut bytes.to_vec())),
+            Storage::Mapped {
+                snapshot, overlays, ..
+            } => Ok(edit(&mut copy_mapping(snapshot, overlays)?)),
+        }
+    }
+}
+
+impl From<Arc<[u8]>> for ByteSource {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self::new(Storage::Owned(bytes))
+    }
+}
+
+impl Deref for ByteSource {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+impl AsRef<[u8]> for ByteSource {
+    fn as_ref(&self) -> &[u8] {
+        match &self.0.storage {
+            Storage::Owned(bytes) => bytes,
+            Storage::Mapped { bytes, .. } => bytes,
+        }
+    }
+}
+
+impl fmt::Debug for ByteSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ByteSource")
+            .field("len", &self.len())
+            .field("file_backed", &self.is_file_backed())
+            .finish()
+    }
+}
+
+fn changed_input() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "The file changed while it was being opened.",
+    )
+}
+
+fn copy_mapping(snapshot: &Mutex<File>, overlays: &[Arc<PatchLayer>]) -> io::Result<MmapMut> {
+    let file = snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: The snapshot is private and immutable. Writes to this mapping are copy-on-write.
+    let mut bytes = unsafe { MmapOptions::new().map_copy(&*file)? };
+    for patches in overlays {
+        patches.apply_in_place(&mut bytes);
+    }
+    Ok(bytes)
+}
+
+fn snapshot_file(source: &File, length: u64) -> io::Result<File> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use rustix::fs::{CWD, CloneFlags, fclonefileat};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("snapshot");
+        if fclonefileat(source, CWD, &path, CloneFlags::NOOWNERCOPY).is_ok() {
+            let snapshot = File::open(&path)?;
+            std::fs::remove_file(path)?;
+            return Ok(snapshot);
+        }
+    }
+
+    let mut snapshot = tempfile::tempfile()?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if rustix::fs::ioctl_ficlone(&snapshot, source).is_ok() {
+        return Ok(snapshot);
+    }
+    io::copy(&mut source.take(length), &mut snapshot)?;
+    Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{SeekFrom, Write};
+
+    #[test]
+    fn mapped_snapshot_and_patch_views_survive_truncating_the_input() {
+        let mut input = tempfile::NamedTempFile::new().unwrap();
+        let offset = OWNED_FILE_LIMIT + 4096;
+        input.seek(SeekFrom::Start(offset as u64)).unwrap();
+        input.write_all(b"abcd").unwrap();
+        let source = ByteSource::open(input.path()).unwrap();
+        assert!(source.is_file_backed());
+        let hash = source.sha256().unwrap();
+
+        let mut patches = PatchLayer::new();
+        patches
+            .record(&source, offset + 1, None, b"BC".to_vec(), "preview")
+            .unwrap();
+        let edited = source.with_patches(&patches).unwrap();
+        assert!(edited.is_file_backed());
+        assert_eq!(&edited[offset..], b"aBCd");
+        input.seek(SeekFrom::Start(offset as u64)).unwrap();
+        let mut original = [0u8; 4];
+        input.read_exact(&mut original).unwrap();
+        assert_eq!(&original, b"abcd");
+
+        input.as_file().set_len(0).unwrap();
+        assert_eq!(&source[offset..], b"abcd");
+        assert_eq!(&edited[offset..], b"aBCd");
+        assert_eq!(source.sha256().unwrap(), hash);
+        assert_eq!(sha256_hex(&source), hash);
+    }
+}

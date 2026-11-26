@@ -1,13 +1,19 @@
 pub mod abi;
+pub mod constraints;
 pub mod importer;
 pub mod layout;
+pub mod pack;
 pub mod parser;
 pub mod stdlib;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub use abi::{CallingConvention, default_convention, param_registers, return_register};
+pub use abi::{
+    AbiArgument, AbiLocation, AbiRegister, CallingConvention, ScalarAbi, default_convention,
+    floating_registers, param_registers, return_register,
+};
+pub use constraints::{TypeConstraints, TypeFact, TypeVariable};
 pub use importer::import_debug_info;
 pub use layout::{FieldLayout, TypeLayout, compute_layout};
 pub use parser::parse_c_declarations;
@@ -60,17 +66,34 @@ pub struct FunctionSignature {
     pub variadic: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FingerprintedPrototype {
+    pub prefix: [u8; 12],
+    pub source_symbol: String,
+    pub signature: FunctionSignature,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized: Option<NormalizedFingerprint>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedFingerprint {
+    pub prefix: [u8; 12],
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TypeLibrary {
     pub definitions: BTreeMap<String, TypeKind>,
     pub functions: BTreeMap<String, FunctionSignature>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fingerprints: BTreeMap<String, FingerprintedPrototype>,
 }
 
 impl TypeLibrary {
     pub fn with_builtins() -> Self {
         Self {
-            definitions: BTreeMap::new(),
             functions: builtin_stdlib_prototypes(),
+            ..Self::default()
         }
     }
 
@@ -84,6 +107,16 @@ impl TypeLibrary {
 
     pub fn get(&self, name: &str) -> Option<&TypeKind> {
         self.definitions.get(name)
+    }
+
+    pub fn resolve_alias<'a>(&'a self, mut ty: &'a TypeKind) -> Option<&'a TypeKind> {
+        for _ in 0..32 {
+            match ty {
+                TypeKind::Named(name) => ty = self.get(name)?,
+                _ => return Some(ty),
+            }
+        }
+        None
     }
 
     pub fn get_function(&self, name: &str) -> Option<&FunctionSignature> {

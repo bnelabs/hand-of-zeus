@@ -112,8 +112,8 @@ impl Zeus {
                     {
                         match lift_analysis_function(analysis, fn_start) {
                             Ok(func) => {
-                                let space = AddressSpace::from_layout(
-                                    Arc::clone(&analysis.bytes),
+                                let space = AddressSpace::from_source(
+                                    analysis.bytes.clone(),
                                     &analysis.layout,
                                 );
                                 let mut emu = ZirEmulator::new(
@@ -458,6 +458,9 @@ impl Zeus {
 
                 if let Some(Ok(diff)) = &self.workstation.bindiff_result {
                     ui.add_space(4.0);
+                    if diff.partial {
+                        small(ui, "Results cover only the loaded function bodies.");
+                    }
                     ui.horizontal(|ui| {
                         mono(ui, format!("Identical: {}", diff.identical), palette().teal);
                         ui.separator();
@@ -550,8 +553,8 @@ impl Zeus {
             return;
         }
         let mut open = self.workstation.show_firmware_forensics_panel;
-        let bytes_arc = Arc::clone(&self.document.analysis.bytes);
-        let bytes = bytes_arc.as_ref();
+        let source = self.document.analysis.bytes.clone();
+        let bytes = source.as_ref();
         let doc_title = self.document.title.clone();
 
         egui::Window::new("Firmware Extraction Tree, DTB & CMSIS-SVD")
@@ -567,7 +570,7 @@ impl Zeus {
                         .clicked()
                     {
                         self.workstation.extraction_tree = None;
-                        let bg_bytes = Arc::clone(&bytes_arc);
+                        let bg_bytes = source.clone();
                         let bg_title = doc_title.clone();
                         let ctx_clone = ctx.clone();
                         let (tx, rx) = mpsc::channel();

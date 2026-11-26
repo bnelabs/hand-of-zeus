@@ -522,7 +522,7 @@ impl Zeus {
         else {
             return;
         };
-        let bytes = Arc::clone(&document.analysis.bytes);
+        let bytes = document.analysis.bytes.clone();
         let ctx = ctx.clone();
         let (sender, receiver) = mpsc::channel();
         self.firmware_ui.export = Some(receiver);

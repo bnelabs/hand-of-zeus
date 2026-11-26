@@ -1,0 +1,357 @@
+//! Reachable native bodies and call boundaries.
+
+use crate::dispatch::{self, Tables, VirtualCall};
+use crate::native_abi;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use zeus_analysis::analysis::{Analysis, Function};
+use zeus_core::arch::Architecture;
+use zeus_ir::{Op, Space, VarNode, ZirFunction, ZirInsn, lift_blocks};
+use zeus_types::{CallingConvention, FunctionSignature, ScalarAbi, TypeLibrary, param_registers};
+
+const MAX_CALLEE_BODIES: usize = 128;
+const MAX_CALLEE_INSTRUCTIONS: usize = 8_000;
+const MAX_GRAPH_INSTRUCTIONS: usize = 64_000;
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CallGraphCoverage {
+    pub analyzed_functions: usize,
+    pub skipped_bodies: usize,
+    pub resolved_indirect_calls: usize,
+    pub unresolved_indirect_calls: usize,
+    pub tail_calls: usize,
+    pub resolved_virtual_calls: usize,
+    pub contextual_virtual_calls: usize,
+}
+
+pub(crate) struct CallGraph<'a> {
+    pub signatures: BTreeMap<u64, &'a FunctionSignature>,
+    pub layouts: BTreeMap<u64, ScalarAbi>,
+    pub stack_arguments: BTreeMap<u64, Vec<(i64, u16)>>,
+    pub inferred_layouts: BTreeSet<u64>,
+    pub bodies: BTreeMap<u64, ZirFunction>,
+    pub arities: BTreeMap<u64, usize>,
+    pub variadic: BTreeSet<u64>,
+    pub coverage: CallGraphCoverage,
+    pub virtual_calls: Vec<VirtualCall>,
+}
+
+impl CallGraph<'_> {
+    pub fn classify_prototypes(
+        &mut self,
+        root: &ZirFunction,
+        library: &TypeLibrary,
+        convention: CallingConvention,
+    ) {
+        self.layouts = self
+            .signatures
+            .iter()
+            .filter_map(|(&address, &signature)| {
+                Some((
+                    address,
+                    ScalarAbi::classify(signature, library, convention)?,
+                ))
+            })
+            .collect();
+        let inferred = native_abi::recover_leaf_layouts(
+            root,
+            &self.bodies,
+            &self.signatures.keys().copied().collect(),
+            convention,
+        );
+        self.inferred_layouts = inferred.keys().copied().collect();
+        self.layouts.extend(inferred);
+        let stack_base = match convention {
+            CallingConvention::SysVAmd64 => 8,
+            CallingConvention::Win64 => 40,
+            _ => return,
+        };
+        for (&target, body) in &self.bodies {
+            if self.signatures.contains_key(&target)
+                || self.layouts.contains_key(&target)
+                || self.arities.get(&target).copied() != Some(param_registers(convention).len())
+            {
+                continue;
+            }
+            let slots = crate::native_types::entry_stack_arguments(body, convention);
+            let prefix: Vec<_> = slots
+                .into_iter()
+                .zip((stack_base..).step_by(8))
+                .take_while(|((offset, _), expected)| offset == expected)
+                .map(|(slot, _)| slot)
+                .collect();
+            if !prefix.is_empty() {
+                self.stack_arguments.insert(target, prefix);
+            }
+        }
+    }
+}
+
+pub(crate) fn collect<'a>(
+    analysis: &Analysis,
+    root: &Function,
+    lifted: &mut ZirFunction,
+    registers: &[&str],
+    prototype: impl Fn(u64) -> Option<&'a FunctionSignature>,
+) -> CallGraph<'a> {
+    let mut graph = CallGraph {
+        signatures: BTreeMap::new(),
+        layouts: BTreeMap::new(),
+        stack_arguments: BTreeMap::new(),
+        inferred_layouts: BTreeSet::new(),
+        bodies: BTreeMap::new(),
+        arities: BTreeMap::new(),
+        variadic: BTreeSet::new(),
+        coverage: CallGraphCoverage::default(),
+        virtual_calls: Vec::new(),
+    };
+    let tables = Tables::new(analysis);
+    let receiver = registers.first().copied();
+    let root_evidence = dispatch::resolve(&tables, root, lifted, receiver, None);
+    graph.virtual_calls.extend(root_evidence.virtual_calls);
+    let mut receivers = root_evidence.receivers;
+    let root_abi = AbiReads::collect(lifted, registers);
+    graph.coverage.add(&root_abi);
+    let mut pending: VecDeque<u64> = root_abi.forwarded.keys().copied().collect();
+    let mut abi = BTreeMap::from([(root.start, root_abi)]);
+    let mut visited = BTreeSet::new();
+    let mut remaining = MAX_GRAPH_INSTRUCTIONS;
+
+    while let Some(address) = pending.pop_front() {
+        if !visited.insert(address) {
+            continue;
+        }
+        if let Some(signature) = prototype(address) {
+            let darwin_arm64_vararg = signature.variadic
+                && analysis.layout.architecture == Architecture::Arm64
+                && analysis.layout.format == "Mach-O";
+            let arity = if signature.variadic && !darwin_arm64_vararg {
+                signature.params.len().max(2)
+            } else {
+                signature.params.len()
+            };
+            graph.signatures.insert(address, signature);
+            graph.arities.insert(address, arity);
+            if signature.variadic {
+                graph.variadic.insert(address);
+            }
+        }
+        if address == root.start {
+            continue;
+        }
+        let Some(function) = analysis.function(address).filter(|f| f.start == address) else {
+            continue;
+        };
+        if analysis.layout.section(address).is_some_and(|section| {
+            section.name.contains("stubs") || section.name.starts_with(".plt")
+        }) {
+            continue;
+        }
+        if let Some(body) = (graph.bodies.len() < MAX_CALLEE_BODIES && remaining > 0)
+            .then(|| analysis.function_body(function, remaining.min(MAX_CALLEE_INSTRUCTIONS)))
+            .and_then(Result::ok)
+        {
+            remaining -= body.instructions.len();
+            let mut code = lift_blocks(
+                &function.name,
+                analysis.layout.architecture,
+                &body.graph.native_blocks(&body.instructions),
+            );
+            let evidence = dispatch::resolve(&tables, function, &mut code, receiver, None);
+            graph.virtual_calls.extend(evidence.virtual_calls);
+            receivers.extend(evidence.receivers);
+            let reads = AbiReads::collect(&code, registers);
+            graph.coverage.add(&reads);
+            pending.extend(reads.forwarded.keys().copied());
+            abi.insert(address, reads);
+            graph.bodies.insert(address, code);
+        } else {
+            graph.coverage.skipped_bodies += 1;
+            if !graph.signatures.contains_key(&address)
+                && let Ok(entry) = analysis.function_entry_instructions(function, 32)
+                && !entry.is_empty()
+            {
+                let count =
+                    zeus_ir::infer_entry_arity(analysis.layout.architecture, &entry, registers);
+                if count > 0
+                    || entry.len() > 4
+                    || entry
+                        .last()
+                        .is_some_and(|row| row.flow != zeus_arch::decode::Flow::Jump)
+                {
+                    graph.arities.insert(address, count);
+                }
+            }
+        }
+    }
+
+    if let Some(signature) = prototype(root.start) {
+        graph.signatures.insert(root.start, signature);
+        graph
+            .arities
+            .entry(root.start)
+            .or_insert(signature.params.len());
+    }
+    solve_arities(&abi, &graph.signatures, &mut graph.arities, registers.len());
+    graph.coverage.resolved_virtual_calls = graph.virtual_calls.len();
+    let mut receivers: VecDeque<_> = receivers.into();
+    let mut contexts = BTreeSet::new();
+    while let Some(fact) = receivers.pop_front() {
+        if contexts.len() >= 64 {
+            break;
+        }
+        if !contexts.insert((fact.target, fact.call_site, fact.vtable)) {
+            continue;
+        }
+        if let Some(body) = graph.bodies.get(&fact.target)
+            && body.blocks.len() <= 32
+            && body.instruction_count() <= 256
+            && let Some(function) = analysis
+                .function(fact.target)
+                .filter(|f| f.start == fact.target)
+        {
+            let evidence =
+                dispatch::resolve(&tables, function, &mut body.clone(), receiver, Some(fact));
+            graph.virtual_calls.extend(evidence.virtual_calls);
+            receivers.extend(evidence.receivers);
+        }
+    }
+    graph.coverage.contextual_virtual_calls =
+        graph.virtual_calls.len() - graph.coverage.resolved_virtual_calls;
+    graph
+}
+
+fn solve_arities(
+    functions: &BTreeMap<u64, AbiReads>,
+    declared: &BTreeMap<u64, &FunctionSignature>,
+    arities: &mut BTreeMap<u64, usize>,
+    register_count: usize,
+) {
+    let mut callers = BTreeMap::<_, Vec<_>>::new();
+    for (&address, reads) in functions {
+        for &callee in reads.forwarded.keys() {
+            callers.entry(callee).or_default().push(address);
+        }
+    }
+    let mut pending: VecDeque<_> = functions.keys().copied().collect();
+    let mut queued: BTreeSet<_> = functions.keys().copied().collect();
+    while let Some(address) = pending.pop_front() {
+        queued.remove(&address);
+        if declared.contains_key(&address) {
+            continue;
+        }
+        let reads = &functions[&address];
+        let mut required = reads.local;
+        for (&callee, &entry_values) in &reads.forwarded {
+            if let Some(&arity) = arities.get(&callee) {
+                let supplied = (1u16 << arity.min(register_count).min(8)) - 1;
+                required |= supplied & entry_values;
+            }
+        }
+        let arity = (u16::BITS - required.leading_zeros()) as usize;
+        if arities.insert(address, arity) != Some(arity)
+            && let Some(callers) = callers.get(&address)
+        {
+            for &caller in callers {
+                if queued.insert(caller) {
+                    pending.push_back(caller);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AbiReads {
+    local: u16,
+    forwarded: BTreeMap<u64, u16>,
+    resolved_indirect: BTreeSet<u64>,
+    unresolved_indirect: BTreeSet<u64>,
+    tails: BTreeSet<u64>,
+}
+
+impl AbiReads {
+    fn collect(function: &ZirFunction, registers: &[&str]) -> Self {
+        let mut facts = Self::default();
+        let register_count = registers.len().min(8);
+        let register_bit = |value: &VarNode| {
+            if value.space == Space::Register
+                && let Some(name) = &value.name
+                && let Some(index) = registers[..register_count]
+                    .iter()
+                    .position(|reg| *reg == name)
+            {
+                1 << index
+            } else {
+                0
+            }
+        };
+        let mut incoming = vec![None; function.blocks.len()];
+        incoming[function.entry] = Some((1 << register_count) - 1);
+        let mut pending = VecDeque::from([function.entry]);
+        while let Some(id) = pending.pop_front() {
+            let block = &function.blocks[id];
+            let mut from_entry = incoming[id].expect("reachable block");
+            for insn in &block.insns {
+                if insn.op != Op::Return {
+                    for input in &insn.inputs {
+                        facts.local |= register_bit(input) & from_entry;
+                    }
+                }
+                if matches!(insn.op, Op::Call | Op::CallInd) {
+                    if let Some(target) = call_target(insn) {
+                        *facts.forwarded.entry(target).or_default() |= from_entry;
+                    }
+                    match (insn.op, insn.note.as_deref()) {
+                        (Op::CallInd, _) => {
+                            facts.unresolved_indirect.insert(insn.address);
+                        }
+                        (_, Some("resolved indirect call" | "resolved virtual call")) => {
+                            facts.resolved_indirect.insert(insn.address);
+                        }
+                        (_, Some("tail call")) => {
+                            facts.tails.insert(insn.address);
+                        }
+                        _ => {}
+                    }
+                    from_entry = 0;
+                } else if let Some(out) = &insn.output
+                    && (out.size >= 4
+                        || !matches!(
+                            function.architecture,
+                            Architecture::X86 | Architecture::X86_64
+                        ))
+                {
+                    from_entry &= !register_bit(out);
+                }
+            }
+            for &next in &block.successors {
+                let merged = Some(incoming[next].unwrap_or(0) | from_entry);
+                if incoming[next] != merged {
+                    incoming[next] = merged;
+                    pending.push_back(next);
+                }
+            }
+        }
+        facts
+    }
+}
+
+impl CallGraphCoverage {
+    fn add(&mut self, reads: &AbiReads) {
+        self.analyzed_functions += 1;
+        self.resolved_indirect_calls += reads.resolved_indirect.len();
+        self.unresolved_indirect_calls += reads.unresolved_indirect.len();
+        self.tail_calls += reads.tails.len();
+    }
+}
+
+fn call_target(insn: &ZirInsn) -> Option<u64> {
+    (insn.op == Op::Call)
+        .then(|| {
+            insn.inputs
+                .first()
+                .filter(|input| input.space == Space::Constant)
+        })?
+        .map(|input| input.offset)
+}

@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::ops::Range;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum Architecture {
@@ -126,6 +129,34 @@ pub struct Symbol {
     pub kind: SymbolKind,
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum PeSymbol {
+    Name(String),
+    Ordinal(u32),
+}
+
+#[derive(Clone, Debug)]
+pub enum PeExportTarget {
+    Address(u64),
+    Forward { library: String, symbol: PeSymbol },
+}
+
+#[derive(Clone, Debug)]
+pub struct PeExport {
+    pub ordinal: u32,
+    pub names: Vec<String>,
+    pub target: PeExportTarget,
+}
+
+#[derive(Clone, Debug)]
+pub struct PeTlsTemplate {
+    /// File offsets relative to the selected PE slice.
+    pub initialized: Range<usize>,
+    pub index: u64,
+    pub zero_fill: u64,
+    pub alignment: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub format: &'static str,
@@ -139,6 +170,26 @@ pub struct Layout {
     pub symbols: Vec<Symbol>,
     pub libraries: Vec<String>,
     pub function_starts: Vec<u64>,
+    pub unwind_ends: BTreeMap<u64, u64>,
+    /// File-backed Itanium exception tables referenced by a frame description.
+    pub itanium_lsda: BTreeMap<u64, u64>,
+    /// DWARF sections outside the virtual address space, relative to the selected slice.
+    pub dwarf_sections: BTreeMap<String, Range<usize>>,
+    pub debug_void_functions: BTreeSet<u64>,
+    pub macho_chained_fixups: Option<Range<usize>>,
+    /// PE SizeOfImage, including the headers and the reserved gaps between sections.
+    pub pe_image_size: Option<u64>,
+    pub pe_exports: Vec<PeExport>,
+    pub pe_ordinal_imports: BTreeMap<u64, u16>,
+    pub pe_is_dll: bool,
+    /// At least one of the import and IAT directory RVAs is nonzero.
+    pub pe_has_import_or_iat: bool,
+    pub pe_tls_callbacks: Vec<u64>,
+    pub pe_tls_template: Option<PeTlsTemplate>,
+    pub pe_base_relocations: Option<Range<usize>>,
+    pub pe_unwind_info: BTreeMap<u64, u64>,
+    /// Entry addresses referenced by validated Win64 C exception tables.
+    pub pe_seh_funclets: Vec<u64>,
     pub slice: Range<usize>,
     pub slices: Vec<Slice>,
     pub slice_index: usize,
@@ -159,6 +210,21 @@ impl Layout {
             symbols: Vec::new(),
             libraries: Vec::new(),
             function_starts: Vec::new(),
+            unwind_ends: BTreeMap::new(),
+            itanium_lsda: BTreeMap::new(),
+            dwarf_sections: BTreeMap::new(),
+            debug_void_functions: BTreeSet::new(),
+            macho_chained_fixups: None,
+            pe_image_size: None,
+            pe_exports: Vec::new(),
+            pe_ordinal_imports: BTreeMap::new(),
+            pe_is_dll: false,
+            pe_has_import_or_iat: false,
+            pe_tls_callbacks: Vec::new(),
+            pe_tls_template: None,
+            pe_base_relocations: None,
+            pe_unwind_info: BTreeMap::new(),
+            pe_seh_funclets: Vec::new(),
             slice: 0..0,
             slices: Vec::new(),
             slice_index: 0,

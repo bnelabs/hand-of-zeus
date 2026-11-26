@@ -2,7 +2,13 @@ use crate::decode::{Flow, Instruction};
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Formatter, IntelFormatter, MemorySizeOptions,
 };
+use std::cell::RefCell;
 use zeus_core::arch::Architecture;
+
+thread_local! {
+    static INSTRUCTION_TEXT: RefCell<(IntelFormatter, String)> =
+        RefCell::new((intel_formatter(), String::with_capacity(96)));
+}
 
 pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Instruction> {
     let bitness = if arch == Architecture::X86_64 { 64 } else { 32 };
@@ -15,24 +21,16 @@ pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Inst
         return None;
     }
 
-    let mut formatter = IntelFormatter::new();
-    let opts = formatter.options_mut();
-    opts.set_hex_prefix("0x");
-    opts.set_hex_suffix("");
-    opts.set_uppercase_hex(false);
-    opts.set_uppercase_mnemonics(false);
-    opts.set_uppercase_registers(false);
-    opts.set_uppercase_keywords(false);
-    opts.set_space_after_operand_separator(true);
-    opts.set_show_branch_size(false);
-    opts.set_rip_relative_addresses(true);
-    opts.set_small_hex_numbers_in_decimal(true);
-    opts.set_memory_size_options(MemorySizeOptions::Always);
-
-    let mut formatted = String::new();
-    formatter.format(&insn, &mut formatted);
-    let formatted = normalize_x86_text(&formatted);
-    let (mnemonic, operands) = split_instruction(&formatted);
+    let (mnemonic, operands) = INSTRUCTION_TEXT.with(|text| {
+        let (formatter, formatted) = &mut *text.borrow_mut();
+        formatted.clear();
+        formatter.format(&insn, formatted);
+        if formatted.contains('[') {
+            split_instruction(&normalize_x86_text(formatted))
+        } else {
+            split_instruction(formatted)
+        }
+    });
 
     let flow = match insn.flow_control() {
         FlowControl::Return => Flow::Return,
@@ -63,6 +61,23 @@ pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Inst
         target,
         data_target,
     })
+}
+
+fn intel_formatter() -> IntelFormatter {
+    let mut formatter = IntelFormatter::new();
+    let opts = formatter.options_mut();
+    opts.set_hex_prefix("0x");
+    opts.set_hex_suffix("");
+    opts.set_uppercase_hex(false);
+    opts.set_uppercase_mnemonics(false);
+    opts.set_uppercase_registers(false);
+    opts.set_uppercase_keywords(false);
+    opts.set_space_after_operand_separator(true);
+    opts.set_show_branch_size(false);
+    opts.set_rip_relative_addresses(true);
+    opts.set_small_hex_numbers_in_decimal(true);
+    opts.set_memory_size_options(MemorySizeOptions::Always);
+    formatter
 }
 
 fn normalize_x86_text(text: &str) -> String {
@@ -104,5 +119,45 @@ fn split_instruction(formatted: &str) -> (String, String) {
     match trimmed.split_once(char::is_whitespace) {
         Some((mnemonic, rest)) => (mnemonic.to_ascii_lowercase(), rest.trim().to_owned()),
         None => (trimmed.to_ascii_lowercase(), String::new()),
+    }
+}
+
+/// Width in bits of a decoded Intel operand with an explicit size.
+pub fn operand_width(operand: &str) -> Option<u16> {
+    if operand.contains('[') {
+        return match operand.split_whitespace().next()? {
+            "byte" => Some(8),
+            "word" => Some(16),
+            "dword" => Some(32),
+            "qword" => Some(64),
+            "xmmword" | "oword" => Some(128),
+            "ymmword" => Some(256),
+            "zmmword" => Some(512),
+            _ => None,
+        };
+    }
+    match operand {
+        "al" | "ah" | "bl" | "bh" | "cl" | "ch" | "dl" | "dh" | "sil" | "dil" | "bpl" | "spl" => {
+            Some(8)
+        }
+        "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" | "sp" => Some(16),
+        "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp" => Some(32),
+        "rax" | "rbx" | "rcx" | "rdx" | "rsi" | "rdi" | "rbp" | "rsp" => Some(64),
+        _ => {
+            let register = operand.strip_prefix('r')?;
+            let digits = register
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(register.len());
+            if !(8..=15).contains(&register[..digits].parse::<u8>().ok()?) {
+                return None;
+            }
+            match &register[digits..] {
+                "b" => Some(8),
+                "w" => Some(16),
+                "d" => Some(32),
+                "" => Some(64),
+                _ => None,
+            }
+        }
     }
 }

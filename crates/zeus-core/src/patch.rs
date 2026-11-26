@@ -152,13 +152,17 @@ impl PatchLayer {
     /// Export a complete patched copy of the source binary.
     pub fn apply_to(&self, source: &[u8]) -> Vec<u8> {
         let mut out = source.to_vec();
+        self.apply_in_place(&mut out);
+        out
+    }
+
+    pub fn apply_in_place(&self, bytes: &mut [u8]) {
         for patch in self.patches.iter().filter(|patch| patch.enabled) {
             let end = patch.file_offset.saturating_add(patch.replacement.len());
-            if end <= out.len() {
-                out[patch.file_offset..end].copy_from_slice(&patch.replacement);
+            if let Some(dest) = bytes.get_mut(patch.file_offset..end) {
+                dest.copy_from_slice(&patch.replacement);
             }
         }
-        out
     }
 }
 

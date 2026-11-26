@@ -46,15 +46,26 @@ zeus report --format markdown "/path/to/firmware.bin" --firmware
 zeus debug info
 zeus debug gdb 127.0.0.1:1234 --regs --mem 0x1000:64
 
+# Build an indexed project, then reopen and query it
+zeus index --output "/path/to/new.zeusdb" "/path/to/binary"
+zeus inspect --project "/path/to/new.zeusdb"
+zeus tool zeus_list --args '{"kind":"types"}' --project "/path/to/new.zeusdb"
+
 # Run embedded Rhai automation scripts or sandboxed Wasm/WAT plugins (zero external runtime)
 zeus run script.rhai "/path/to/binary"
 zeus run plugin.wat --func count_nops "/path/to/binary"
 
 # Discover and invoke any of the built-in analysis tools as JSON
 zeus tools
-zeus tool zeus_decompile_ssa --args '{"location":"_main"}' "/path/to/binary"
+zeus tool zeus_decompile_ssa --args '{"location":"_main","memory_page":{"limit":16}}' "/path/to/binary"
+zeus tool zeus_decompile_ssa --args '{"location":"_main","hir_page":{"limit":16},"expression_page":{"limit":16}}' "/path/to/binary"
+zeus tool zeus_decompile_ssa_batch --args '{"locations":["_main","_helper"]}' "/path/to/binary"
 zeus tool zeus_emulate --args '{"location":"decrypt_fn","registers":{"rdi":"0x500000"}}' "/path/to/binary"
 ```
+
+Use `zeus_types` with `save_pack` to write a local, versioned type and prototype pack. Pass the pack path as `type_pack` to `zeus_decompile_ssa` or use `load_pack` in an MCP session. Exact code fingerprints can transfer an eligible prototype after a function is renamed or stripped. [Pack commands and target checks](docs/ROADMAP_M9_M16.md#versioned-type-packs)
+
+`zeus_decompile_ssa` accepts `exception_page` for source-mapped Mach-O and Windows x64 C and C++ exception scopes. The same option on `zeus_emulate` shows modeled Win64 software-exception dispatch. Use `zeus_decompile_ssa_batch` to request pseudocode for up to 16 named or addressed functions in one call. [M10 comparison and verification](docs/M10_COMPARISON.md)
 
 To connect an AI assistant via MCP over stdio (`zeus --mcp`), open **Help → AI access settings…** and select **Copy MCP settings**, or launch directly:
 
@@ -62,7 +73,7 @@ To connect an AI assistant via MCP over stdio (`zeus --mcp`), open **Help → AI
 zeus --mcp --output-dir "/path/to/findings" -- "/path/to/file-or-project"
 ```
 
-Use `--project` for projects (`.zeusdb` or `.zeus.json`), `--file` to force binary mode on `.json`, or `--firmware` to scan as firmware. The MCP server exposes 23 tools (`zeus_overview`, `zeus_status`, `zeus_list`, `zeus_artifact`, `zeus_function`, `zeus_bytes`, `zeus_references`, `zeus_call_path`, `zeus_remap`, `zeus_note`, `zeus_yara`, `zeus_signatures`, `zeus_types`, `zeus_decompile_ssa`, `zeus_diff`, `zeus_firmware_extract`, `zeus_emulate`, `zeus_taint`, `zeus_patch`, `zeus_script`, `zeus_metadata`, `zeus_debug_info`, `zeus_debug_gdb`, plus `zeus_save_findings` when `--output-dir` is configured). Live process attachment requires explicit consent and binary exports stay non-destructive unless explicitly saved.
+Use `--project` for projects (`.zeusdb` or `.zeus.json`), `--file` to force binary mode on `.json`, or `--firmware` to scan as firmware. The MCP server exposes 24 tools (`zeus_overview`, `zeus_status`, `zeus_list`, `zeus_artifact`, `zeus_function`, `zeus_bytes`, `zeus_references`, `zeus_call_path`, `zeus_remap`, `zeus_note`, `zeus_yara`, `zeus_signatures`, `zeus_types`, `zeus_decompile_ssa`, `zeus_decompile_ssa_batch`, `zeus_diff`, `zeus_firmware_extract`, `zeus_emulate`, `zeus_taint`, `zeus_patch`, `zeus_script`, `zeus_metadata`, `zeus_debug_info`, `zeus_debug_gdb`, plus `zeus_save_findings` when `--output-dir` is configured). Live process attachment requires explicit consent and binary exports stay non-destructive unless explicitly saved.
 
 ## Build
 
@@ -73,6 +84,12 @@ cargo test --workspace
 cargo build --release -p zeus --bin zeus
 ```
 
-On macOS, run `./package-macos.sh` to build the Finder bundle at `target/Hand of Zeus (HoZ).app`.
+For MCP or command-line use on a machine without desktop libraries, build
+`cargo build --release -p zeus --bin zeus-headless --no-default-features`.
+`zeus-headless --mcp` serves the same tools and evidence as `zeus --mcp`.
 
-See [docs/UPGRADE_PLAN.md](docs/UPGRADE_PLAN.md), [MECHANICS.md](MECHANICS.md), and [CREDITS.md](CREDITS.md) for architecture details and dependency attributions.
+On macOS, run `./package-macos.sh` to build the Finder bundle at
+`target/Hand of Zeus (HoZ).app`. The bundle includes the headless executable
+for the MCP configuration copied from the desktop.
+
+See the [M9–M16 roadmap](docs/ROADMAP_M9_M16.md), [initial upgrade plan](docs/UPGRADE_PLAN.md), [architecture](MECHANICS.md), and [dependency credits](CREDITS.md).

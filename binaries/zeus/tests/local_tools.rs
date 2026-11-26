@@ -1,8 +1,9 @@
 use serde_json::Value;
 use std::{ffi::OsStr, fs, process::Command};
+mod support;
 
 fn run(args: &[&OsStr]) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_zeus"))
+    let result = Command::new(support::ZEUS_CLI)
         .env_clear()
         .args(args)
         .output()

@@ -1,7 +1,7 @@
-use super::{Operands, Test, add_offset, assign, atom, integer};
-use crate::frame::Frame;
+use super::{Operands, Test, add_offset, assign, atom, frame_address, integer};
 use zeus_arch::decode::Instruction;
 use zeus_core::arch::Architecture;
+use zeus_ir::frame::Frame;
 
 pub(super) fn lower(
     arch: Architecture,
@@ -256,12 +256,12 @@ fn memory(arch: Architecture, op: &str, args: &Operands<'_>, frame: Frame) -> Op
         let base = components.get(0);
         let offset = components.get(1);
         let address = if offset.is_empty() {
-            frame.address(arch, base, 0)
+            frame_address(frame, arch, base, 0)
         } else if let Some(offset) = integer(offset) {
-            frame.address(arch, base, offset)
+            frame_address(frame, arch, base, offset)
         } else {
             let index = shifted(&atom(offset), components.get(2))?;
-            format!("({}) + {index}", frame.address(arch, base, 0))
+            format!("({}) + {index}", frame_address(frame, arch, base, 0))
         };
         let update = if pre || !post.is_empty() {
             let offset = if pre { offset } else { post };

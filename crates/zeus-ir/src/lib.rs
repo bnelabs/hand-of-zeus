@@ -1,11 +1,19 @@
+pub mod arm64;
+pub mod frame;
 pub mod ir;
 pub mod lift;
+pub mod middle;
 pub mod opt;
+pub mod range;
+pub mod simd;
 pub mod ssa;
+pub mod x86;
 
 pub use ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
 pub use lift::{
     attach_call_arguments, attach_call_arguments_with_varargs, infer_entry_arity, lift_blocks,
+    lift_blocks_with_frame_transfers,
 };
+pub use middle::{MemorySsa, MiddleIr};
 pub use opt::{OptStats, optimize};
 pub use ssa::{DomTree, eliminate_phis, to_ssa};

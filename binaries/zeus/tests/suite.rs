@@ -5,9 +5,10 @@ use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
 };
+mod support;
 
 fn run_raw(args: &[&OsStr]) -> (String, String) {
-    let result = Command::new(env!("CARGO_BIN_EXE_zeus"))
+    let result = Command::new(support::ZEUS_CLI)
         .env_clear()
         .args(args)
         .output()
@@ -32,7 +33,7 @@ fn cli_tools_exposes_all_suite_tools() {
     let catalog = run_json(&[OsStr::new("tools")]);
     let tools = catalog["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    for expected in [
+    let expected_tools = [
         "zeus_overview",
         "zeus_status",
         "zeus_list",
@@ -47,6 +48,7 @@ fn cli_tools_exposes_all_suite_tools() {
         "zeus_signatures",
         "zeus_types",
         "zeus_decompile_ssa",
+        "zeus_decompile_ssa_batch",
         "zeus_diff",
         "zeus_firmware_extract",
         "zeus_emulate",
@@ -56,11 +58,12 @@ fn cli_tools_exposes_all_suite_tools() {
         "zeus_metadata",
         "zeus_debug_info",
         "zeus_debug_gdb",
-    ] {
+    ];
+    for expected in expected_tools {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
     assert!(!names.contains(&"zeus_save_findings"));
-    assert_eq!(names.len(), 23);
+    assert_eq!(names.len(), expected_tools.len());
 }
 
 #[test]
@@ -223,7 +226,7 @@ fn cli_report_generates_sarif_and_markdown() {
 
 #[test]
 fn mcp_session_persists_types_into_ssa_decompiler_and_manages_patches() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zeus"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zeus-headless"))
         .arg("--mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -265,6 +268,19 @@ fn mcp_session_persists_types_into_ssa_decompiler_and_manages_patches() {
         read_reply(id)
     };
 
+    let batch_request = |locations: Value| json!({"name": "zeus_decompile_ssa_batch", "arguments": {"locations": locations}});
+    let before = rpc(
+        "tools/call",
+        batch_request(json!(["_normalize_sample", "_main"])),
+    );
+    let before_batch = &before["result"]["structuredContent"];
+    assert!(
+        !before_batch["items"][0]["signature"]
+            .as_str()
+            .unwrap()
+            .contains("sensor_reading")
+    );
+
     let load = rpc(
         "tools/call",
         json!({
@@ -302,6 +318,35 @@ fn mcp_session_persists_types_into_ssa_decompiler_and_manages_patches() {
             .contains("sensor_reading"),
         "{ssa_val}"
     );
+    let after = rpc(
+        "tools/call",
+        batch_request(json!(["_normalize_sample", "_main"])),
+    );
+    let after_result = &after["result"];
+    let after_batch = &after_result["structuredContent"];
+    let text = after_result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *after_batch);
+    let mut standalone = ssa_val.clone();
+    standalone.as_object_mut().unwrap().remove("artifact");
+    standalone.as_object_mut().unwrap().remove("call");
+    assert_eq!(after_batch["items"][0], standalone);
+    let reordered = rpc(
+        "tools/call",
+        batch_request(json!([
+            "_main",
+            "unrecognized_name",
+            "_normalize_sample",
+            "_main"
+        ])),
+    );
+    let reordered_batch = &reordered["result"]["structuredContent"];
+    assert_ne!(after_batch["call"], reordered_batch["call"]);
+    assert_eq!(after_batch["artifact"], reordered_batch["artifact"]);
+    assert_eq!(after_batch["items"][1], reordered_batch["items"][0]);
+    assert_eq!(after_batch["items"][1], reordered_batch["items"][3]);
+    assert_eq!(after_batch["items"][0], reordered_batch["items"][2]);
+    assert_eq!(reordered_batch["items"][1]["location"], "unrecognized_name");
+    assert!(reordered_batch["items"][1]["error"].is_string());
 
     let nop = rpc(
         "tools/call",
@@ -342,7 +387,7 @@ fn mcp_session_persists_types_into_ssa_decompiler_and_manages_patches() {
 
 #[test]
 fn mcp_zeus_script_applies_mutations_statefully_into_decompiler() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zeus"))
+    let mut child = Command::new(support::ZEUS_CLI)
         .arg("--mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -384,6 +429,15 @@ fn mcp_zeus_script_applies_mutations_statefully_into_decompiler() {
         read_reply(id)
     };
 
+    let original = rpc(
+        "tools/call",
+        json!({
+            "name": "zeus_decompile_ssa_batch",
+            "arguments": {"locations": ["_normalize_sample"]}
+        }),
+    );
+    let original_batch = &original["result"]["structuredContent"];
+    let address = original_batch["items"][0]["address"].as_str().unwrap();
     let script = rpc(
         "tools/call",
         json!({
@@ -414,6 +468,19 @@ fn mcp_zeus_script_applies_mutations_statefully_into_decompiler() {
     let sig = dsc["signature"].as_str().unwrap_or("");
     assert!(sig.contains("scripted_entry"), "{dsc}");
     assert!(sig.contains("count"), "{dsc}");
+    let renamed = rpc(
+        "tools/call",
+        json!({
+            "name": "zeus_decompile_ssa_batch",
+            "arguments": {"locations": [address]}
+        }),
+    );
+    let renamed_batch = &renamed["result"]["structuredContent"];
+    assert_eq!(renamed_batch["items"][0]["signature"], dsc["signature"]);
+    assert_ne!(
+        renamed_batch["artifact"]["mapping_revision"],
+        original_batch["artifact"]["mapping_revision"]
+    );
 
     drop(rpc);
     drop(send_msg);

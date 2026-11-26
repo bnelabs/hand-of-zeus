@@ -403,15 +403,21 @@ impl Zeus {
         let enter = shortcut(ctx, Modifiers::NONE, Key::Enter);
         let analysis = &self.document.analysis;
         let label = self.name_at(analysis, address);
-        let to = analysis.incoming(address);
+        let to = analysis.query_references(true, address..=address);
         let function = analysis.function(address);
-        let from = function.map_or_else(
-            || analysis.outgoing(address, address.saturating_add(1)),
-            |function| analysis.outgoing(function.start, function.end),
-        );
+        let range = function.map_or(address..=address, |function| {
+            function.start..=function.end - 1
+        });
+        let from = analysis.query_references(false, range);
         let modal = Modal::new(Id::new("xref-dialog")).show(ctx, |ui| {
             ui.set_width(535.0);
             ui.heading("Cross-references");
+            if let Err(error) = to.as_ref().and(from.as_ref()) {
+                small(ui, error);
+                return None;
+            }
+            let to = to.as_deref().unwrap_or_default();
+            let from = from.as_deref().unwrap_or_default();
             ui.horizontal(|ui| {
                 mono(ui, address_text(address), palette().accent);
                 if let Some(label) = label {

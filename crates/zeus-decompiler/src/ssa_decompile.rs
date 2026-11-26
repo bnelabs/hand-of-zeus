@@ -1,15 +1,35 @@
 //! Multi-stage SSA + Structured Control-Flow Decompiler built atop `zeus-ir` and `zeus-types`.
 
-use crate::{Line, LineKind, Pseudocode, identifier};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use zeus_analysis::analysis::{Analysis, EdgeKind, Graph};
-use zeus_arch::decode::Flow;
-use zeus_ir::{
-    DomTree, Op, Space, VarNode, ZirFunction, ZirInsn, attach_call_arguments_with_varargs,
-    eliminate_phis, infer_entry_arity, lift_blocks, optimize, to_ssa,
+use crate::aggregates::{constant_offset, resolve_member, scaled_operand};
+use crate::call_graph::{self, CallGraphCoverage};
+use crate::dispatch::VirtualCall;
+use crate::exceptions;
+use crate::fingerprints::{self, MatchedPrototype};
+use crate::hir::{
+    Comparison, Event, EventKind, ExprId, ExpressionKind, HirExpression, HirFunction,
+    Instruction as HirInstruction, Jump, ParameterOrder, Predicate, Region, ReturnEvidence,
+    StatementKind, cleanup_control_flow,
 };
-use zeus_types::{TypeKind, TypeLibrary, compute_layout, default_convention, param_registers};
+use crate::native_abi::{self, CallBindings};
+use crate::native_types::{self, FunctionTypes};
+use crate::return_flow;
+use crate::switches;
+use crate::value_flow::{self, ValueFlow};
+use crate::{LineKind, Pseudocode, identifier};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
+use zeus_analysis::analysis::{Analysis, ExceptionMechanism, ExceptionSite, Graph};
+use zeus_formats::binary::pe_shared_runtime_frame;
+use zeus_ir::{
+    DomTree, MemorySsa, MiddleIr, Op, Space, VarNode, ZirFunction, ZirInsn, eliminate_phis,
+    lift_blocks_with_frame_transfers, optimize, to_ssa,
+};
+use zeus_types::{
+    CallingConvention, FunctionSignature, TypeFact, TypeKind, TypeLibrary, compute_layout,
+    default_convention, floating_registers, param_registers,
+};
 
 type SsaKey = (Space, u64, u32);
 
@@ -34,6 +54,13 @@ pub struct SsaDecompileResult {
     pub zir_instructions_after: usize,
     pub ssa_folded: usize,
     pub ssa_eliminated: usize,
+    pub memory: MemorySsa,
+    pub value_flow: Option<ValueFlow>,
+    pub virtual_calls: Vec<VirtualCall>,
+    pub call_graph: CallGraphCoverage,
+    pub matched_prototype: Option<MatchedPrototype>,
+    pub exception_sites: Option<Vec<ExceptionSite>>,
+    pub hir: HirFunction,
     pub local_vars: Vec<LocalVarInfo>,
 }
 
@@ -42,6 +69,25 @@ struct NaturalLoop {
     header: usize,
     body: BTreeSet<usize>,
     exit: Option<usize>,
+}
+
+struct GuardChain {
+    early: usize,
+    continued: usize,
+    consumed: Vec<usize>,
+    test: Predicate,
+    inverse: Predicate,
+}
+
+struct ExceptionPaths {
+    normal: Vec<usize>,
+    handlers: Vec<ExceptionHandlerPath>,
+    continuation: Option<usize>,
+}
+
+struct ExceptionHandlerPath {
+    blocks: Vec<usize>,
+    normal_through: usize,
 }
 
 /// Decompile a recognized function through ZIR -> SSA -> optimization -> expression folding -> structured C.
@@ -63,105 +109,190 @@ pub fn decompile_ssa_with_overrides(
     let function = analysis
         .function(address)
         .ok_or("Select a recognized function.")?;
+    let exception_sites = analysis.exception_sites(function);
     let graph = Graph::for_pseudocode(analysis, function).map_err(str::to_owned)?;
     let arch = analysis.layout.architecture;
 
-    let mut raw_blocks = Vec::with_capacity(graph.nodes.len());
-    for (idx, node) in graph.nodes.iter().enumerate() {
-        let first = graph.edges.partition_point(|e| e.from < idx);
-        let mut succs: Vec<usize> = Vec::new();
-        let mut fallthrough = None;
-        let mut taken = Vec::new();
-        for edge in graph.edges[first..].iter().take_while(|e| e.from == idx) {
-            if matches!(edge.kind, EdgeKind::Fallthrough) {
-                fallthrough = Some(edge.to);
-            } else {
-                taken.push(edge.to);
-            }
-        }
-        if let Some(ft) = fallthrough {
-            succs.push(ft);
-        }
-        for t in taken {
-            if !succs.contains(&t) {
-                succs.push(t);
-            }
-        }
-        raw_blocks.push((
-            node.address,
-            &analysis.instructions[node.instructions.clone()],
-            succs,
-        ));
-    }
+    let raw_blocks = graph.native_blocks(&analysis.instructions);
 
     let conv = default_convention(arch, analysis.layout.format);
     let abi_regs = param_registers(conv);
     let ptr_bytes = u64::from(arch.bits() / 8).max(4);
     let default_types = TypeLibrary::default();
-    let lookup_sig = |name: &str| {
-        types
-            .and_then(|t| t.get_function_with_builtins(name))
-            .or_else(|| default_types.get_function_with_builtins(name))
+    let debug = analysis.embedded_debug();
+    let embedded_types = debug.zip(types).and_then(|(debug, configured)| {
+        if configured.definitions.is_empty()
+            && configured.functions.is_empty()
+            && configured.fingerprints.is_empty()
+        {
+            return None;
+        }
+        let mut library = debug.types.clone();
+        library.definitions.extend(configured.definitions.clone());
+        library.functions.clone_from(&configured.functions);
+        library.fingerprints.clone_from(&configured.fingerprints);
+        Some(library)
+    });
+    let library = embedded_types
+        .as_ref()
+        .or_else(|| debug.map(|debug| &debug.types))
+        .or(types)
+        .unwrap_or(&default_types);
+    let debug_sig = |address| debug?.prototypes.get(&address);
+    let matches = fingerprints::resolve(analysis, library);
+    let configured_sig = |address| {
+        let name = if address == function.start {
+            Some(function.name.as_str())
+        } else {
+            analysis.display_name(address)
+        };
+        name.and_then(|name| library.get_function(name))
+            .or_else(|| matches.get(&address).map(|(_, item)| &item.signature))
+            .or_else(|| name.and_then(|name| library.get_function_with_builtins(name)))
     };
-
-    let mut zir = lift_blocks(&function.name, arch, &raw_blocks);
-    let mut callee_arities = BTreeMap::new();
-    let mut vararg_targets = BTreeSet::new();
-    for block in &zir.blocks {
-        for insn in &block.insns {
-            if insn.op == Op::Call
-                && let Some(target) = insn
-                    .inputs
-                    .first()
-                    .filter(|v| v.space == Space::Constant)
-                    .map(|v| v.offset)
-            {
-                if let Some(name) = analysis.display_name(target)
-                    && let Some(sig) = lookup_sig(name)
-                {
-                    let darwin_arm64_vararg = sig.variadic
-                        && arch == zeus_core::arch::Architecture::Arm64
-                        && analysis.layout.format == "Mach-O";
-                    if sig.variadic {
-                        vararg_targets.insert(target);
-                    }
-                    let count = if sig.variadic && !darwin_arm64_vararg {
-                        sig.params.len().max(2)
-                    } else {
-                        sig.params.len()
-                    };
-                    callee_arities.insert(target, count);
-                } else if !callee_arities.contains_key(&target)
-                    && let Some(callee_fn) = analysis.function(target)
-                    && let Some(start_idx) = analysis.instruction_index(callee_fn.start)
-                {
-                    let tail = &analysis.instructions[start_idx..];
-                    let fn_len = tail
-                        .partition_point(|ins| ins.address < callee_fn.end)
-                        .min(32);
-                    let window = &tail[..fn_len];
-                    let entry_len = window
-                        .iter()
-                        .position(|ins| !matches!(ins.flow, Flow::Linear))
-                        .map_or(window.len(), |p| p + 1);
-                    let entry_insns = &window[..entry_len];
-                    let inferred = infer_entry_arity(arch, entry_insns, abi_regs);
-                    let is_tiny_thunk = entry_insns.len() <= 4
-                        && entry_insns
-                            .last()
-                            .is_some_and(|i| matches!(i.flow, Flow::Jump));
-                    if inferred > 0 || !is_tiny_thunk {
-                        callee_arities.insert(target, inferred);
-                    }
-                }
+    let lookup_sig = |address| configured_sig(address).or_else(|| debug_sig(address));
+    let debug_prototype =
+        configured_sig(function.start).is_none() && debug_sig(function.start).is_some();
+    let known_signature = lookup_sig(function.start);
+    let catch_scopes = exceptions::catch_scopes(exception_sites.as_deref().unwrap_or(&[]));
+    let transfers = exceptions::frame_transfers(&catch_scopes, &raw_blocks);
+    let mut lifted =
+        lift_blocks_with_frame_transfers(&function.name, arch, &raw_blocks, &transfers);
+    let protected_calls = exceptions::add_catch_edges(&mut lifted, &catch_scopes);
+    let mut calls = call_graph::collect(analysis, function, &mut lifted, abi_regs, lookup_sig);
+    calls.classify_prototypes(&lifted, library, conv);
+    let debug_void: BTreeSet<_> = std::iter::once(function.start)
+        .chain(calls.arities.keys().copied())
+        .filter(|address| {
+            analysis.layout.debug_void_functions.contains(address)
+                && !calls.signatures.contains_key(address)
+        })
+        .collect();
+    for address in &debug_void {
+        calls.inferred_layouts.remove(address);
+        calls.layouts.remove(address);
+    }
+    let root_debug_void = debug_void.contains(&function.start);
+    let value_flow = if !protected_calls.is_empty() || root_debug_void {
+        None
+    } else {
+        value_flow::analyze(function.start, &lifted, conv, &calls)
+    };
+    let bindings = CallBindings {
+        convention: conv,
+        layouts: &calls.layouts,
+        stack_arguments: &calls.stack_arguments,
+        arities: &calls.arities,
+        variadic: &calls.variadic,
+        debug_void: &debug_void,
+    };
+    for (&address, body) in &mut calls.bodies {
+        bindings.prepare(address, body, false);
+        to_ssa(body);
+        optimize(body);
+    }
+    let before = lifted.instruction_count();
+    let mut trial = false;
+    let MiddleIr {
+        values: mut zir,
+        memory,
+    } = MiddleIr::lower_with_abi(lifted, |code| {
+        trial = bindings.prepare(function.start, code, known_signature.is_none());
+    });
+    let mut float_return = trial && native_abi::choose_scalar_return(&mut zir).is_some();
+    if known_signature.is_some_and(|sig| *sig.return_type == TypeKind::Void) {
+        for instruction in zir.blocks.iter_mut().flat_map(|block| &mut block.insns) {
+            if instruction.op == Op::Return {
+                instruction.inputs.clear();
             }
         }
     }
-    attach_call_arguments_with_varargs(&mut zir, abi_regs, &callee_arities, &vararg_targets);
-
-    let before = zir.instruction_count();
-    let _ = to_ssa(&mut zir);
+    let return_evidence = if debug_prototype {
+        if known_signature.is_some_and(|sig| *sig.return_type == TypeKind::Void) {
+            ReturnEvidence::DebugVoid
+        } else {
+            ReturnEvidence::DebugPrototype
+        }
+    } else if known_signature.is_some() {
+        ReturnEvidence::Declared
+    } else if root_debug_void {
+        ReturnEvidence::DebugVoid
+    } else {
+        let mut evidence = native_abi::return_evidence(&zir);
+        if let ReturnEvidence::Unresolved {
+            register: Some(register),
+        } = &evidence
+            && let Some((refined, caller_float)) =
+                return_flow::refine(analysis, function, &mut zir, conv, register)
+        {
+            evidence = refined;
+            float_return |= caller_float;
+        }
+        evidence
+    };
+    let no_scalar_range = float_return
+        || matches!(
+            return_evidence,
+            ReturnEvidence::DebugVoid
+                | ReturnEvidence::VoidTailCall
+                | ReturnEvidence::CallerDiscard { .. }
+        );
     let stats = optimize(&mut zir);
+    let mut switches = switches::recover(analysis, &zir);
+    if !switches.is_empty() {
+        for jump in zir
+            .blocks
+            .iter_mut()
+            .filter_map(|block| block.insns.last_mut())
+        {
+            if let Some(table) = switches.get(&jump.address)
+                && jump.op == Op::BranchInd
+            {
+                // The structured switch carries its final destinations and uses the source selector.
+                jump.inputs = vec![table.selector.clone()];
+            }
+        }
+        optimize(&mut zir);
+        if switches::fold_guards(&mut zir, &mut switches) {
+            optimize(&mut zir);
+        }
+    }
+    let inferred_types =
+        native_types::infer(function.start, &zir, conv, known_signature, &calls, library);
+    let floating = floating_registers(conv);
+    let bank_order_ambiguous = |names: &[&str]| {
+        conv != CallingConvention::Win64
+            && names.iter().any(|reg| abi_regs.contains(reg))
+            && names.iter().any(|reg| floating.contains(reg))
+    };
+    let parameter_order = if known_signature.is_some() {
+        ParameterOrder::Declared
+    } else if bank_order_ambiguous(
+        &inferred_types
+            .parameters
+            .iter()
+            .filter_map(|param| param.register.as_deref())
+            .collect::<Vec<_>>(),
+    ) {
+        ParameterOrder::UnresolvedBetweenBanks
+    } else {
+        ParameterOrder::RegisterOrder
+    };
+    let unresolved_call_orders: BTreeSet<_> = calls
+        .inferred_layouts
+        .iter()
+        .copied()
+        .filter(|target| {
+            bank_order_ambiguous(
+                &calls.layouts[target]
+                    .arguments
+                    .iter()
+                    .filter_map(|arg| arg.location.register())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let native_block_count = zir.blocks.len();
     eliminate_phis(&mut zir);
     let after = zir.instruction_count();
     let dom = DomTree::compute(&zir);
@@ -169,17 +300,19 @@ pub fn decompile_ssa_with_overrides(
     let mut param_map: BTreeMap<String, String> = BTreeMap::new();
     let mut param_structs: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
 
-    let signature = if let Some(sig) = lookup_sig(&function.name) {
+    let signature = if let Some(sig) = known_signature {
         let mut param_list = Vec::new();
         for (i, (pname, pty)) in sig.params.iter().enumerate() {
-            if let Some(&reg) = abi_regs.get(i) {
+            let register = inferred_types
+                .parameters
+                .get(i)
+                .and_then(|param| param.register.as_deref());
+            if let Some(reg) = register {
                 param_map.insert(reg.to_owned(), pname.clone());
             }
-            if let Some(lib) = types
-                && let Some(fields) = struct_fields_for_type(pty, lib, ptr_bytes)
-            {
+            if let Some(fields) = struct_fields_for_type(pty, library, ptr_bytes) {
                 param_structs.insert(pname.clone(), fields.clone());
-                if let Some(&reg) = abi_regs.get(i) {
+                if let Some(reg) = register {
                     param_structs.insert(reg.to_owned(), fields);
                 }
             }
@@ -194,8 +327,49 @@ pub fn decompile_ssa_with_overrides(
         for (i, &reg) in abi_regs.iter().enumerate() {
             param_map.insert(reg.to_owned(), format!("arg{i}"));
         }
+        for param in &inferred_types.parameters {
+            if let Some(register) = &param.register {
+                param_map.insert(register.clone(), param.name.clone());
+            }
+        }
+        if let Some(library) = types {
+            for param in &inferred_types.parameters {
+                if let TypeFact::Concrete(ty) = &param.ty
+                    && let Some(fields) = struct_fields_for_type(ty, library, ptr_bytes)
+                {
+                    if let Some(register) = &param.register {
+                        param_structs.insert(register.clone(), fields.clone());
+                    }
+                    param_structs.insert(param.name.clone(), fields);
+                }
+            }
+        }
         Pseudocode::signature(&function.name)
     };
+
+    for aggregate in &inferred_types.aggregates {
+        if aggregate
+            .fields
+            .iter()
+            .all(|field| field.stride.is_none() && !field.overlaps)
+            && aggregate
+                .fields
+                .windows(2)
+                .any(|fields| fields[0].bytes != fields[1].bytes)
+        {
+            let fields: BTreeMap<_, _> = aggregate
+                .fields
+                .iter()
+                .map(|field| (field.offset, format!("field_{:x}", field.offset)))
+                .collect();
+            param_structs
+                .entry(aggregate.parameter.clone())
+                .or_insert_with(|| fields.clone());
+            param_structs
+                .entry(aggregate.register.clone())
+                .or_insert(fields);
+        }
+    }
 
     let use_counts = count_ssa_uses(&zir);
     let sp_fp_regs_used = collect_non_frame_uses(&zir);
@@ -208,14 +382,9 @@ pub fn decompile_ssa_with_overrides(
         local_overrides,
         types,
         ptr_bytes,
+        &inferred_types,
     );
     let loops = find_natural_loops(&zir, &dom);
-    let strings_by_addr: BTreeMap<u64, String> = analysis
-        .strings
-        .iter()
-        .map(|s| (s.address, s.text.clone()))
-        .collect();
-
     // Register user-typed local struct bases alongside parameter structs
     for (k, v) in param_structs {
         local_structs.entry(k).or_insert(v);
@@ -225,73 +394,340 @@ pub fn decompile_ssa_with_overrides(
         analysis,
         zir: &zir,
         dom: &dom,
+        native_block_count,
+        protected_calls: &protected_calls,
+        catch_scopes: &catch_scopes,
+        inlined_exception_scopes: BTreeSet::new(),
+        switches: &switches,
         param_map,
         struct_fields: local_structs,
         ssa_names,
         use_counts,
         sp_fp_regs_used,
         stack_addrs,
-        strings_by_addr,
         loops,
         active_loops: BTreeSet::new(),
         loop_exit_stack: Vec::new(),
+        switch_loop_depth: None,
         emitted: BTreeSet::new(),
-        stack_renames: build_stack_renames(&raw_local_vars),
-        lines: Vec::new(),
-        review: 0,
+        stack_renames: inferred_types
+            .parameters
+            .iter()
+            .filter_map(|parameter| {
+                Some((
+                    stack_slot_name(parameter.stack_offset?),
+                    parameter.name.clone(),
+                ))
+            })
+            .chain(build_stack_renames(&raw_local_vars))
+            .collect(),
+        word_writes: zero_extended_word_writes(&zir),
+        events: Vec::new(),
+        expressions: RefCell::new(Vec::new()),
+        inferred_types: &inferred_types,
+        type_library: library,
+        call_signatures: &calls.signatures,
+        unresolved_call_orders: &unresolved_call_orders,
+        unresolved_return: matches!(return_evidence, ReturnEvidence::Unresolved { .. }),
+        discarded_return: matches!(return_evidence, ReturnEvidence::CallerDiscard { .. }),
     };
     ctx.emit_region(zir.entry, None, None, 1);
 
-    for id in 0..zir.blocks.len() {
+    let mut reachable: BTreeSet<_> = dom
+        .idom
+        .iter()
+        .enumerate()
+        .filter_map(|(id, reachable)| reachable.map(|_| id))
+        .collect();
+    let mut handlers: Vec<_> = exception_sites
+        .iter()
+        .flatten()
+        .filter_map(|site| {
+            zir.blocks
+                .iter()
+                .position(|block| block.start_address == site.landing_pad)
+        })
+        .collect();
+    while let Some(id) = handlers.pop() {
+        if reachable.insert(id) {
+            handlers.extend(&zir.blocks[id].successors);
+        }
+    }
+    for id in reachable {
         if !ctx.emitted.contains(&id) {
             ctx.emit_region(id, None, None, 1);
         }
     }
-    ctx.cleanup_control_flow();
+    if !catch_scopes.is_empty() {
+        structure_exception_calls(
+            &mut ctx.events,
+            &zir,
+            &catch_scopes,
+            &protected_calls,
+            &ctx.inlined_exception_scopes,
+        );
+    }
+    cleanup_control_flow(&mut ctx.events, |address, test| {
+        invert_predicate(&ctx.expressions, address, test)
+    });
+    if let Some(sites) = &exception_sites {
+        for site in sites {
+            if let Some(cleanup) = exceptions::cleanup::recover(analysis, &raw_blocks, site) {
+                ctx.structure_windows_cleanup(site, &cleanup);
+            }
+        }
+        exceptions::cpp::structure(&mut ctx.events, analysis, &raw_blocks, sites);
+        show_chained_seh_transfers(&mut ctx.events, function.start..function.end, sites);
+    }
+    let mut hir = HirFunction::from_events(
+        function.name.clone(),
+        function.start,
+        ctx.events,
+        ctx.expressions.into_inner(),
+    )?;
+    hir.parameters = inferred_types.parameters;
+    hir.return_type = match return_evidence {
+        ReturnEvidence::DebugVoid | ReturnEvidence::VoidTailCall => {
+            TypeFact::Concrete(TypeKind::Void)
+        }
+        ReturnEvidence::Unresolved { .. } | ReturnEvidence::CallerDiscard { .. } => {
+            TypeFact::Unknown
+        }
+        _ => inferred_types.return_type,
+    };
+    hir.declared_signature = known_signature.is_some();
+    hir.parameter_order = parameter_order;
+    hir.return_evidence = return_evidence;
+    hir.aggregate_layouts = inferred_types.aggregates;
+    let mut lines = hir.render();
 
     // Keep only local variables actually referenced in the post-cleanup output
     let mut active_locals = Vec::new();
-    let mut decl_lines = Vec::new();
+    let mut declarations = Vec::new();
+    let mut declaration_lines = Vec::new();
     let mut seen_decl = BTreeSet::new();
     let func_start_addr = function.start;
     for info in raw_local_vars {
-        let appeared = ctx
-            .lines
+        let appeared = lines
             .iter()
             .any(|l| line_uses_ident(&l.text, &info.display_name));
         if appeared {
             if seen_decl.insert(info.display_name.clone()) && !info.key.starts_with("local_") {
-                decl_lines.push(Line {
+                let text = format_c_decl(&info.c_type, &info.display_name);
+                declaration_lines.push(crate::Line {
                     address: func_start_addr,
                     indent: 1,
-                    text: format_c_decl(&info.c_type, &info.display_name),
                     kind: LineKind::Statement,
+                    text: text.clone(),
+                });
+                declarations.push(hir.statements.len());
+                hir.statements.push(crate::hir::HirStatement {
+                    address: func_start_addr,
+                    indent: 1,
+                    kind: StatementKind::Declaration {
+                        name: info.display_name.clone(),
+                        c_type: info.c_type.clone(),
+                        text,
+                    },
                 });
             }
             active_locals.push(info);
         }
     }
-    if !decl_lines.is_empty() {
-        decl_lines.extend(ctx.lines);
-        ctx.lines = decl_lines;
+    if !declarations.is_empty() {
+        declarations.append(&mut hir.body);
+        hir.body = declarations;
+        declaration_lines.append(&mut lines);
+        lines = declaration_lines;
     }
+    let review = lines
+        .iter()
+        .filter(|line| line.kind == LineKind::Review)
+        .count();
 
     let instructions: usize = graph.nodes.iter().map(|n| n.instructions.len()).sum();
+    let matched_prototype = matches
+        .get(&function.start)
+        .filter(|_| library.get_function(&function.name).is_none())
+        .map(|(digest, entry)| MatchedPrototype {
+            digest: digest.clone(),
+            source_symbol: entry.source_symbol.clone(),
+            normalized: entry
+                .normalized
+                .as_ref()
+                .is_some_and(|shape| shape.digest == *digest),
+        });
     Ok(SsaDecompileResult {
         signature: signature.clone(),
         pseudocode: Pseudocode {
-            lines: ctx.lines,
+            lines,
             instructions,
             blocks: graph.nodes.len(),
-            review: ctx.review,
+            review,
             signature: Some(signature),
         },
         zir_instructions_before: before,
         zir_instructions_after: after,
         ssa_folded: stats.folded,
         ssa_eliminated: stats.eliminated,
+        memory,
+        value_flow: if no_scalar_range { None } else { value_flow },
+        virtual_calls: calls.virtual_calls,
+        call_graph: calls.coverage,
+        matched_prototype,
+        exception_sites,
+        hir,
         local_vars: active_locals,
     })
+}
+
+fn show_chained_seh_transfers(events: &mut Vec<Event>, body: Range<u64>, sites: &[ExceptionSite]) {
+    let mut transfers: Vec<_> = sites
+        .iter()
+        .filter_map(|site| {
+            let ExceptionMechanism::WindowsExcept { filter, .. } = site.mechanism else {
+                return None;
+            };
+            if body.contains(&site.landing_pad) {
+                return None;
+            }
+            let (index, event) = events.iter().enumerate().find(|(_, event)| {
+                site.range.contains(&event.address)
+                    && matches!(
+                        event.kind,
+                        EventKind::Statement(StatementKind::Instruction { .. })
+                    )
+            })?;
+            Some((
+                index,
+                Event::new(
+                    event.address,
+                    event.indent,
+                    EventKind::Statement(StatementKind::WindowsSehTransfer {
+                        protected_range: site.range.clone(),
+                        filter,
+                        target: site.landing_pad,
+                    }),
+                ),
+            ))
+        })
+        .collect();
+    transfers.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
+    for (index, transfer) in transfers {
+        events.insert(index, transfer);
+    }
+}
+
+fn structure_exception_calls(
+    events: &mut Vec<Event>,
+    zir: &ZirFunction,
+    scopes: &[exceptions::CatchScope<'_>],
+    protected_calls: &BTreeMap<u64, exceptions::CatchEdge>,
+    inlined_scopes: &BTreeSet<usize>,
+) {
+    // A scope that can't be rendered inline still carries its transfer to the native handler.
+    for (&protected_call, edge) in protected_calls {
+        if inlined_scopes.contains(&edge.scope) {
+            continue;
+        }
+        let scope = &scopes[edge.scope];
+        let Some(fragment) = scope.fragment(protected_call) else {
+            continue;
+        };
+        let Some(regions) = scope
+            .handlers
+            .iter()
+            .map(|site| exceptions::regions(site, fragment.end))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let Some(handlers) = zir.blocks.iter().find_map(|block| {
+            let [_, handlers @ ..] = block.successors.as_slice() else {
+                return None;
+            };
+            if handlers.len() != scope.handlers.len() {
+                return None;
+            }
+            block
+                .insns
+                .iter()
+                .any(|insn| {
+                    insn.address == protected_call && matches!(insn.op, Op::Call | Op::CallInd)
+                })
+                .then_some(handlers)
+        }) else {
+            continue;
+        };
+        if !handlers.iter().all(|&handler| events.iter().any(|event| matches!(event.kind, EventKind::Statement(StatementKind::Label { block }) if block == handler))) {
+            continue;
+        }
+        let Some(at) = events.iter().position(|event| event.address == protected_call
+            && matches!(&event.kind, EventKind::Statement(StatementKind::Instruction { instruction })
+                if matches!(instruction.op, Op::Call | Op::CallInd)))
+        else { continue };
+        let indent = events[at].indent;
+        let same_scope = |event: &Event| {
+            event.indent == indent
+                && fragment.contains(&event.address)
+                && matches!(
+                    event.kind,
+                    EventKind::Statement(StatementKind::Instruction { .. })
+                )
+        };
+        let start = at
+            - events[..at]
+                .iter()
+                .rev()
+                .take_while(|event| same_scope(event))
+                .count();
+        let end = at
+            + 1
+            + events[at + 1..]
+                .iter()
+                .take_while(|event| same_scope(event))
+                .count();
+        // Other instructions in this LSDA range remain in the native normal
+        // continuation. The reconstructed catch edge belongs to its sole call.
+        let protected: Vec<_> = events[start..end]
+            .iter()
+            .cloned()
+            .map(|mut event| {
+                event.indent += regions.len();
+                event
+            })
+            .collect();
+        let count = regions.len();
+        let mut replacement = Vec::new();
+        for (depth, (entry, _)) in regions.iter().rev().enumerate() {
+            replacement.push(Event::new(
+                events[start].address,
+                indent + depth,
+                EventKind::Open(entry.clone()),
+            ));
+        }
+        replacement.extend(protected);
+        for (index, ((_, catch), (&handler, site))) in regions
+            .into_iter()
+            .zip(handlers.iter().zip(&scope.handlers))
+            .enumerate()
+        {
+            let indent = indent + count - index - 1;
+            replacement.extend([
+                Event::new(fragment.end, indent, EventKind::Close(None)),
+                Event::new(site.landing_pad, indent, EventKind::Open(catch)),
+                Event::new(
+                    site.landing_pad,
+                    indent + 1,
+                    EventKind::Statement(StatementKind::Jump {
+                        jump: Jump::Block(handler),
+                    }),
+                ),
+                Event::new(site.landing_pad, indent, EventKind::Close(None)),
+            ]);
+        }
+        events.splice(start..end, replacement);
+    }
 }
 
 fn line_uses_ident(text: &str, ident: &str) -> bool {
@@ -317,6 +753,33 @@ fn line_uses_ident(text: &str, ident: &str) -> bool {
     false
 }
 
+fn first_call_argument(text: &str) -> Option<std::ops::Range<usize>> {
+    let start = text.find('(')? + 1;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, character) in text[start..].char_indices() {
+        if let Some(end) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == end {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => quote = Some(character),
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => return Some(start..start + offset),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn format_c_decl(c_type: &str, name: &str) -> String {
     let trimmed = c_type.trim();
     if trimmed.ends_with('*') {
@@ -324,6 +787,31 @@ fn format_c_decl(c_type: &str, name: &str) -> String {
     } else {
         format!("{trimmed} {name};")
     }
+}
+
+fn render_type_name(mut ty: &TypeKind) -> Option<String> {
+    let mut pointers = 0;
+    while let TypeKind::Pointer(pointee) = ty {
+        ty = pointee;
+        pointers += 1;
+    }
+    let name = match ty {
+        TypeKind::Void => "void".to_owned(),
+        TypeKind::Bool => "bool".to_owned(),
+        TypeKind::Int { bits, signed } if matches!(bits, 8 | 16 | 32 | 64) => {
+            let prefix = if *signed { "int" } else { "uint" };
+            format!("{prefix}{bits}_t")
+        }
+        TypeKind::Float { bits: 32 } => "float".to_owned(),
+        TypeKind::Float { bits: 64 } => "double".to_owned(),
+        TypeKind::Named(name) => name.clone(),
+        _ => return None,
+    };
+    Some(if pointers == 0 {
+        name
+    } else {
+        format!("{name} {}", "*".repeat(pointers))
+    })
 }
 
 fn struct_fields_for_type(
@@ -334,19 +822,19 @@ fn struct_fields_for_type(
     let TypeKind::Pointer(inner) = ty else {
         return None;
     };
-    let resolved = match inner.as_ref() {
-        TypeKind::Named(name) => lib.get(name)?,
-        other => other,
-    };
+    let resolved = lib.resolve_alias(inner)?;
     let layout = compute_layout(resolved, lib, ptr_bytes).ok()?;
     if layout.fields.is_empty() {
         return None;
     }
-    let map = layout
-        .fields
-        .into_iter()
-        .map(|f| (f.offset, f.name))
-        .collect();
+    let mut map = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    for field in layout.fields {
+        if map.insert(field.offset, field.name).is_some() {
+            ambiguous.insert(field.offset);
+        }
+    }
+    map.retain(|offset, _| !ambiguous.contains(offset));
     Some(map)
 }
 
@@ -396,20 +884,34 @@ fn count_ssa_uses(zir: &ZirFunction) -> BTreeMap<SsaKey, usize> {
 
 fn collect_non_frame_uses(zir: &ZirFunction) -> BTreeSet<SsaKey> {
     let mut used_outside = BTreeSet::new();
-    let is_frame_def = |insn: &ZirInsn| -> bool {
-        insn.output
-            .as_ref()
-            .and_then(|v| v.name.as_deref())
-            .is_some_and(is_frame_or_sp_name)
-    };
+    let mut frame_dependencies: BTreeMap<SsaKey, Vec<SsaKey>> = BTreeMap::new();
     for block in &zir.blocks {
         for insn in &block.insns {
-            if is_frame_def(insn) {
-                continue;
+            let inputs = insn
+                .inputs
+                .iter()
+                .filter(|input| input.is_ssa_trackable() && input.version > 0)
+                .map(|input| (input.space, input.offset, input.version));
+            if let Some(out) = &insn.output
+                && out.name.as_deref().is_some_and(is_frame_or_sp_name)
+            {
+                frame_dependencies
+                    .entry((out.space, out.offset, out.version))
+                    .or_default()
+                    .extend(inputs);
+            } else {
+                used_outside.extend(inputs);
             }
-            for input in &insn.inputs {
-                if input.is_ssa_trackable() && input.version > 0 {
-                    used_outside.insert((input.space, input.offset, input.version));
+        }
+    }
+    // Out-of-SSA edge copies with the same destination can each depend on a different
+    // stack definition. Preserve every adjustment feeding a live address expression.
+    let mut pending: Vec<_> = used_outside.iter().copied().collect();
+    while let Some(name) = pending.pop() {
+        if let Some(inputs) = frame_dependencies.get(&name) {
+            for &input in inputs {
+                if used_outside.insert(input) {
+                    pending.push(input);
                 }
             }
         }
@@ -479,7 +981,7 @@ fn collect_stack_addrs(zir: &ZirFunction) -> BTreeMap<SsaKey, (i64, String)> {
     map
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn build_var_coalesce_map(
     zir: &ZirFunction,
     use_counts: &BTreeMap<SsaKey, usize>,
@@ -488,6 +990,7 @@ fn build_var_coalesce_map(
     local_overrides: Option<&BTreeMap<String, LocalVarOverride>>,
     types: Option<&TypeLibrary>,
     ptr_bytes: u64,
+    inferred_types: &FunctionTypes,
 ) -> (
     BTreeMap<SsaKey, String>,
     BTreeMap<String, BTreeMap<u64, String>>,
@@ -634,20 +1137,39 @@ fn build_var_coalesce_map(
     let mut base_groups: BTreeMap<(Space, u64), Vec<Vec<SsaKey>>> = BTreeMap::new();
     let mut canonical_key: BTreeMap<SsaKey, String> = BTreeMap::new();
     let mut canon_type: BTreeMap<String, String> = BTreeMap::new();
+    let mut coalesced_types = BTreeMap::<String, TypeFact>::new();
     let mut canon_order: Vec<String> = Vec::new();
     let mut next_var_id = 0usize;
 
     for k in ordered_keys {
+        let inferred = inferred_types
+            .known_storage(k)
+            .cloned()
+            .map_or(TypeFact::Unknown, TypeFact::Concrete);
         let base = (k.0, k.1);
         let groups = base_groups.entry(base).or_default();
         let mut target_canon: Option<String> = None;
         for group in groups.iter_mut() {
+            let pointer = matches!(inferred, TypeFact::Concrete(TypeKind::Pointer(_)));
+            if key_bits[&group[0]] != key_bits[&k]
+                || matches!(
+                    coalesced_types[&canonical_key[&group[0]]],
+                    TypeFact::Concrete(TypeKind::Pointer(_))
+                ) != pointer
+            {
+                continue;
+            }
             let conflict = group.iter().any(|&member| {
                 let pair = if member < k { (member, k) } else { (k, member) };
                 interferes.contains(&pair)
             });
             if !conflict {
                 let existing = canonical_key[&group[0]].clone();
+                let fact = coalesced_types[&existing].clone().join(inferred.clone());
+                if fact == TypeFact::Conflict {
+                    continue;
+                }
+                coalesced_types.insert(existing.clone(), fact);
                 group.push(k);
                 target_canon = Some(existing);
                 break;
@@ -660,6 +1182,7 @@ fn build_var_coalesce_map(
                 next_var_id += 1;
                 groups.push(vec![k]);
                 canon_order.push(c.clone());
+                coalesced_types.insert(c.clone(), inferred);
                 c
             }
         };
@@ -674,6 +1197,7 @@ fn build_var_coalesce_map(
                 8 => "uint8_t",
                 16 => "uint16_t",
                 32 => "int32_t",
+                128 => "uint128_t",
                 _ => "int64_t",
             }
         };
@@ -701,7 +1225,13 @@ fn build_var_coalesce_map(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| canon_type[&canon].clone());
+            .unwrap_or_else(|| {
+                let inferred = match &coalesced_types[&canon] {
+                    TypeFact::Concrete(ty) => render_type_name(ty),
+                    _ => None,
+                };
+                inferred.unwrap_or_else(|| canon_type[&canon].clone())
+            });
         if let Some(fields) = struct_fields_from_c_type_str(&c_type, types, ptr_bytes) {
             local_structs.insert(display_name.clone(), fields);
         }
@@ -838,7 +1368,55 @@ fn is_pure_foldable(op: Op) -> bool {
             | Op::SLt
             | Op::SLe
             | Op::Select
+            | Op::Arm64Flags(_)
+            | Op::Arm64Condition(_)
+            | Op::X86Flags(_)
+            | Op::X86Condition(_)
+            | Op::UAddCarry
+            | Op::InsertBits
+            | Op::Vector(_)
     )
+}
+
+fn zero_extended_word_writes(zir: &ZirFunction) -> BTreeSet<SsaKey> {
+    use zeus_core::arch::Architecture;
+    let is_gpr = |reg: &str| match zir.architecture {
+        Architecture::Arm64 => {
+            reg == "sp"
+                || reg
+                    .strip_prefix('x')
+                    .is_some_and(|n| n.parse::<u8>().is_ok_and(|n| n <= 30))
+        }
+        Architecture::X86_64 => zeus_arch::x86::operand_width(reg) == Some(64),
+        _ => false,
+    };
+    let mut widths = BTreeMap::<_, u16>::new();
+    for output in zir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insns)
+        .filter_map(|insn| insn.output.as_ref())
+        .filter(|out| {
+            out.space == Space::Register
+                && out.version > 0
+                && out.name.as_deref().is_some_and(is_gpr)
+        })
+    {
+        let width = widths
+            .entry((output.space, output.offset, output.version))
+            .or_default();
+        *width = (*width).max(output.size);
+    }
+    widths
+        .into_iter()
+        .filter_map(|(key, width)| (width == 4).then_some(key))
+        .collect()
+}
+
+#[derive(Clone)]
+struct ScaledIndex {
+    value: String,
+    stride: u64,
 }
 
 #[derive(Clone)]
@@ -847,6 +1425,11 @@ enum FoldExpr {
     FieldBase {
         param: String,
         offset: u64,
+        index: Option<ScaledIndex>,
+        raw: String,
+    },
+    Scaled {
+        index: ScaledIndex,
         raw: String,
     },
     StackSlot {
@@ -861,7 +1444,7 @@ impl FoldExpr {
     fn as_value_str(&self) -> String {
         match self {
             Self::Text(s) => s.clone(),
-            Self::FieldBase { raw, .. } => raw.clone(),
+            Self::FieldBase { raw, .. } | Self::Scaled { raw, .. } => raw.clone(),
             Self::StackSlot { name } => format!("&{name}"),
             Self::GlobalAddr { name } => format!("&{name}"),
         }
@@ -870,17 +1453,43 @@ impl FoldExpr {
     fn as_ptr_str(&self) -> &str {
         match self {
             Self::Text(s) => s,
-            Self::FieldBase { raw, .. } => raw,
+            Self::FieldBase { raw, .. } | Self::Scaled { raw, .. } => raw,
             Self::StackSlot { name } => name,
             Self::GlobalAddr { name } => name,
         }
     }
 }
 
+#[derive(Clone)]
+struct FoldedValue {
+    display: FoldExpr,
+    expression: ExprId,
+}
+
+struct FoldedDefinition {
+    instruction: usize,
+    memory_epoch: Option<usize>,
+    registers: BTreeSet<u64>,
+    value: FoldedValue,
+}
+
+impl FoldedValue {
+    fn as_value_str(&self) -> String {
+        self.display.as_value_str()
+    }
+}
+
+type FoldedInputs = BTreeMap<(usize, usize), FoldedValue>;
+
 struct Emitter<'a> {
     analysis: &'a Analysis,
     zir: &'a ZirFunction,
     dom: &'a DomTree,
+    native_block_count: usize,
+    protected_calls: &'a BTreeMap<u64, exceptions::CatchEdge>,
+    catch_scopes: &'a [exceptions::CatchScope<'a>],
+    inlined_exception_scopes: BTreeSet<usize>,
+    switches: &'a BTreeMap<u64, switches::Switch>,
     param_map: BTreeMap<String, String>,
     struct_fields: BTreeMap<String, BTreeMap<u64, String>>,
     ssa_names: BTreeMap<SsaKey, String>,
@@ -888,60 +1497,212 @@ struct Emitter<'a> {
     sp_fp_regs_used: BTreeSet<SsaKey>,
     stack_addrs: BTreeMap<SsaKey, (i64, String)>,
     stack_renames: BTreeMap<String, String>,
-    strings_by_addr: BTreeMap<u64, String>,
+    word_writes: BTreeSet<SsaKey>,
     loops: BTreeMap<usize, NaturalLoop>,
     active_loops: BTreeSet<usize>,
     loop_exit_stack: Vec<Option<usize>>,
+    switch_loop_depth: Option<usize>,
     emitted: BTreeSet<usize>,
-    lines: Vec<Line>,
-    review: usize,
+    events: Vec<Event>,
+    expressions: RefCell<Vec<HirExpression>>,
+    inferred_types: &'a FunctionTypes,
+    type_library: &'a TypeLibrary,
+    call_signatures: &'a BTreeMap<u64, &'a FunctionSignature>,
+    unresolved_call_orders: &'a BTreeSet<u64>,
+    unresolved_return: bool,
+    discarded_return: bool,
 }
 
 impl<'a> Emitter<'a> {
-    fn push(&mut self, address: u64, indent: usize, text: String, kind: LineKind) {
-        if kind == LineKind::Review {
-            self.review += 1;
+    fn structure_windows_cleanup(
+        &mut self,
+        site: &ExceptionSite,
+        cleanup: &exceptions::cleanup::Cleanup,
+    ) {
+        let Some(call) = self.events.iter().position(|event| {
+            event.address == cleanup.protected_call
+                && matches!(&event.kind, EventKind::Statement(StatementKind::Instruction { instruction })
+                    if matches!(instruction.op, Op::Call | Op::CallInd))
+        }) else { return };
+        let indent = self.events[call].indent;
+        let flat = |event: &Event| {
+            event.indent == indent
+                && matches!(
+                    event.kind,
+                    EventKind::Statement(StatementKind::Instruction { .. })
+                )
+        };
+        let start = call
+            - self.events[..call]
+                .iter()
+                .rev()
+                .take_while(|event| flat(event) && site.range.contains(&event.address))
+                .count();
+        let Some(cleanup_start) = self.events[call + 1..]
+            .iter()
+            .position(|event| cleanup.range.contains(&event.address))
+            .map(|position| position + call + 1)
+        else {
+            return;
+        };
+        let flat_end = cleanup_start
+            + self.events[cleanup_start..]
+                .iter()
+                .take_while(|event| flat(event) && cleanup.range.contains(&event.address))
+                .count();
+        use exceptions::cleanup::CleanupBody;
+        let effect = match cleanup.body {
+            CleanupBody::Inline => Op::Store,
+            CleanupBody::Helper | CleanupBody::HelperWithFlag => Op::Call,
+        };
+        // Copies inserted on the ordinary edge can share the final instruction's
+        // address. They execute after the native cleanup, even on that address.
+        let Some(last_effect) = self.events[cleanup_start..flat_end].iter().rposition(|event| {
+            event.address == *cleanup.range.end()
+                && matches!(&event.kind, EventKind::Statement(StatementKind::Instruction { instruction }) if instruction.op == effect)
+        }) else { return };
+        let cleanup_end = cleanup_start + last_effect + 1;
+        if !self.events[start..cleanup_start].iter().all(flat) {
+            return;
         }
-        self.lines.push(Line {
-            address,
-            indent,
-            text,
-            kind,
-        });
+        if cleanup.body == CleanupBody::HelperWithFlag {
+            let [event] = &self.events[cleanup_start..cleanup_end] else {
+                return;
+            };
+            let EventKind::Statement(StatementKind::Instruction { instruction }) = &event.kind
+            else {
+                return;
+            };
+            if instruction.op != Op::Call || instruction.operands.len() != 3 {
+                return;
+            }
+            let Some(argument) = first_call_argument(&instruction.text) else {
+                return;
+            };
+            let flag = self.expression(
+                event.address,
+                TypeFact::Concrete(TypeKind::Bool),
+                ExpressionKind::WindowsAbnormalTermination,
+            );
+            let EventKind::Statement(StatementKind::Instruction { instruction }) =
+                &mut self.events[cleanup_start].kind
+            else {
+                unreachable!("outlined cleanup was validated")
+            };
+            instruction.operands[1] = flag;
+            instruction
+                .text
+                .replace_range(argument, "abnormal_termination()");
+        }
+        let mut arm = self.events[start..cleanup_end].to_vec();
+        for event in &mut arm {
+            event.indent += 1;
+        }
+        let cleanup_arm = arm.split_off(cleanup_start - start);
+        self.events.splice(
+            start..cleanup_end,
+            std::iter::once(Event::new(
+                site.range.start,
+                indent,
+                EventKind::Open(Region::WindowsTry {
+                    exclusive_end: site.range.end,
+                }),
+            ))
+            .chain(arm)
+            .chain([
+                Event::new(site.range.end, indent, EventKind::Close(None)),
+                Event::new(
+                    site.landing_pad,
+                    indent,
+                    EventKind::Open(Region::WindowsFinally {
+                        landing_pad: site.landing_pad,
+                        normal_start: *cleanup.range.start(),
+                    }),
+                ),
+            ])
+            .chain(cleanup_arm)
+            .chain(std::iter::once(Event::new(
+                site.landing_pad,
+                indent,
+                EventKind::Close(None),
+            ))),
+        );
+    }
+
+    fn emit(&mut self, address: u64, indent: usize, kind: EventKind) {
+        self.events.push(Event::new(address, indent, kind));
+    }
+
+    fn statement(&mut self, address: u64, indent: usize, kind: StatementKind) {
+        self.emit(address, indent, EventKind::Statement(kind));
+    }
+
+    fn open(&mut self, address: u64, indent: usize, header: Region) {
+        self.emit(address, indent, EventKind::Open(header));
+    }
+
+    fn close(&mut self, address: u64, indent: usize) {
+        self.emit(address, indent, EventKind::Close(None));
+    }
+
+    fn expression(&self, address: u64, ty: TypeFact, kind: ExpressionKind) -> ExprId {
+        push_expression(&self.expressions, address, ty, kind)
+    }
+
+    fn operand_expression(&self, address: u64, var: &VarNode) -> ExprId {
+        let bits = var.size.saturating_mul(8);
+        let kind = if var.space == Space::Constant {
+            ExpressionKind::Constant { value: var.offset }
+        } else {
+            ExpressionKind::Variable {
+                name: self.fmt_var(var),
+                space: var.space,
+                offset: var.offset,
+                version: var.version,
+                bits,
+            }
+        };
+        self.expression(address, self.inferred_types.for_value(var), kind)
+    }
+
+    fn operand_value(&self, address: u64, var: &VarNode) -> FoldedValue {
+        FoldedValue {
+            display: self.var_to_fold_expr(var),
+            expression: self.operand_expression(address, var),
+        }
     }
 
     fn current_loop_exit(&self) -> Option<usize> {
         self.loop_exit_stack.last().copied().flatten()
     }
 
+    fn switch_inside_current_loop(&self) -> bool {
+        self.switch_loop_depth == Some(self.loop_exit_stack.len())
+    }
+
     fn push_block_label(&mut self, bid: usize) {
         let addr = self.zir.blocks.get(bid).map_or(0, |b| b.start_address);
-        self.push(addr, 0, format!("block_{}:", bid + 1), LineKind::Block);
+        self.statement(addr, 0, StatementKind::Label { block: bid });
     }
 
     fn push_edge_jump(&mut self, bid: usize, indent: usize) {
         let addr = self.zir.blocks.get(bid).map_or(0, |b| b.start_address);
-        if self.active_loops.contains(&bid) {
-            self.push(addr, indent, "continue;".into(), LineKind::Control);
-        } else if self.current_loop_exit() == Some(bid) {
-            self.push(addr, indent, "break;".into(), LineKind::Control);
-        } else {
-            self.push(
-                addr,
-                indent,
-                format!("goto block_{};", bid + 1),
-                LineKind::Control,
-            );
-        }
+        self.statement(
+            addr,
+            indent,
+            StatementKind::Jump {
+                jump: self.edge_jump(bid),
+            },
+        );
     }
 
-    fn edge_jump_stmt(&self, bid: usize) -> String {
+    fn edge_jump(&self, bid: usize) -> Jump {
         if self.active_loops.contains(&bid) {
-            "continue;".into()
-        } else if self.current_loop_exit() == Some(bid) {
-            "break;".into()
+            Jump::Continue
+        } else if self.current_loop_exit() == Some(bid) && !self.switch_inside_current_loop() {
+            Jump::Break
         } else {
-            format!("goto block_{};", bid + 1)
+            Jump::Block(bid)
         }
     }
 
@@ -994,6 +1755,10 @@ impl<'a> Emitter<'a> {
         {
             if let Some(exit) = lp.exit
                 && self.zir.blocks[bid].successors.len() == 2
+                && self.zir.blocks[bid]
+                    .insns
+                    .last()
+                    .is_some_and(|insn| insn.op == Op::CBranch)
                 && !self.emitted.contains(&bid)
             {
                 self.emitted.insert(bid);
@@ -1003,21 +1768,70 @@ impl<'a> Emitter<'a> {
                 let negate = taken == exit;
                 let inside = if negate { fallthrough } else { taken };
                 let header_addr = self.zir.blocks[bid].start_address;
+                let branch_address = self.zir.blocks[bid]
+                    .insns
+                    .last()
+                    .map_or(header_addr, |insn| insn.address);
                 let cond = self.extract_branch_condition(bid, negate);
 
+                if inside == bid
+                    || (self.zir.blocks[inside].successors == [bid]
+                        && self.zir.blocks[inside].predecessors == [bid]
+                        && self.zir.blocks[inside].insns.iter().all(|insn| {
+                            match (insn.op, insn.inputs.as_slice(), insn.output.as_ref()) {
+                                (Op::Nop | Op::Branch, _, _) => true,
+                                (Op::Copy, [source], Some(destination)) => {
+                                    source.size == destination.size
+                                        && self.fmt_var(source) == self.fmt_var(destination)
+                                }
+                                _ => false,
+                            }
+                        }))
+                {
+                    self.emitted.insert(inside);
+                    self.open(header_addr, indent, Region::DoWhile);
+                    self.emit_body(bid, indent + 1, true);
+                    self.emit(branch_address, indent, EventKind::Close(Some(cond)));
+                    self.active_loops.remove(&lp.header);
+                    return Some(exit);
+                }
+
+                let header_start = self.events.len();
                 self.emit_body(bid, indent, true);
-                self.push(
-                    header_addr,
-                    indent,
-                    format!("while ({cond}) {{"),
-                    LineKind::Control,
-                );
+                if self.events.len() == header_start {
+                    self.open(header_addr, indent, Region::While { test: cond });
+                } else {
+                    let header = self.events.split_off(header_start);
+                    let test = Predicate {
+                        expression: self.expression(
+                            header_addr,
+                            TypeFact::Concrete(TypeKind::Bool),
+                            ExpressionKind::Constant { value: 1 },
+                        ),
+                        text: "1".into(),
+                        comparison: None,
+                    };
+                    self.open(header_addr, indent, Region::While { test });
+                    self.events.extend(header.into_iter().map(|mut event| {
+                        event.indent += 1;
+                        event
+                    }));
+                    let exit_test = invert_predicate(&self.expressions, branch_address, cond);
+                    self.statement(
+                        branch_address,
+                        indent + 1,
+                        StatementKind::ConditionalJump {
+                            test: exit_test,
+                            jump: Jump::Break,
+                        },
+                    );
+                }
                 self.loop_exit_stack.push(Some(exit));
                 if inside != bid {
                     self.emit_region(inside, Some(bid), Some(inside), indent + 1);
                 }
                 self.loop_exit_stack.pop();
-                self.push(header_addr, indent, "}".into(), LineKind::Control);
+                self.close(header_addr, indent);
                 self.active_loops.remove(&lp.header);
                 return Some(exit);
             }
@@ -1029,17 +1843,88 @@ impl<'a> Emitter<'a> {
         }
         self.push_block_label(bid);
         let block = &self.zir.blocks[bid];
+        if let Some((address, edge)) = self.protected_block(bid)
+            && let [normal, handler_blocks @ ..] = block.successors.as_slice()
+        {
+            let scope = &self.catch_scopes[edge.scope];
+            if matches!(
+                scope.handlers[0].mechanism,
+                ExceptionMechanism::WindowsExcept { .. }
+            ) && self.active_loops.is_empty()
+                && handler_blocks
+                    .iter()
+                    .copied()
+                    .eq(edge.transfer..edge.transfer + scope.handlers.len())
+                && let Some(paths) = if scope.handlers.len() == 1 {
+                    self.windows_catch_paths(bid, *normal, edge, stop_at)
+                } else {
+                    self.nested_windows_catch_paths(bid, *normal, handler_blocks, stop_at)
+                }
+                && let Some(regions) = scope
+                    .handlers
+                    .iter()
+                    .map(|site| exceptions::regions(site, scope.span.end))
+                    .collect::<Option<Vec<_>>>()
+            {
+                let first = self.events.len();
+                self.emit_body(bid, indent, false);
+                if let Some(start) = self.events[first..].iter().position(|event| {
+                    event.address == address
+                        && matches!(&event.kind, EventKind::Statement(StatementKind::Instruction { instruction }) if
+                            matches!(instruction.op, Op::Call|Op::CallInd))
+                }) {
+                    let at = first + start;
+                    let start = at - self.events[first..at].iter().rev().take_while(|event| {
+                        scope.span.contains(&event.address)
+                            && matches!(event.kind, EventKind::Statement(StatementKind::Instruction { .. }))
+                    }).count();
+                    let mut protected = self.events.split_off(start);
+                    for event in &mut protected {
+                        event.indent += regions.len();
+                    }
+                    let count = regions.len();
+                    for (depth, (try_region, _)) in regions.iter().rev().enumerate() {
+                        self.open(scope.span.start, indent + depth, try_region.clone());
+                    }
+                    self.events.extend(protected);
+                    let mut from = 0;
+                    for (index, (handler, ((_, catch_region), site))) in paths.handlers.into_iter()
+                        .zip(regions.into_iter().zip(&scope.handlers)).enumerate()
+                    {
+                        let level = indent + count - index - 1;
+                        for &block in &paths.normal[from..handler.normal_through] {
+                            self.emitted.insert(block);
+                            self.emit_body(block, level + 1, true);
+                        }
+                        from = handler.normal_through;
+                        self.close(scope.span.end, level);
+                        self.open(site.landing_pad, level, catch_region);
+                        for block in handler.blocks {
+                            self.emitted.insert(block);
+                            self.emit_body(block, level + 1, true);
+                        }
+                        self.close(site.landing_pad, level);
+                    }
+                    self.inlined_exception_scopes.insert(edge.scope);
+                    return paths.continuation;
+                }
+                return Some(*normal);
+            }
+            self.emit_body(bid, indent, false);
+            return Some(*normal);
+        }
 
         // Case 1: Self-loop (`do { ... } while (cond);`)
-        if block.successors.contains(&bid) && block.successors.len() == 2 {
+        if block.successors.contains(&bid)
+            && block.successors.len() == 2
+            && block
+                .insns
+                .last()
+                .is_some_and(|insn| insn.op == Op::CBranch)
+        {
             let exit = block.successors.iter().copied().find(|&s| s != bid);
             let cond = self.extract_branch_condition(bid, false);
-            self.push(
-                block.start_address,
-                indent,
-                "do {".into(),
-                LineKind::Control,
-            );
+            self.open(block.start_address, indent, Region::DoWhile);
             self.loop_exit_stack.push(exit);
             self.emit_body(bid, indent + 1, true);
             self.loop_exit_stack.pop();
@@ -1047,78 +1932,122 @@ impl<'a> Emitter<'a> {
                 .insns
                 .last()
                 .map_or(block.start_address, |i| i.address);
-            self.push(
-                end_addr,
-                indent,
-                format!("}} while ({cond});"),
-                LineKind::Control,
-            );
+            self.emit(end_addr, indent, EventKind::Close(Some(cond)));
             return exit;
         }
 
-        // Case 2: Switch/Case over Indirect Branch with multiple jump-table targets
-        if block.successors.len() >= 2
-            && let Some(branch_ind) = block.insns.last().filter(|i| i.op == Op::BranchInd)
-        {
+        if let Some(branch_ind) = block.insns.last().filter(|i| i.op == Op::BranchInd) {
+            let Some(table) = self.switches.get(&branch_ind.address) else {
+                self.emit_body(bid, indent, false);
+                return None;
+            };
             let sel = branch_ind
                 .inputs
                 .first()
                 .map(|v| self.fmt_var(v))
                 .unwrap_or_else(|| "idx".into());
-            let succs = block.successors.clone();
-            let merge = self.find_multi_merge(bid, &succs, stop_at);
+            let selector = branch_ind.inputs.first().map_or_else(
+                || {
+                    self.expression(
+                        branch_ind.address,
+                        TypeFact::Unknown,
+                        ExpressionKind::Unknown,
+                    )
+                },
+                |var| self.operand_expression(branch_ind.address, var),
+            );
+            let succs = &block.successors;
+            let merge = self.find_multi_merge(bid, succs, stop_at).or_else(|| {
+                table
+                    .has_default
+                    .then(|| self.find_linear_switch_exit(bid, succs, stop_at))
+                    .flatten()
+            });
+            let mut arms = Vec::new();
+            for &succ in succs {
+                // Phi elimination may place incoming copies on an artificial edge block.
+                let native_case = if succ >= self.native_block_count {
+                    self.zir.blocks[succ].successors[0]
+                } else {
+                    succ
+                };
+                let case_addr = self.zir.blocks[native_case].start_address;
+                let is_default = table.has_default && case_addr == table.bounds.out_of_range_target;
+                let values = table.targets.get(&case_addr).map_or(&[][..], Vec::as_slice);
+                if is_default || !values.is_empty() {
+                    arms.push((succ, case_addr, values, is_default));
+                }
+            }
+            arms.sort_by_key(|(_, _, values, is_default)| (*is_default, values.first().copied()));
             self.emit_body(bid, indent, true);
-            self.push(
+            self.open(
                 branch_ind.address,
                 indent,
-                format!("switch ({sel}) {{"),
-                LineKind::Control,
+                Region::Switch {
+                    selector,
+                    text: sel,
+                    bounds: table.bounds.clone(),
+                },
             );
-            for (case_idx, &succ) in succs.iter().enumerate() {
-                if Some(succ) == merge {
-                    continue;
-                }
-                let case_addr = self.zir.blocks[succ].start_address;
-                self.push(
+            let outer_switch = self.switch_loop_depth.replace(self.loop_exit_stack.len());
+            for (succ, case_addr, values, is_default) in arms {
+                self.open(
                     case_addr,
                     indent + 1,
-                    format!("case {case_idx}: {{"),
-                    LineKind::Control,
+                    Region::Case {
+                        values: values.to_vec(),
+                        target: case_addr,
+                        is_default,
+                    },
                 );
-                let arm_start = self.lines.len();
-                if self.active_loops.contains(&succ) || self.current_loop_exit() == Some(succ) {
+                let arm_start = self.events.len();
+                if Some(succ) == merge {
+                    // The break emitted below transfers control to the common successor.
+                } else if self.active_loops.contains(&succ)
+                    || self.current_loop_exit() == Some(succ)
+                {
                     self.push_edge_jump(succ, indent + 2);
                 } else if self.emitted.contains(&succ) || !self.dom.dominates(bid, succ) {
-                    self.push(
+                    self.statement(
                         case_addr,
                         indent + 2,
-                        format!("goto block_{};", succ + 1),
-                        LineKind::Control,
+                        StatementKind::Jump {
+                            jump: Jump::Block(succ),
+                        },
                     );
                 } else {
                     self.emit_region(succ, merge, Some(succ), indent + 2);
                 }
-                let ends_with_jump = self.lines.len() > arm_start
-                    && self.lines.last().is_some_and(|l| {
-                        let t = l.text.trim();
-                        t == "continue;"
-                            || t == "break;"
-                            || t.starts_with("goto ")
-                            || t.starts_with("return ")
-                    });
+                let ends_with_jump = self.events.len() > arm_start
+                    && self.events.last().is_some_and(Event::terminates);
                 if !ends_with_jump {
-                    self.push(case_addr, indent + 2, "break;".into(), LineKind::Control);
+                    self.statement(
+                        case_addr,
+                        indent + 2,
+                        StatementKind::Jump { jump: Jump::Break },
+                    );
                 }
-                self.push(case_addr, indent + 1, "}".into(), LineKind::Control);
+                self.close(case_addr, indent + 1);
             }
-            self.push(branch_ind.address, indent, "}".into(), LineKind::Control);
+            self.switch_loop_depth = outer_switch;
+            self.close(branch_ind.address, indent);
             return merge;
         }
 
         // Case 3: Two-way conditional branch (`if` / `if-else` / early-exit guard)
         if block.successors.len() == 2 {
-            let fallthrough = block.successors[0];
-            let taken = block.successors[1];
+            let guard = self.guard_chain(bid, stop_at);
+            let (fallthrough, taken) = if let Some(chain) = &guard {
+                self.emitted.extend(&chain.consumed);
+                (chain.early, chain.continued)
+            } else {
+                (block.successors[0], block.successors[1])
+            };
+            let condition = |emitter: &Self, negate| match &guard {
+                Some(chain) if negate => chain.inverse.clone(),
+                Some(chain) => chain.test.clone(),
+                None => emitter.extract_branch_condition(bid, negate),
+            };
             let term_addr = block
                 .insns
                 .last()
@@ -1131,16 +2060,11 @@ impl<'a> Emitter<'a> {
                 && fallthrough != taken
                 && !self.emitted.contains(&fallthrough)
             {
-                let cond = self.extract_branch_condition(bid, true);
+                let cond = condition(self, true);
                 let out = Some(taken);
-                self.push(
-                    term_addr,
-                    indent,
-                    format!("if ({cond}) {{"),
-                    LineKind::Control,
-                );
+                self.open(term_addr, indent, Region::If { test: cond });
                 self.emit_region(fallthrough, out, Some(fallthrough), indent + 1);
-                self.push(term_addr, indent, "}".into(), LineKind::Control);
+                self.close(term_addr, indent);
                 return out;
             }
 
@@ -1148,16 +2072,11 @@ impl<'a> Emitter<'a> {
                 && taken != fallthrough
                 && !self.emitted.contains(&taken)
             {
-                let cond = self.extract_branch_condition(bid, false);
+                let cond = condition(self, false);
                 let out = Some(fallthrough);
-                self.push(
-                    term_addr,
-                    indent,
-                    format!("if ({cond}) {{"),
-                    LineKind::Control,
-                );
+                self.open(term_addr, indent, Region::If { test: cond });
                 self.emit_region(taken, out, Some(taken), indent + 1);
-                self.push(term_addr, indent, "}".into(), LineKind::Control);
+                self.close(term_addr, indent);
                 return out;
             }
 
@@ -1167,17 +2086,12 @@ impl<'a> Emitter<'a> {
                 && !self.emitted.contains(&taken)
                 && !self.emitted.contains(&fallthrough)
             {
-                let cond = self.extract_branch_condition(bid, false);
-                self.push(
-                    term_addr,
-                    indent,
-                    format!("if ({cond}) {{"),
-                    LineKind::Control,
-                );
+                let cond = condition(self, false);
+                self.open(term_addr, indent, Region::If { test: cond });
                 self.emit_region(taken, Some(m), Some(taken), indent + 1);
-                self.push(term_addr, indent, "} else {".into(), LineKind::Control);
+                self.emit(term_addr, indent, EventKind::Else);
                 self.emit_region(fallthrough, Some(m), Some(fallthrough), indent + 1);
-                self.push(term_addr, indent, "}".into(), LineKind::Control);
+                self.close(term_addr, indent);
                 return Some(m);
             }
 
@@ -1186,15 +2100,10 @@ impl<'a> Emitter<'a> {
                 && !self.emitted.contains(&fallthrough)
                 && (self.current_loop_exit() == Some(taken) || self.active_loops.contains(&taken))
             {
-                let cond = self.extract_branch_condition(bid, false);
-                self.push(
-                    term_addr,
-                    indent,
-                    format!("if ({cond}) {{"),
-                    LineKind::Control,
-                );
+                let cond = condition(self, false);
+                self.open(term_addr, indent, Region::If { test: cond });
                 self.push_edge_jump(taken, indent + 1);
-                self.push(term_addr, indent, "}".into(), LineKind::Control);
+                self.close(term_addr, indent);
                 return Some(fallthrough);
             }
             if taken != fallthrough
@@ -1202,41 +2111,26 @@ impl<'a> Emitter<'a> {
                 && (self.current_loop_exit() == Some(fallthrough)
                     || self.active_loops.contains(&fallthrough))
             {
-                let cond = self.extract_branch_condition(bid, true);
-                self.push(
-                    term_addr,
-                    indent,
-                    format!("if ({cond}) {{"),
-                    LineKind::Control,
-                );
+                let cond = condition(self, true);
+                self.open(term_addr, indent, Region::If { test: cond });
                 self.push_edge_jump(fallthrough, indent + 1);
-                self.push(term_addr, indent, "}".into(), LineKind::Control);
+                self.close(term_addr, indent);
                 return Some(taken);
             }
 
             // Dominated isolated early-exit arm (`return` / `noreturn` sink)
             if self.is_isolated_exit(taken, bid, fallthrough, stop_at) {
-                let cond = self.extract_branch_condition(bid, false);
-                self.push(
-                    term_addr,
-                    indent,
-                    format!("if ({cond}) {{"),
-                    LineKind::Control,
-                );
+                let cond = condition(self, false);
+                self.open(term_addr, indent, Region::If { test: cond });
                 self.emit_region(taken, None, Some(taken), indent + 1);
-                self.push(term_addr, indent, "}".into(), LineKind::Control);
+                self.close(term_addr, indent);
                 return Some(fallthrough);
             }
             if self.is_isolated_exit(fallthrough, bid, taken, stop_at) {
-                let cond = self.extract_branch_condition(bid, true);
-                self.push(
-                    term_addr,
-                    indent,
-                    format!("if ({cond}) {{"),
-                    LineKind::Control,
-                );
+                let cond = condition(self, true);
+                self.open(term_addr, indent, Region::If { test: cond });
                 self.emit_region(fallthrough, None, Some(fallthrough), indent + 1);
-                self.push(term_addr, indent, "}".into(), LineKind::Control);
+                self.close(term_addr, indent);
                 return Some(taken);
             }
 
@@ -1244,24 +2138,26 @@ impl<'a> Emitter<'a> {
             if !self.emitted.contains(&taken)
                 && (self.emitted.contains(&fallthrough) || Some(fallthrough) == stop_at)
             {
-                let cond = self.extract_branch_condition(bid, true);
-                let stmt = self.edge_jump_stmt(fallthrough);
-                self.push(
+                let cond = condition(self, true);
+                self.statement(
                     term_addr,
                     indent,
-                    format!("if ({cond}) {stmt}"),
-                    LineKind::Control,
+                    StatementKind::ConditionalJump {
+                        test: cond,
+                        jump: self.edge_jump(fallthrough),
+                    },
                 );
                 return Some(taken);
             }
 
-            let cond = self.extract_branch_condition(bid, false);
-            let stmt = self.edge_jump_stmt(taken);
-            self.push(
+            let cond = condition(self, false);
+            self.statement(
                 term_addr,
                 indent,
-                format!("if ({cond}) {stmt}"),
-                LineKind::Control,
+                StatementKind::ConditionalJump {
+                    test: cond,
+                    jump: self.edge_jump(taken),
+                },
             );
             return Some(fallthrough);
         }
@@ -1269,10 +2165,31 @@ impl<'a> Emitter<'a> {
         // Case 4: Single successor or terminal block
         let has_succ = block.successors.len() == 1;
         self.emit_body(bid, indent, has_succ);
+        if let Some(branch) = block.insns.last().filter(|insn| insn.op == Op::CBranch)
+            && let [_, target] = branch.inputs.as_slice()
+            && target.space == Space::Constant
+            && self.is_windows_frame_branch(branch.address, target.offset)
+            && block
+                .successors
+                .iter()
+                .all(|&next| self.zir.blocks[next].start_address != target.offset)
+        {
+            self.statement(
+                branch.address,
+                indent,
+                StatementKind::ConditionalJump {
+                    test: self.extract_branch_condition(bid, false),
+                    jump: Jump::Address(target.offset),
+                },
+            );
+        }
         let next = block.successors.first().copied();
         if let Some(nxt) = next {
             if self.active_loops.contains(&nxt) {
-                // Implicit back-edge of enclosing `while (...) { ... }`
+                if self.switch_inside_current_loop() {
+                    self.push_edge_jump(nxt, indent);
+                }
+                // Otherwise the enclosing loop emits an implicit back-edge.
                 return None;
             }
             if self.current_loop_exit() == Some(nxt) {
@@ -1281,6 +2198,137 @@ impl<'a> Emitter<'a> {
             }
         }
         next
+    }
+
+    fn is_windows_frame_branch(&self, source: u64, target: u64) -> bool {
+        self.analysis.layout.format == "PE"
+            && pe_shared_runtime_frame(&self.analysis.bytes, &self.analysis.layout, source, target)
+    }
+
+    fn guard_chain(&self, bid: usize, stop_at: Option<usize>) -> Option<GuardChain> {
+        let block = &self.zir.blocks[bid];
+        if block.insns.last()?.op != Op::CBranch {
+            return None;
+        }
+        for (&first, &early) in block.successors.iter().zip(block.successors.iter().rev()) {
+            let mut continued = first;
+            let mut consumed = Vec::new();
+            let mut tests = vec![(bid, block.successors[1] != first)];
+            let mut predecessor = bid;
+            while continued != bid && continued != early && Some(continued) != stop_at {
+                let child = &self.zir.blocks[continued];
+                if child.predecessors != [predecessor]
+                    || self.emitted.contains(&continued)
+                    || self.loops.contains_key(&continued)
+                    || child.insns.last().is_none_or(|insn| insn.op != Op::CBranch)
+                {
+                    break;
+                }
+                let [fallthrough, taken] = child.successors.as_slice() else {
+                    break;
+                };
+                let (next, alternate_early) = if self.same_guard_edge(early, *taken) {
+                    (*fallthrough, *taken)
+                } else if self.same_guard_edge(early, *fallthrough) {
+                    (*taken, *fallthrough)
+                } else {
+                    break;
+                };
+                let (_, inlined) = self.prepare_block_folding(continued);
+                if child.insns[..child.insns.len() - 1]
+                    .iter()
+                    .enumerate()
+                    .any(|(index, insn)| insn.op != Op::Nop && !inlined.contains(&index))
+                {
+                    break;
+                }
+                if next == bid || next == early || consumed.contains(&next) {
+                    break;
+                }
+                tests.push((continued, *taken != next));
+                consumed.push(continued);
+                if alternate_early != early {
+                    consumed.push(alternate_early);
+                }
+                predecessor = continued;
+                continued = next;
+            }
+            if !consumed.is_empty() {
+                return Some(GuardChain {
+                    early,
+                    continued,
+                    consumed,
+                    test: self.combine_guard_tests(&tests, false),
+                    inverse: self.combine_guard_tests(&tests, true),
+                });
+            }
+        }
+        None
+    }
+
+    fn same_guard_edge(&self, left: usize, right: usize) -> bool {
+        if left == right {
+            return true;
+        }
+        let a = &self.zir.blocks[left];
+        let b = &self.zir.blocks[right];
+        if a.predecessors.len() != 1
+            || b.predecessors.len() != 1
+            || a.successors.len() != 1
+            || a.successors != b.successors
+            || self.loops.contains_key(&left)
+            || self.loops.contains_key(&right)
+            || self.emitted.contains(&left)
+            || self.emitted.contains(&right)
+        {
+            return false;
+        }
+        // Phi lowering can split two edges to the same block. They can share a guard arm
+        // when both edge blocks perform exactly the same copies to the same SSA storage.
+        let transfers_only = |insn: &ZirInsn| matches!(insn.op, Op::Copy | Op::Branch | Op::Nop);
+        a.insns.iter().all(transfers_only)
+            && b.insns.iter().all(transfers_only)
+            && a.insns
+                .iter()
+                .filter(|insn| insn.op == Op::Copy)
+                .map(|insn| (&insn.output, &insn.inputs, &insn.note))
+                .eq(b
+                    .insns
+                    .iter()
+                    .filter(|insn| insn.op == Op::Copy)
+                    .map(|insn| (&insn.output, &insn.inputs, &insn.note)))
+    }
+
+    fn combine_guard_tests(&self, tests: &[(usize, bool)], inverse: bool) -> Predicate {
+        let mut predicates = tests
+            .iter()
+            .map(|&(bid, negate)| (bid, self.extract_branch_condition(bid, negate ^ inverse)));
+        let (_, first) = predicates.next().expect("guard chain has a first test");
+        predicates.fold(first, |left, (bid, right)| {
+            let kind = if inverse {
+                ExpressionKind::LogicalOr {
+                    left: left.expression,
+                    right: right.expression,
+                }
+            } else {
+                ExpressionKind::LogicalAnd {
+                    left: left.expression,
+                    right: right.expression,
+                }
+            };
+            let branch = self.zir.blocks[bid]
+                .insns
+                .last()
+                .expect("conditional branch");
+            let expression =
+                self.expression(branch.address, TypeFact::Concrete(TypeKind::Bool), kind);
+            let separator = if inverse { "||" } else { "&&" };
+            Predicate {
+                expression,
+                text: format!("({}) {separator} ({})", left.text, right.text),
+                comparison: None,
+            }
+        })
     }
 
     fn is_isolated_exit(
@@ -1321,288 +2369,6 @@ impl<'a> Emitter<'a> {
         true
     }
 
-    fn cleanup_control_flow(&mut self) {
-        for _ in 0..32 {
-            let mut changed = false;
-
-            // 0. Forward empty trampoline blocks (`block_A: goto block_B;` not fallen into)
-            let len = self.lines.len();
-            let mut replacements: Vec<(String, String, usize)> = Vec::new();
-            for i in 0..len.saturating_sub(1) {
-                if self.lines[i].kind == LineKind::Block
-                    && let Some(label_a) = self.lines[i].text.trim().strip_suffix(':')
-                {
-                    let prev_safe = i == 0 || {
-                        let pt = self.lines[i - 1].text.trim();
-                        self.lines[i - 1].kind == LineKind::Block
-                            || pt == "}"
-                            || pt == "} else {"
-                            || pt == "break;"
-                            || pt == "continue;"
-                            || pt.starts_with("goto ")
-                            || pt.starts_with("return ")
-                    };
-                    if prev_safe
-                        && let Some(target_b) = self.lines[i + 1]
-                            .text
-                            .trim()
-                            .strip_prefix("goto ")
-                            .and_then(|s| s.strip_suffix(';'))
-                        && target_b != label_a
-                    {
-                        replacements.push((label_a.to_owned(), target_b.to_owned(), i));
-                    }
-                }
-            }
-            if !replacements.is_empty() {
-                let mut map: BTreeMap<String, String> = BTreeMap::new();
-                let mut drop_idxs = BTreeSet::new();
-                for (a, b, idx) in replacements {
-                    map.insert(a, b);
-                    drop_idxs.insert(idx);
-                    drop_idxs.insert(idx + 1);
-                }
-                for line in &mut self.lines {
-                    if let Some(pos) = line.text.find("goto ") {
-                        let tail = &line.text[pos + 5..];
-                        if let Some(mut cur) = tail.strip_suffix(';').map(str::to_owned) {
-                            let mut hops = 0;
-                            while let Some(next) = map.get(&cur)
-                                && hops < 8
-                            {
-                                cur = next.clone();
-                                hops += 1;
-                            }
-                            line.text = format!("{}goto {cur};", &line.text[..pos]);
-                        }
-                    }
-                }
-                let mut idx = 0;
-                self.lines.retain(|_| {
-                    let keep = !drop_idxs.contains(&idx);
-                    idx += 1;
-                    keep
-                });
-                changed = true;
-            }
-
-            // 1. Remove dead statements/jumps after an unconditional terminator at same/deeper indent
-            let mut cleaned = Vec::with_capacity(self.lines.len());
-            let mut dead_indent: Option<usize> = None;
-            for line in self.lines.drain(..) {
-                let trim = line.text.trim();
-                if line.kind == LineKind::Block || trim == "}" || trim.starts_with("} ") {
-                    dead_indent = None;
-                    cleaned.push(line);
-                    continue;
-                }
-                if let Some(d_ind) = dead_indent {
-                    if line.indent >= d_ind {
-                        changed = true;
-                        continue;
-                    }
-                    dead_indent = None;
-                }
-                let is_uncond_term = trim == "break;"
-                    || trim == "continue;"
-                    || trim.starts_with("goto ")
-                    || trim.starts_with("return ");
-                if is_uncond_term {
-                    dead_indent = Some(line.indent);
-                }
-                cleaned.push(line);
-            }
-            self.lines = cleaned;
-
-            // 2. Collapse fallthrough `goto block_K;` directly before `block_K:` (skipping adjacent Block labels)
-            let len = self.lines.len();
-            let mut drop = vec![false; len];
-            for (i, d_slot) in drop.iter_mut().enumerate() {
-                let trim = self.lines[i].text.trim();
-                if let Some(label) = trim.strip_prefix("goto ").and_then(|s| s.strip_suffix(';')) {
-                    let want = format!("{label}:");
-                    for next in &self.lines[i + 1..] {
-                        if next.kind != LineKind::Block {
-                            break;
-                        }
-                        if next.text.trim() == want {
-                            *d_slot = true;
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if drop.iter().any(|&d| d) {
-                let mut i = 0;
-                self.lines.retain(|_| {
-                    let keep = !drop[i];
-                    i += 1;
-                    keep
-                });
-            }
-
-            // 3. Invert trampoline `if (COND) goto block_K; goto block_M; block_K:` -> `if (!(COND)) goto block_M;`
-            let len = self.lines.len();
-            let mut remove_idx = BTreeSet::new();
-            let mut i = 0;
-            while i + 2 < len {
-                let t0 = self.lines[i].text.trim().to_owned();
-                let t1 = self.lines[i + 1].text.trim().to_owned();
-                let t2 = self.lines[i + 2].text.trim().to_owned();
-                if self.lines[i].indent == self.lines[i + 1].indent
-                    && self.lines[i + 2].kind == LineKind::Block
-                    && let Some(rest) = t0.strip_prefix("if (")
-                    && let Some((cond, target_k)) = rest.rsplit_once(") goto ")
-                    && let Some(target_k) = target_k.strip_suffix(';')
-                    && t2 == format!("{target_k}:")
-                    && let Some(target_m) =
-                        t1.strip_prefix("goto ").and_then(|s| s.strip_suffix(';'))
-                {
-                    let inv = invert_cond_str(cond);
-                    self.lines[i].text = format!("if ({inv}) goto {target_m};");
-                    remove_idx.insert(i + 1);
-                    changed = true;
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-            }
-            if !remove_idx.is_empty() {
-                let mut idx = 0;
-                self.lines.retain(|_| {
-                    let keep = !remove_idx.contains(&idx);
-                    idx += 1;
-                    keep
-                });
-            }
-
-            // 3b. Inline single-reference non-fallthrough tiny tail blocks (`if (COND) goto block_K;`)
-            let mut ref_counts: BTreeMap<String, usize> = BTreeMap::new();
-            for l in &self.lines {
-                if let Some(pos) = l.text.find("goto block_") {
-                    let tail = &l.text[pos + 5..];
-                    if let Some(lbl) = tail.strip_suffix(';') {
-                        *ref_counts.entry(lbl.to_owned()).or_default() += 1;
-                    }
-                }
-            }
-            let mut inlined_any = false;
-            'tail_inline: for blk_idx in 0..self.lines.len() {
-                if self.lines[blk_idx].kind != LineKind::Block {
-                    continue;
-                }
-                let Some(lbl) = self.lines[blk_idx]
-                    .text
-                    .trim()
-                    .strip_suffix(':')
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-                if ref_counts.get(&lbl).copied().unwrap_or(0) != 1 {
-                    continue;
-                }
-                let prev_safe = blk_idx == 0 || {
-                    let pt = self.lines[blk_idx - 1].text.trim();
-                    self.lines[blk_idx - 1].kind == LineKind::Block
-                        || pt == "}"
-                        || pt == "} else {"
-                        || pt == "break;"
-                        || pt == "continue;"
-                        || pt.starts_with("goto ")
-                        || pt.starts_with("return ")
-                };
-                if !prev_safe {
-                    continue;
-                }
-                let mut body_end = None;
-                for (offset, l) in self.lines[blk_idx + 1..].iter().enumerate().take(4) {
-                    if l.kind == LineKind::Block || l.text.contains('{') || l.text.contains('}') {
-                        break;
-                    }
-                    let lt = l.text.trim();
-                    if lt.starts_with("goto ")
-                        || lt.starts_with("return ")
-                        || lt == "break;"
-                        || lt == "continue;"
-                    {
-                        body_end = Some(blk_idx + 1 + offset);
-                        break;
-                    }
-                }
-                let Some(end_idx) = body_end else {
-                    continue;
-                };
-                let want_goto = format!(") goto {lbl};");
-                let Some(caller_idx) = self.lines.iter().position(|l| {
-                    l.text.trim().starts_with("if (") && l.text.trim().ends_with(&want_goto)
-                }) else {
-                    continue;
-                };
-                if caller_idx >= blk_idx && caller_idx <= end_idx {
-                    continue;
-                }
-                let caller = self.lines[caller_idx].clone();
-                let cond = caller
-                    .text
-                    .trim()
-                    .strip_prefix("if (")
-                    .and_then(|s| s.strip_suffix(&want_goto))
-                    .unwrap_or("cond")
-                    .to_owned();
-                let body_slice: Vec<Line> = self.lines[blk_idx + 1..=end_idx].to_vec();
-                self.lines.drain(blk_idx..=end_idx);
-                let adj_caller = if caller_idx > blk_idx {
-                    caller_idx - (end_idx - blk_idx + 1)
-                } else {
-                    caller_idx
-                };
-                let mut block_lines = Vec::with_capacity(body_slice.len() + 2);
-                block_lines.push(Line {
-                    address: caller.address,
-                    indent: caller.indent,
-                    text: format!("if ({cond}) {{"),
-                    kind: LineKind::Control,
-                });
-                for mut bl in body_slice {
-                    bl.indent = caller.indent + 1;
-                    block_lines.push(bl);
-                }
-                block_lines.push(Line {
-                    address: caller.address,
-                    indent: caller.indent,
-                    text: "}".into(),
-                    kind: LineKind::Control,
-                });
-                self.lines.splice(adj_caller..=adj_caller, block_lines);
-                inlined_any = true;
-                break 'tail_inline;
-            }
-            if inlined_any {
-                changed = true;
-            }
-
-            if !changed {
-                break;
-            }
-        }
-
-        // 4. Strip all unreferenced `block_K:` labels
-        let mut needed: BTreeSet<String> = BTreeSet::new();
-        for line in &self.lines {
-            let t = line.text.trim();
-            if let Some(pos) = t.find("goto block_") {
-                let tail = &t[pos + "goto ".len()..];
-                if let Some(label) = tail.strip_suffix(';') {
-                    needed.insert(format!("{label}:"));
-                }
-            }
-        }
-        self.lines
-            .retain(|l| l.kind != LineKind::Block || needed.contains(l.text.trim()));
-    }
-
     fn find_merge(
         &self,
         header: usize,
@@ -1614,6 +2380,225 @@ impl<'a> Emitter<'a> {
         let right_reach = self.reachable_within(right, stop_at);
         left_reach.iter().copied().find(|&cand| {
             cand != header && right_reach.contains(&cand) && self.dom.dominates(header, cand)
+        })
+    }
+
+    fn protected_block(&self, block: usize) -> Option<(u64, exceptions::CatchEdge)> {
+        self.zir.blocks[block].insns.iter().find_map(|insn| {
+            if matches!(insn.op, Op::Call | Op::CallInd) {
+                self.protected_calls
+                    .get(&insn.address)
+                    .map(|&edge| (insn.address, edge))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn windows_catch_paths(
+        &self,
+        header: usize,
+        first_normal: usize,
+        edge: exceptions::CatchEdge,
+        stop_at: Option<usize>,
+    ) -> Option<ExceptionPaths> {
+        let mut protected = BTreeSet::from([header]);
+        let mut normal = Vec::new();
+        let mut predecessor = header;
+        let mut next = Some(first_normal);
+        while let Some(block) = next {
+            if normal.len() >= 64 || block == header || self.emitted.contains(&block) {
+                return None;
+            }
+            let row = &self.zir.blocks[block];
+            if Some(block) == stop_at || row.predecessors != [predecessor] {
+                break;
+            }
+            let scoped_call = self
+                .protected_block(block)
+                .is_some_and(|(_, other)| other.scope == edge.scope);
+            if row.insns.iter().any(|insn| match insn.op {
+                Op::Call | Op::CallInd => !scoped_call,
+                Op::Unimplemented | Op::BranchInd | Op::CBranch => true,
+                Op::Load | Op::Store => !insn
+                    .inputs
+                    .first()
+                    .is_some_and(|address| address.space == Space::Stack),
+                _ => false,
+            }) {
+                return None;
+            }
+            next = match row.successors.as_slice() {
+                [normal, transfer] if scoped_call && *transfer == edge.transfer => {
+                    protected.insert(block);
+                    Some(*normal)
+                }
+                [normal] if !scoped_call => Some(*normal),
+                [] if row.insns.last().is_some_and(|insn| insn.op == Op::Return) => None,
+                _ => return None,
+            };
+            normal.push(block);
+            predecessor = block;
+        }
+        let continuation = next;
+        if continuation
+            .is_some_and(|block| Some(block) != stop_at && !self.dom.dominates(header, block))
+        {
+            return None;
+        }
+        let handler_entry = &self.zir.blocks[edge.transfer];
+        if handler_entry.predecessors.len() != protected.len()
+            || handler_entry
+                .predecessors
+                .iter()
+                .any(|pred| !protected.contains(pred))
+        {
+            return None;
+        }
+        let mut handler = Vec::new();
+        let mut next = Some(edge.transfer);
+        let mut predecessor = None;
+        while next != continuation {
+            let block = next?;
+            if handler.len() >= 64 || self.emitted.contains(&block) || normal.contains(&block) {
+                return None;
+            }
+            let row = &self.zir.blocks[block];
+            if predecessor.is_some_and(|pred| row.predecessors != [pred]) {
+                return None;
+            }
+            next = match row.successors.as_slice() {
+                [successor]
+                    if row
+                        .insns
+                        .last()
+                        .is_none_or(|insn| !matches!(insn.op, Op::CBranch | Op::BranchInd)) =>
+                {
+                    Some(*successor)
+                }
+                [] if row.insns.last().is_some_and(|insn| insn.op == Op::Return) => None,
+                _ => return None,
+            };
+            handler.push(block);
+            predecessor = Some(block);
+        }
+        Some(ExceptionPaths {
+            handlers: vec![ExceptionHandlerPath {
+                blocks: handler,
+                normal_through: normal.len(),
+            }],
+            normal,
+            continuation,
+        })
+    }
+
+    fn nested_windows_catch_paths(
+        &self,
+        header: usize,
+        first_normal: usize,
+        transfers: &[usize],
+        stop_at: Option<usize>,
+    ) -> Option<ExceptionPaths> {
+        let linear = |mut block| {
+            let mut path = Vec::new();
+            loop {
+                if path.len() == 64 || self.emitted.contains(&block) || path.contains(&block) {
+                    return None;
+                }
+                path.push(block);
+                if Some(block) == stop_at {
+                    return Some(path);
+                }
+                let row: &zeus_ir::ZirBlock = &self.zir.blocks[block];
+                match row.successors.as_slice() {
+                    [next]
+                        if row
+                            .insns
+                            .last()
+                            .is_none_or(|insn| !matches!(insn.op, Op::CBranch | Op::BranchInd)) =>
+                    {
+                        block = *next
+                    }
+                    [] if row.insns.last().is_some_and(|insn| insn.op == Op::Return) => {
+                        return Some(path);
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        let frame_safe = |block| {
+            let row: &zeus_ir::ZirBlock = &self.zir.blocks[block];
+            row.insns.iter().all(|insn| match insn.op {
+                Op::Unimplemented | Op::Call | Op::CallInd | Op::CBranch | Op::BranchInd => false,
+                Op::Load | Op::Store => insn
+                    .inputs
+                    .first()
+                    .is_some_and(|pointer| pointer.space == Space::Stack),
+                _ => true,
+            })
+        };
+        let mut normal = linear(first_normal)?;
+        let mut handlers = Vec::new();
+        let mut join_edges = BTreeMap::<usize, Vec<usize>>::new();
+        let mut aligned_join = 0;
+        for (index, &transfer) in transfers.iter().enumerate() {
+            let mut path = linear(transfer)?;
+            let (prefix, join) = path.iter().enumerate().find_map(|(prefix, handler)| {
+                normal
+                    .iter()
+                    .position(|block| block == handler)
+                    .map(|join| (prefix, join))
+            })?;
+            let continuation = normal[join];
+            if prefix == 0
+                || join < aligned_join
+                || (Some(continuation) != stop_at && !self.dom.dominates(header, continuation))
+            {
+                return None;
+            }
+            path.truncate(prefix);
+            let mut predecessor = header;
+            for &block in &path {
+                if self.zir.blocks[block].predecessors != [predecessor]
+                    || (index + 1 < transfers.len() && !frame_safe(block))
+                {
+                    // An inner handler with another raising instruction needs
+                    // the enclosing filter's range at that later instruction.
+                    return None;
+                }
+                predecessor = block;
+            }
+            join_edges
+                .entry(continuation)
+                .or_default()
+                .push(predecessor);
+            aligned_join = join;
+            handlers.push(ExceptionHandlerPath {
+                blocks: path,
+                normal_through: join,
+            });
+        }
+        let continuation = normal[aligned_join];
+        normal.truncate(aligned_join);
+        let mut predecessor = header;
+        for &block in &normal {
+            let mut expected = join_edges.remove(&block).unwrap_or_default();
+            expected.push(predecessor);
+            if !frame_safe(block)
+                || self.zir.blocks[block].predecessors.len() != expected.len()
+                || self.zir.blocks[block]
+                    .predecessors
+                    .iter()
+                    .any(|incoming| !expected.contains(incoming))
+            {
+                return None;
+            }
+            predecessor = block;
+        }
+        Some(ExceptionPaths {
+            normal,
+            handlers,
+            continuation: Some(continuation),
         })
     }
 
@@ -1641,6 +2626,59 @@ impl<'a> Emitter<'a> {
             })
     }
 
+    /// A switch may have several returning arms and one shared linear suffix.
+    /// Hoist the suffix only when every arm terminates or reaches that suffix.
+    fn find_linear_switch_exit(
+        &self,
+        header: usize,
+        arms: &[usize],
+        stop_at: Option<usize>,
+    ) -> Option<usize> {
+        let mut visits = BTreeMap::<usize, usize>::new();
+        for &arm in arms {
+            let mut seen = BTreeSet::new();
+            let mut block = arm;
+            loop {
+                if block == header
+                    || self.emitted.contains(&block)
+                    || self.current_loop_exit() == Some(block)
+                    || self.active_loops.contains(&block)
+                    || !self.dom.dominates(header, block)
+                    || !seen.insert(block)
+                {
+                    return None;
+                }
+                let row = &self.zir.blocks[block];
+                *visits.entry(block).or_default() += 1;
+                if Some(block) == stop_at
+                    || row.insns.last().is_some_and(|insn| insn.op == Op::Return)
+                {
+                    break;
+                }
+                let [next] = row.successors.as_slice() else {
+                    return None;
+                };
+                if row
+                    .insns
+                    .last()
+                    .is_some_and(|insn| matches!(insn.op, Op::BranchInd | Op::CBranch))
+                {
+                    return None;
+                }
+                block = *next;
+            }
+        }
+        let mut roots = visits.iter().filter(|&(&id, &count)| {
+            count > 1
+                && self.zir.blocks[id]
+                    .predecessors
+                    .iter()
+                    .all(|block| visits.get(block).is_none_or(|&visits| visits < 2))
+        });
+        let (&exit, _) = roots.next()?;
+        roots.next().is_none().then_some(exit)
+    }
+
     fn reachable_within(&self, start: usize, stop_at: Option<usize>) -> Vec<usize> {
         let mut seen = BTreeSet::new();
         let mut order = Vec::new();
@@ -1664,73 +2702,110 @@ impl<'a> Emitter<'a> {
         order
     }
 
-    fn prepare_block_folding(
-        &self,
-        bid: usize,
-        skip_terminator: bool,
-    ) -> (
-        BTreeMap<usize, FoldExpr>,
-        BTreeSet<usize>,
-        BTreeMap<SsaKey, FoldExpr>,
-    ) {
+    fn prepare_block_folding(&self, bid: usize) -> (FoldedInputs, BTreeSet<usize>) {
         let block = &self.zir.blocks[bid];
-        let mut env: BTreeMap<SsaKey, FoldExpr> = BTreeMap::new();
-        let mut inline_at_def: BTreeSet<usize> = BTreeSet::new();
-        let mut def_index_map: BTreeMap<SsaKey, (usize, Op)> = BTreeMap::new();
+        let mut definitions = BTreeMap::<SsaKey, FoldedDefinition>::new();
+        let mut folded_uses = BTreeMap::<usize, usize>::new();
+        let mut register_writes = BTreeMap::<u64, usize>::new();
 
-        // Track last side effect index so we never fold a Load across a Store/Call
+        // Track memory dependencies of the entire folded expression.
         let mut last_mem_effect = 0usize;
-        let mut def_mem_epoch: BTreeMap<SsaKey, usize> = BTreeMap::new();
-        let mut folded_inputs_by_insn: BTreeMap<usize, FoldExpr> = BTreeMap::new();
-
-        let skipped_cond_var = if skip_terminator {
-            block
-                .insns
-                .iter()
-                .rev()
-                .find(|i| i.op == Op::CBranch)
-                .and_then(|i| i.inputs.first())
-                .cloned()
-        } else {
-            None
-        };
+        let mut folded_inputs_by_insn = FoldedInputs::new();
 
         for (idx, insn) in block.insns.iter().enumerate() {
-            if matches!(insn.op, Op::Store | Op::Call | Op::CallInd) {
+            if insn.op.may_write_memory() {
                 last_mem_effect = idx + 1;
             }
-            if let Some(ref cond) = skipped_cond_var
-                && insn.output.as_ref() == Some(cond)
-            {
-                inline_at_def.insert(idx);
-            }
-
-            let resolved: Vec<FoldExpr> = insn
+            let mut depends_on_memory = insn.op == Op::Load;
+            let mut registers = BTreeSet::new();
+            let resolved: Vec<_> = insn
                 .inputs
                 .iter()
-                .map(|v| {
-                    if v.is_ssa_trackable()
-                        && v.version > 0
-                        && let Some(&(def_idx, def_op)) =
-                            def_index_map.get(&(v.space, v.offset, v.version))
-                        && let Some(expr) = env.get(&(v.space, v.offset, v.version))
+                .enumerate()
+                .map(|(slot, v)| {
+                    if v.space == Space::Constant
+                        && slot < 2
+                        && matches!(
+                            insn.op,
+                            Op::FAdd
+                                | Op::FSub
+                                | Op::FMul
+                                | Op::FDiv
+                                | Op::FCmp
+                                | Op::FloatToInt
+                                | Op::Arm64Flags(zeus_ir::arm64::FlagOperation::FloatCompare)
+                                | Op::X86Flags(zeus_ir::x86::FlagOperation::FloatCompare)
+                        )
+                        && let Some(text) = format_float_bits(v)
                     {
-                        let safe_load = def_op != Op::Load
-                            || def_mem_epoch.get(&(v.space, v.offset, v.version))
-                                == Some(&last_mem_effect);
-                        if safe_load {
-                            inline_at_def.insert(def_idx);
-                            return expr.clone();
-                        }
+                        return FoldedValue {
+                            display: FoldExpr::Text(text),
+                            expression: self.expression(
+                                insn.address,
+                                TypeFact::Concrete(TypeKind::Float { bits: v.size * 8 }),
+                                ExpressionKind::Constant { value: v.offset },
+                            ),
+                        };
                     }
-                    self.var_to_fold_expr(v)
+                    let key = (v.space, v.offset, v.version);
+                    let widen_word = v.size == 8 && self.word_writes.contains(&key);
+                    let mut resolved = if v.is_ssa_trackable()
+                        && v.version > 0
+                        && let Some(def) = definitions.get(&key)
+                        && def
+                            .memory_epoch
+                            .is_none_or(|epoch| epoch == last_mem_effect)
+                        && def.registers.iter().all(|reg| {
+                            register_writes
+                                .get(reg)
+                                .is_none_or(|index| *index <= def.instruction)
+                        }) {
+                        depends_on_memory |= def.memory_epoch.is_some();
+                        registers.extend(&def.registers);
+                        *folded_uses.entry(def.instruction).or_default() += 1;
+                        def.value.clone()
+                    } else {
+                        if v.space == Space::Register {
+                            registers.insert(v.offset);
+                        }
+                        if widen_word {
+                            let mut word = v.clone();
+                            word.size = 4;
+                            self.operand_value(insn.address, &word)
+                        } else {
+                            self.operand_value(insn.address, v)
+                        }
+                    };
+                    if widen_word {
+                        let literal = literal_copy(&self.expressions.borrow(), resolved.expression);
+                        if let Some(value) = literal
+                            .map(|value| u64::from(value as u32))
+                            .filter(|&value| value <= i32::MAX as u64)
+                        {
+                            return self.operand_value(insn.address, &VarNode::constant(value, 8));
+                        }
+                        resolved = FoldedValue {
+                            display: FoldExpr::Text(format!(
+                                "(uint64_t)((uint32_t)({}))",
+                                resolved.as_value_str()
+                            )),
+                            expression: self.expression(
+                                insn.address,
+                                TypeFact::Bits(64),
+                                ExpressionKind::Operation {
+                                    op: Op::ZExt,
+                                    operands: vec![resolved.expression],
+                                    note: None,
+                                },
+                            ),
+                        };
+                    }
+                    resolved
                 })
                 .collect();
 
-            if !resolved.is_empty() {
-                for (slot_i, r) in resolved.iter().enumerate() {
-                    let _ = folded_inputs_by_insn.insert(idx * 16 + slot_i, r.clone());
-                }
+            for (slot, value) in resolved.iter().enumerate() {
+                folded_inputs_by_insn.insert((idx, slot), value.clone());
             }
 
             if let Some(out) = &insn.output
@@ -1740,16 +2815,50 @@ impl<'a> Emitter<'a> {
             {
                 let key = (out.space, out.offset, out.version);
                 let total_uses = self.use_counts.get(&key).copied().unwrap_or(0);
-                if (total_uses == 1 || out.space == Space::Temp)
-                    && let Some(rhs_expr) = self.build_pure_expr(insn, &resolved)
+                if (total_uses == 1 || (out.space == Space::Temp && !depends_on_memory))
+                    && let Some(display) = self.build_pure_expr(insn, &resolved)
                 {
-                    def_index_map.insert(key, (idx, insn.op));
-                    def_mem_epoch.insert(key, last_mem_effect);
-                    env.insert(key, rhs_expr);
+                    let ty = self.inferred_types.for_value(out);
+                    let expression = self.expression(
+                        insn.address,
+                        ty,
+                        ExpressionKind::Operation {
+                            op: insn.op,
+                            operands: resolved.iter().map(|value| value.expression).collect(),
+                            note: insn.note.clone(),
+                        },
+                    );
+                    definitions.insert(
+                        key,
+                        FoldedDefinition {
+                            instruction: idx,
+                            memory_epoch: depends_on_memory.then_some(last_mem_effect),
+                            registers,
+                            value: FoldedValue {
+                                display,
+                                expression,
+                            },
+                        },
+                    );
                 }
             }
+            if let Some(out) = &insn.output
+                && out.space == Space::Register
+            {
+                register_writes.insert(out.offset, idx);
+            }
         }
-        (folded_inputs_by_insn, inline_at_def, env)
+        // A rendered local can represent multiple SSA versions. Keep a definition when any use
+        // cannot inline it across a redefinition, memory effect, or basic-block boundary.
+        let inline_at_def = folded_uses
+            .into_iter()
+            .filter_map(|(index, uses)| {
+                let out = block.insns[index].output.as_ref()?;
+                let total = self.use_counts.get(&(out.space, out.offset, out.version))?;
+                (uses == *total).then_some(index)
+            })
+            .collect();
+        (folded_inputs_by_insn, inline_at_def)
     }
 
     fn resolve_stack_name(&self, raw_slot: String) -> String {
@@ -1775,7 +2884,7 @@ impl<'a> Emitter<'a> {
         }
         if var.space == Space::Constant
             && var.offset >= 0x1000
-            && !self.strings_by_addr.contains_key(&var.offset)
+            && self.analysis.string_at(var.offset).is_none()
             && lookup_short_rodata_cstring(self.analysis, var.offset).is_none()
             && let Some(sec) = self.analysis.layout.section(var.offset)
             && !sec.executable
@@ -1792,6 +2901,7 @@ impl<'a> Emitter<'a> {
             return FoldExpr::FieldBase {
                 param: raw.clone(),
                 offset: 0,
+                index: None,
                 raw,
             };
         }
@@ -1804,32 +2914,24 @@ impl<'a> Emitter<'a> {
             return FoldExpr::FieldBase {
                 param: param.clone(),
                 offset: 0,
+                index: None,
                 raw,
             };
         }
         FoldExpr::Text(raw)
     }
 
-    fn build_pure_expr(&self, insn: &ZirInsn, inputs: &[FoldExpr]) -> Option<FoldExpr> {
+    fn build_pure_expr(&self, insn: &ZirInsn, inputs: &[FoldedValue]) -> Option<FoldExpr> {
         let arg = |i: usize| {
             inputs
                 .get(i)
-                .map(FoldExpr::as_value_str)
+                .map(FoldedValue::as_value_str)
                 .unwrap_or_else(|| "0".into())
         };
         match insn.op {
-            Op::Copy => inputs.first().cloned(),
-            Op::ZExt => {
-                let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
-                Some(FoldExpr::Text(format!("(uint{bits}_t)({})", arg(0))))
-            }
-            Op::SExt => {
-                let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
-                Some(FoldExpr::Text(format!("(int{bits}_t)({})", arg(0))))
-            }
-            Op::Trunc => {
-                let bits = insn.output.as_ref().map_or(32, |v| u32::from(v.size) * 8);
-                Some(FoldExpr::Text(format!("(uint{bits}_t)({})", arg(0))))
+            Op::Copy => inputs.first().map(|value| value.display.clone()),
+            Op::ZExt | Op::SExt | Op::Trunc => {
+                Some(FoldExpr::Text(format_integer_conversion(insn, &arg(0))))
             }
             Op::IntToFloat => {
                 let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
@@ -1845,8 +2947,8 @@ impl<'a> Emitter<'a> {
             Op::Neg => Some(FoldExpr::Text(format!("-({})", arg(0)))),
             Op::Not => Some(FoldExpr::Text(format!("~({})", arg(0)))),
             Op::Load => {
-                let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
-                let text = self.format_load_target(inputs.first()?, bits);
+                let text =
+                    self.format_memory_target(&inputs.first()?.display, insn.output.as_ref()?);
                 Some(FoldExpr::Text(text))
             }
             Op::Select if inputs.len() >= 3 => Some(FoldExpr::Text(format!(
@@ -1856,38 +2958,63 @@ impl<'a> Emitter<'a> {
                 arg(2)
             ))),
             Op::Add | Op::Sub if inputs.len() >= 2 => {
-                if let Some(FoldExpr::FieldBase { param, offset, .. }) = inputs.first()
-                    && let Some(const_node) = insn.inputs.get(1)
-                    && const_node.space == Space::Constant
-                {
-                    let new_off = if insn.op == Op::Add {
-                        offset.saturating_add(const_node.offset)
-                    } else {
-                        offset.saturating_sub(const_node.offset)
+                let lhs = &inputs[0].display;
+                let rhs = &inputs[1].display;
+                let sym = binop_sym(insn.op);
+                let raw = format!(
+                    "({} {sym} {})",
+                    self.address_bits(lhs),
+                    self.address_bits(rhs)
+                );
+                let update = |base: &FoldExpr, other: &FoldExpr, operand| {
+                    let FoldExpr::FieldBase {
+                        param,
+                        offset,
+                        index,
+                        ..
+                    } = base
+                    else {
+                        return None;
                     };
-                    let sym = if insn.op == Op::Add { "+" } else { "-" };
-                    return Some(FoldExpr::FieldBase {
+                    let (offset, index) = if let Some(delta) = constant_offset(insn.op, operand) {
+                        (offset.checked_add_signed(delta)?, index.clone())
+                    } else if let FoldExpr::Scaled { index: scaled, .. } = other
+                        && index.is_none()
+                        && insn.op == Op::Add
+                    {
+                        (*offset, Some(scaled.clone()))
+                    } else {
+                        return None;
+                    };
+                    Some(FoldExpr::FieldBase {
                         param: param.clone(),
-                        offset: new_off,
-                        raw: format!("{} {sym} {}", arg(0), arg(1)),
-                    });
-                }
-                let sym = if insn.op == Op::Add { "+" } else { "-" };
-                Some(FoldExpr::Text(format!("({} {sym} {})", arg(0), arg(1))))
+                        offset,
+                        index,
+                        raw: raw.clone(),
+                    })
+                };
+                update(lhs, rhs, &insn.inputs[1])
+                    .or_else(|| {
+                        (insn.op == Op::Add)
+                            .then(|| update(rhs, lhs, &insn.inputs[0]))
+                            .flatten()
+                    })
+                    .or(Some(FoldExpr::Text(raw)))
             }
-            Op::FCmp if inputs.len() >= 2 => {
-                let sym = insn.note.as_deref().unwrap_or("==");
-                Some(FoldExpr::Text(format!(
-                    "({})",
-                    normalize_cmp(
-                        &arg(0),
-                        sym,
-                        &arg(1),
-                        true,
-                        insn.inputs.first().map(|v| v.size).unwrap_or(8)
-                    )
-                )))
-            }
+            Op::Arm64Flags(_)
+            | Op::Arm64Condition(_)
+            | Op::X86Flags(_)
+            | Op::X86Condition(_)
+            | Op::UAddCarry
+            | Op::InsertBits
+            | Op::Vector(_) => Some(FoldExpr::Text(format_ir_intrinsic(
+                insn,
+                (0..inputs.len()).map(arg),
+            ))),
+            Op::FCmp if inputs.len() >= 2 => Some(FoldExpr::Text(format!(
+                "({})",
+                format_float_comparison(insn, &arg(0), &arg(1))
+            ))),
             Op::Mul
             | Op::UDiv
             | Op::SDiv
@@ -1923,109 +3050,205 @@ impl<'a> Emitter<'a> {
                         normalize_cmp(&arg(0), sym, &arg(1), signed, w)
                     )))
                 } else {
-                    Some(FoldExpr::Text(format!("({} {sym} {})", arg(0), arg(1))))
+                    let left = format_shift_source(insn, arg(0));
+                    let raw = format!("({left} {sym} {})", arg(1));
+                    if let Some((operand, stride)) = scaled_operand(insn)
+                        && insn.inputs[operand].size == insn.output.as_ref()?.size
+                    {
+                        let value = if operand == 0 { left } else { arg(operand) };
+                        return Some(FoldExpr::Scaled {
+                            index: ScaledIndex { value, stride },
+                            raw,
+                        });
+                    }
+                    Some(FoldExpr::Text(raw))
                 }
             }
             _ => None,
         }
     }
 
-    fn format_load_target(&self, ptr: &FoldExpr, bits: u32) -> String {
+    fn parameter_pointee(&self, name: &str) -> Option<&TypeKind> {
+        let param = self
+            .inferred_types
+            .parameters
+            .iter()
+            .find(|p| p.name == name)?;
+        let TypeFact::Concrete(TypeKind::Pointer(pointee)) = &param.ty else {
+            return None;
+        };
+        self.type_library.resolve_alias(pointee)
+    }
+
+    fn address_bits(&self, expr: &FoldExpr) -> String {
+        if let FoldExpr::FieldBase {
+            param,
+            offset: 0,
+            index: None,
+            raw,
+        } = expr
+            && self
+                .parameter_pointee(param)
+                .is_some_and(|ty| !matches!(ty, TypeKind::Void))
+        {
+            // Native address arithmetic is in bytes even for a declared pointer.
+            return format!("(uintptr_t){raw}");
+        }
+        expr.as_value_str()
+    }
+
+    fn call_field_address(&self, target: u64, slot: usize, expr: &FoldExpr) -> Option<String> {
+        let FoldExpr::FieldBase {
+            param,
+            offset,
+            index: None,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let (_, TypeKind::Pointer(expected)) =
+            self.call_signatures.get(&target)?.params.get(slot)?
+        else {
+            return None;
+        };
+        let parent = self.parameter_pointee(param)?;
+        let expected = self.type_library.resolve_alias(expected)?;
+        if parent == expected && *offset == 0 {
+            return None;
+        }
+        let (TypeKind::Struct { fields, .. } | TypeKind::Union { fields }) = parent else {
+            return None;
+        };
+        let pointer_bytes = u64::from(self.zir.architecture.bits() / 8).max(4);
+        let layout = compute_layout(parent, self.type_library, pointer_bytes).ok()?;
+        let mut choices = fields
+            .iter()
+            .zip(layout.fields)
+            .filter_map(|(field, shape)| {
+                (shape.offset == *offset && self.type_library.resolve_alias(&field.ty)? == expected)
+                    .then_some(&field.name)
+            });
+        let name = choices.next()?;
+        choices
+            .next()
+            .is_none()
+            .then(|| format!("&{param}->{name}"))
+    }
+
+    fn format_memory_target(&self, ptr: &FoldExpr, value: &VarNode) -> String {
+        let bits = u32::from(value.size) * 8;
+        let fp = match (self.inferred_types.for_value(value), bits) {
+            (TypeFact::Concrete(TypeKind::Float { bits: 32 }), 32) => Some("float"),
+            (TypeFact::Concrete(TypeKind::Float { bits: 64 }), 64) => Some("double"),
+            _ => None,
+        };
+        let dereference = |raw: &str| match fp {
+            Some(ty) => format!("*({ty} *)({raw})"),
+            None => format_ptr_deref(raw, bits),
+        };
         match ptr {
-            FoldExpr::FieldBase { param, offset, .. } => {
-                if let Some(fields) = self.struct_fields.get(param)
+            FoldExpr::FieldBase {
+                param,
+                offset,
+                index,
+                ..
+            } => {
+                let pointee = self.parameter_pointee(param);
+                let stride = index.as_ref().map(|index| index.stride);
+                let pointer_bytes = u64::from(self.zir.architecture.bits() / 8).max(4);
+                if let Some(pointee) = pointee
+                    && let Some((name, _)) = resolve_member(
+                        pointee,
+                        *offset,
+                        value.size,
+                        stride,
+                        self.type_library,
+                        pointer_bytes,
+                    )
+                {
+                    return if let Some(index) = index {
+                        format!("{param}->{name}[{}]", index.value)
+                    } else {
+                        format!("{param}->{name}")
+                    };
+                }
+                if pointee.is_none_or(|ty| matches!(ty, TypeKind::Void))
+                    && index.is_none()
+                    && let Some(fields) = self.struct_fields.get(param)
                     && let Some(field_name) = fields.get(offset)
                 {
                     return format!("{param}->{field_name}");
                 }
-                format_ptr_deref(ptr.as_ptr_str(), bits)
+                dereference(ptr.as_ptr_str())
             }
             FoldExpr::StackSlot { name, .. } => name.clone(),
-            FoldExpr::GlobalAddr { name } => name.clone(),
-            FoldExpr::Text(raw) => format_ptr_deref(raw, bits),
-        }
-    }
-
-    fn format_store_stmt(&self, ptr: &FoldExpr, val: &str, bits: u32) -> String {
-        match ptr {
-            FoldExpr::FieldBase { param, offset, .. } => {
-                if let Some(fields) = self.struct_fields.get(param)
-                    && let Some(field_name) = fields.get(offset)
-                {
-                    return format!("{param}->{field_name} = {val};");
-                }
-                format!("{} = {val};", format_ptr_deref(ptr.as_ptr_str(), bits))
+            FoldExpr::GlobalAddr { name } => {
+                fp.map_or_else(|| name.clone(), |ty| format!("*({ty} *)&{name}"))
             }
-            FoldExpr::StackSlot { name, .. } => format!("{name} = {val};"),
-            FoldExpr::GlobalAddr { name } => format!("{name} = {val};"),
-            FoldExpr::Text(raw) => format!("{} = {val};", format_ptr_deref(raw, bits)),
+            FoldExpr::Text(raw) | FoldExpr::Scaled { raw, .. } => dereference(raw),
         }
     }
 
-    fn extract_branch_condition(&self, bid: usize, negate: bool) -> String {
+    fn extract_branch_condition(&self, bid: usize, negate: bool) -> Predicate {
         let block = &self.zir.blocks[bid];
-        let (folded_inputs, _, env) = self.prepare_block_folding(bid, true);
-        let fmt_node = |node: &VarNode| -> String {
-            if node.is_ssa_trackable()
-                && node.version > 0
-                && let Some(expr) = env.get(&(node.space, node.offset, node.version))
-            {
-                return strip_outer_parens(&expr.as_value_str()).to_owned();
-            }
-            self.var_to_fold_expr(node).as_value_str()
-        };
-        if let Some((_, cbranch)) = block
+        if let Some((idx, branch)) = block
             .insns
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, i)| i.op == Op::CBranch)
-            && let Some(cond_var) = cbranch.inputs.first()
+            .find(|(_, insn)| insn.op == Op::CBranch)
+            && let Some(var) = branch.inputs.first()
         {
-            if let Some((def_idx, def)) = block
-                .insns
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, i)| i.output.as_ref() == Some(cond_var))
-                && def.inputs.len() == 2
-            {
-                let l = folded_inputs
-                    .get(&(def_idx * 16))
-                    .map(FoldExpr::as_value_str)
-                    .unwrap_or_else(|| fmt_node(&def.inputs[0]));
-                let r = folded_inputs
-                    .get(&(def_idx * 16 + 1))
-                    .map(FoldExpr::as_value_str)
-                    .unwrap_or_else(|| fmt_node(&def.inputs[1]));
-                let op = if def.op == Op::FCmp {
-                    let base = def.note.as_deref().unwrap_or("==");
-                    if negate { negate_cmp_sym(base) } else { base }
-                } else {
-                    match (def.op, negate) {
-                        (Op::Eq, false) | (Op::Ne, true) => "==",
-                        (Op::Ne, false) | (Op::Eq, true) => "!=",
-                        (Op::SLt | Op::ULt, false) => "<",
-                        (Op::SLt | Op::ULt, true) => ">=",
-                        (Op::SLe | Op::ULe, false) => "<=",
-                        (Op::SLe | Op::ULe, true) => ">",
-                        _ => "!=",
-                    }
-                };
-                let signed = matches!(def.op, Op::Eq | Op::Ne | Op::SLt | Op::SLe | Op::FCmp);
-                let w = def.inputs.first().map_or(8, |v| v.size);
-                let l_fmt = strip_parens_if_atomic(&l);
-                let r_fmt = strip_parens_if_atomic(&r);
-                return normalize_cmp(l_fmt, op, r_fmt, signed, w);
-            }
-            let v = fmt_node(cond_var);
-            return if negate { invert_cond_str(&v) } else { v };
+            let (inputs, _) = self.prepare_block_folding(bid);
+            let value = inputs
+                .get(&(idx, 0))
+                .cloned()
+                .unwrap_or_else(|| self.operand_value(branch.address, var));
+            let comparison = match self.expressions.borrow()[value.expression].kind {
+                ExpressionKind::Operation {
+                    op: Op::Eq | Op::Ne | Op::ULt | Op::ULe | Op::SLt | Op::SLe,
+                    ..
+                } => block.insns[..idx]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, insn)| insn.output.as_ref() == Some(var))
+                    .and_then(|(def_index, def)| {
+                        Some(Comparison {
+                            left: inputs.get(&(def_index, 0))?.as_value_str(),
+                            right: inputs.get(&(def_index, 1))?.as_value_str(),
+                            symbol: binop_sym(def.op),
+                            signed: matches!(def.op, Op::Eq | Op::Ne | Op::SLt | Op::SLe),
+                            width: def.inputs.first()?.size,
+                        })
+                    }),
+                _ => None,
+            };
+            let test = Predicate {
+                expression: value.expression,
+                text: strip_outer_parens(&value.as_value_str()).to_owned(),
+                comparison,
+            };
+            return if negate {
+                invert_predicate(&self.expressions, branch.address, test)
+            } else {
+                test
+            };
         }
-        "cond".into()
+        Predicate {
+            expression: self.expression(
+                block.start_address,
+                TypeFact::Unknown,
+                ExpressionKind::Unknown,
+            ),
+            text: "cond".into(),
+            comparison: None,
+        }
     }
 
     fn emit_body(&mut self, bid: usize, indent: usize, skip_terminator: bool) {
-        let (folded_inputs, inline_defs, _) = self.prepare_block_folding(bid, skip_terminator);
+        let (folded_inputs, inline_defs) = self.prepare_block_folding(bid);
         let block = &self.zir.blocks[bid];
         let insns = &block.insns;
         let last_idx = insns.len().saturating_sub(1);
@@ -2045,8 +3268,55 @@ impl<'a> Emitter<'a> {
                 continue;
             }
 
-            if let Some((text, kind)) = self.render_insn(idx, insn, &folded_inputs) {
-                self.push(insn.address, indent, text, kind);
+            if insn.op == Op::Branch
+                && let Some(target) = insn.inputs.first().map(|value| value.offset)
+            {
+                let block = self
+                    .zir
+                    .blocks
+                    .iter()
+                    .find(|block| block.start_address == target);
+                let jump = block.map(|block| self.edge_jump(block.id)).or_else(|| {
+                    (self.analysis.display_name(target).is_none()
+                        || self.is_windows_frame_branch(insn.address, target))
+                    .then_some(Jump::Address(target))
+                });
+                if let Some(jump) = jump {
+                    self.statement(insn.address, indent, StatementKind::Jump { jump });
+                    continue;
+                }
+            }
+            if let Some((text, line_kind)) = self.render_insn(idx, insn, &folded_inputs) {
+                let result = insn
+                    .output
+                    .as_ref()
+                    .map(|out| self.operand_expression(insn.address, out));
+                let operands = insn
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, var)| {
+                        folded_inputs.get(&(idx, slot)).map_or_else(
+                            || self.operand_expression(insn.address, var),
+                            |value| value.expression,
+                        )
+                    })
+                    .collect();
+                self.statement(
+                    insn.address,
+                    indent,
+                    StatementKind::Instruction {
+                        instruction: HirInstruction {
+                            op: insn.op,
+                            note: insn.note.clone(),
+                            result,
+                            operands,
+                            text,
+                            needs_review: line_kind == LineKind::Review,
+                            line_kind,
+                        },
+                    },
+                );
             }
         }
     }
@@ -2106,13 +3376,13 @@ impl<'a> Emitter<'a> {
         &self,
         idx: usize,
         insn: &ZirInsn,
-        folded: &BTreeMap<usize, FoldExpr>,
+        folded: &FoldedInputs,
     ) -> Option<(String, LineKind)> {
         let out = insn.output.as_ref().map(|v| self.fmt_var(v));
         let arg = |slot: usize| -> String {
             folded
-                .get(&(idx * 16 + slot))
-                .map(FoldExpr::as_value_str)
+                .get(&(idx, slot))
+                .map(FoldedValue::as_value_str)
                 .unwrap_or_else(|| {
                     insn.inputs
                         .get(slot)
@@ -2141,14 +3411,8 @@ impl<'a> Emitter<'a> {
             }
             Op::ZExt | Op::SExt | Op::Trunc => {
                 let dst = out?;
-                let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
-                let cast = if insn.op == Op::SExt {
-                    format!("int{bits}_t")
-                } else {
-                    format!("uint{bits}_t")
-                };
                 Some((
-                    format!("{dst} = ({cast})({});", arg(0)),
+                    format!("{dst} = {};", format_integer_conversion(insn, &arg(0))),
                     LineKind::Statement,
                 ))
             }
@@ -2173,28 +3437,24 @@ impl<'a> Emitter<'a> {
             }
             Op::Load => {
                 let dst = out?;
-                let bits = insn.output.as_ref().map_or(64, |v| u32::from(v.size) * 8);
-                let rhs = if let Some(ptr) = folded.get(&(idx * 16)) {
-                    self.format_load_target(ptr, bits)
-                } else if let Some(node) = insn.inputs.first() {
-                    self.format_load_target(&self.var_to_fold_expr(node), bits)
+                let value = insn.output.as_ref()?;
+                let rhs = if let Some(ptr) = folded.get(&(idx, 0)) {
+                    self.format_memory_target(&ptr.display, value)
                 } else {
-                    format_ptr_deref(&arg(0), bits)
+                    self.format_memory_target(&self.var_to_fold_expr(insn.inputs.first()?), value)
                 };
                 Some((format!("{dst} = {rhs};"), LineKind::Statement))
             }
             Op::Store => {
                 let raw = arg(1);
                 let val = strip_outer_parens(&raw);
-                let bits = insn.inputs.get(1).map_or(64, |v| u32::from(v.size) * 8);
-                let stmt = if let Some(ptr) = folded.get(&(idx * 16)) {
-                    self.format_store_stmt(ptr, val, bits)
-                } else if let Some(node) = insn.inputs.first() {
-                    self.format_store_stmt(&self.var_to_fold_expr(node), val, bits)
+                let value = insn.inputs.get(1)?;
+                let lhs = if let Some(ptr) = folded.get(&(idx, 0)) {
+                    self.format_memory_target(&ptr.display, value)
                 } else {
-                    format!("{} = {val};", format_ptr_deref(&arg(0), bits))
+                    self.format_memory_target(&self.var_to_fold_expr(insn.inputs.first()?), value)
                 };
-                Some((stmt, LineKind::Statement))
+                Some((format!("{lhs} = {val};"), LineKind::Statement))
             }
             Op::Select => {
                 let dst = out?;
@@ -2205,15 +3465,24 @@ impl<'a> Emitter<'a> {
             }
             Op::FCmp => {
                 let dst = out?;
-                let sym = insn.note.as_deref().unwrap_or("==");
-                let cmp = normalize_cmp(
+                let cmp = format_float_comparison(
+                    insn,
                     strip_outer_parens(&arg(0)),
-                    sym,
                     strip_outer_parens(&arg(1)),
-                    true,
-                    insn.inputs.first().map_or(8, |v| v.size),
                 );
                 Some((format!("{dst} = {cmp};"), LineKind::Statement))
+            }
+            Op::Arm64Flags(_)
+            | Op::Arm64Condition(_)
+            | Op::X86Flags(_)
+            | Op::X86Condition(_)
+            | Op::X86Divide { .. }
+            | Op::UAddCarry
+            | Op::InsertBits
+            | Op::Vector(_) => {
+                let dst = out?;
+                let expr = format_ir_intrinsic(insn, (0..insn.inputs.len()).map(arg));
+                Some((format!("{dst} = {expr};"), LineKind::Statement))
             }
             Op::Add
             | Op::Sub
@@ -2255,8 +3524,9 @@ impl<'a> Emitter<'a> {
                     );
                     Some((format!("{dst} = {cmp};"), LineKind::Statement))
                 } else {
+                    let left = format_shift_source(insn, arg(0));
                     Some((
-                        format!("{dst} = {} {sym} {};", arg(0), arg(1)),
+                        format!("{dst} = {left} {sym} {};", arg(1)),
                         LineKind::Statement,
                     ))
                 }
@@ -2276,9 +3546,21 @@ impl<'a> Emitter<'a> {
                     .map(identifier)
                     .unwrap_or_else(|| format!("sub_{target_addr:X}"));
                 let args: Vec<String> = (1..insn.inputs.len())
-                    .map(|slot| strip_outer_parens(&arg(slot)).to_owned())
+                    .map(|slot| {
+                        let expr = folded.get(&(idx, slot)).map_or_else(
+                            || self.var_to_fold_expr(&insn.inputs[slot]),
+                            |value| value.display.clone(),
+                        );
+                        self.call_field_address(target_addr, slot - 1, &expr)
+                            .unwrap_or_else(|| strip_outer_parens(&expr.as_value_str()).to_owned())
+                    })
                     .collect();
-                let call_expr = format!("{callee}({})", args.join(", "));
+                let abi_order = if self.unresolved_call_orders.contains(&target_addr) {
+                    " /* ABI register order */"
+                } else {
+                    ""
+                };
+                let call_expr = format!("{callee}({}){abi_order}", args.join(", "));
                 let keep_lhs = insn.output.as_ref().is_some_and(|v| {
                     v.is_ssa_trackable()
                         && v.version > 0
@@ -2296,7 +3578,7 @@ impl<'a> Emitter<'a> {
                 Some((line, LineKind::Statement))
             }
             Op::CallInd => {
-                let target = insn.note.clone().unwrap_or_else(|| arg(0));
+                let target = arg(0);
                 let args: Vec<String> = (1..insn.inputs.len())
                     .map(|slot| strip_outer_parens(&arg(slot)).to_owned())
                     .collect();
@@ -2312,28 +3594,27 @@ impl<'a> Emitter<'a> {
                 });
                 let line = match (keep_lhs, out) {
                     (true, Some(dst)) => {
-                        format!("{dst} = call_indirect({target:?}, [{}]);", args.join(", "))
+                        format!("{dst} = call_indirect({target}, [{}]);", args.join(", "))
                     }
-                    _ => format!("call_indirect({target:?}, [{}]);", args.join(", ")),
+                    _ => format!("call_indirect({target}, [{}]);", args.join(", ")),
                 };
                 Some((line, LineKind::Review))
             }
             Op::Branch => {
                 let target = insn.inputs.first()?.offset;
-                let block_hit = self.zir.blocks.iter().find(|b| b.start_address == target);
-                if let Some(b) = block_hit {
-                    return Some((self.edge_jump_stmt(b.id), LineKind::Control));
-                }
-                if let Some(name) = self.analysis.display_name(target) {
-                    return Some((format!("return {}();", identifier(name)), LineKind::Control));
-                }
-                Some((format!("goto 0x{target:X};"), LineKind::Control))
+                let name = self.analysis.display_name(target)?;
+                Some((format!("return {}();", identifier(name)), LineKind::Control))
             }
-            Op::BranchInd => {
-                let note = insn.note.clone().unwrap_or_default();
-                Some((format!("jump_indirect({note:?});"), LineKind::Review))
-            }
+            Op::BranchInd => Some((format!("jump_indirect({});", arg(0)), LineKind::Review)),
             Op::Return => {
+                if insn.inputs.is_empty() {
+                    let text = if self.discarded_return {
+                        "return; // integer result unused by recovered direct callers"
+                    } else {
+                        "return;"
+                    };
+                    return Some((text.into(), LineKind::Control));
+                }
                 let raw = arg(0);
                 let val = strip_outer_parens(&raw);
                 let formatted = if matches!(val, "0xFFFFFFFFFFFFFFFF" | "0xFFFFFFFF") {
@@ -2341,11 +3622,22 @@ impl<'a> Emitter<'a> {
                 } else {
                     val
                 };
-                Some((format!("return {formatted};"), LineKind::Control))
+                let note = if self.unresolved_return {
+                    " // return value unresolved"
+                } else {
+                    ""
+                };
+                Some((format!("return {formatted};{note}"), LineKind::Control))
             }
+            Op::X86InvalidOpcode => Some(("__builtin_trap();".into(), LineKind::Control)),
             Op::Unimplemented => {
                 let note = insn.note.clone().unwrap_or_else(|| "op".into());
                 Some((format!("unlifted({note:?});"), LineKind::Review))
+            }
+            Op::Clobber => {
+                let dst = out?;
+                let value = insn.note.as_deref()?;
+                Some((format!("{dst} = {value};"), LineKind::Statement))
             }
             Op::CBranch | Op::Nop => None,
         }
@@ -2358,7 +3650,7 @@ impl<'a> Emitter<'a> {
         }
         if var.space == Space::Constant {
             if var.offset >= 0x1000 {
-                if let Some(text) = self.strings_by_addr.get(&var.offset) {
+                if let Some(text) = self.analysis.string_at(var.offset) {
                     return format_c_string_literal(text);
                 }
                 if let Some(short) = lookup_short_rodata_cstring(self.analysis, var.offset) {
@@ -2398,16 +3690,25 @@ impl<'a> Emitter<'a> {
         {
             return param.clone();
         }
+        if self.zir.architecture == zeus_core::arch::Architecture::Arm64
+            && var.space == Space::Register
+            && let Some(index) = var.name.as_deref().and_then(|name| name.strip_prefix('v'))
+            && index.parse::<u8>().is_ok_and(|index| index <= 31)
+        {
+            let prefix = match var.size {
+                1 => 'b',
+                2 => 'h',
+                4 => 's',
+                8 => 'd',
+                _ => 'q',
+            };
+            return if var.version == 0 {
+                format!("{prefix}{index}")
+            } else {
+                format!("{prefix}{index}_{}", var.version)
+            };
+        }
         format!("{var}")
-    }
-}
-
-fn strip_parens_if_atomic(s: &str) -> &str {
-    let inner = strip_outer_parens(s);
-    if inner.contains(['&', '|', '^', '?', ':']) {
-        s
-    } else {
-        inner
     }
 }
 
@@ -2417,6 +3718,7 @@ fn format_ptr_deref(raw: &str, bits: u32) -> String {
         8 => "uint8_t",
         16 => "uint16_t",
         32 => "uint32_t",
+        128 => "uint128_t",
         _ => "uint64_t",
     };
     let simple = inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -2446,34 +3748,72 @@ fn flip_cmp_sym(op: &str) -> &'static str {
     }
 }
 
-fn negate_cmp_sym(op: &str) -> &'static str {
-    match op {
-        "==" => "!=",
-        "!=" => "==",
-        "<" => ">=",
-        "<=" => ">",
-        ">" => "<=",
-        ">=" => "<",
-        _ => "!=",
-    }
+fn push_expression(
+    arena: &RefCell<Vec<HirExpression>>,
+    address: u64,
+    ty: TypeFact,
+    kind: ExpressionKind,
+) -> ExprId {
+    let mut arena = arena.borrow_mut();
+    let id = arena.len();
+    arena.push(HirExpression { address, ty, kind });
+    id
 }
 
-fn invert_cond_str(cond: &str) -> String {
-    let c = strip_outer_parens(cond.trim());
-    for sym in [" == ", " != ", " <= ", " >= ", " < ", " > "] {
-        if let Some((l, r)) = c.split_once(sym)
-            && !l.contains("&&")
-            && !l.contains("||")
-            && !r.contains("&&")
-            && !r.contains("||")
-        {
-            return format!("{l} {} {r}", negate_cmp_sym(sym.trim()));
+fn literal_copy(expressions: &[HirExpression], mut id: ExprId) -> Option<u64> {
+    for _ in 0..16 {
+        match &expressions.get(id)?.kind {
+            ExpressionKind::Constant { value } => return Some(*value),
+            ExpressionKind::Operation {
+                op: Op::Copy,
+                operands,
+                note: None,
+            } => {
+                let [operand] = operands.as_slice() else {
+                    return None;
+                };
+                id = *operand;
+            }
+            _ => return None,
         }
     }
-    if let Some(inner) = c.strip_prefix('!') {
-        return strip_outer_parens(inner).to_owned();
-    }
-    format!("!({c})")
+    None
+}
+
+fn invert_predicate(
+    arena: &RefCell<Vec<HirExpression>>,
+    address: u64,
+    mut test: Predicate,
+) -> Predicate {
+    test.text = if let Some(comparison) = &mut test.comparison {
+        comparison.symbol = match comparison.symbol {
+            "==" => "!=",
+            "!=" => "==",
+            "<" => ">=",
+            "<=" => ">",
+            ">=" => "<",
+            ">" => "<=",
+            _ => unreachable!("integer comparison"),
+        };
+        normalize_cmp(
+            &comparison.left,
+            comparison.symbol,
+            &comparison.right,
+            comparison.signed,
+            comparison.width,
+        )
+    } else {
+        format!("!({})", test.text)
+    };
+    test.expression = push_expression(
+        arena,
+        address,
+        TypeFact::Concrete(TypeKind::Bool),
+        ExpressionKind::LogicalNot {
+            operand: test.expression,
+        },
+    );
+    test
 }
 
 fn format_cmp_const(s: &str, signed: bool, _width: u16) -> &str {
@@ -2581,6 +3921,89 @@ fn lookup_short_rodata_cstring(analysis: &Analysis, address: u64) -> Option<Stri
     } else {
         None
     }
+}
+
+fn format_shift_source(insn: &ZirInsn, value: String) -> String {
+    let prefix = match insn.op {
+        Op::AShr => "int",
+        Op::LShr | Op::Shl => "uint",
+        _ => return value,
+    };
+    let bits = insn
+        .output
+        .as_ref()
+        .or(insn.inputs.first())
+        .map_or(64, |value| u32::from(value.size) * 8);
+    format!("({prefix}{bits}_t)({value})")
+}
+
+fn format_integer_conversion(insn: &ZirInsn, value: &str) -> String {
+    let input = insn
+        .inputs
+        .first()
+        .map_or(64, |value| u32::from(value.size) * 8);
+    let output = insn
+        .output
+        .as_ref()
+        .map_or(64, |value| u32::from(value.size) * 8);
+    let prefix = if insn.op == Op::SExt { "int" } else { "uint" };
+    if input < output && insn.op != Op::Trunc {
+        format!("({prefix}{output}_t)(({prefix}{input}_t)({value}))")
+    } else {
+        format!("({prefix}{output}_t)({value})")
+    }
+}
+
+fn format_float_bits(value: &VarNode) -> Option<String> {
+    match value.size {
+        4 => {
+            let bits = value.offset as u32;
+            let number = f32::from_bits(bits);
+            Some(if number.is_finite() {
+                format!("{number:?}f")
+            } else {
+                format!("float_from_bits(0x{bits:08X})")
+            })
+        }
+        8 => {
+            let bits = value.offset;
+            let number = f64::from_bits(bits);
+            Some(if number.is_finite() {
+                format!("{number:?}")
+            } else {
+                format!("double_from_bits(0x{bits:016X})")
+            })
+        }
+        _ => None,
+    }
+}
+
+fn format_float_comparison(insn: &ZirInsn, a: &str, b: &str) -> String {
+    match insn.note.as_deref().unwrap_or("==") {
+        "unordered" => format!("isunordered({a}, {b})"),
+        "ordered" => format!("!isunordered({a}, {b})"),
+        comparison => format!("{a} {comparison} {b}"),
+    }
+}
+
+fn format_ir_intrinsic(insn: &ZirInsn, inputs: impl Iterator<Item = String>) -> String {
+    let name = match insn.op {
+        Op::Arm64Flags(kind) => kind.name().to_owned(),
+        Op::Arm64Condition(kind) => format!("arm64_{}", kind.suffix()),
+        Op::X86Flags(kind) => kind.name().to_owned(),
+        Op::X86Condition(kind) => format!("x86_{}", kind.suffix()),
+        Op::X86Divide { signed } => format!(
+            "x86_{}div{}",
+            if signed { "i" } else { "" },
+            insn.inputs[0].size * 8,
+        ),
+        Op::UAddCarry => format!("carry_out_u{}", insn.inputs[0].size * 8),
+        Op::InsertBits => format!("insert_{}_bits", usize::from(insn.inputs[1].size) * 8),
+        Op::Vector(operation) => operation.name(),
+        _ => unreachable!("expected a ZIR intrinsic"),
+    };
+    let operands = inputs.collect::<Vec<_>>().join(", ");
+    format!("{name}({operands})")
 }
 
 fn binop_sym(op: Op) -> &'static str {
@@ -2801,7 +4224,7 @@ mod tests {
                 },
             ],
         };
-        let dom = to_ssa(&mut zir);
+        let dom = zeus_ir::to_ssa(&mut zir);
         let loops = find_natural_loops(&zir, &dom);
         assert!(loops.contains_key(&0));
         assert_eq!(loops[&0].exit, Some(2));

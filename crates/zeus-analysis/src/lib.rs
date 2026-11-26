@@ -1,7 +1,9 @@
 pub mod analysis;
 pub mod bindiff;
+mod demand;
 pub mod document;
 pub mod flirt;
+pub mod index;
 pub mod signatures;
 pub mod yara;
 

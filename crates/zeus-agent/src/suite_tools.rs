@@ -1,10 +1,10 @@
 //! Implementations for the Phase 6 pure-Rust RE suite MCP tools.
 
 use crate::evidence::{self, ToolResult};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeus_analysis::{
     bindiff::diff_analyses,
@@ -13,16 +13,18 @@ use zeus_analysis::{
     yara,
 };
 use zeus_arch::encode::{assemble_line, nop_sled};
-use zeus_core::patch::PatchLayer;
-use zeus_decompiler::decompile_ssa;
+use zeus_core::{arch::Layout, patch::PatchLayer};
+use zeus_decompiler::{SsaDecompileResult, add_prototype_fingerprints, decompile_ssa};
 use zeus_dynamic::{
     GdbRspClient, Interval, TaintSource, analyze_intervals, analyze_taint_on_analysis,
-    decode_g_packet, emulate_analysis_function, lift_analysis_function, native_platform_info,
-    parse_target_xml_registers,
+    decode_g_packet, emulate_analysis_function_with_loader, emulate_analysis_function_with_modules,
+    lift_analysis_function, load_windows_dependencies_with_search, load_windows_modules,
+    native_platform_info, parse_target_xml_registers,
 };
 use zeus_firmware::{chi_square, decompile_dtb_to_dts, extract_recursive, triage_bytes};
-use zeus_formats::patch_export::build_patched_binary;
+use zeus_formats::patch_export::preview_patched_source;
 use zeus_script::{DEFAULT_FUEL, WasmPlugin, ZeusScript};
+use zeus_types::pack::{self, PackTarget};
 use zeus_types::{TypeLibrary, compute_layout};
 
 #[derive(Deserialize)]
@@ -129,6 +131,7 @@ pub(crate) struct TypesArgs {
     pub header: Option<String>,
     #[serde(default)]
     pub type_name: Option<String>,
+    pub path: Option<String>,
 }
 
 pub(crate) fn run_types(
@@ -176,53 +179,307 @@ pub(crate) fn run_types(
                 "layout": layout
             }))
         }
+        "save_pack" | "load_pack" => {
+            let path = args
+                .path
+                .as_deref()
+                .map(Path::new)
+                .ok_or("Provide a type pack path.")?;
+            let target = PackTarget::from_layout(&document.analysis.layout);
+            let mut data = json!({
+                "action": args.action,
+                "path": path,
+                "schema_version": pack::SCHEMA_VERSION,
+                "target": target,
+            });
+            if args.action == "save_pack" {
+                let mut library = types.clone();
+                if let Some(header) = args.header.as_deref() {
+                    let mut declarations = TypeLibrary::default();
+                    declarations.load_c_header(header)?;
+                    pack::merge(&mut library, declarations)?;
+                }
+                add_prototype_fingerprints(&document.analysis, &mut library)?;
+                pack::save(path, target, &library)?;
+                data["type_count"] = json!(library.definitions.len());
+                data["prototype_count"] = json!(library.functions.len());
+                data["fingerprint_count"] = json!(library.fingerprints.len());
+            } else {
+                let (revision, incoming) = pack::open_with_revision(path, &target)?;
+                data["schema_version"] = json!(revision);
+                data["fingerprint_count"] = json!(incoming.fingerprints.len());
+                data["loaded_count"] = json!(pack::merge(types, incoming)?);
+            }
+            Ok(data)
+        }
         other => Err(format!(
-            "Unknown types action '{other}'. Use 'load', 'list', or 'layout'."
+            "Unknown types action '{other}'. Use 'load', 'list', 'layout', 'save_pack', or 'load_pack'."
         )),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DecompileSsaArgs {
     pub location: String,
+    pub memory_page: Option<evidence::Page>,
+    pub hir_page: Option<evidence::Page>,
+    pub expression_page: Option<evidence::Page>,
+    pub exception_page: Option<evidence::Page>,
+    pub range_page: Option<evidence::Page>,
+    pub virtual_page: Option<evidence::Page>,
+    pub type_pack: Option<String>,
 }
 
-pub(crate) fn run_decompile_ssa(
+pub(crate) fn compute_decompile_ssa(
     document: &Document,
     types: &TypeLibrary,
     address: u64,
-) -> ToolResult {
+    type_pack: Option<&str>,
+) -> Result<SsaDecompileResult, String> {
     let analysis = &document.analysis;
     let func = analysis
         .function(address)
         .ok_or_else(|| format!("No recognized function at 0x{address:X}."))?;
-    let res = decompile_ssa(analysis, func.start, Some(types))?;
-    let lines: Vec<Value> = res
-        .pseudocode
-        .lines
-        .iter()
-        .enumerate()
-        .map(|(idx, line)| {
+    let mut staged;
+    let types = if let Some(path) = type_pack {
+        let target = PackTarget::from_layout(&analysis.layout);
+        let incoming = pack::open(Path::new(path), &target)?;
+        staged = types.clone();
+        pack::merge(&mut staged, incoming)?;
+        &staged
+    } else {
+        types
+    };
+    decompile_ssa(analysis, func.start, Some(types))
+}
+
+#[derive(Serialize)]
+pub(crate) struct DecompileSummary<'a> {
+    address: String,
+    call_graph: Value,
+    function: &'a str,
+    lines: DecompileLines<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_prototype: Option<Value>,
+    memory_ssa: Value,
+    signature: &'a str,
+    ssa_eliminated: usize,
+    ssa_folded: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value_flow: Option<Value>,
+    zir_instructions_after: usize,
+    zir_instructions_before: usize,
+}
+
+struct DecompileLines<'a> {
+    lines: &'a [zeus_decompiler::Line],
+    layout: &'a Layout,
+}
+
+#[derive(Serialize)]
+struct DecompileLine {
+    address: Option<String>,
+    file_offset: Option<usize>,
+    line: usize,
+    needs_review: bool,
+    text: String,
+}
+
+impl Serialize for DecompileLines<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.lines.iter().enumerate().map(|(index, line)| {
+            let address = (line.address != 0).then_some(line.address);
+            DecompileLine {
+                address: address.map(|address| format!("0x{address:X}")),
+                file_offset: address.and_then(|address| self.layout.file_offset(address)),
+                line: index + 1,
+                needs_review: matches!(line.kind, zeus_decompiler::LineKind::Review),
+                text: format!("{:width$}{}", "", line.text, width = 4 * line.indent),
+            }
+        }))
+    }
+}
+
+pub(crate) fn decompile_summary<'a>(
+    document: &'a Document,
+    address: u64,
+    res: &'a SsaDecompileResult,
+) -> Result<DecompileSummary<'a>, String> {
+    let analysis = &document.analysis;
+    let func = analysis
+        .function(address)
+        .ok_or_else(|| format!("No recognized function at 0x{address:X}."))?;
+    let blocks = &res.memory.blocks;
+    let memory_ssa = json!({
+        "entry_version": 0,
+        "block_count": blocks.len(),
+        "phi_count": blocks.iter().filter(|block| !block.phi_inputs.is_empty()).count(),
+        "access_count": blocks.iter().map(|block| block.accesses.len()).sum::<usize>(),
+    });
+    let value_flow = res.value_flow.as_ref().map(|flow| {
+        let mut view = json!(flow);
+        view["call_result_count"] = json!(flow.calls.len());
+        view
+    });
+    Ok(DecompileSummary {
+        address: format!("0x{:X}", func.start),
+        call_graph: json!(res.call_graph),
+        function: &func.name,
+        lines: DecompileLines {
+            lines: &res.pseudocode.lines,
+            layout: &analysis.layout,
+        },
+        matched_prototype: res.matched_prototype.as_ref().map(|matched| json!(matched)),
+        memory_ssa,
+        signature: &res.signature,
+        ssa_eliminated: res.ssa_eliminated,
+        ssa_folded: res.ssa_folded,
+        value_flow,
+        zir_instructions_after: res.zir_instructions_after,
+        zir_instructions_before: res.zir_instructions_before,
+    })
+}
+
+pub(crate) fn render_decompile_ssa(
+    document: &Document,
+    address: u64,
+    args: DecompileSsaArgs,
+    res: &SsaDecompileResult,
+) -> ToolResult {
+    let analysis = &document.analysis;
+    let mut result = serde_json::to_value(decompile_summary(document, address, res)?)
+        .map_err(|error| error.to_string())?;
+    if let Some(page) = args.memory_page {
+        let definitions = res.memory.definitions();
+        let events = res.memory.blocks.iter().flat_map(|block| {
+            (!block.phi_inputs.is_empty())
+                .then_some((block, None))
+                .into_iter()
+                .chain(
+                    block
+                        .accesses
+                        .iter()
+                        .map(move |access| (block, Some(access))),
+                )
+        });
+        result["memory_ssa"]["events"] = page.read(events, |(block, access)| match access {
+            Some(access) => {
+                let reaching_store = definitions.reaching_store(access).map(|store| {
+                    json!({
+                        "location": evidence::location(analysis, store.address),
+                        "lifted_instruction": store.lifted_instruction,
+                        "version": store.version,
+                    })
+                });
+                json!({
+                    "kind": "access",
+                    "block": block.id,
+                    "location": evidence::location(analysis, access.address),
+                    "lifted_instruction": access.lifted_instruction,
+                    "input": access.input,
+                    "output": access.output,
+                    "effect": access.effect,
+                    "reaching_store": reaching_store,
+                })
+            }
+            None => json!({
+                "kind": "phi",
+                "block": block.id,
+                "location": evidence::location(analysis, block.address),
+                "inputs": block.phi_inputs,
+                "output": block.entry,
+            }),
+        })?;
+    }
+    if let (Some(flow), Some(page)) = (&res.value_flow, args.range_page) {
+        result["value_flow"]["call_results"] = page.read(flow.calls.iter(), |call| {
             json!({
-                "line": idx + 1,
-                "text": format!("{}{}", "    ".repeat(line.indent), line.text),
-                "address": (line.address != 0).then(|| format!("0x{:X}", line.address)),
-                "file_offset": (line.address != 0).then(|| analysis.layout.file_offset(line.address)).flatten(),
-                "needs_review": matches!(line.kind, zeus_decompiler::LineKind::Review)
+                "location": evidence::location(analysis, call.address),
+                "target": evidence::location(analysis, call.target),
+                "arguments": call.arguments,
+                "result": call.result,
             })
-        })
-        .collect();
-    Ok(json!({
-        "function": func.name,
-        "address": format!("0x{:X}", func.start),
-        "signature": res.signature,
-        "zir_instructions_before": res.zir_instructions_before,
-        "zir_instructions_after": res.zir_instructions_after,
-        "ssa_folded": res.ssa_folded,
-        "ssa_eliminated": res.ssa_eliminated,
-        "lines": lines
-    }))
+        })?;
+    }
+    if let Some(page) = args.virtual_page {
+        result["virtual_calls"] = page.read(res.virtual_calls.iter(), |call| {
+            json!({
+                "location": evidence::location(analysis, call.address),
+                "enclosing_function": evidence::location(analysis, call.enclosing_function),
+                "target": evidence::location(analysis, call.target),
+                "class": call.class,
+                "vtable": evidence::location(analysis, call.vtable),
+                "slot_offset": call.slot,
+                "through_call": call.via.map(|address| evidence::location(analysis, address)),
+            })
+        })?;
+    }
+    if args.hir_page.is_some() || args.expression_page.is_some() || args.exception_page.is_some() {
+        let hir = &res.hir;
+        let mut view = json!({
+            "schema_version": 2,
+            "parameters": hir.parameters,
+            "return_type": hir.return_type,
+            "declared_signature": hir.declared_signature,
+            "parameter_order": hir.parameter_order,
+            "return_evidence": hir.return_evidence,
+            "aggregate_layouts": hir.aggregate_layouts,
+            "statement_count": hir.statements.len(),
+            "expression_count": hir.expressions.len(),
+            "exception_site_count": res.exception_sites.as_ref().map(Vec::len),
+        });
+        if let Some(page) = args.hir_page {
+            view["statements"] = page.read(hir.walk(), |(id, parent, alternate)| {
+                use zeus_decompiler::hir::StatementKind;
+                let statement = &hir.statements[id];
+                let node = match &statement.kind {
+                    StatementKind::Region { header, alternative, end_address, post_test, .. } => json!({
+                        "kind": "region",
+                        "header": header,
+                        "alternative_location": alternative.as_ref().map(|arm| evidence::location(analysis, arm.address)),
+                        "end_location": evidence::location(analysis, *end_address),
+                        "post_test": post_test,
+                    }),
+                    kind => json!(kind),
+                };
+                json!({
+                    "id": id,
+                    "parent": parent,
+                    "alternative_arm": alternate,
+                    "location": evidence::location(analysis, statement.address),
+                    "node": node,
+                })
+            })?;
+        }
+        if let Some(page) = args.expression_page {
+            view["expressions"] = page.read(hir.expressions.iter().enumerate(), |(id, expr)| {
+                json!({
+                    "id": id,
+                    "location": evidence::location(analysis, expr.address),
+                    "type": expr.ty,
+                    "expression": expr.kind,
+                })
+            })?;
+        }
+        if let Some(page) = args.exception_page
+            && let Some(sites) = &res.exception_sites
+        {
+            view["exception_sites"] = page.read(sites.iter(), |site| {
+                json!({
+                    "start": evidence::location(analysis, site.range.start),
+                    "end": evidence::location(analysis, site.range.end),
+                    "landing_pad": evidence::location(analysis, site.landing_pad),
+                    "table": evidence::location(analysis, site.table),
+                    "mechanism": site.mechanism,
+                    "type_filters": site.filters,
+                    "catches": site.catches,
+                })
+            })?;
+        }
+        result["hir"] = view;
+    }
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -245,6 +502,7 @@ pub(crate) fn run_diff(document: &Document, args: DiffArgs) -> ToolResult {
         "after_title": other_doc.title,
         "before_sha256": diff.before_sha256,
         "after_sha256": diff.after_sha256,
+        "partial": diff.partial,
         "identical": diff.identical,
         "modified": diff.modified,
         "added": diff.added,
@@ -301,7 +559,15 @@ pub(crate) struct EmulateArgs {
     #[serde(default)]
     pub memory: Vec<MemorySeed>,
     #[serde(default)]
+    pub modules: Vec<PathBuf>,
+    #[serde(default)]
+    pub load_dependencies: bool,
+    #[serde(default)]
+    pub dependency_dirs: Vec<PathBuf>,
+    #[serde(default)]
     pub max_steps: Option<u64>,
+    pub write_page: Option<evidence::Page>,
+    pub exception_page: Option<evidence::Page>,
 }
 
 #[derive(Deserialize)]
@@ -357,8 +623,37 @@ pub(crate) fn run_emulate(document: &Document, address: u64, args: EmulateArgs) 
         mem.push((addr, bytes));
     }
     let max_steps = args.max_steps.unwrap_or(50_000).clamp(1, 2_000_000);
-    let res = emulate_analysis_function(&document.analysis, address, &regs, &mem, max_steps)?;
-    Ok(json!({
+    let modules = if args.load_dependencies {
+        let image = document
+            .path
+            .as_deref()
+            .ok_or("Open a Win64 PE file before discovering dependencies.")?;
+        load_windows_dependencies_with_search(
+            &document.analysis,
+            image,
+            &args.modules,
+            &args.dependency_dirs,
+        )?
+    } else {
+        if !args.dependency_dirs.is_empty() {
+            return Err("Win64 dependency directories require load_dependencies.".into());
+        }
+        load_windows_modules(&document.analysis, &args.modules)?
+    };
+    let emulate = if args.load_dependencies {
+        emulate_analysis_function_with_loader
+    } else {
+        emulate_analysis_function_with_modules
+    };
+    let res = emulate(
+        &document.analysis,
+        &modules,
+        address,
+        &regs,
+        &mem,
+        max_steps,
+    )?;
+    let mut result = json!({
         "stop_reason": res.stop_reason,
         "return_value": format!("0x{:X}", res.return_value),
         "return_value_dec": res.return_value,
@@ -371,7 +666,67 @@ pub(crate) fn run_emulate(document: &Document, address: u64, args: EmulateArgs) 
             "text": s
         })).collect::<Vec<_>>(),
         "written_ranges_count": res.written_ranges.len()
-    }))
+    });
+    if !modules.is_empty() {
+        result["modules"] = json!(
+            modules
+                .iter()
+                .map(|module| {
+                    let range = module.mapped_range();
+                    json!({
+                        "name": module.name(),
+                        "sha256": module.sha256(),
+                        "preferred_base": format!("0x{:X}", module.preferred_base()),
+                        "loaded_base": format!("0x{:X}", range.start),
+                        "end_exclusive": format!("0x{:X}", range.end),
+                    })
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some(page) = args.write_page {
+        result["written_ranges"] = page.read(res.written_ranges.iter(), |(address, bytes)| {
+            let preview = &bytes[..bytes.len().min(256)];
+            json!({
+                "address": format!("0x{address:X}"),
+                "length": bytes.len(),
+                "hex": evidence::hex_bytes(preview),
+                "truncated": preview.len() < bytes.len(),
+            })
+        })?;
+    }
+    if let Some(page) = args.exception_page {
+        let analysis = &document.analysis;
+        let location = |address| {
+            if let Some(module) = modules
+                .iter()
+                .find(|module| module.mapped_range().contains(&address))
+            {
+                let mut location = evidence::location(module.analysis(), address);
+                location["module"] = json!(module.name());
+                location["rva"] = json!(format!("0x{:X}", address - module.mapped_range().start));
+                location
+            } else {
+                evidence::location(analysis, address)
+            }
+        };
+        result["exception_events"] = page.read(res.exception_events.iter(), |event| {
+            let mut row = json!({
+                "phase": event.phase,
+                "code": format!("0x{:08X}", event.code),
+                "location": location(event.address),
+                "depth": event.depth,
+                "target": event.target.map(location),
+                "disposition": event.disposition,
+            });
+            if let Some(ty) = &event.thrown_type {
+                row["thrown_type"] = json!(ty);
+            }
+            row
+        })?;
+        result["exception_events_truncated"] = json!(res.exception_events_truncated);
+    }
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -528,7 +883,7 @@ pub(crate) fn run_patch(
             Ok(json!({ "action": "remove", "id": id, "removed": removed }))
         }
         "preview" => {
-            let (_, report) = build_patched_binary(&analysis.bytes, patches);
+            let report = preview_patched_source(&analysis.bytes, patches)?;
             Ok(json!({
                 "action": "preview",
                 "report": report
@@ -558,7 +913,7 @@ pub(crate) fn run_script(
     notes: &mut BTreeMap<u64, zeus_core::project::Annotation>,
     types: &mut TypeLibrary,
     patches: &mut PatchLayer,
-    original_bytes: &[u8],
+    original_bytes: &zeus_core::ByteSource,
     revision: &mut u64,
     cached_code: &mut Option<(u64, Result<zeus_decompiler::Pseudocode, &'static str>)>,
     args: ScriptArgs,
@@ -656,11 +1011,9 @@ pub(crate) fn run_script(
             if sync_patches {
                 let mut changed = prev_ranges;
                 changed.extend(patches.active_ranges());
-                let patched: Arc<[u8]> = if patches.active_ranges().is_empty() {
-                    Arc::from(original_bytes.to_vec())
-                } else {
-                    Arc::from(patches.apply_to(original_bytes))
-                };
+                let patched = original_bytes
+                    .with_patches(patches)
+                    .map_err(|error| format!("Could not update patch preview. {error}"))?;
                 Arc::make_mut(document)
                     .analysis
                     .redecode_patched(patched, &changed);
@@ -804,6 +1157,8 @@ pub(crate) fn run_metadata(document: &Document) -> ToolResult {
         "go_functions_count": meta.go_functions.len(),
         "swift_types_count": meta.swift_types.len(),
         "cpp_vtables_count": meta.cpp_vtables.len(),
+        "cpp_classes_count": meta.cpp_classes.len(),
+        "cpp_classes": meta.cpp_classes.iter().take(200).collect::<Vec<_>>(),
         "objc_classes": meta.objc_classes.iter().take(200).map(|c| json!({
             "name": c.name,
             "address": format!("0x{:X}", c.address),

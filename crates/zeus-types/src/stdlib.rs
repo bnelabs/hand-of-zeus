@@ -41,6 +41,8 @@ void *memmove(void *dst, const void *src, size_t n);
 void *memset(void *b, int c, size_t len);
 int memcmp(const void *s1, const void *s2, size_t n);
 void *memchr(const void *s, int c, size_t n);
+void *__cxa_begin_catch(void *exception_object);
+void __cxa_end_catch(void);
 
 size_t strlen(const char *s);
 size_t strnlen(const char *s, size_t maxlen);

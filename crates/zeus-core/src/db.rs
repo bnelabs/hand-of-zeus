@@ -4,7 +4,10 @@ use crate::{
     patch::{Patch, PatchLayer},
     project::{Annotation, Project, Sample},
 };
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Builder, ConcurrencyMode, Database, Durability, ReadableDatabase, ReadableTable,
+    TableDefinition,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -18,6 +21,72 @@ const ANNOTATIONS: TableDefinition<u64, &str> = TableDefinition::new("annotation
 const PATCHES: TableDefinition<u64, &str> = TableDefinition::new("patches");
 const TYPES: TableDefinition<&str, &str> = TableDefinition::new("types");
 const KV: TableDefinition<&str, &str> = TableDefinition::new("kv");
+const CODE_BODIES: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("code_bodies");
+
+mod index;
+pub use index::{IndexCounts, IndexEntry, IndexKind, IndexMetadata, IndexReference, ProjectIndex};
+
+fn project_builder() -> Builder {
+    let mut builder = Database::builder();
+    builder.set_cache_size(16 * 1024 * 1024);
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+    builder.set_concurrency_mode(ConcurrencyMode::SingleWriter);
+    builder
+}
+
+/// A session-local store for derived code bodies keyed by virtual bounds.
+pub struct CodeIndex {
+    db: Database,
+    #[cfg(not(unix))]
+    _file: tempfile::NamedTempFile,
+}
+
+impl CodeIndex {
+    pub fn temporary() -> Result<Self, String> {
+        let file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+        let db = Database::builder()
+            .set_cache_size(8 * 1024 * 1024)
+            .create(file.path())
+            .map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        file.close().map_err(|error| error.to_string())?;
+        let index = Self {
+            db,
+            #[cfg(not(unix))]
+            _file: file,
+        };
+        let write = index.db.begin_write().map_err(|error| error.to_string())?;
+        write
+            .open_table(CODE_BODIES)
+            .map_err(|error| error.to_string())?;
+        write.commit().map_err(|error| error.to_string())?;
+        Ok(index)
+    }
+
+    pub fn read_body(&self, start: u64, limit: u64) -> Result<Option<Vec<u8>>, String> {
+        let read = self.db.begin_read().map_err(|error| error.to_string())?;
+        let table = read
+            .open_table(CODE_BODIES)
+            .map_err(|error| error.to_string())?;
+        Ok(table
+            .get((start, limit))
+            .map_err(|error| error.to_string())?
+            .map(|body| body.value().to_vec()))
+    }
+
+    pub fn write_body(&self, start: u64, limit: u64, body: &[u8]) -> Result<(), String> {
+        let mut write = self.db.begin_write().map_err(|error| error.to_string())?;
+        write
+            .set_durability(Durability::None)
+            .map_err(|error| error.to_string())?;
+        write
+            .open_table(CODE_BODIES)
+            .map_err(|error| error.to_string())?
+            .insert((start, limit), body)
+            .map_err(|error| error.to_string())?;
+        write.commit().map_err(|error| error.to_string())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectMeta {
@@ -38,7 +107,8 @@ pub struct ZeusDb {
 
 impl ZeusDb {
     pub fn create(path: &Path) -> Result<Self, String> {
-        let db = Database::create(path)
+        let db = project_builder()
+            .create(path)
             .map_err(|error| format!("Could not create .zeusdb database. {error}"))?;
         let instance = Self { db };
         instance.ensure_tables()?;
@@ -46,7 +116,8 @@ impl ZeusDb {
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
-        let db = Database::open(path)
+        let db = project_builder()
+            .open(path)
             .map_err(|error| format!("Could not open .zeusdb database. {error}"))?;
         Ok(Self { db })
     }
@@ -286,6 +357,24 @@ impl ZeusDb {
     }
 
     pub fn set_kv(&self, key: &str, value: Option<&str>) -> Result<(), String> {
+        self.write_kv(key, value, None).map(|_| ())
+    }
+
+    pub fn compare_exchange_kv(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> Result<bool, String> {
+        self.write_kv(key, Some(value), Some(expected))
+    }
+
+    fn write_kv(
+        &self,
+        key: &str,
+        value: Option<&str>,
+        expected: Option<Option<&str>>,
+    ) -> Result<bool, String> {
         let write = self
             .db
             .begin_write()
@@ -294,6 +383,14 @@ impl ZeusDb {
             let mut table = write
                 .open_table(KV)
                 .map_err(|error| format!("Could not open kv table. {error}"))?;
+            if let Some(expected) = expected {
+                let present = table
+                    .get(key)
+                    .map_err(|error| format!("Could not read kv entry. {error}"))?;
+                if present.as_ref().map(|entry| entry.value()) != expected {
+                    return Ok(false);
+                }
+            }
             match value {
                 Some(val) => {
                     table
@@ -309,12 +406,23 @@ impl ZeusDb {
         }
         write
             .commit()
-            .map_err(|error| format!("Could not commit kv entry. {error}"))
+            .map_err(|error| format!("Could not commit kv entry. {error}"))?;
+        Ok(true)
     }
 
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, String> {
-        let read = self
-            .db
+        Self::read_kv(&self.db, key)
+    }
+
+    pub fn read_saved_kv(path: &Path, key: &str) -> Result<Option<String>, String> {
+        let db = project_builder()
+            .open_read_only(path)
+            .map_err(|error| format!("Could not open the project for reading. {error}"))?;
+        Self::read_kv(&db, key)
+    }
+
+    fn read_kv(db: &impl ReadableDatabase, key: &str) -> Result<Option<String>, String> {
+        let read = db
             .begin_read()
             .map_err(|error| format!("Could not begin read transaction. {error}"))?;
         let table = read

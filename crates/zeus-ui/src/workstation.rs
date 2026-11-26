@@ -279,7 +279,7 @@ impl Zeus {
                                 .set_file_name(format!("{}.patched", self.document.title))
                                 .save_file()
                         {
-                            match patch_export::export_patched_file(
+                            match patch_export::export_patched_source(
                                 &dest,
                                 &self.original_bytes,
                                 &self.patches,

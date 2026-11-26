@@ -10,10 +10,8 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use zeus_analysis::{
-    analysis::Analysis,
-    document::{file_title, is_project},
-};
+use zeus_analysis::document::{file_title, is_project};
+use zeus_core::ByteSource;
 use zeus_formats::artifact::Comparison;
 use zeus_script::{DEFAULT_FUEL, WasmPlugin, ZeusScript};
 
@@ -21,6 +19,7 @@ pub const USAGE: &str =
     "       zeus --mcp [--file | --project | --firmware] [--output-dir DIRECTORY] [--] [INPUT]";
 pub const CLI_USAGE: &str = "\
        zeus inspect [--file | --project | --firmware] [--] [INPUT]
+       zeus index --output NEW.zeusdb [--file | --project | --firmware] [--] [INPUT]
        zeus compare BEFORE AFTER
        zeus tools
        zeus tool TOOL [--args JSON] [--file | --project | --firmware] [--] [INPUT]
@@ -114,6 +113,7 @@ pub fn configuration(
 ) -> Result<String, String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("Could not locate Hand of Zeus. {error}"))?;
+    let executable = mcp_executable(executable);
     let executable = executable
         .to_str()
         .ok_or("The executable path cannot be copied as text.")?;
@@ -132,6 +132,21 @@ pub fn configuration(
         }
     });
     serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())
+}
+
+fn mcp_executable(desktop: PathBuf) -> PathBuf {
+    let headless = desktop.with_file_name(format!("zeus-headless{}", std::env::consts::EXE_SUFFIX));
+    let runnable = headless.metadata().is_ok_and(|metadata| {
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = true;
+        metadata.is_file() && executable
+    });
+    if runnable { headless } else { desktop }
 }
 
 fn args_as_utf8(args: &[OsString]) -> Result<Vec<&str>, String> {
@@ -153,6 +168,15 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+pub fn dispatch(command: &str, args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
+    match command {
+        "--mcp" => Some(run(args)),
+        "inspect" | "index" | "compare" | "tools" | "tool" | "run" | "report" | "metadata"
+        | "debug" => Some(cli(command, args)),
+        _ => None,
+    }
 }
 
 enum CliOutput {
@@ -223,7 +247,31 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
     match command {
         "inspect" => session::Session::new(Launch::parse(args)?)
             .call("zeus_overview", json!({}), &mut |_| {})
+            .and_then(session::SessionReply::into_value)
             .map(CliOutput::Json),
+        "index" => {
+            let (output, launch_args) = extract_flag_value(args, "--output")?;
+            let output = PathBuf::from(output.ok_or("Supply --output and a new .zeusdb path.")?);
+            let launch = Launch::parse(launch_args.into_iter())?;
+            let input_project = launch.project().map(Path::to_owned);
+            let (document, project) = if let Some(path) = input_project.as_deref() {
+                zeus_analysis::Document::open_project_for_index(path, &mut |_| {})?
+            } else {
+                let document = session::Session::new(launch).open_document(&mut |_| {})?;
+                let project = document.project(document.start_address(), Default::default());
+                ((*document).clone(), project)
+            };
+            let counts = zeus_analysis::index::build_project_index(
+                &document,
+                &project,
+                input_project.as_deref(),
+                &output,
+                &mut |stage| eprintln!("{stage}"),
+            )?;
+            Ok(CliOutput::Json(
+                json!({"project": output, "sha256": document.analysis.hash, "coverage": counts}),
+            ))
+        }
         "tools" if args.next().is_none() => {
             Ok(CliOutput::Json(json!({ "tools": tools_list(false) })))
         }
@@ -248,6 +296,7 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
             };
             session::Session::new(Launch::parse(args)?)
                 .call(name, arguments, &mut |_| {})
+                .and_then(session::SessionReply::into_value)
                 .map(CliOutput::Json)
         }
         "compare" => {
@@ -255,8 +304,13 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
                 return Err("Usage: zeus compare BEFORE AFTER".into());
             };
             let before = Path::new(&before);
-            let bytes = Analysis::read(before)?;
-            let result = Comparison::against(file_title(before), &bytes, None, Path::new(&after))?;
+            let bytes = ByteSource::open(before)
+                .map_err(|error| format!("Could not open {}. {error}", before.display()))?;
+            let hash = bytes
+                .sha256()
+                .map_err(|error| format!("Could not hash the comparison file. {error}"))?;
+            let result =
+                Comparison::against(file_title(before), &bytes, Some(&hash), Path::new(&after))?;
             serde_json::to_value(result)
                 .map(CliOutput::Json)
                 .map_err(|error| error.to_string())
@@ -394,6 +448,7 @@ const TOOLS: &[&str] = &[
     "zeus_signatures",
     "zeus_types",
     "zeus_decompile_ssa",
+    "zeus_decompile_ssa_batch",
     "zeus_diff",
     "zeus_firmware_extract",
     "zeus_emulate",
@@ -466,7 +521,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
             "zeus_list",
             "Browse or search discovered items. Use the original file offsets to cross-check the results.",
             json!({
-                "kind": {"enum": ["functions", "instructions", "sections", "symbols", "strings", "regions", "entropy", "notes"]},
+                "kind": {"enum": ["functions", "instructions", "sections", "symbols", "strings", "types", "regions", "entropy", "notes"]},
                 "query": {"type": "string", "description": "Optional case-insensitive substring. Entropy is ordered by file offset."},
                 "page": page
             }),
@@ -587,22 +642,45 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_types",
-            "Load C header declarations, list loaded types/prototypes, or compute ABI struct layouts for the target architecture.",
+            "Load C declarations, compute ABI layouts, or save and load local versioned type and prototype packs.",
             json!({
-                "action": {"enum": ["load", "list", "layout"]},
-                "header": {"type": "string", "description": "C struct/union/enum/typedef/prototype declarations for action='load'."},
-                "type_name": {"type": "string", "description": "Type name for action='layout'."}
+                "action": {"enum": ["load", "list", "layout", "save_pack", "load_pack", "save_project", "reload_project"],
+                    "description": "Save session types to an opened .zeusdb, or reload and replace session types with the saved project library."},
+                "header": {"type": "string", "description": "C declarations for 'load', or additional declarations for 'save_pack'."},
+                "type_name": {"type": "string", "description": "Type name for action='layout'."},
+                "path": {"type": "string", "description": "Local pack path for 'save_pack' or 'load_pack'. Saving requires a new path."}
             }),
             &["action"],
             false,
         ),
         tool(
             "zeus_decompile_ssa",
-            "Decompile a recognized function through ZIR -> minimal SSA -> constant folding/DCE -> structured C output using loaded types.",
+            "Decompile a recognized function through value and memory SSA. Request hir_page and expression_page for the source-mapped typed tree, memory_page for memory effects and joins, exception_page for exception call sites, range_page for call-site arguments and result ranges, or virtual_page for proven C++ dispatch targets.",
             json!({
-                "location": location
+                "location": location,
+                "memory_page": page,
+                "hir_page": page,
+                "expression_page": page,
+                "exception_page": page,
+                "range_page": page,
+                "virtual_page": page,
+                "type_pack": {"type": "string", "description": "Local, target-compatible type pack to use for this decompilation."},
             }),
             &["location"],
+            true,
+        ),
+        tool(
+            "zeus_decompile_ssa_batch",
+            "Decompile several recognized functions with value and memory SSA. Returns each pseudocode result or its error in request order. Use zeus_decompile_ssa to page individual evidence views.",
+            json!({
+                "locations": {
+                    "type": "array",
+                    "items": location,
+                    "minItems": 1,
+                    "maxItems": session::MAX_DECOMPILE_BATCH
+                }
+            }),
+            &["locations"],
             true,
         ),
         tool(
@@ -628,7 +706,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_emulate",
-            "Execute a function inside the pure-Rust ZIR virtual machine with optional register/memory seeds and recover written strings.",
+            "Execute a function inside the ZIR virtual machine with optional register and memory seeds. Use write_page for modified memory and exception_page for modeled Windows exception dispatch.",
             json!({
                 "location": location,
                 "registers": {"type": "object", "additionalProperties": true},
@@ -644,7 +722,24 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                         "additionalProperties": false
                     }
                 },
-                "max_steps": {"type": "integer", "minimum": 1, "maximum": 2000000}
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": 2000000},
+                "modules": {
+                    "type": "array",
+                    "maxItems": zeus_dynamic::MAX_WINDOWS_MODULES,
+                    "items": {"type": "string"},
+                    "description": "Absolute paths of Win64 PE companion modules for guest imports and cross-image exceptions."
+                },
+                "load_dependencies": {
+                    "type": "boolean",
+                    "description": "Discover imported Win64 DLLs beside the selected file and run guest process startup, including static TLS, executable TLS callbacks, and dependency process attach."
+                },
+                "dependency_dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Additional absolute Win64 dependency directories to search in order after the selected image's directory. Requires load_dependencies."
+                },
+                "write_page": page,
+                "exception_page": page,
             }),
             &["location"],
             true,

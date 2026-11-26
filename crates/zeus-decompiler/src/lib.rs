@@ -1,17 +1,29 @@
-mod frame;
+pub mod aggregates;
+mod call_graph;
+mod dispatch;
+mod exceptions;
+mod fingerprints;
+pub mod hir;
+pub use call_graph::CallGraphCoverage;
+pub use fingerprints::{MatchedPrototype, add_prototype_fingerprints};
 mod lift;
+mod native_abi;
+mod native_types;
+mod return_flow;
 pub mod ssa_decompile;
+mod switches;
+mod value_flow;
 
 pub use ssa_decompile::{
     LocalVarInfo, LocalVarOverride, SsaDecompileResult, decompile_ssa, decompile_ssa_with_overrides,
 };
 
-use frame::Frame;
 use lift::{condition, lower};
 use std::fmt::Write;
 use zeus_analysis::analysis::{Analysis, EdgeKind, Graph};
 use zeus_arch::decode::{Flow, Instruction};
 use zeus_core::arch::Architecture;
+use zeus_ir::frame::Frame;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
@@ -85,7 +97,8 @@ pub fn decompile(analysis: &Analysis, address: u64) -> Result<Pseudocode, &'stat
         .ok_or("Select a recognized function.")?;
     let architecture = analysis.layout.architecture;
     let graph = Graph::for_pseudocode(analysis, function)?;
-    let frames = Frame::at_blocks(architecture, &analysis.instructions, &graph);
+    let raw_blocks = graph.native_blocks(&analysis.instructions);
+    let frames = Frame::at_blocks(architecture, &raw_blocks);
     let mut named_blocks = vec![false; graph.nodes.len()];
     let mut fallthrough = vec![false; graph.nodes.len()];
     fallthrough[0] = true;

@@ -1,7 +1,7 @@
-use super::{Operands, Test, assign, atom, integer};
-use crate::frame::Frame;
+use super::{Operands, Test, assign, atom, frame_address, integer};
 use zeus_arch::decode::Instruction;
 use zeus_core::arch::Architecture;
+use zeus_ir::frame::Frame;
 
 pub(super) fn lower(
     arch: Architecture,
@@ -134,5 +134,5 @@ fn location(arch: Architecture, frame: Frame, operand: &str) -> Option<String> {
     } else {
         integer(offset)?
     };
-    Some(frame.address(arch, register, offset))
+    Some(frame_address(frame, arch, register, offset))
 }

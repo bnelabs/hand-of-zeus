@@ -1,4 +1,14 @@
 use super::*;
+
+type StringPage = Result<(Vec<zeus_analysis::TextString>, bool), String>;
+
+pub(super) struct IndexedStrings {
+    query: String,
+    wide: bool,
+    page: usize,
+    result: Option<StringPage>,
+    job: Option<mpsc::Receiver<StringPage>>,
+}
 use eframe::egui::{
     Align2, CornerRadius, FontId, Frame, Label, Margin, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, pos2, vec2,
@@ -274,6 +284,14 @@ impl Zeus {
                 });
             });
         let query = self.subview_filter.trim().to_ascii_lowercase();
+        let indexed = if view == View::Strings && analysis.project_index().is_some() {
+            let Some(rows) = self.indexed_string_rows(ui, &query) else {
+                return;
+            };
+            Some(rows)
+        } else {
+            None
+        };
         let entries: Vec<(u64, &str, &str, Option<usize>)> = match view {
             View::Names => {
                 let mut names: BTreeMap<_, _> = analysis.named_addresses().collect();
@@ -304,8 +322,9 @@ impl Zeus {
                     })
                     .collect()
             }
-            View::Strings => analysis
-                .strings
+            View::Strings => indexed
+                .as_deref()
+                .unwrap_or(&analysis.strings)
                 .iter()
                 .filter(|string| {
                     (self.show_utf16 || string.encoding == "ASCII")
@@ -466,6 +485,93 @@ impl Zeus {
                 None
             };
             self.jump(address, view);
+        }
+    }
+
+    fn indexed_string_rows(
+        &mut self,
+        ui: &mut Ui,
+        query: &str,
+    ) -> Option<Vec<zeus_analysis::TextString>> {
+        const PAGE_SIZE: usize = 256;
+        let wide = self.show_utf16;
+        let state = self.indexed_strings.get_or_insert_with(|| IndexedStrings {
+            query: query.into(),
+            wide,
+            page: 0,
+            result: None,
+            job: None,
+        });
+        if state.query != query || state.wide != wide {
+            *state = IndexedStrings {
+                query: query.into(),
+                wide,
+                page: 0,
+                result: None,
+                job: None,
+            };
+        }
+        if let Some(job) = &state.job {
+            match job.try_recv() {
+                Ok(result) => {
+                    state.result = Some(result);
+                    state.job = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    state.result = Some(Err("The index query ended early.".into()));
+                    state.job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let more = matches!(state.result, Some(Ok((_, true))));
+        ui.horizontal(|ui| {
+            let current = state.page;
+            if ui
+                .add_enabled(
+                    current > 0 && state.job.is_none(),
+                    egui::Button::new("Previous"),
+                )
+                .clicked()
+            {
+                state.page -= 1;
+            }
+            small(ui, format!("Page {}", current + 1));
+            if ui.add_enabled(more, egui::Button::new("Next")).clicked() {
+                state.page += 1;
+            }
+            if current != state.page {
+                state.result = None;
+            }
+        });
+        if state.result.is_none() && state.job.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let document = Arc::clone(&self.document);
+            let query = state.query.clone();
+            let skip = state.page.saturating_mul(PAGE_SIZE);
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let result = document
+                    .analysis
+                    .indexed_strings(skip, PAGE_SIZE, |string| {
+                        (wide || string.encoding == "ASCII")
+                            && filter_match(&query, &string.text, string.address)
+                    });
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+            state.job = Some(rx);
+        }
+        match state.result.as_ref() {
+            Some(Ok((rows, _))) => Some(rows.clone()),
+            Some(Err(error)) => {
+                small(ui, error);
+                None
+            }
+            None => {
+                ui.spinner();
+                None
+            }
         }
     }
 

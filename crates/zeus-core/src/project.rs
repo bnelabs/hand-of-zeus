@@ -8,6 +8,7 @@ use std::{
 };
 
 const MAX_PROJECT_BYTES: usize = 16 * 1024 * 1024;
+pub const TYPE_LIBRARY_KEY: &str = "type_library";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Annotation {

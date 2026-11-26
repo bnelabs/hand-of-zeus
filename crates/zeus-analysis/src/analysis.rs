@@ -1,25 +1,44 @@
+use crate::demand::{
+    self, DemandState, FUNCTION_BUDGET, LARGE_CODE_BYTES, LARGE_FILE_BYTES, PREVIEW_BUDGET,
+    STARTUP_FUNCTIONS, Window,
+};
 use crate::flirt::{self, FlirtMatch};
+use crate::index::{self, IndexedFunction};
 use crate::signatures::{self, BinaryFingerprint, SignatureHit, SignatureRule};
 use crate::yara::{self, YaraHit};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map::Entry},
     ops::Range,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use zeus_arch::decode::{Decoder, Flow, Instruction, immediate};
-use zeus_core::arch::{Architecture, Layout, SymbolKind};
+use zeus_core::{
+    ByteSource,
+    arch::{Architecture, Layout, Section, SymbolKind},
+    db::{IndexKind, ProjectIndex},
+};
+pub use zeus_formats::binary::{
+    ExceptionMechanism, ExceptionSite, WindowsCppCatchableType, WindowsCppFrame, WindowsCppHandler,
+    WindowsCppThrowInfo,
+};
 use zeus_formats::{
     binary, demangle,
     metadata::{self, RuntimeMetadata},
+};
+use zeus_types::{
+    FunctionSignature, TypeLibrary, default_convention,
+    importer::{dwarf_prototypes, embedded_dwarf_types},
 };
 
 pub const DEFAULT_STRING_LENGTH: usize = 5;
 pub const MAX_FILE_BYTES: usize = zeus_core::MAX_FILE_BYTES;
 const MAX_INSTRUCTIONS: usize = 4_000_000;
+const MIN_PARALLEL_DECODE_BYTES: usize = 64 * 1024;
 const MAX_STRINGS: usize = 100_000;
+const INITIAL_STRING_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Function {
@@ -27,6 +46,12 @@ pub struct Function {
     pub end: u64,
     pub name: String,
     pub source: &'static str,
+}
+
+/// A function body and its CFG, with graph indices relative to `instructions`.
+pub struct FunctionBody<'a> {
+    pub instructions: Cow<'a, [Instruction]>,
+    pub graph: Graph,
 }
 
 #[derive(Clone)]
@@ -37,7 +62,10 @@ pub struct TextString {
     pub encoding: &'static str,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[repr(u8)]
 pub enum ReferenceKind {
     Call,
     Branch,
@@ -67,9 +95,14 @@ pub struct StructOverlay {
     pub count: usize,
 }
 
+pub struct EmbeddedDwarf {
+    pub types: TypeLibrary,
+    pub prototypes: BTreeMap<u64, FunctionSignature>,
+}
+
 #[derive(Clone)]
 pub struct Analysis {
-    pub bytes: Arc<[u8]>,
+    pub bytes: ByteSource,
     pub layout: Layout,
     pub hash: String,
     pub instructions: Vec<Instruction>,
@@ -86,6 +119,9 @@ pub struct Analysis {
     outgoing: Vec<Reference>,
     names: BTreeMap<u64, String>,
     function_index: BTreeMap<u64, usize>,
+    demand: Option<DemandState>,
+    project_index: Option<Arc<ProjectIndex>>,
+    embedded_debug: Arc<OnceLock<Option<EmbeddedDwarf>>>,
 }
 
 impl Analysis {
@@ -107,6 +143,18 @@ impl Analysis {
         layout: Layout,
         stage: &mut dyn FnMut(&'static str),
     ) -> Self {
+        stage("fingerprint_file");
+        let hash = zeus_core::sha256_hex(&bytes);
+        Self::with_source(bytes.into(), layout, hash, false, stage)
+    }
+
+    pub(crate) fn with_source(
+        bytes: ByteSource,
+        layout: Layout,
+        hash: String,
+        indexed: bool,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Self {
         let payload = &bytes[layout.slice.clone()];
         let mut warnings = Vec::new();
         let mut instructions = Vec::new();
@@ -115,33 +163,76 @@ impl Analysis {
             .iter()
             .filter(|section| section.executable)
             .collect();
-        if !exec_sections.is_empty() {
+        let total_exec_bytes = exec_sections.iter().fold(0usize, |total, section| {
+            total.saturating_add(section.bytes(payload).len())
+        });
+        let has_code_sections = !exec_sections.is_empty();
+        let on_demand =
+            indexed || bytes.len() > LARGE_FILE_BYTES || total_exec_bytes > LARGE_CODE_BYTES;
+        if has_code_sections && !on_demand {
             stage("decode_instructions");
             if let Err(error) = Decoder::new(layout.architecture, layout.endian) {
                 warnings.push(error);
             } else {
-                let total_exec_bytes: usize = exec_sections
-                    .iter()
-                    .map(|section| section.bytes(payload).len())
-                    .sum::<usize>()
-                    .max(1);
-                let decoded_sections: Vec<(String, bool, Vec<Instruction>)> = exec_sections
-                    .par_iter()
-                    .map(|section| {
-                        let sec_bytes = section.bytes(payload);
-                        let proportional = ((MAX_INSTRUCTIONS as u128 * sec_bytes.len() as u128)
-                            / total_exec_bytes as u128)
-                            as usize;
-                        let per_section_cap = proportional.clamp(4_096, MAX_INSTRUCTIONS);
-                        let mut local = Vec::new();
-                        let complete = Decoder::new(layout.architecture, layout.endian)
-                            .map(|mut dec| {
+                let decode_section = |section: &&Section| {
+                    let sec_bytes = section.bytes(payload);
+                    let proportional = ((MAX_INSTRUCTIONS as u128 * sec_bytes.len() as u128)
+                        / total_exec_bytes.max(1) as u128)
+                        as usize;
+                    let per_section_cap = proportional.clamp(4_096, MAX_INSTRUCTIONS);
+                    let mut local = Vec::new();
+                    let complete = Decoder::new(layout.architecture, layout.endian)
+                        .map(|mut dec| {
+                            if matches!(
+                                layout.architecture,
+                                Architecture::X86 | Architecture::X86_64
+                            ) {
+                                // Code and inline jump-table data share sections on x86. Restart
+                                // decoding at trusted entries instead of inheriting a bad boundary.
+                                let starts = layout
+                                    .function_starts
+                                    .iter()
+                                    .copied()
+                                    .chain(layout.entry)
+                                    .chain(layout.symbols.iter().filter_map(|symbol| {
+                                        (symbol.kind == SymbolKind::Function)
+                                            .then_some(symbol.address)
+                                            .flatten()
+                                    }));
+                                let ends: BTreeSet<_> = starts
+                                    .filter(|&address| section.contains_file_address(address))
+                                    .map(|address| (address - section.address) as usize)
+                                    .filter(|&offset| offset > 0)
+                                    .chain(std::iter::once(sec_bytes.len()))
+                                    .collect();
+                                let mut complete = true;
+                                let mut start = 0;
+                                for end in ends {
+                                    if local.len() == per_section_cap {
+                                        return false;
+                                    }
+                                    complete &= dec.section(
+                                        &sec_bytes[start..end],
+                                        section.address + start as u64,
+                                        per_section_cap,
+                                        &mut local,
+                                    );
+                                    start = end;
+                                }
+                                complete
+                            } else {
                                 dec.section(sec_bytes, section.address, per_section_cap, &mut local)
-                            })
-                            .unwrap_or(false);
-                        (section.name.clone(), complete, local)
-                    })
-                    .collect();
+                            }
+                        })
+                        .unwrap_or(false);
+                    (section.name.clone(), complete, local)
+                };
+                let decoded_sections: Vec<_> =
+                    if exec_sections.len() > 1 && total_exec_bytes >= MIN_PARALLEL_DECODE_BYTES {
+                        exec_sections.par_iter().map(decode_section).collect()
+                    } else {
+                        exec_sections.iter().map(decode_section).collect()
+                    };
                 for (name, complete, mut chunk) in decoded_sections {
                     if !complete {
                         warnings.push(format!(
@@ -152,7 +243,11 @@ impl Analysis {
                     if chunk.len() > remaining {
                         chunk.truncate(remaining);
                     }
-                    instructions.extend(chunk);
+                    if instructions.is_empty() {
+                        instructions = chunk;
+                    } else {
+                        instructions.extend(chunk);
+                    }
                 }
             }
             if instructions.is_empty() {
@@ -201,7 +296,68 @@ impl Analysis {
         layout.function_starts.sort_unstable();
         layout.function_starts.dedup();
 
-        let functions = collect_functions(&instructions, &layout);
+        let mut demand = (on_demand && has_code_sections).then(DemandState::default);
+        if let Some(demand) = demand.as_mut()
+            && !indexed
+        {
+            stage("decode_function_seeds");
+            if let Err(error) = Decoder::new(layout.architecture, layout.endian) {
+                warnings.push(error);
+            } else {
+                let seeds = collect_functions(&[], &layout, Some(&demand.calls));
+                let entry = layout.entry.and_then(|entry| {
+                    seeds
+                        .binary_search_by_key(&entry, |function| function.start)
+                        .ok()
+                });
+                let mut initial = Vec::with_capacity(STARTUP_FUNCTIONS);
+                initial.extend(entry.map(|index| (&seeds[index], FUNCTION_BUDGET)));
+                initial.extend(
+                    seeds
+                        .iter()
+                        .filter(|function| Some(function.start) != layout.entry)
+                        .take(STARTUP_FUNCTIONS - initial.len())
+                        .map(|function| (function, PREVIEW_BUDGET)),
+                );
+                let decoded: Vec<_> = initial
+                    .par_iter()
+                    .map(|(function, budget)| {
+                        let (rows, body) = demand::decode_body(
+                            &layout,
+                            payload,
+                            function,
+                            &noreturn_functions,
+                            *budget,
+                        );
+                        (function.start, rows, body)
+                    })
+                    .collect();
+                for (start, rows, body) in decoded {
+                    demand.record_calls(&rows);
+                    demand.hot.push_back((
+                        Window::Function(start),
+                        rows.iter().map(|row| row.address).collect(),
+                    ));
+                    instructions.extend(rows);
+                    demand.bodies.insert(start, body);
+                }
+                instructions.sort_by_key(|row| row.address);
+                instructions.dedup_by_key(|row| row.address);
+            }
+            warnings.push("Code and references cover the initial function seeds and the currently loaded windows.".into());
+        }
+        let mut functions = if indexed {
+            Vec::new()
+        } else {
+            collect_functions(
+                &instructions,
+                &layout,
+                demand.as_ref().map(|state| &state.calls),
+            )
+        };
+        if let Some(demand) = demand.as_mut() {
+            demand.apply_function_extents(&mut functions);
+        }
         let function_index = functions
             .iter()
             .enumerate()
@@ -216,13 +372,21 @@ impl Analysis {
             incoming.entry(reference.to).or_default().push(reference);
         }
         stage("collect_strings");
-        let strings = collect_strings(&layout, payload);
+        let (strings, strings_limited) =
+            collect_strings(&layout, payload, on_demand.then_some(INITIAL_STRING_BYTES));
         if strings.len() == MAX_STRINGS {
             warnings.push("The string list reached its 100,000-item limit.".into());
         }
-        stage("fingerprint_file");
-        let hash = format!("{:x}", Sha256::digest(&bytes));
-        let fingerprint = signatures::fingerprint_binary(&bytes, &layout);
+        if strings_limited {
+            warnings
+                .push("Opening indexed strings from the first 8 MiB of eligible sections.".into());
+        }
+        let fingerprint_bytes = if on_demand {
+            &bytes[..bytes.len().min(INITIAL_STRING_BYTES)]
+        } else {
+            &bytes
+        };
+        let fingerprint = signatures::fingerprint_binary(fingerprint_bytes, &layout);
 
         Self {
             bytes,
@@ -242,7 +406,252 @@ impl Analysis {
             outgoing,
             names,
             function_index,
+            demand,
+            project_index: None,
+            embedded_debug: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn project_index(&self) -> Option<&ProjectIndex> {
+        self.project_index.as_deref()
+    }
+
+    pub fn embedded_debug(&self) -> Option<&EmbeddedDwarf> {
+        if !self.layout.dwarf_sections.contains_key(".debug_info")
+            && !self
+                .layout
+                .sections
+                .iter()
+                .any(|section| matches!(section.name.as_str(), ".debug_info" | "__debug_info"))
+        {
+            return None;
+        }
+        self.embedded_debug
+            .get_or_init(|| {
+                let info =
+                    zeus_formats::debuginfo::parse_dwarf_from_layout(&self.bytes, &self.layout)?;
+                let types = embedded_dwarf_types(&info);
+                let convention = default_convention(self.layout.architecture, self.layout.format);
+                let prototypes = dwarf_prototypes(&info, &types, convention);
+                Some(EmbeddedDwarf { types, prototypes })
+            })
+            .as_ref()
+    }
+
+    pub fn indexed_strings(
+        &self,
+        mut skip: usize,
+        limit: usize,
+        mut matches: impl FnMut(&TextString) -> bool,
+    ) -> Result<(Vec<TextString>, bool), String> {
+        let Some(index) = self.project_index() else {
+            return Ok((Vec::new(), false));
+        };
+        let mut entries = Vec::new();
+        let mut more = false;
+        index.scan(IndexKind::String, 0..=u64::MAX, |address, encoded| {
+            let string = index::read_string(address, encoded)?;
+            if matches(&string) {
+                if skip != 0 {
+                    skip -= 1;
+                } else if entries.len() < limit {
+                    entries.push(string);
+                } else {
+                    more = true;
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        Ok((entries, more))
+    }
+
+    pub(crate) fn attach_project_index(&mut self, store: ProjectIndex) -> Result<(), String> {
+        let mut functions = Vec::new();
+        let mut limits = BTreeMap::new();
+        let mut coverage = BTreeMap::new();
+        store.scan(IndexKind::Function, 0..=u64::MAX, |address, row| {
+            let body: IndexedFunction = index::decode(row)?;
+            if body.start != address
+                || body.end <= body.start
+                || body.end > body.limit
+                || !self.layout.sections.iter().any(|section| {
+                    section.executable
+                        && section.contains_file_address(body.start)
+                        && section.contains_file_address(body.limit - 1)
+                })
+            {
+                return Err("Invalid function bounds in the project index.".into());
+            }
+            limits.insert(address, body.limit);
+            coverage.insert(address, body.coverage);
+            functions.push(body.into_function());
+            Ok(true)
+        })?;
+        let funclets = &self.layout.pe_seh_funclets;
+        if funclets.iter().any(|address| !limits.contains_key(address)) {
+            // Older stores may omit leaf routines referenced only from SEH tables.
+            // Keep the existing index and decode those additional bodies on demand.
+            for mut function in collect_functions(&[], &self.layout, Some(&BTreeMap::new())) {
+                if funclets.binary_search(&function.start).is_err()
+                    || limits.contains_key(&function.start)
+                {
+                    continue;
+                }
+                if let Some((&next, _)) = limits.range(function.start..).next() {
+                    function.end = function.end.min(next);
+                }
+                limits.insert(function.start, function.end);
+                functions.push(function);
+            }
+            functions.sort_unstable_by_key(|function| function.start);
+        }
+        if let Some(demand) = &mut self.demand {
+            demand.function_limits = limits;
+            demand.bodies = coverage;
+        }
+        self.functions = functions;
+        self.function_index = self
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(index, function)| (function.start, index))
+            .collect();
+        self.project_index = Some(Arc::new(store));
+        Ok(())
+    }
+
+    pub fn is_on_demand(&self) -> bool {
+        self.demand.is_some()
+    }
+
+    pub fn is_body_capped(&self, start: u64) -> bool {
+        self.demand
+            .as_ref()
+            .and_then(|state| state.bodies.get(&start))
+            .is_some_and(|body| body.capped)
+    }
+
+    pub(crate) fn has_loaded_body(&self, start: u64) -> bool {
+        self.demand.as_ref().is_none_or(|state| {
+            state.is_manual(start)
+                || (state
+                    .hot
+                    .iter()
+                    .any(|(key, _)| *key == Window::Function(start))
+                    && state.bodies.get(&start).is_some_and(|body| !body.capped))
+        }) && self
+            .instruction_index(start)
+            .is_some_and(|index| self.instructions[index].address == start)
+    }
+
+    /// Expand a known function body before constructing its assembly, CFG, or pseudocode.
+    pub fn ensure_function_decoded(&mut self, address: u64) -> bool {
+        let Some(demand) = self.demand.as_ref() else {
+            return false;
+        };
+        let Some(function) = self.function(address) else {
+            return false;
+        };
+        let start = function.start;
+        if function.source == "User"
+            && demand.is_manual(start)
+            && self.instruction_index(start).is_some()
+        {
+            return false;
+        }
+        let Some(&limit) = demand.function_limits.get(&start) else {
+            return false;
+        };
+        let mut function = Function {
+            end: limit,
+            ..function.clone()
+        };
+        let exception_entries: Vec<_> = self.exception_entries(&function).collect();
+        if !exception_entries.is_empty()
+            && let Some(&end) = self.layout.unwind_ends.get(&start)
+        {
+            function.end = function.end.max(end);
+        }
+        let window = Window::Function(start);
+        let demand = self.demand.as_mut().expect("on-demand analysis");
+        let resident = demand.touch(window);
+        if resident
+            && demand
+                .bodies
+                .get(&start)
+                .is_some_and(|body| !body.capped || body.budget >= FUNCTION_BUDGET)
+        {
+            return false;
+        }
+        let (mut rows, body) = self
+            .project_index
+            .as_ref()
+            .and_then(|store| {
+                index::read_body(store, start, FUNCTION_BUDGET)
+                    .ok()
+                    .flatten()
+                    .filter(|(rows, _)| contains_exception_entries(rows, &exception_entries))
+            })
+            .unwrap_or_else(|| {
+                demand.read_or_decode(
+                    &self.layout,
+                    &self.bytes,
+                    &function,
+                    &self.noreturn_functions,
+                )
+            });
+        demand.remove(window, &mut self.instructions);
+        demand.admit(
+            window,
+            rows.iter().map(|row| row.address).collect(),
+            &mut self.instructions,
+        );
+        demand.bodies.insert(start, body);
+        // Prefer seeded decoding over arbitrary linear windows while preserving explicit edits.
+        rows.retain(|row| {
+            let first = self
+                .instructions
+                .partition_point(|existing| existing.address < row.address)
+                .saturating_sub(1);
+            let end = row.address.saturating_add(u64::from(row.size));
+            !self.instructions[first..]
+                .iter()
+                .take_while(|old| old.address < end)
+                .any(|old| {
+                    demand.is_manual(old.address)
+                        && old.address.saturating_add(u64::from(old.size)) > row.address
+                })
+        });
+        let has_new_target = rows.iter().any(|row| {
+            row.flow == Flow::Call
+                && row
+                    .target
+                    .is_some_and(|target| !self.function_index.contains_key(&target))
+        });
+        demand.record_calls(&rows);
+        self.instructions.retain(|old| {
+            let end = old.address.saturating_add(u64::from(old.size));
+            let next = rows.partition_point(|row| row.address < end);
+            next.checked_sub(1).is_none_or(|index| {
+                let replacement = &rows[index];
+                replacement
+                    .address
+                    .saturating_add(u64::from(replacement.size))
+                    <= old.address
+            })
+        });
+        self.instructions.extend(rows);
+        self.instructions.sort_by_key(|row| row.address);
+        if has_new_target && self.project_index.is_none() {
+            self.refresh_graph_and_refs();
+        } else {
+            if let Some(&index) = self.function_index.get(&start) {
+                demand.apply_extent(&mut self.functions[index], limit);
+            }
+            self.refresh_references();
+        }
+        true
     }
 
     pub fn display_name(&self, address: u64) -> Option<&str> {
@@ -250,6 +659,17 @@ impl Analysis {
             .get(&address)
             .or_else(|| self.names.get(&address))
             .map(String::as_str)
+    }
+
+    /// The last scanned string at an exact address, from the address-sorted resident list.
+    pub fn string_at(&self, address: u64) -> Option<&str> {
+        let end = self
+            .strings
+            .partition_point(|string| string.address <= address);
+        self.strings[..end]
+            .last()
+            .filter(|string| string.address == address)
+            .map(|string| string.text.as_str())
     }
 
     pub fn is_noreturn(&self, address: u64) -> bool {
@@ -334,6 +754,7 @@ impl Analysis {
 
     /// Synchronize symbol names, demangled names, and noreturn markers from `self.layout.symbols`.
     pub fn sync_symbols_from_layout(&mut self) {
+        self.project_index = None;
         for symbol in &self.layout.symbols {
             if let Some(address) = symbol.address {
                 self.names
@@ -347,6 +768,10 @@ impl Analysis {
                 }
             }
         }
+        if let Some(demand) = self.demand.as_mut() {
+            demand.bodies.clear();
+            demand.code_index = Arc::default();
+        }
         self.refresh_graph_and_refs();
     }
 
@@ -357,12 +782,19 @@ impl Analysis {
             .filter(|f| f.source == "User")
             .cloned()
             .collect();
-        let mut functions = collect_functions(&self.instructions, &self.layout);
+        let mut functions = collect_functions(
+            &self.instructions,
+            &self.layout,
+            self.demand.as_ref().map(|state| &state.calls),
+        );
         for uf in user_functions {
             functions.retain(|f| f.start != uf.start);
             functions.push(uf);
         }
         functions.sort_by_key(|f| f.start);
+        if let Some(demand) = self.demand.as_mut() {
+            demand.apply_function_extents(&mut functions);
+        }
         self.functions = functions;
         self.function_index = self
             .functions
@@ -370,6 +802,10 @@ impl Analysis {
             .enumerate()
             .map(|(index, function)| (function.start, index))
             .collect();
+        self.refresh_references();
+    }
+
+    fn refresh_references(&mut self) {
         let mut outgoing = collect_references(&self.instructions, &self.layout);
         if let Some(payload) = self.bytes.get(self.layout.slice.clone()) {
             outgoing.extend(discover_jump_tables(
@@ -390,10 +826,21 @@ impl Analysis {
 
     /// Re-decode executable sections overlapping `changed_offsets` against `patched_bytes`
     /// and refresh functions, CFG/call references, and jump tables.
-    pub fn redecode_patched(&mut self, patched_bytes: Arc<[u8]>, changed_offsets: &[Range<usize>]) {
-        self.bytes = patched_bytes;
+    pub fn redecode_patched(
+        &mut self,
+        patched_bytes: impl Into<ByteSource>,
+        changed_offsets: &[Range<usize>],
+    ) {
+        self.bytes = patched_bytes.into();
         if changed_offsets.is_empty() {
             return;
+        }
+        self.embedded_debug = Arc::new(OnceLock::new());
+        self.project_index = None;
+        if let Some(demand) = self.demand.as_mut() {
+            demand.bodies.clear();
+            demand.calls.clear();
+            demand.code_index = Arc::default();
         }
         let Some(payload) = self.bytes.get(self.layout.slice.clone()) else {
             return;
@@ -578,7 +1025,8 @@ impl Analysis {
                 }
             }
         }
-        if !touched_addr_ranges.is_empty() {
+        let redecoded_code = !touched_addr_ranges.is_empty();
+        if redecoded_code {
             self.instructions.retain(|ins| {
                 !touched_addr_ranges
                     .iter()
@@ -587,18 +1035,44 @@ impl Analysis {
             self.instructions.extend(replacement_insns);
             self.instructions.sort_by_key(|ins| ins.address);
             self.instructions.dedup_by_key(|ins| ins.address);
+            if let Some(demand) = self.demand.as_mut() {
+                for range in touched_addr_ranges {
+                    let first = self
+                        .instructions
+                        .partition_point(|row| row.address < range.start);
+                    let last = self
+                        .instructions
+                        .partition_point(|row| row.address < range.end);
+                    let addresses = self.instructions[first..last]
+                        .iter()
+                        .map(|row| row.address)
+                        .collect();
+                    demand.admit(
+                        Window::Linear(range.start),
+                        addresses,
+                        &mut self.instructions,
+                    );
+                }
+                demand.record_calls(&self.instructions);
+            }
             let saved_overrides = self.data_overrides.clone();
             for (addr, width) in saved_overrides {
                 self.define_data_inner(addr, width);
             }
+        }
+        if redecoded_code || self.is_on_demand() {
             self.refresh_graph_and_refs();
         }
     }
 
     /// Decode instructions on demand at an executable address missed by initial limits.
     pub fn ensure_decoded_at(&mut self, address: u64, window_insns: usize) -> bool {
-        if self.instruction_index(address).is_some() {
-            return false;
+        let expanded = self.ensure_function_decoded(address);
+        if let Some(index) = self.instruction_index(address) {
+            if let Some(demand) = self.demand.as_mut() {
+                demand.touch_row(self.instructions[index].address);
+            }
+            return expanded;
         }
         let Some(section) = self
             .layout
@@ -616,6 +1090,18 @@ impl Analysis {
         };
         let local = (address - section.address) as usize;
         let sec_bytes = section.bytes(payload);
+        let code_end = section.address.saturating_add(sec_bytes.len() as u64);
+        let next_function = if self.is_on_demand() {
+            self.function_index
+                .range((
+                    std::ops::Bound::Excluded(address),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .map_or(code_end, |(&start, _)| start.min(code_end))
+        } else {
+            code_end
+        };
         let next_existing = self
             .instructions
             .get(
@@ -623,7 +1109,8 @@ impl Analysis {
                     .partition_point(|ins| ins.address < address),
             )
             .map(|ins| ins.address)
-            .unwrap_or(section.address + section.file_size as u64);
+            .unwrap_or(code_end)
+            .min(next_function);
         let limit_len =
             usize::try_from(next_existing.saturating_sub(address)).unwrap_or(usize::MAX);
         let Some(tail) = sec_bytes.get(local..) else {
@@ -631,14 +1118,27 @@ impl Analysis {
         };
         let slice = &tail[..tail.len().min(limit_len)];
         let mut extra = Vec::new();
-        let _ = decoder.section(slice, address, window_insns.max(1), &mut extra);
+        let budget = if self.is_on_demand() {
+            window_insns.clamp(1, FUNCTION_BUDGET)
+        } else {
+            window_insns.max(1)
+        };
+        let _ = decoder.section(slice, address, budget, &mut extra);
         if extra.is_empty() {
-            return false;
+            return expanded;
+        }
+        if let Some(demand) = self.demand.as_mut() {
+            let addresses = extra.iter().map(|row| row.address).collect();
+            demand.admit(Window::Linear(address), addresses, &mut self.instructions);
         }
         self.instructions.extend(extra);
         self.instructions.sort_by_key(|ins| ins.address);
         self.instructions.dedup_by_key(|ins| ins.address);
-        self.refresh_graph_and_refs();
+        if self.is_on_demand() {
+            self.refresh_references();
+        } else {
+            self.refresh_graph_and_refs();
+        }
         true
     }
 
@@ -691,6 +1191,11 @@ impl Analysis {
         self.instructions.extend(decoded);
         self.instructions.sort_by_key(|ins| ins.address);
         self.instructions.dedup_by_key(|ins| ins.address);
+        self.record_code_edit(address..decoded_end);
+        let edited = self.instruction_range(address, decoded_end);
+        if let Some(demand) = self.demand.as_mut() {
+            demand.record_calls(&self.instructions[edited]);
+        }
 
         if create_fn_name.is_some() || self.function(address).is_none() {
             let name = create_fn_name
@@ -777,6 +1282,7 @@ impl Analysis {
         });
         self.instructions.sort_by_key(|ins| ins.address);
         self.instructions.dedup_by_key(|ins| ins.address);
+        self.record_code_edit(address..end_addr);
         true
     }
 
@@ -895,6 +1401,7 @@ impl Analysis {
         );
         self.instructions.sort_by_key(|ins| ins.address);
         self.instructions.dedup_by_key(|ins| ins.address);
+        self.record_code_edit(address..end_addr);
         Ok(emitted)
     }
 
@@ -938,6 +1445,7 @@ impl Analysis {
 
     /// Clear code or data/struct definition at `address` back to raw `.byte` rows.
     pub fn undefine_at(&mut self, address: u64) -> bool {
+        self.project_index = None;
         let mut had_override = self.data_overrides.remove(&address).is_some();
         let removed_overlay = self.struct_overlays.remove(&address);
         had_override |= removed_overlay.is_some();
@@ -1007,6 +1515,20 @@ impl Analysis {
             .unwrap_or_default()
     }
 
+    fn record_code_edit(&mut self, range: Range<u64>) {
+        self.project_index = None;
+        if let Some(demand) = self.demand.as_mut() {
+            demand.calls.retain(|from, _| !range.contains(from));
+            if !demand
+                .manual
+                .iter()
+                .any(|old| old.start <= range.start && old.end >= range.end)
+            {
+                demand.manual.push(range);
+            }
+        }
+    }
+
     pub fn instruction_index(&self, address: u64) -> Option<usize> {
         let index = self
             .instructions
@@ -1024,6 +1546,240 @@ impl Analysis {
             .instructions
             .partition_point(|instruction| instruction.address < end);
         start..end
+    }
+
+    pub fn exception_sites(&self, function: &Function) -> Option<Vec<ExceptionSite>> {
+        let range = function.start..function.end;
+        match self.layout.format {
+            "PE" => binary::pe_exception_sites(&self.bytes, &self.layout, range),
+            "Mach-O" => binary::macho_exception_sites(&self.bytes, &self.layout, range),
+            "ELF" => binary::elf_exception_sites(&self.bytes, &self.layout, range),
+            _ => None,
+        }
+    }
+
+    pub fn windows_cpp_frame(
+        &self,
+        function: u64,
+        control_pc: u64,
+    ) -> Option<Result<WindowsCppFrame, &'static str>> {
+        binary::pe_cpp_frame(&self.bytes, &self.layout, function, control_pc)
+    }
+
+    pub fn windows_cpp_throw_info(&self, address: u64) -> Option<WindowsCppThrowInfo> {
+        binary::pe_cpp_throw_info(&self.bytes, &self.layout, address)
+    }
+
+    fn exception_entries(&self, function: &Function) -> impl Iterator<Item = u64> {
+        let range = function.start..function.end;
+        let sites = match self.layout.format {
+            "PE" => self.bytes.get(self.layout.slice.clone()).and_then(|image| {
+                binary::pe_c_exception_sites_in_image(image, &self.layout, range.clone())
+            }),
+            "ELF" if self.layout.itanium_lsda.contains_key(&function.start) => {
+                self.exception_sites(function)
+            }
+            _ => None,
+        };
+        sites.into_iter().flatten().filter_map(move |site| {
+            (range.contains(&site.landing_pad)
+                && matches!(
+                    site.mechanism,
+                    ExceptionMechanism::WindowsExcept { .. } | ExceptionMechanism::Itanium
+                ))
+            .then_some(site.landing_pad)
+        })
+    }
+
+    /// Read a complete, budgeted body without admitting it to the analysis code cache.
+    pub fn function_body(
+        &self,
+        function: &Function,
+        instruction_limit: usize,
+    ) -> Result<FunctionBody<'_>, String> {
+        let mut indexed_body = false;
+        let instructions = if self.has_loaded_body(function.start) {
+            let range = self.instruction_range(function.start, function.end);
+            if range.len() > instruction_limit {
+                return Err("The function exceeds the instruction budget.".into());
+            }
+            Cow::Borrowed(&self.instructions[range])
+        } else if let Some((mut rows, mut coverage)) = self
+            .project_index()
+            .map(|store| index::read_body(store, function.start, instruction_limit))
+            .transpose()?
+            .flatten()
+        {
+            indexed_body = true;
+            let entries: Vec<_> = self.exception_entries(function).collect();
+            if !contains_exception_entries(&rows, &entries)
+                && let Some(&end) = self.layout.unwind_ends.get(&function.start)
+            {
+                let carrier_function = Function {
+                    end: function.end.max(end),
+                    ..function.clone()
+                };
+                (rows, coverage) = demand::decode_body(
+                    &self.layout,
+                    &self.bytes[self.layout.slice.clone()],
+                    &carrier_function,
+                    &self.noreturn_functions,
+                    instruction_limit,
+                );
+            }
+            if coverage.capped {
+                return Err("The function body is truncated in the project index.".into());
+            }
+            Cow::Owned(rows)
+        } else if self.project_index().is_some()
+            && self
+                .layout
+                .pe_seh_funclets
+                .binary_search(&function.start)
+                .is_err()
+        {
+            return Err("The function body is missing from the project index.".into());
+        } else if self.is_on_demand() {
+            let (rows, coverage) = demand::decode_body(
+                &self.layout,
+                &self.bytes[self.layout.slice.clone()],
+                function,
+                &self.noreturn_functions,
+                instruction_limit,
+            );
+            if coverage.capped {
+                return Err("The function exceeds the instruction budget.".into());
+            }
+            Cow::Owned(rows)
+        } else {
+            return Err("The function body has not been decoded.".into());
+        };
+        if instructions.first().map(|row| row.address) != Some(function.start) {
+            return Err("The function entry has not been decoded.".into());
+        }
+
+        let indirect_jump = instructions
+            .iter()
+            .any(|row| row.flow == Flow::Jump && row.target.is_none());
+        let references = if !indirect_jump {
+            Cow::Borrowed(&[][..])
+        } else if matches!(instructions, Cow::Borrowed(_)) {
+            Cow::Borrowed(self.outgoing(function.start, function.end))
+        } else if indexed_body {
+            self.query_references(false, function.start..=function.end.saturating_sub(1))?
+        } else {
+            let mut references = discover_jump_tables(
+                &instructions,
+                &self.layout,
+                &self.bytes[self.layout.slice.clone()],
+            );
+            references.sort_unstable();
+            Cow::Owned(references)
+        };
+        let graph = Graph::from_rows_with_entries(
+            &instructions,
+            &references,
+            0,
+            3_000,
+            self.exception_entries(function),
+        )?;
+        Ok(FunctionBody {
+            instructions,
+            graph,
+        })
+    }
+
+    /// Read a bounded executable entry identified by external metadata, such
+    /// as a PE filter that has no symbol or runtime-function entry of its own.
+    pub fn detached_function_body(
+        &self,
+        address: u64,
+        instruction_limit: usize,
+    ) -> Result<FunctionBody<'static>, String> {
+        let section = self
+            .layout
+            .section(address)
+            .filter(|section| section.executable && section.contains_file_address(address))
+            .ok_or("The entry is outside file-backed executable code.")?;
+        let section_end = section.address.saturating_add(section.file_size as u64);
+        let next = self
+            .functions
+            .partition_point(|function| function.start <= address);
+        let end = self
+            .functions
+            .get(next)
+            .map_or(section_end, |function| section_end.min(function.start));
+        let function = Function {
+            start: address,
+            end: end.min(address.saturating_add(64 * 1024)),
+            name: String::new(),
+            source: "Metadata",
+        };
+        let payload = self
+            .bytes
+            .get(self.layout.slice.clone())
+            .ok_or("Invalid image slice.")?;
+        let (instructions, coverage) = demand::decode_body(
+            &self.layout,
+            payload,
+            &function,
+            &self.noreturn_functions,
+            instruction_limit,
+        );
+        if coverage.capped || instructions.first().map(|row| row.address) != Some(address) {
+            return Err(
+                "Could not read the detached function within the instruction budget.".into(),
+            );
+        }
+        let graph = Graph::from_rows(&instructions, &[], 0, 3_000).map_err(str::to_owned)?;
+        Ok(FunctionBody {
+            instructions: Cow::Owned(instructions),
+            graph,
+        })
+    }
+
+    /// Read the contiguous entry block up to `limit` instructions, without warming the code cache.
+    pub fn function_entry_instructions(
+        &self,
+        function: &Function,
+        limit: usize,
+    ) -> Result<Cow<'_, [Instruction]>, String> {
+        if limit == 0 || function.start >= function.end {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        let live = &self.instructions[self.instruction_range(function.start, function.end)];
+        let mut next = function.start;
+        let mut count = 0;
+        for row in live.iter().take(limit) {
+            if row.address != next {
+                break;
+            }
+            count += 1;
+            next = row.address.saturating_add(u64::from(row.size));
+            if row.flow != Flow::Linear || next >= function.end || count == limit {
+                return Ok(Cow::Borrowed(&live[..count]));
+            }
+        }
+        let Some(store) = self.project_index() else {
+            return Ok(Cow::Borrowed(&live[..count]));
+        };
+        let mut rows = Vec::new();
+        next = function.start;
+        store.scan(
+            IndexKind::Instruction,
+            function.start..=function.end - 1,
+            |address, encoded| {
+                if address != next {
+                    return Ok(false);
+                }
+                let row = index::read_instruction(address, encoded)?;
+                next = address.saturating_add(u64::from(row.size));
+                let continues = row.flow == Flow::Linear;
+                rows.push(row);
+                Ok(continues && rows.len() < limit)
+            },
+        )?;
+        Ok(Cow::Owned(rows))
     }
 
     pub fn function(&self, address: u64) -> Option<&Function> {
@@ -1076,6 +1832,31 @@ impl Analysis {
         &self.outgoing[first..last]
     }
 
+    pub fn query_references(
+        &self,
+        incoming: bool,
+        addresses: std::ops::RangeInclusive<u64>,
+    ) -> Result<Cow<'_, [Reference]>, String> {
+        if let Some(index) = self.project_index() {
+            let mut rows = Vec::new();
+            index.references(incoming, addresses, |row| {
+                rows.extend(index::reference(row));
+                true
+            })?;
+            return Ok(Cow::Owned(rows));
+        }
+        let start = *addresses.start();
+        let end = *addresses.end();
+        if start > end {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        Ok(Cow::Borrowed(if incoming {
+            self.incoming(start)
+        } else {
+            self.outgoing(start, end.saturating_add(1))
+        }))
+    }
+
     pub fn shortest_call_path(&self, from: &Function, to: &Function) -> Option<Vec<Reference>> {
         let mut queue = VecDeque::from([from]);
         let mut previous = HashMap::<u64, (u64, Reference)>::new();
@@ -1091,7 +1872,10 @@ impl Analysis {
                 path.reverse();
                 return Some(path);
             }
-            for &call in self.outgoing(function.start, function.end) {
+            let references = self
+                .query_references(false, function.start..=function.end - 1)
+                .ok()?;
+            for &call in references.iter() {
                 if call.kind != ReferenceKind::Call || call.to == from.start {
                     continue;
                 }
@@ -1115,6 +1899,12 @@ impl Analysis {
             .get(offset..offset.saturating_add(count))
             .unwrap_or_default()
     }
+}
+
+fn contains_exception_entries(rows: &[Instruction], entries: &[u64]) -> bool {
+    entries
+        .iter()
+        .all(|entry| rows.binary_search_by_key(entry, |row| row.address).is_ok())
 }
 
 fn format_overlay_value(bytes: &[u8], big: bool) -> (&'static str, String) {
@@ -1178,18 +1968,36 @@ fn is_noreturn_symbol(name: &str) -> bool {
     ) || name.contains("panicking::panic")
 }
 
-fn collect_functions(instructions: &[Instruction], layout: &Layout) -> Vec<Function> {
+pub(crate) fn collect_functions(
+    instructions: &[Instruction],
+    layout: &Layout,
+    known_calls: Option<&BTreeMap<u64, u64>>,
+) -> Vec<Function> {
     let mut seeds = BTreeMap::<u64, (String, u64, &'static str)>::new();
+    let on_demand = known_calls.is_some();
     let is_instruction = |address| {
         instructions
             .binary_search_by_key(&address, |row| row.address)
             .is_ok()
     };
+    let is_mapped_code = |address| {
+        layout
+            .sections
+            .iter()
+            .any(|s| s.executable && s.contains_file_address(address))
+    };
+    let is_seed = |address| {
+        if on_demand {
+            is_mapped_code(address)
+        } else {
+            is_instruction(address)
+        }
+    };
 
     for symbol in &layout.symbols {
         if let Some(address) = symbol.address
             && symbol.kind == SymbolKind::Function
-            && is_instruction(address)
+            && is_seed(address)
         {
             seeds
                 .entry(address)
@@ -1197,16 +2005,25 @@ fn collect_functions(instructions: &[Instruction], layout: &Layout) -> Vec<Funct
         }
     }
     for &address in &layout.function_starts {
-        if is_instruction(address) {
+        if is_seed(address) {
             seeds
                 .entry(address)
                 .or_insert_with(|| (format!("sub_{address:X}"), 0, "Function starts table"));
         }
     }
-    if let Some(address) = layout.entry.filter(|&address| is_instruction(address)) {
+    if let Some(address) = layout.entry.filter(|&address| is_seed(address)) {
         seeds
             .entry(address)
             .or_insert_with(|| ("entry".into(), 0, "File entry point"));
+    }
+    if on_demand {
+        for (&start, &end) in &layout.unwind_ends {
+            if let Some((_, size, _)) = seeds.get_mut(&start)
+                && *size == 0
+            {
+                *size = end.saturating_sub(start);
+            }
+        }
     }
     let mut declared_ranges = BTreeMap::new();
     for (&address, (_, size, _)) in &seeds {
@@ -1214,27 +2031,34 @@ fn collect_functions(instructions: &[Instruction], layout: &Layout) -> Vec<Funct
             declared_ranges.insert(address, address.saturating_add(*size));
         }
     }
-    let raw_reachable = layout
-        .raw
-        .map(|_| reachable_code(instructions, layout.entry));
-    for (index, instruction) in instructions.iter().enumerate() {
-        if instruction.flow != Flow::Call
-            || raw_reachable
+    let raw_reachable =
+        (layout.raw.is_some() && !on_demand).then(|| reachable_code(instructions, layout.entry));
+    let decoded_calls = instructions.iter().enumerate().filter_map(|(index, row)| {
+        (!on_demand
+            && row.flow == Flow::Call
+            && raw_reachable
                 .as_ref()
-                .is_some_and(|reachable| !reachable[index])
-        {
-            continue;
-        }
-        let Some(address) = instruction.target else {
-            continue;
-        };
-        let Ok(target) = instructions.binary_search_by_key(&address, |row| row.address) else {
-            continue;
-        };
-        if raw_reachable
-            .as_ref()
-            .is_some_and(|reachable| !reachable[target])
-        {
+                .is_none_or(|reachable| reachable[index]))
+        .then_some(row.target)
+        .flatten()
+    });
+    let targets = known_calls
+        .into_iter()
+        .flat_map(|calls| calls.values().copied())
+        .chain(decoded_calls);
+    for address in targets {
+        if on_demand {
+            if !is_mapped_code(address) {
+                continue;
+            }
+        } else if let Ok(target) = instructions.binary_search_by_key(&address, |row| row.address) {
+            if raw_reachable
+                .as_ref()
+                .is_some_and(|reachable| !reachable[target])
+            {
+                continue;
+            }
+        } else {
             continue;
         }
         let in_declared_function = declared_ranges
@@ -1256,7 +2080,7 @@ fn collect_functions(instructions: &[Instruction], layout: &Layout) -> Vec<Funct
         .filter(|s| s.executable && s.file_size != 0)
     {
         let end = section.address + section.file_size as u64;
-        if seeds.range(section.address..end).next().is_none() && is_instruction(section.address) {
+        if seeds.range(section.address..end).next().is_none() && is_seed(section.address) {
             seeds.insert(section.address, (section.name.clone(), 0, "Section start"));
         }
     }
@@ -1264,15 +2088,25 @@ fn collect_functions(instructions: &[Instruction], layout: &Layout) -> Vec<Funct
     let mut functions = Vec::with_capacity(seeds.len());
     let mut seeds = seeds.into_iter().peekable();
     while let Some((start, (name, size, source))) = seeds.next() {
-        let Some(section) = layout.section(start) else {
+        let Some(section) = layout.sections.iter().find(|section| {
+            if on_demand {
+                section.executable && section.contains_file_address(start)
+            } else {
+                section.contains(start)
+            }
+        }) else {
             continue;
         };
-        let last_instruction = instructions
-            .partition_point(|row| row.address < section.address + section.file_size as u64);
-        let decoded_end = instructions
-            .get(last_instruction.saturating_sub(1))
-            .map(|row| row.address.saturating_add(u64::from(row.size)))
-            .unwrap_or(start);
+        let section_end = section.address.saturating_add(section.file_size as u64);
+        let decoded_end = if on_demand {
+            section_end
+        } else {
+            let last_instruction = instructions.partition_point(|row| row.address < section_end);
+            instructions
+                .get(last_instruction.saturating_sub(1))
+                .map(|row| row.address.saturating_add(u64::from(row.size)))
+                .unwrap_or(start)
+        };
         let limit = seeds
             .peek()
             .map_or(decoded_end, |(next, _)| (*next).min(decoded_end));
@@ -1316,7 +2150,7 @@ fn reachable_code(instructions: &[Instruction], entry: Option<u64>) -> Vec<bool>
     reached
 }
 
-fn collect_references(instructions: &[Instruction], layout: &Layout) -> Vec<Reference> {
+pub(crate) fn collect_references(instructions: &[Instruction], layout: &Layout) -> Vec<Reference> {
     let mut references = Vec::new();
     let mut pages = HashMap::<&str, (u64, u64)>::new();
     for instruction in instructions {
@@ -1408,7 +2242,103 @@ fn parse_operand_addr(insn: &Instruction) -> Option<u64> {
         .and_then(immediate)
 }
 
-fn discover_jump_tables(
+/// Apple's AArch64 compiler emits compact relative jump tables with a byte or halfword
+/// load followed by an address scaled in four-byte instruction units.
+fn arm64_compact_switch(
+    setup: &[Instruction],
+    branch: &Instruction,
+    layout: &Layout,
+    payload: &[u8],
+) -> Option<Vec<u64>> {
+    fn address(setup: &[Instruction], register: &str, remaining: usize) -> Option<u64> {
+        if remaining == 0 {
+            return None;
+        }
+        for (i, row) in setup.iter().enumerate().rev() {
+            if row.flow == Flow::Call {
+                return None;
+            }
+            let operands = zeus_arch::decode::split_operands(&row.operands);
+            if operands.first().copied() != Some(register) {
+                continue;
+            }
+            return match (row.mnemonic.as_str(), operands.as_slice()) {
+                ("adr" | "adrp", [_, _]) => row.data_target,
+                ("add", [_, source, offset]) => {
+                    address(&setup[..i], source, remaining - 1)?.checked_add(immediate(offset)?)
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+    let [prefix @ .., load, add] = setup else {
+        return None;
+    };
+    if add.mnemonic != "add" {
+        return None;
+    }
+    let add_operands = zeus_arch::decode::split_operands(&add.operands);
+    let [destination, label, displacement, shift] = add_operands.as_slice() else {
+        return None;
+    };
+    if *destination != branch.operands.trim() || immediate(shift.strip_prefix("lsl")?)? != 2 {
+        return None;
+    }
+    let load_operands = zeus_arch::decode::split_operands(&load.operands);
+    let [loaded, memory] = load_operands.as_slice() else {
+        return None;
+    };
+    if loaded.strip_prefix('w')? != displacement.strip_prefix('x')? {
+        return None;
+    }
+    let memory = zeus_arch::decode::split_operands(memory.strip_prefix('[')?.strip_suffix(']')?);
+    let (base, selector, width) = match (load.mnemonic.as_str(), memory.as_slice()) {
+        ("ldrb", [base, selector]) => (*base, *selector, 1),
+        ("ldrh", [base, selector, shift]) if immediate(shift.strip_prefix("lsl")?)? == 1 => {
+            (*base, *selector, 2)
+        }
+        _ => return None,
+    };
+    let guard = prefix.windows(2).rev().find_map(|rows| {
+        if rows[1].mnemonic != "b.hi" || rows[0].mnemonic != "cmp" {
+            return None;
+        }
+        let (register, bound) = rows[0].operands.split_once(',')?;
+        if register.trim().strip_prefix('w')? != selector.strip_prefix('x')? {
+            return None;
+        }
+        let bound = immediate(bound)?;
+        (bound > 0 && bound <= 512).then_some(bound + 1)
+    })?;
+    let table = address(prefix, base, 4)?;
+    let code = address(prefix, label, 4)?;
+    let data_section = layout.section(table)?;
+    if data_section.writable
+        || !data_section.contains_file_address(table.checked_add(guard * width - 1)?)
+    {
+        return None;
+    }
+    let start = layout.file_offset(table)?.checked_sub(layout.slice.start)?;
+    let end = start.checked_add(usize::try_from(guard * width).ok()?)?;
+    payload
+        .get(start..end)?
+        .chunks_exact(width as usize)
+        .map(|bytes| {
+            let displacement = match bytes {
+                [byte] => u64::from(*byte),
+                &[a, b] => u64::from(match layout.endian {
+                    binary::Endian::Little => u16::from_le_bytes([a, b]),
+                    binary::Endian::Big => u16::from_be_bytes([a, b]),
+                }),
+                _ => return None,
+            };
+            code.checked_add(displacement * 4)
+        })
+        .collect()
+}
+
+pub(crate) fn discover_jump_tables(
     instructions: &[Instruction],
     layout: &Layout,
     payload: &[u8],
@@ -1447,6 +2377,25 @@ fn discover_jump_tables(
         };
         let jmp_sec_end = jmp_sec.address.saturating_add(jmp_sec.file_size as u64);
         let window_start = idx.saturating_sub(24);
+        let is_valid_case_target = |addr: u64| -> bool {
+            addr >= jmp_sec.address
+                && addr < jmp_sec_end
+                && instructions
+                    .binary_search_by_key(&addr, |row| row.address)
+                    .is_ok()
+        };
+        if layout.architecture == Architecture::Arm64
+            && let Some(targets) =
+                arm64_compact_switch(&instructions[window_start..idx], insn, layout, payload)
+            && targets.iter().copied().all(is_valid_case_target)
+        {
+            jump_refs.extend(targets.into_iter().map(|to| Reference {
+                from: insn.address,
+                to,
+                kind: ReferenceKind::Branch,
+            }));
+            continue;
+        }
 
         let mut bound: Option<usize> = None;
         let mut table_candidates: Vec<u64> = Vec::new();
@@ -1508,14 +2457,7 @@ fn discover_jump_tables(
         }
 
         let max_entries = bound.unwrap_or(64).clamp(2, 513);
-        let is_valid_case_target = |addr: u64| -> bool {
-            addr >= jmp_sec.address
-                && addr < jmp_sec_end
-                && instructions
-                    .binary_search_by_key(&addr, |row| row.address)
-                    .is_ok()
-        };
-
+        let min_entries = bound.unwrap_or(2);
         'tables: for table_addr in table_candidates.into_iter().rev() {
             // `payload` is already sliced by `layout.slice`, so subtract `layout.slice.start`.
             let Some(base_off) = layout
@@ -1545,7 +2487,7 @@ fn discover_jump_tables(
                     break;
                 }
             }
-            if abs_targets.len() >= 2 {
+            if abs_targets.len() >= min_entries {
                 for to in abs_targets {
                     jump_refs.push(Reference {
                         from: insn.address,
@@ -1570,7 +2512,7 @@ fn discover_jump_tables(
                     }
                     break;
                 }
-                if rel32_targets.len() >= 2 {
+                if rel32_targets.len() >= min_entries {
                     for to in rel32_targets {
                         jump_refs.push(Reference {
                             from: insn.address,
@@ -1602,7 +2544,7 @@ fn discover_jump_tables(
                         break;
                     }
                 }
-                if rel16_targets.len() >= 2 {
+                if rel16_targets.len() >= min_entries {
                     for to in rel16_targets {
                         jump_refs.push(Reference {
                             from: insn.address,
@@ -1635,7 +2577,7 @@ fn discover_jump_tables(
                             break;
                         }
                     }
-                    if u16_targets.len() >= 2 {
+                    if u16_targets.len() >= min_entries {
                         for to in u16_targets {
                             jump_refs.push(Reference {
                                 from: insn.address,
@@ -1661,7 +2603,7 @@ fn discover_jump_tables(
                             break;
                         }
                     }
-                    if u8_targets.len() >= 2 {
+                    if u8_targets.len() >= min_entries {
                         for to in u8_targets {
                             jump_refs.push(Reference {
                                 from: insn.address,
@@ -1678,14 +2620,38 @@ fn discover_jump_tables(
     jump_refs
 }
 
-fn collect_strings(layout: &Layout, data: &[u8]) -> Vec<TextString> {
+fn collect_strings(
+    layout: &Layout,
+    data: &[u8],
+    byte_budget: Option<usize>,
+) -> (Vec<TextString>, bool) {
     let mut results = Vec::new();
+    let limited = visit_strings(layout, data, byte_budget, |value| {
+        results.push(value);
+        Ok::<_, std::convert::Infallible>(results.len() < MAX_STRINGS)
+    })
+    .unwrap();
+    results.sort_by_key(|string| string.address);
+    (results, limited)
+}
+
+pub(crate) fn visit_strings<E>(
+    layout: &Layout,
+    data: &[u8],
+    byte_budget: Option<usize>,
+    mut visit: impl FnMut(TextString) -> Result<bool, E>,
+) -> Result<bool, E> {
+    let mut remaining = byte_budget.unwrap_or(usize::MAX);
+    let mut limited = false;
     for section in layout
         .sections
         .iter()
         .filter(|s| !s.executable || layout.raw.is_some())
     {
-        let data = section.bytes(data);
+        let full_section = section.bytes(data);
+        let data = &full_section[..full_section.len().min(remaining)];
+        remaining -= data.len();
+        limited |= data.len() < full_section.len();
         for (width, label) in [(1, "ASCII"), (2, "UTF-16")] {
             for alignment in 0..width {
                 let mut start = alignment;
@@ -1715,14 +2681,13 @@ fn collect_strings(layout: &Layout, data: &[u8]) -> Vec<TextString> {
                     } else {
                         if value == 0 && high == 0 && chars.len() >= DEFAULT_STRING_LENGTH {
                             let length = (offset - start) / width;
-                            results.push(TextString {
+                            if !visit(TextString {
                                 address: section.address + start as u64,
                                 text: String::from_utf8_lossy(&chars).into_owned(),
                                 length,
                                 encoding: label,
-                            });
-                            if results.len() >= MAX_STRINGS {
-                                return results;
+                            })? {
+                                return Ok(limited);
                             }
                         }
                         chars.clear();
@@ -1731,11 +2696,11 @@ fn collect_strings(layout: &Layout, data: &[u8]) -> Vec<TextString> {
             }
         }
     }
-    results.sort_by_key(|string| string.address);
-    results
+    Ok(limited)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EdgeKind {
     Taken,
     Fallthrough,
@@ -1760,6 +2725,41 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// Native instruction slices with fallthrough first in each block's successor list.
+    pub fn native_blocks<'a>(
+        &self,
+        instructions: &'a [Instruction],
+    ) -> Vec<(u64, &'a [Instruction], Vec<usize>)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                let first = self.edges.partition_point(|edge| edge.from < index);
+                let edges = self.edges[first..]
+                    .iter()
+                    .take_while(|edge| edge.from == index);
+                let mut successors: Vec<_> = edges
+                    .clone()
+                    .filter(|edge| matches!(edge.kind, EdgeKind::Fallthrough))
+                    .map(|edge| edge.to)
+                    .last()
+                    .into_iter()
+                    .collect();
+                for edge in edges {
+                    if !matches!(edge.kind, EdgeKind::Fallthrough) && !successors.contains(&edge.to)
+                    {
+                        successors.push(edge.to);
+                    }
+                }
+                (
+                    node.address,
+                    &instructions[node.instructions.clone()],
+                    successors,
+                )
+            })
+            .collect()
+    }
+
     pub fn build(analysis: &Analysis, function: &Function) -> Result<Self, &'static str> {
         Self::collect(analysis, function, 8_000, 600)
     }
@@ -1774,6 +2774,11 @@ impl Graph {
         instruction_limit: usize,
         block_limit: usize,
     ) -> Result<Self, &'static str> {
+        if analysis.is_body_capped(function.start) {
+            return Err(
+                "This function exceeds the decoding budget for this view. Use linear code to inspect it.",
+            );
+        }
         let range = analysis.instruction_range(function.start, function.end);
         if range.is_empty() {
             return Err("This function has no decoded instructions.");
@@ -1784,11 +2789,53 @@ impl Graph {
             );
         }
         let instructions = &analysis.instructions[range.clone()];
+        if instructions[0].address != function.start {
+            return Err("The function entry has not been decoded.");
+        }
+        Self::from_rows_with_entries(
+            instructions,
+            analysis.outgoing(function.start, function.end),
+            range.start,
+            block_limit,
+            analysis.exception_entries(function),
+        )
+    }
+
+    pub(crate) fn from_rows(
+        instructions: &[Instruction],
+        references: &[Reference],
+        base_index: usize,
+        block_limit: usize,
+    ) -> Result<Self, &'static str> {
+        Self::from_rows_with_entries(instructions, references, base_index, block_limit, [])
+    }
+
+    fn from_rows_with_entries(
+        instructions: &[Instruction],
+        references: &[Reference],
+        base_index: usize,
+        block_limit: usize,
+        entries: impl IntoIterator<Item = u64>,
+    ) -> Result<Self, &'static str> {
+        let Some(first) = instructions.first() else {
+            return Err("This function has no decoded instructions.");
+        };
+        let outgoing = |address| {
+            let first = references.partition_point(|reference| reference.from < address);
+            references[first..]
+                .iter()
+                .take_while(move |reference| reference.from == address)
+        };
         let locations: BTreeSet<_> = instructions
             .iter()
             .map(|instruction| instruction.address)
             .collect();
-        let mut starts = BTreeSet::from([function.start]);
+        let mut starts = BTreeSet::from([first.address]);
+        starts.extend(
+            entries
+                .into_iter()
+                .filter(|entry| locations.contains(entry)),
+        );
         for (index, instruction) in instructions.iter().enumerate() {
             if matches!(instruction.flow, Flow::Conditional | Flow::Jump) {
                 if let Some(target) = instruction
@@ -1797,9 +2844,7 @@ impl Graph {
                 {
                     starts.insert(target);
                 } else if instruction.flow == Flow::Jump && instruction.target.is_none() {
-                    for reference in analysis
-                        .outgoing(instruction.address, instruction.address.saturating_add(1))
-                    {
+                    for reference in outgoing(instruction.address) {
                         if reference.kind == ReferenceKind::Branch
                             && locations.contains(&reference.to)
                         {
@@ -1828,10 +2873,13 @@ impl Graph {
         let mut starts = starts.into_iter().peekable();
         let mut nodes = Vec::new();
         while let Some(address) = starts.next() {
-            let end = starts.peek().copied().unwrap_or(function.end);
+            let first = instructions.partition_point(|row| row.address < address);
+            let end = starts.peek().map_or(instructions.len(), |end| {
+                instructions.partition_point(|row| row.address < *end)
+            });
             nodes.push(GraphNode {
                 address,
-                instructions: analysis.instruction_range(address, end),
+                instructions: base_index + first..base_index + end,
                 rank: usize::MAX,
             });
         }
@@ -1842,7 +2890,7 @@ impl Graph {
             .collect();
         let mut edges = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
-            let row = &analysis.instructions[node.instructions.end - 1];
+            let row = &instructions[node.instructions.end - 1 - base_index];
             if matches!(row.flow, Flow::Conditional | Flow::Jump) {
                 if let Some(to) = row
                     .target
@@ -1860,7 +2908,7 @@ impl Graph {
                     });
                 } else if row.flow == Flow::Jump && row.target.is_none() {
                     let mut seen_targets = BTreeSet::new();
-                    for reference in analysis.outgoing(row.address, row.address.saturating_add(1)) {
+                    for reference in outgoing(row.address) {
                         if reference.kind == ReferenceKind::Branch
                             && let Some(&to) = by_start.get(&reference.to)
                             && seen_targets.insert(to)
@@ -1918,7 +2966,10 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::{EdgeKind, ReferenceKind};
+    use crate::{
+        analysis::{EdgeKind, ReferenceKind},
+        demand::CODE_WINDOWS,
+    };
     use zeus_core::arch::RawOptions;
 
     #[test]
@@ -2031,6 +3082,64 @@ mod tests {
         assert_eq!(analysis.instructions[0].flow, Flow::Conditional);
         assert_eq!(analysis.instructions[2].flow, Flow::Return);
         assert_eq!(analysis.incoming(0x4004)[0].from, 0x4000);
+    }
+
+    #[test]
+    fn demand_index_reloads_evicted_functions_and_preserves_explicit_edits() {
+        let base = 0x1000;
+        let body = [0x31, 0xc0, 0xeb, 0x03, 0xcc, 0xcc, 0xcc, 0xc3];
+        let mut bytes = vec![0u8; LARGE_CODE_BYTES + 32];
+        let starts: Vec<_> = (0..STARTUP_FUNCTIONS + CODE_WINDOWS + 2)
+            .map(|index| {
+                let offset = index * 16;
+                bytes[offset..offset + body.len()].copy_from_slice(&body);
+                base + offset as u64
+            })
+            .collect();
+        let mut layout = binary::parse(
+            &bytes,
+            None,
+            Some(RawOptions {
+                architecture: Architecture::X86_64,
+                base,
+            }),
+        )
+        .unwrap();
+        layout.function_starts.clone_from(&starts);
+        let mut analysis = Analysis::with_layout(Arc::from(bytes), layout, &mut |_| {});
+
+        assert!(analysis.is_on_demand());
+        assert_eq!(analysis.functions.len(), starts.len());
+        assert_eq!(analysis.instructions.len(), STARTUP_FUNCTIONS * 3);
+        assert!(analysis.define_data(base, 2));
+        let first_deferred = starts[STARTUP_FUNCTIONS];
+        assert!(analysis.instruction_index(first_deferred).is_none());
+        for &start in &starts[STARTUP_FUNCTIONS..] {
+            assert!(analysis.ensure_function_decoded(start));
+        }
+        assert!(analysis.instruction_index(first_deferred).is_none());
+        assert!(analysis.instructions.len() <= CODE_WINDOWS * 3 + 1);
+        assert_eq!(
+            analysis.instructions[analysis.instruction_index(base).unwrap()].mnemonic,
+            "dw"
+        );
+
+        let index = analysis
+            .demand
+            .as_ref()
+            .unwrap()
+            .code_index
+            .get()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        let limit = starts[STARTUP_FUNCTIONS + 1];
+        assert!(index.read_body(first_deferred, limit).unwrap().is_some());
+        assert!(analysis.ensure_function_decoded(first_deferred));
+        let function = analysis.function(first_deferred).unwrap();
+        assert_eq!(function.end, first_deferred + body.len() as u64);
+        assert_eq!(Graph::build(&analysis, function).unwrap().nodes.len(), 2);
+        assert!(analysis.instruction_index(first_deferred + 4).is_none());
     }
 
     #[test]

@@ -3,12 +3,14 @@ use super::{
     evidence::{self, FunctionView, Page, ToolResult},
     suite_tools,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
+use serde_json::{Value, json, value::RawValue};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
+    rc::Rc,
     sync::Arc,
+    thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use zeus_analysis::{
@@ -16,15 +18,74 @@ use zeus_analysis::{
     document::{Document, Selection, file_title},
 };
 use zeus_core::{
+    ByteSource,
     arch::{Architecture, RawOptions},
+    db::ZeusDb,
     patch::PatchLayer,
     project::{self, Annotation},
 };
-use zeus_decompiler::{self as decompiler, Pseudocode};
+use zeus_decompiler::{self as decompiler, Pseudocode, SsaDecompileResult};
 use zeus_firmware::Mapping;
 use zeus_types::TypeLibrary;
 
 const HISTORY_LENGTH: usize = 24;
+pub(crate) const MAX_DECOMPILE_BATCH: usize = 16;
+const MAX_CACHED_DECOMPILATIONS: usize = 16;
+const MAX_CACHED_EXPRESSIONS: usize = 4096;
+const MAX_CACHED_SSA_JSON_BYTES: usize = 128 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecompileBatchArgs {
+    locations: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum SessionReply {
+    Json(Value),
+    DecompileBatch(DecompileBatch),
+}
+
+impl SessionReply {
+    pub(crate) fn into_value(self) -> ToolResult {
+        match self {
+            Self::Json(value) => Ok(value),
+            Self::DecompileBatch(batch) => {
+                serde_json::to_value(batch).map_err(|error| error.to_string())
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct DecompileBatch {
+    artifact: Value,
+    call: u64,
+    items: Vec<DecompileBatchItem>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DecompileBatchItem {
+    Function(SerializedDecompilation),
+    Error { error: String, location: String },
+}
+
+#[derive(Clone)]
+struct SerializedDecompilation(Rc<RawValue>);
+
+impl Serialize for SerializedDecompilation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+struct CachedDecompilation {
+    address: u64,
+    result: SsaDecompileResult,
+    summary: Option<SerializedDecompilation>,
+}
 
 pub struct Session {
     launch: Launch,
@@ -51,13 +112,15 @@ struct Stage {
 
 struct Case {
     document: Arc<Document>,
-    original_bytes: Arc<[u8]>,
+    original_bytes: ByteSource,
     original: Selection,
     revision: u64,
     draft: Draft,
     drafts: Vec<(Selection, Draft)>,
     cached_code: Option<(u64, Result<Pseudocode, &'static str>)>,
+    cached_ssa: VecDeque<CachedDecompilation>,
     types: TypeLibrary,
+    saved_types: Option<String>,
     patches: PatchLayer,
 }
 
@@ -97,16 +160,16 @@ impl Session {
         name: &str,
         arguments: Value,
         progress: &mut dyn FnMut(&'static str),
-    ) -> ToolResult {
+    ) -> Result<SessionReply, String> {
         if name == "zeus_status" {
             inputs::<Empty>(arguments)?;
-            return Ok(json!({
+            return Ok(SessionReply::Json(json!({
                 "artifact": self.active.as_ref().map(Case::identity),
                 "input": self.launch.input.as_deref().map(file_title),
                 "loaded": self.active.is_some(),
                 "can_save_findings": self.can_save(),
                 "recent_calls": self.history
-            }));
+            })));
         }
         let call = self.next_call;
         self.next_call += 1;
@@ -131,8 +194,10 @@ impl Session {
             error: result.as_ref().err().cloned(),
         });
         result.map(|mut result| {
-            result["artifact"] = self.active.as_ref().map_or(Value::Null, Case::identity);
-            result["call"] = json!(call);
+            if let SessionReply::Json(value) = &mut result {
+                value["artifact"] = self.active.as_ref().map_or(Value::Null, Case::identity);
+                value["call"] = json!(call);
+            }
             result
         })
     }
@@ -143,7 +208,7 @@ impl Session {
         arguments: Value,
         call: u64,
         stage: &mut dyn FnMut(&'static str),
-    ) -> ToolResult {
+    ) -> Result<SessionReply, String> {
         if name == "zeus_save_findings" && !self.can_save() {
             return Err("Choose a findings folder in AI access settings to save a project.".into());
         }
@@ -151,11 +216,11 @@ impl Session {
             "zeus_debug_info" => {
                 inputs::<Empty>(arguments)?;
                 stage("query_debug_backend");
-                return suite_tools::run_debug_info();
+                return suite_tools::run_debug_info().map(SessionReply::Json);
             }
             "zeus_debug_gdb" => {
                 stage("inspect_gdb_stub");
-                return suite_tools::run_debug_gdb(inputs(arguments)?);
+                return suite_tools::run_debug_gdb(inputs(arguments)?).map(SessionReply::Json);
             }
             _ => {}
         }
@@ -163,6 +228,12 @@ impl Session {
             self.active = Some(Case::open(&self.launch, stage)?);
         }
         let case = self.active.as_mut().expect("case was opened");
+        if name == "zeus_decompile_ssa_batch" {
+            stage("decompile_ssa_batch");
+            return case
+                .decompile_ssa_batch(inputs(arguments)?, call)
+                .map(SessionReply::DecompileBatch);
+        }
         match name {
             "zeus_overview" => {
                 inputs::<Empty>(arguments)?;
@@ -213,22 +284,43 @@ impl Session {
             "zeus_signatures" => {
                 stage("scan_signatures");
                 let args: suite_tools::SignaturesArgs = inputs(arguments)?;
-                suite_tools::run_signatures(
+                let revision = case.revision;
+                let result = suite_tools::run_signatures(
                     &mut case.document,
                     &mut case.revision,
                     &mut case.cached_code,
                     args,
-                )
+                );
+                if revision != case.revision {
+                    case.cached_ssa.clear();
+                }
+                result
             }
             "zeus_types" => {
                 stage("manage_type_library");
-                suite_tools::run_types(&case.document, &mut case.types, inputs(arguments)?)
+                let args: suite_tools::TypesArgs = inputs(arguments)?;
+                if matches!(args.action.as_str(), "save_project" | "reload_project") {
+                    let path = self
+                        .launch
+                        .project()
+                        .filter(|path| project::is_zeusdb(path))
+                        .ok_or("Open a .zeusdb project to use project type actions.")?;
+                    return case
+                        .project_types(path, &args.action)
+                        .map(SessionReply::Json);
+                }
+                let edits = matches!(args.action.as_str(), "load" | "load_pack");
+                let result = suite_tools::run_types(&case.document, &mut case.types, args)?;
+                if edits {
+                    case.refresh_type_views();
+                }
+                Ok(result)
             }
             "zeus_decompile_ssa" => {
                 stage("decompile_ssa");
                 let args: suite_tools::DecompileSsaArgs = inputs(arguments)?;
                 let addr = case.resolve(&args.location)?;
-                suite_tools::run_decompile_ssa(&case.document, &case.types, addr)
+                case.decompile_ssa(addr, args)
             }
             "zeus_diff" => {
                 stage("diff_binaries");
@@ -242,12 +334,14 @@ impl Session {
                 stage("emulate_zir");
                 let args: suite_tools::EmulateArgs = inputs(arguments)?;
                 let addr = case.resolve(&args.location)?;
+                case.prepare_function(addr);
                 suite_tools::run_emulate(&case.document, addr, args)
             }
             "zeus_taint" => {
                 stage("analyze_taint");
                 let args: suite_tools::TaintArgs = inputs(arguments)?;
                 let addr = case.resolve(&args.location)?;
+                case.prepare_function(addr);
                 suite_tools::run_taint(&case.document, addr, args)
             }
             "zeus_patch" => {
@@ -263,6 +357,7 @@ impl Session {
             "zeus_script" => {
                 stage("execute_script");
                 let args: suite_tools::ScriptArgs = inputs(arguments)?;
+                case.cached_ssa.clear();
                 suite_tools::run_script(
                     &mut case.document,
                     &mut case.draft.notes,
@@ -281,6 +376,7 @@ impl Session {
             }
             _ => Err("Unknown tool.".into()),
         }
+        .map(SessionReply::Json)
     }
 }
 
@@ -299,7 +395,7 @@ impl Case {
             firmware: (launch.kind == InputKind::Firmware).then_some(Mapping::Image),
             ..Selection::default()
         };
-        let (document, draft) = if let Some(path) = launch.project() {
+        let (mut document, draft) = if let Some(path) = launch.project() {
             let (document, project) = Document::open_project(path, stage)?;
             let focus = if document.analysis.layout.section(project.address).is_some() {
                 project.address
@@ -325,7 +421,47 @@ impl Case {
             (document, draft)
         };
         let original = document.selection();
-        let original_bytes = Arc::clone(&document.analysis.bytes);
+        let original_bytes = document.analysis.bytes.clone();
+        let mut patches = PatchLayer::new();
+        let mut types = TypeLibrary::default();
+        let mut saved_types = None;
+        if let Some(path) = launch.project().filter(|path| project::is_zeusdb(path)) {
+            let db = ZeusDb::open(path)?;
+            patches = db.load_patches()?;
+            saved_types = db.get_kv(project::TYPE_LIBRARY_KEY)?;
+            if let Some(raw) = saved_types.as_deref() {
+                types = serde_json::from_str(raw)
+                    .map_err(|error| format!("Invalid project type library. {error}"))?;
+            }
+            if patches.active_count() != 0 {
+                let bytes = original_bytes
+                    .with_patches(&patches)
+                    .map_err(|error| format!("Could not restore project patches. {error}"))?;
+                document
+                    .analysis
+                    .redecode_patched(bytes, &patches.active_ranges());
+            }
+            if let Some(raw) = db.get_kv("data_overrides")? {
+                let overrides: BTreeMap<u64, u8> = serde_json::from_str(&raw)
+                    .map_err(|error| format!("Invalid project data overrides. {error}"))?;
+                for (address, width) in overrides {
+                    document.analysis.define_data(address, width);
+                }
+            }
+            if let Some(raw) = db.get_kv("struct_overlays")? {
+                let overlays: BTreeMap<u64, zeus_analysis::StructOverlay> =
+                    serde_json::from_str(&raw)
+                        .map_err(|error| format!("Invalid project struct overlays. {error}"))?;
+                for (address, overlay) in overlays {
+                    let _ = document.analysis.define_struct_overlay(
+                        address,
+                        &overlay.type_name,
+                        overlay.count,
+                        &types,
+                    );
+                }
+            }
+        }
         Ok(Self {
             document: Arc::new(document),
             original_bytes,
@@ -334,9 +470,58 @@ impl Case {
             draft,
             drafts: Vec::new(),
             cached_code: None,
-            types: TypeLibrary::default(),
-            patches: PatchLayer::new(),
+            cached_ssa: VecDeque::new(),
+            types,
+            saved_types,
+            patches,
         })
+    }
+
+    fn refresh_type_views(&mut self) {
+        self.cached_code = None;
+        self.cached_ssa.clear();
+        if !self.document.analysis.struct_overlays.is_empty() {
+            Arc::make_mut(&mut self.document)
+                .analysis
+                .reapply_struct_overlays(&self.types);
+        }
+    }
+
+    fn project_types(&mut self, path: &Path, action: &str) -> ToolResult {
+        let db = ZeusDb::open(path)?;
+        if self.document.selection() != self.original
+            || db.read_meta()?.sha256 != self.document.analysis.hash
+        {
+            return Err(
+                "Project type actions require the original indexed image and mapping.".into(),
+            );
+        }
+        if action == "save_project" {
+            let encoded = serde_json::to_string(&self.types).map_err(|error| error.to_string())?;
+            if !db.compare_exchange_kv(
+                project::TYPE_LIBRARY_KEY,
+                self.saved_types.as_deref(),
+                &encoded,
+            )? {
+                return Err("Project types changed after this session read them. Reload the saved types before saving.".into());
+            }
+            self.saved_types = Some(encoded);
+        } else {
+            let raw = db.get_kv(project::TYPE_LIBRARY_KEY)?;
+            let types = raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| format!("Invalid project type library. {error}"))?;
+            self.types = types.unwrap_or_default();
+            self.saved_types = raw;
+            self.refresh_type_views();
+        }
+        Ok(json!({
+            "action": action,
+            "type_count": self.types.definitions.len(),
+            "prototype_count": self.types.functions.len(),
+        }))
     }
 
     fn identity(&self) -> Value {
@@ -384,9 +569,185 @@ impl Case {
         Ok(address)
     }
 
+    fn prepare_function(&mut self, address: u64) {
+        if self.document.analysis.is_on_demand()
+            && Arc::make_mut(&mut self.document)
+                .analysis
+                .ensure_function_decoded(address)
+        {
+            self.cached_code = None;
+            self.cached_ssa.clear();
+        }
+    }
+
+    fn decompile_ssa(&mut self, address: u64, args: suite_tools::DecompileSsaArgs) -> ToolResult {
+        let cacheable = args.type_pack.is_none();
+        let entry = self.take_decompilation(address, args.type_pack.as_deref())?;
+        let rendered =
+            suite_tools::render_decompile_ssa(&self.document, address, args, &entry.result);
+        if cacheable {
+            self.cache_decompilation(entry);
+        }
+        rendered
+    }
+
+    fn decompile_ssa_batch(
+        &mut self,
+        args: DecompileBatchArgs,
+        call: u64,
+    ) -> Result<DecompileBatch, String> {
+        if !(1..=MAX_DECOMPILE_BATCH).contains(&args.locations.len()) {
+            return Err(format!(
+                "Supply between 1 and {MAX_DECOMPILE_BATCH} locations."
+            ));
+        }
+        let mut cold = self.compute_eager_batch(&args.locations);
+        let items =
+            args.locations
+                .into_iter()
+                .map(|location| {
+                    match self.resolve(&location).and_then(|address| {
+                        self.decompile_ssa_summary(address, cold.remove(&address))
+                    }) {
+                        Ok(summary) => DecompileBatchItem::Function(summary),
+                        Err(error) => DecompileBatchItem::Error { error, location },
+                    }
+                })
+                .collect();
+        Ok(DecompileBatch {
+            artifact: self.identity(),
+            call,
+            items,
+        })
+    }
+
+    fn compute_eager_batch(
+        &self,
+        locations: &[String],
+    ) -> BTreeMap<u64, Result<SsaDecompileResult, String>> {
+        let analysis = &self.document.analysis;
+        if analysis.is_on_demand() || locations.len() < 4 {
+            return BTreeMap::new();
+        }
+        let mut missing: BTreeSet<_> = locations
+            .iter()
+            .filter_map(|location| self.resolve(location).ok())
+            .filter(|address| {
+                !self
+                    .cached_ssa
+                    .iter()
+                    .any(|entry| entry.address == *address)
+            })
+            .collect();
+        if missing.len() < 4 {
+            return BTreeMap::new();
+        }
+        let Some(largest) = missing.iter().copied().max_by_key(|&address| {
+            analysis
+                .function(address)
+                .map_or(0, |function| function.end - function.start)
+        }) else {
+            return BTreeMap::new();
+        };
+        missing.remove(&largest);
+        let document = self.document.as_ref();
+        let types = &self.types;
+        let compute = |address| suite_tools::compute_decompile_ssa(document, types, address, None);
+        // Overlap the largest cold body with the other work without changing output or cache order.
+        thread::scope(|scope| {
+            let Ok(worker) = thread::Builder::new().spawn_scoped(scope, || compute(largest)) else {
+                return BTreeMap::new();
+            };
+            let mut results: BTreeMap<_, _> = missing
+                .into_iter()
+                .map(|address| (address, compute(address)))
+                .collect();
+            results.insert(
+                largest,
+                worker.join().unwrap_or_else(|_| {
+                    Err("Decompilation worker terminated unexpectedly.".into())
+                }),
+            );
+            results
+        })
+    }
+
+    fn decompile_ssa_summary(
+        &mut self,
+        address: u64,
+        computed: Option<Result<SsaDecompileResult, String>>,
+    ) -> Result<SerializedDecompilation, String> {
+        let mut entry = if let Some(result) = computed {
+            CachedDecompilation {
+                address,
+                result: result?,
+                summary: None,
+            }
+        } else {
+            self.take_decompilation(address, None)?
+        };
+        let summary = match &entry.summary {
+            Some(summary) => summary.clone(),
+            None => {
+                let summary =
+                    suite_tools::decompile_summary(&self.document, address, &entry.result)?;
+                let raw =
+                    serde_json::value::to_raw_value(&summary).map_err(|error| error.to_string())?;
+                let cacheable = raw.get().len() <= MAX_CACHED_SSA_JSON_BYTES;
+                let serialized = SerializedDecompilation(Rc::from(raw));
+                if cacheable {
+                    entry.summary = Some(serialized.clone());
+                }
+                serialized
+            }
+        };
+        self.cache_decompilation(entry);
+        Ok(summary)
+    }
+
+    fn take_decompilation(
+        &mut self,
+        address: u64,
+        type_pack: Option<&str>,
+    ) -> Result<CachedDecompilation, String> {
+        self.prepare_function(address);
+        if type_pack.is_none()
+            && let Some(index) = self
+                .cached_ssa
+                .iter()
+                .position(|entry| entry.address == address)
+            && let Some(entry) = self.cached_ssa.remove(index)
+        {
+            return Ok(entry);
+        }
+        Ok(CachedDecompilation {
+            address,
+            result: suite_tools::compute_decompile_ssa(
+                &self.document,
+                &self.types,
+                address,
+                type_pack,
+            )?,
+            summary: None,
+        })
+    }
+
+    fn cache_decompilation(&mut self, entry: CachedDecompilation) {
+        if entry.result.zir_instructions_before > MAX_CACHED_EXPRESSIONS
+            || entry.result.hir.expressions.len() > MAX_CACHED_EXPRESSIONS
+        {
+            return;
+        }
+        if self.cached_ssa.len() == MAX_CACHED_DECOMPILATIONS {
+            self.cached_ssa.pop_front();
+        }
+        self.cached_ssa.push_back(entry);
+    }
+
     fn function(&mut self, args: FunctionArgs, stage: &mut dyn FnMut(&'static str)) -> ToolResult {
         stage("select_function");
         let address = self.resolve(&args.location)?;
+        self.prepare_function(address);
         let analysis = &self.document.analysis;
         let function = analysis.function(address)
             .ok_or("No recognized function at that address. Check sections and instructions in zeus_list, or compare a different mapping.")?;
@@ -404,9 +765,13 @@ impl Case {
             }
             FunctionView::Blocks => {
                 stage("build_control_flow");
-                match Graph::for_pseudocode(analysis, function) {
-                    Ok(graph) => evidence::blocks(analysis, &graph, &args.page),
-                    Err(reason) => unavailable(reason),
+                if let Some(store) = analysis.project_index() {
+                    evidence::indexed_blocks(analysis, function, &args.page, store)
+                } else {
+                    match Graph::for_pseudocode(analysis, function) {
+                        Ok(graph) => evidence::blocks(analysis, &graph, &args.page),
+                        Err(reason) => unavailable(reason),
+                    }
                 }
             }
             FunctionView::Pseudocode | FunctionView::Review => {
@@ -441,19 +806,35 @@ impl Case {
         Ok(result)
     }
 
-    fn references(&self, args: ReferencesArgs) -> ToolResult {
+    fn references(&mut self, args: ReferencesArgs) -> ToolResult {
         let address = self.resolve(&args.location)?;
+        if matches!(args.direction, Direction::Outgoing)
+            && self.document.analysis.project_index().is_none()
+            && self.document.analysis.is_on_demand()
+            && Arc::make_mut(&mut self.document)
+                .analysis
+                .ensure_decoded_at(address, 4_096)
+        {
+            self.cached_code = None;
+            self.cached_ssa.clear();
+        }
         let analysis = &self.document.analysis;
-        let refs = match args.direction {
-            Direction::Incoming => analysis.incoming(address),
-            Direction::Outgoing => analysis.outgoing(address, address.saturating_add(1)),
-        };
-        let mut result = args
-            .page
-            .read(refs, |reference| evidence::reference(analysis, reference))?;
+        let refs = analysis.query_references(
+            matches!(args.direction, Direction::Incoming),
+            address..=address,
+        )?;
+        let mut result = args.page.read(refs.iter(), |reference| {
+            evidence::reference(analysis, reference)
+        })?;
         result["location"] = evidence::location(analysis, address);
         result["total"] = json!(refs.len());
-        result["scope"] = json!("Recognized static references in this mapping");
+        result["scope"] = json!(if analysis.project_index().is_some() {
+            "Static references from the project index"
+        } else if analysis.is_on_demand() {
+            "Static references from decoded code in this mapping"
+        } else {
+            "Recognized static references in this mapping"
+        });
         Ok(result)
     }
 
@@ -473,7 +854,13 @@ impl Case {
         result["to"] = evidence::function(analysis, to);
         result["found"] = json!(path.is_some());
         result["hops"] = json!(path.as_ref().map(Vec::len));
-        result["scope"] = json!("Recognized direct calls in this mapping");
+        result["scope"] = json!(if analysis.project_index().is_some() {
+            "Direct calls from the project index"
+        } else if analysis.is_on_demand() {
+            "Direct calls from decoded code in this mapping"
+        } else {
+            "Recognized direct calls in this mapping"
+        });
         Ok(result)
     }
 
@@ -581,9 +968,10 @@ impl Case {
                     self.drafts.push((current, old));
                 }
                 self.document = Arc::new(candidate);
-                self.original_bytes = Arc::clone(&self.document.analysis.bytes);
+                self.original_bytes = self.document.analysis.bytes.clone();
                 self.revision += 1;
                 self.cached_code = None;
+                self.cached_ssa.clear();
                 self.patches = PatchLayer::new();
             }
         }

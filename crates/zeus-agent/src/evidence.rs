@@ -6,7 +6,11 @@ use zeus_analysis::{
     document::Document,
 };
 use zeus_arch::decode::Instruction;
-use zeus_core::{arch::RawOptions, project::Annotation};
+use zeus_core::{
+    arch::RawOptions,
+    db::{IndexKind, ProjectIndex},
+    project::Annotation,
+};
 use zeus_decompiler::{LineKind, Pseudocode};
 use zeus_firmware::{Kind, Mapping, Region};
 
@@ -39,6 +43,39 @@ impl Page {
             "next_offset": values.next().map(|_| self.offset + items.len()),
             "items": items
         }))
+    }
+
+    pub fn read_index(
+        &self,
+        store: &ProjectIndex,
+        kind: IndexKind,
+        range: std::ops::RangeInclusive<u64>,
+        mut row: impl FnMut(u64, &[u8]) -> Result<Option<Value>, String>,
+    ) -> ToolResult {
+        let limit = self.limit.unwrap_or(24);
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(format!("A page must contain 1 to {MAX_PAGE} items."));
+        }
+        let mut skip = self.offset;
+        let mut more = false;
+        let mut items = Vec::new();
+        store.scan(kind, range, |address, data| {
+            let Some(item) = row(address, data)? else {
+                return Ok(true);
+            };
+            if skip > 0 {
+                skip -= 1;
+            } else if items.len() == limit {
+                more = true;
+                return Ok(false);
+            } else {
+                items.push(item);
+            }
+            Ok(true)
+        })?;
+        Ok(
+            json!({"offset": self.offset, "next_offset": more.then(|| self.offset.saturating_add(items.len())), "items": items, "scope": "project_index"}),
+        )
     }
 }
 
@@ -105,12 +142,14 @@ pub fn coverage(analysis: &Analysis) -> Value {
         .filter(|row| row.mnemonic == ".byte")
         .count();
     json!({
+        "code_mode": if analysis.is_on_demand() { "on_demand" } else { "eager" },
         "instructions": analysis.instructions.len(),
         "undecoded_rows": undecoded,
         "functions": analysis.functions.len(),
         "strings": analysis.strings.len(),
         "sections": analysis.layout.sections.len(),
         "symbols": analysis.layout.symbols.len(),
+        "project_index": analysis.project_index().map(|index| &index.metadata.counts),
         "warnings": analysis.warnings
     })
 }
@@ -206,7 +245,11 @@ fn optional_location(analysis: &Analysis, address: Option<u64>) -> Value {
 pub fn function(analysis: &Analysis, function: &Function) -> Value {
     json!({
         "start": location(analysis, function.start), "end_exclusive": hex(function.end),
-        "name": excerpt(&function.name, 256), "discovery": function.source
+        "name": excerpt(&function.name, 256), "discovery": function.source,
+        "entry_decoded": analysis.instruction_index(function.start).is_some_and(|index| {
+            analysis.instructions[index].address == function.start
+        }),
+        "decode_budget_reached": analysis.is_body_capped(function.start)
     })
 }
 
@@ -220,7 +263,7 @@ pub fn annotation(analysis: &Analysis, address: u64, annotation: &Annotation) ->
     })
 }
 
-fn hex_bytes(bytes: &[u8]) -> String {
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(hex, "{byte:02x}");
@@ -276,6 +319,7 @@ enum Collection {
     Sections,
     Symbols,
     Strings,
+    Types,
     Regions,
     Entropy,
     Notes,
@@ -296,6 +340,35 @@ pub fn list(document: &Document, notes: &BTreeMap<u64, Annotation>, args: ListAr
     let query = args.query.unwrap_or_default().to_lowercase();
     let matches = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
     let page = args.page;
+    if let Some(store) = analysis.project_index() {
+        match args.kind {
+            Collection::Instructions => {
+                return page.read_index(
+                    store,
+                    IndexKind::Instruction,
+                    0..=u64::MAX,
+                    |address, data| {
+                        let row = zeus_analysis::index::read_instruction(address, data)?;
+                        Ok((matches(&row.mnemonic) || matches(&row.operands))
+                            .then(|| instruction(analysis, &row)))
+                    },
+                );
+            }
+            Collection::Strings => {
+                return page.read_index(store, IndexKind::String, 0..=u64::MAX, |address, data| {
+                    let row = zeus_analysis::index::read_string(address, data)?;
+                    Ok(matches(&row.text).then(|| string(analysis, &row)))
+                });
+            }
+            Collection::Types => {
+                return page.read_index(store, IndexKind::Type, 0..=u64::MAX, |_, data| {
+                    let row: Value = zeus_analysis::index::decode(data)?;
+                    Ok(matches(row["name"].as_str().unwrap_or_default()).then_some(row))
+                });
+            }
+            _ => {}
+        }
+    }
     match args.kind {
         Collection::Functions => page.read(
             analysis.functions.iter().filter(|row| {
@@ -329,11 +402,9 @@ pub fn list(document: &Document, notes: &BTreeMap<u64, Annotation>, args: ListAr
         ),
         Collection::Strings => page.read(
             analysis.strings.iter().filter(|row| matches(&row.text)),
-            |row| json!({
-                "text": excerpt(&row.text, 512), "text_truncated": row.text.len() > 512,
-                "location": location(analysis, row.address), "length": row.length, "encoding": row.encoding
-            }),
+            |row| string(analysis, row),
         ),
+        Collection::Types => Err("Open an indexed .zeusdb project to list recovered types.".into()),
         Collection::Notes => page.read(
             notes.iter().filter(|(_, row)| matches(&row.label) || matches(&row.note)),
             |(&address, note)| annotation(analysis, address, note),
@@ -362,6 +433,29 @@ pub fn list(document: &Document, notes: &BTreeMap<u64, Annotation>, args: ListAr
             Ok(result)
         }
     }
+}
+
+fn string(analysis: &Analysis, row: &zeus_analysis::TextString) -> Value {
+    json!({
+        "text": excerpt(&row.text, 512), "text_truncated": row.text.len() > 512,
+        "location": location(analysis, row.address), "length": row.length, "encoding": row.encoding
+    })
+}
+
+pub fn indexed_blocks(
+    analysis: &Analysis,
+    function: &Function,
+    page: &Page,
+    store: &ProjectIndex,
+) -> ToolResult {
+    page.read_index(store, IndexKind::Block, function.start..=function.start, |_, data| {
+        let block = zeus_analysis::index::read_block(data)?;
+        Ok(Some(json!({
+            "start": location(analysis, block.start), "last": location(analysis, block.last),
+            "instructions": block.instructions,
+            "successors": block.successors.into_iter().map(|(to, kind)| json!({"to": location(analysis, to), "kind": kind})).collect::<Vec<_>>()
+        })))
+    })
 }
 
 #[derive(Default, Deserialize)]

@@ -1,8 +1,11 @@
-use super::lift::{Operands, add_offset, integer};
-use std::collections::VecDeque;
-use zeus_analysis::analysis::Graph;
-use zeus_arch::decode::{Flow, Instruction};
+//! Entry-relative stack and frame pointer facts on the native control-flow graph.
+
+use std::collections::{BTreeMap, VecDeque};
+use zeus_arch::decode::{Flow, Instruction, signed_immediate, split_operands};
+use zeus_arch::x86::operand_width;
 use zeus_core::arch::Architecture;
+
+pub type NativeBlock<'a> = (u64, &'a [Instruction], Vec<usize>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Frame {
@@ -11,31 +14,56 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn at_blocks(arch: Architecture, instructions: &[Instruction], graph: &Graph) -> Vec<Self> {
-        let mut incoming = vec![None; graph.nodes.len()];
+    pub fn at_blocks(arch: Architecture, blocks: &[NativeBlock<'_>]) -> Vec<Self> {
+        Self::with_transfers(arch, blocks, &[])
+    }
+
+    pub(crate) fn with_transfers(
+        arch: Architecture,
+        blocks: &[NativeBlock<'_>],
+        transfers: &[(u64, u64)],
+    ) -> Vec<Self> {
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        let mut incoming = vec![None; blocks.len()];
         incoming[0] = Some(Self {
             sp: Some(0),
             fp: None,
         });
         let mut queue = VecDeque::from([0]);
+        let mut exceptional = BTreeMap::<u64, Vec<usize>>::new();
+        for &(at, target) in transfers {
+            if let Ok(block) = blocks.binary_search_by_key(&target, |(address, _, _)| *address) {
+                exceptional.entry(at).or_default().push(block);
+            }
+        }
         while let Some(index) = queue.pop_front() {
-            let state = incoming[index].expect("queued block has a frame");
-            let outgoing = instructions[graph.nodes[index].instructions.clone()]
-                .iter()
-                .fold(state, |state, row| state.after(arch, row));
-            let first = graph.edges.partition_point(|edge| edge.from < index);
-            for edge in graph.edges[first..]
-                .iter()
-                .take_while(|edge| edge.from == index)
-            {
-                let merged = incoming[edge.to].map_or(outgoing, |old| Self {
+            let mut state = incoming[index].expect("queued block has a frame");
+            let (_, rows, successors) = &blocks[index];
+            let mut propagate = |successor: usize, outgoing: Self| {
+                let Some(input) = incoming.get_mut(successor) else {
+                    return;
+                };
+                let merged = input.map_or(outgoing, |old: Self| Self {
                     sp: old.sp.filter(|_| old.sp == outgoing.sp),
                     fp: old.fp.filter(|_| old.fp == outgoing.fp),
                 });
-                if incoming[edge.to] != Some(merged) {
-                    incoming[edge.to] = Some(merged);
-                    queue.push_back(edge.to);
+                if *input != Some(merged) {
+                    *input = Some(merged);
+                    queue.push_back(successor);
                 }
+            };
+            for row in *rows {
+                if let Some(handlers) = exceptional.get(&row.address) {
+                    for &handler in handlers {
+                        propagate(handler, state);
+                    }
+                }
+                state = state.after(arch, row);
+            }
+            for &successor in successors {
+                propagate(successor, state);
             }
         }
         incoming
@@ -48,24 +76,22 @@ impl Frame {
         let (sp, fp) = registers(arch);
         match register {
             reg if reg == sp => self.sp,
+            "fp" if arch == Architecture::Arm64 => self.fp,
             reg if fp == Some(reg) => self.fp,
             _ => None,
         }
     }
 
-    pub fn address(self, arch: Architecture, register: &str, offset: i64) -> String {
-        if let Some(relative) = self
-            .value(arch, register)
-            .and_then(|value| value.checked_add(offset))
-        {
-            add_offset("entry_sp", relative)
-        } else {
-            add_offset(register, offset)
-        }
+    pub fn relative_offset(self, arch: Architecture, register: &str, offset: i64) -> Option<i64> {
+        self.value(arch, register)?.checked_add(offset)
     }
 
     pub fn after(mut self, arch: Architecture, row: &Instruction) -> Self {
-        if row.mnemonic == ".byte" {
+        let op = row.mnemonic.trim_end_matches(".w");
+        if matches!(
+            op,
+            ".byte" | "syscall" | "sysenter" | "int" | "svc" | "hvc" | "smc" | "ecall"
+        ) {
             return Self::default();
         }
         if row.flow != Flow::Linear {
@@ -74,18 +100,23 @@ impl Frame {
             }
             return self;
         }
-        let args = Operands::new(&row.operands);
-        let op = row.mnemonic.as_str();
+        let args = split_operands(&row.operands);
+        let arg = |index: usize| args.get(index).copied().unwrap_or("");
         let (sp, fp) = registers(arch);
-        let dest = args.get(0);
-        let source = args.get(1);
+        let dest = arg(0);
+        let source = arg(1);
+        let dest = if arch == Architecture::Arm64 && dest == "fp" {
+            "x29"
+        } else {
+            dest
+        };
         let intel = matches!(arch, Architecture::X86 | Architecture::X86_64);
         let riscv = matches!(arch, Architecture::RiscV32 | Architecture::RiscV64);
         if intel {
             let word = if arch == Architecture::X86_64 { 8 } else { 4 };
             match op {
                 "push" | "pop" => {
-                    let count = if super::lift::x86_width(dest) == Some(16) {
+                    let count = if operand_width(dest) == Some(16) {
                         2
                     } else {
                         word
@@ -121,7 +152,7 @@ impl Frame {
             return self;
         }
         if !intel && !riscv {
-            let mut operands = args.parts.iter().copied().peekable();
+            let mut operands = args.iter().copied().peekable();
             while let Some(part) = operands.next() {
                 let address = part.trim_end_matches('!');
                 let Some(inner) = address
@@ -130,17 +161,29 @@ impl Frame {
                 else {
                     continue;
                 };
-                let components = Operands::new(inner);
-                let base = components.get(0);
+                let components = split_operands(inner);
+                let Some(&base) = components.first() else {
+                    continue;
+                };
                 let delta = if part.ends_with('!') {
-                    Some(integer(components.get(1)))
+                    Some(
+                        components
+                            .get(1)
+                            .and_then(|offset| signed_immediate(offset)),
+                    )
                 } else {
-                    operands.peek().map(|offset| integer(offset))
+                    operands.peek().map(|offset| signed_immediate(offset))
                 };
                 if let Some(delta) = delta {
                     let value = delta.and_then(|delta| self.value(arch, base)?.checked_add(delta));
                     self.set(arch, base, value);
                 }
+            }
+            if matches!(
+                op,
+                "stxr" | "stlxr" | "stxrb" | "stlxrb" | "stxrh" | "stlxrh" | "stxp" | "stlxp"
+            ) {
+                self.invalidate(arch, dest);
             }
             if op.starts_with("st") || matches!(op, "cmp" | "cmn" | "tst" | "teq") {
                 return self;
@@ -155,21 +198,33 @@ impl Frame {
             self.invalidate(arch, dest);
             return self;
         }
-        let value = match op.trim_end_matches(".w") {
+        let value = match op {
             "mov" | "mv" | "c.mv" => self.value(arch, source),
-            "lea" if intel => intel_base(source)
-                .and_then(|(reg, offset)| self.value(arch, reg)?.checked_add(offset)),
-            "add" | "sub" | "adds" | "subs" | "addi" | "c.addi" | "c.addi16sp" => {
-                let (reg, imm) = if args.parts.len() == 2 {
+            "lea" if intel => source
+                .find('[')
+                .and_then(|start| intel_base(&source[start..]))
+                .and_then(|(reg, offset)| self.relative_offset(arch, reg, offset)),
+            "add" | "sub" | "adds" | "subs" | "addi" | "addiu" | "daddiu" | "c.addi"
+            | "c.addi16sp" => {
+                let (reg, imm) = if args.len() == 2 {
                     (dest, source)
                 } else {
-                    (source, args.get(2))
+                    (source, arg(2))
                 };
-                integer(imm).and_then(|imm| {
+                signed_immediate(imm).and_then(|imm| {
                     let origin = self.value(arch, reg)?;
-                    if args.parts.len() > 3 {
-                        return None;
-                    }
+                    let imm = match args.get(3) {
+                        None => imm,
+                        Some(shift) if arch == Architecture::Arm64 && args.len() == 4 => {
+                            let shift = signed_immediate(shift.strip_prefix("lsl ")?)?;
+                            match shift {
+                                0 => imm,
+                                12 => imm.checked_mul(1 << 12)?,
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
+                    };
                     if op.starts_with("sub") {
                         origin.checked_sub(imm)
                     } else {
@@ -187,7 +242,7 @@ impl Frame {
         let (sp, fp) = registers(arch);
         if register == sp {
             self.sp = value;
-        } else if fp == Some(register) {
+        } else if fp == Some(register) || (arch == Architecture::Arm64 && register == "fp") {
             self.fp = value;
         }
     }
@@ -202,7 +257,7 @@ impl Frame {
             },
             Architecture::Arm64 => match register {
                 "wsp" => self.sp = None,
-                "w29" | "fp" => self.fp = None,
+                "w29" => self.fp = None,
                 _ => {}
             },
             _ => {}
@@ -210,7 +265,7 @@ impl Frame {
     }
 }
 
-fn registers(arch: Architecture) -> (&'static str, Option<&'static str>) {
+pub(crate) fn registers(arch: Architecture) -> (&'static str, Option<&'static str>) {
     match arch {
         Architecture::Arm64 => ("sp", Some("x29")),
         Architecture::Arm | Architecture::Thumb => ("sp", None),
@@ -225,9 +280,14 @@ fn registers(arch: Architecture) -> (&'static str, Option<&'static str>) {
 pub fn intel_base(address: &str) -> Option<(&str, i64)> {
     let start = address.strip_prefix('[')?;
     let inner = start.strip_suffix(']')?.trim();
-    if let Some(index) = inner.find(['+', '-']) {
+    if inner.contains('*') {
+        return None;
+    }
+    if let Some(index) = inner.find(['+', '-'])
+        && index > 0
+    {
         let base = inner[..index].trim();
-        let offset = integer(inner[index..].trim().trim_start_matches('+').trim())?;
+        let offset = signed_immediate(&inner[index..])?;
         Some((base, offset))
     } else {
         Some((inner, 0))

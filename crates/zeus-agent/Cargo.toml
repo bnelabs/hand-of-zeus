@@ -7,7 +7,7 @@ description = "Headless CLI and stdio MCP server for Hand of Zeus"
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 zeus-analysis.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true

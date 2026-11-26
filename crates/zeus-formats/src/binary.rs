@@ -2,9 +2,80 @@ use std::ops::Range;
 pub use zeus_core::arch::{
     Architecture, Endian, Layout, RawOptions, Section, Slice, Symbol, SymbolKind,
 };
+use zeus_core::arch::{PeExportTarget, PeTlsTemplate};
 
 mod embedded;
+mod macho_unwind;
+mod pe_cpp;
+mod pe_load;
+mod pe_unwind;
 pub use embedded::{Embedded, embedded_extent, has_native_header};
+pub use macho_unwind::elf_exception_sites;
+pub use macho_unwind::exception_sites as macho_exception_sites;
+pub use pe_cpp::{
+    WindowsCppCatchableType, WindowsCppCleanup, WindowsCppFrame, WindowsCppHandler,
+    WindowsCppThrowInfo, throw_info as pe_cpp_throw_info,
+};
+pub use pe_load::{pe64_mapped_range, pe64_relocated_code_targets, rebase_pe64};
+pub use pe_unwind::{
+    c_dispatch_sites as pe_c_dispatch_sites,
+    c_exception_sites_in_image as pe_c_exception_sites_in_image, cpp_frame as pe_cpp_frame,
+    dispatch_header as pe_dispatch_header, exception_sites as pe_exception_sites,
+    exception_sites_in_image as pe_exception_sites_in_image, runtime_segment as pe_runtime_segment,
+    shared_runtime_frame as pe_shared_runtime_frame,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExceptionSite {
+    pub range: Range<u64>,
+    pub landing_pad: u64,
+    pub table: u64,
+    /// Itanium selectors. Zero denotes cleanup and positive values index the type table.
+    pub filters: Vec<i64>,
+    pub catches: Vec<ExceptionCatch>,
+    pub mechanism: ExceptionMechanism,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExceptionMechanism {
+    Itanium,
+    WindowsExcept {
+        personality: u64,
+        filter: Option<u64>,
+    },
+    WindowsFinally {
+        personality: u64,
+    },
+    WindowsCppCatch {
+        personality: u64,
+        version: u8,
+        try_low: u32,
+        try_high: u32,
+        catch_high: u32,
+        adjectives: u32,
+        object_offset: Option<i32>,
+        continuations: [Option<u64>; 2],
+    },
+    WindowsCppCleanup {
+        personality: u64,
+        version: u8,
+        state: u32,
+        next_state: i32,
+        object_offset: Option<u32>,
+        indirect_object: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ExceptionCatch {
+    /// Itanium type-table selector or the one-based Windows handler index in a try block.
+    pub filter: i64,
+    /// An encoded zero means catch-all. An unrecognized encoding has no catch record.
+    pub reference: Option<u64>,
+    pub indirect: bool,
+    pub type_name: Option<String>,
+}
 
 #[derive(Clone, Copy)]
 struct Reader<'a> {
@@ -303,6 +374,15 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
                 }
             }
             0x26 => starts = command.u32(8).zip(command.u32(12)),
+            0x80000034 => {
+                layout.macho_chained_fixups =
+                    command
+                        .u32(8)
+                        .zip(command.u32(12))
+                        .and_then(|(offset, size)| {
+                            range(u64::from(offset), u64::from(size), data.len())
+                        });
+            }
             0x80000028 => main_offset = command.word(8, true),
             _ => {}
         }
@@ -406,16 +486,44 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
             }
         }
     }
+    if let Some(base) = text_address {
+        let mut starts = Vec::new();
+        for section in layout
+            .sections
+            .iter()
+            .filter(|section| section.name == "__unwind_info")
+        {
+            let unwind = Reader {
+                data: section.bytes(data),
+                endian,
+            };
+            starts.extend(
+                macho_unwind::function_offsets(unwind)
+                    .into_iter()
+                    .filter_map(|offset| {
+                        let address = base.checked_add(u64::from(offset))?;
+                        layout
+                            .sections
+                            .iter()
+                            .any(|section| {
+                                section.executable && section.contains_file_address(address)
+                            })
+                            .then_some(address)
+                    }),
+            );
+        }
+        layout.function_starts.extend(starts);
+    }
     harvest_eh_frame_and_dwarf(data, &mut layout);
     Ok(layout)
 }
 
 fn harvest_eh_frame_and_dwarf(payload: &[u8], layout: &mut Layout) {
     let addr_size = if layout.bits >= 64 { 8 } else { 4 };
-    let mut eh_starts = Vec::new();
+    let mut eh_ranges = Vec::new();
     for section in &layout.sections {
         if section.name == ".eh_frame" || section.name == "__eh_frame" {
-            eh_starts.extend(crate::debuginfo::parse_eh_frame_starts(
+            eh_ranges.extend(crate::debuginfo::eh_frame_ranges(
                 section.bytes(payload),
                 section.address,
                 layout.endian,
@@ -423,26 +531,54 @@ fn harvest_eh_frame_and_dwarf(payload: &[u8], layout: &mut Layout) {
             ));
         }
     }
-    for addr in eh_starts {
-        if layout.section(addr).is_some_and(|s| s.executable) {
-            layout.function_starts.push(addr);
+    for frame in eh_ranges {
+        let range = frame.range;
+        record_unwind_range(layout, range.start, range.end);
+        if let Some(table) = frame.lsda
+            && layout.unwind_ends.get(&range.start) == Some(&range.end)
+            && layout.section(table).is_some_and(|section| {
+                section.name.starts_with(".gcc_except_table")
+                    && section.contains_file_address(table)
+            })
+        {
+            layout.itanium_lsda.entry(range.start).or_insert(table);
         }
     }
-    if let Some(dwarf) = crate::debuginfo::parse_dwarf_from_payload(payload, layout) {
-        for func in dwarf.functions {
-            if layout.section(func.low_pc).is_some_and(|s| s.executable) {
-                layout.function_starts.push(func.low_pc);
-                layout.symbols.push(Symbol {
-                    name: func.demangled.unwrap_or(func.name),
-                    address: Some(func.low_pc),
-                    size: func.high_pc.map_or(0, |hi| hi.saturating_sub(func.low_pc)),
-                    kind: SymbolKind::Function,
-                });
+    let mut return_declarations = std::collections::BTreeMap::new();
+    for func in crate::debuginfo::dwarf_functions_from_payload(payload, layout) {
+        if layout.section(func.low_pc).is_some_and(|s| s.executable) {
+            if let Some(returns_void) = func.returns_void {
+                return_declarations
+                    .entry(func.low_pc)
+                    .and_modify(|all_void| *all_void &= returns_void)
+                    .or_insert(returns_void);
             }
+            layout.function_starts.push(func.low_pc);
+            layout.symbols.push(Symbol {
+                name: func.demangled.unwrap_or(func.name),
+                address: Some(func.low_pc),
+                size: func.high_pc.map_or(0, |hi| hi.saturating_sub(func.low_pc)),
+                kind: SymbolKind::Function,
+            });
         }
     }
+    layout.debug_void_functions.extend(
+        return_declarations
+            .into_iter()
+            .filter_map(|(address, all_void)| all_void.then_some(address)),
+    );
     layout.function_starts.sort_unstable();
     layout.function_starts.dedup();
+}
+
+fn record_unwind_range(layout: &mut Layout, start: u64, end: u64) {
+    if let Some(section) = layout.section(start).filter(|section| section.executable) {
+        let bounded = end > start && section.contains_file_address(end - 1);
+        layout.function_starts.push(start);
+        if bounded {
+            layout.unwind_ends.entry(start).or_insert(end);
+        }
+    }
 }
 
 fn elf(data: &[u8]) -> Result<Layout, String> {
@@ -529,7 +665,19 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
     for (index, base) in bases.iter_mut().enumerate().skip(1) {
         let section = get_section(index).unwrap();
         let flags = section.word(8, wide).unwrap();
+        let name_offset = section.u32(0).unwrap() as usize;
+        let label = names
+            .and_then(|n| n.get(name_offset..))
+            .map(name)
+            .filter(|n| !n.is_empty());
         if flags & 2 == 0 {
+            if flags & 0x800 == 0
+                && section.u32(4) == Some(1)
+                && let Some(label) = label.filter(|name| name.starts_with(".debug_"))
+                && let Some(range) = file_range(section)
+            {
+                layout.dwarf_sections.insert(label, range);
+            }
             continue;
         }
         let size = section.word(if wide { 32 } else { 20 }, wide).unwrap();
@@ -545,12 +693,6 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
             section.word(if wide { 16 } else { 12 }, wide).unwrap()
         };
         *base = Some(address);
-        let name_offset = section.u32(0).unwrap() as usize;
-        let label = names
-            .and_then(|n| n.get(name_offset..))
-            .map(name)
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("section {index}"));
         let file_bytes = (section.u32(4) != Some(8))
             .then(|| file_range(section))
             .flatten();
@@ -561,7 +703,7 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
             } else {
                 "Memory".into()
             },
-            name: label,
+            name: label.unwrap_or_else(|| format!("section {index}")),
             address,
             size,
             offset,
@@ -885,6 +1027,8 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
         if wide { 64 } else { 32 },
     );
     layout.image_base = Some(base);
+    layout.pe_image_size = optional.u32(56).filter(|&size| size != 0).map(u64::from);
+    layout.pe_is_dll = coff.u16(18).is_some_and(|flags| flags & 0x2000 != 0);
     let entry = optional.u32(16).ok_or("Missing PE entry point.")?;
     layout.entry = (entry != 0)
         .then(|| base.checked_add(entry.into()))
@@ -920,6 +1064,9 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
     }
     let directory_count = optional.u32(if wide { 108 } else { 92 }).unwrap_or(0);
     let directories = if wide { 112 } else { 96 };
+    layout.pe_has_import_or_iat = [1, 12].into_iter().any(|index| {
+        directory_count > index && optional.u32(directories + index as usize * 8).unwrap_or(0) != 0
+    });
     let rva_offset = |rva: u32, sections: &[Section]| {
         let address = base.checked_add(rva.into())?;
         let section = sections
@@ -927,6 +1074,18 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
             .find(|section| section.contains_file_address(address))?;
         Some(section.offset + (address - section.address) as usize)
     };
+    if directory_count > 5
+        && let Some((rva, size)) = optional
+            .u32(directories + 40)
+            .zip(optional.u32(directories + 44))
+        && rva != 0
+        && size != 0
+        && let Some(offset) = rva_offset(rva, &layout.sections)
+        && let Some(end_rva) = rva.checked_add(size - 1)
+        && rva_offset(end_rva, &layout.sections) == offset.checked_add(size as usize - 1)
+    {
+        layout.pe_base_relocations = range(offset as u64, u64::from(size), data.len());
+    }
     if directory_count > 1 {
         let directory = optional.u32(directories + 8).unwrap_or(0);
         if directory != 0 {
@@ -963,8 +1122,13 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
                         else {
                             break;
                         };
+                        let address = base.checked_add(u64::from(iat) + (slot * word_len) as u64);
                         let label = if value & ordinal_flag != 0 {
-                            format!("ordinal {}", value & 0xffff)
+                            let ordinal = (value & 0xffff) as u16;
+                            if let Some(address) = address {
+                                layout.pe_ordinal_imports.insert(address, ordinal);
+                            }
+                            format!("ordinal {ordinal}")
                         } else if let Some(offset) = u32::try_from(value)
                             .ok()
                             .and_then(|v| rva_offset(v, &layout.sections))
@@ -977,7 +1141,7 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
                             name: format!("{library}!{label}"),
                             size: 0,
                             kind: SymbolKind::Import,
-                            address: base.checked_add(u64::from(iat) + (slot * word_len) as u64),
+                            address,
                         });
                     }
                 }
@@ -987,56 +1151,33 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
     if directory_count > 0 {
         let directory = optional.u32(directories).unwrap_or(0);
         let size = optional.u32(directories + 4).unwrap_or(0);
-        if directory != 0
-            && let Some(export) =
-                rva_offset(directory, &layout.sections).and_then(|at| file.record(at, 40))
-        {
-            let functions = rva_offset(export.u32(28).unwrap(), &layout.sections);
-            let names = rva_offset(export.u32(32).unwrap(), &layout.sections);
-            let ordinals = rva_offset(export.u32(36).unwrap(), &layout.sections);
-            if let (Some(functions), Some(names), Some(ordinals)) = (functions, names, ordinals) {
-                let function_count = export.u32(20).unwrap() as usize;
-                for index in 0..(export.u32(24).unwrap() as usize).min(500_000) {
-                    let Some(ordinal) = file
-                        .u16(ordinals + index * 2)
-                        .map(usize::from)
-                        .filter(|ord| *ord < function_count)
-                    else {
-                        continue;
-                    };
-                    let Some(rva) = file.u32(functions + ordinal * 4).filter(|rva| *rva != 0)
-                    else {
-                        continue;
-                    };
-                    if rva >= directory && rva - directory < size {
-                        continue;
-                    }
-                    let label = file
-                        .u32(names + index * 4)
-                        .and_then(|rva| rva_offset(rva, &layout.sections))
-                        .map(|offset| file.name(offset))
-                        .unwrap_or_default();
-                    let Some(address) = base.checked_add(rva.into()) else {
-                        continue;
-                    };
-                    let Some(section) = layout.section(address) else {
-                        continue;
-                    };
-                    if !label.is_empty() {
-                        layout.symbols.push(Symbol {
-                            name: label,
-                            address: Some(address),
-                            size: 0,
-                            kind: if section.executable {
-                                SymbolKind::Function
-                            } else {
-                                SymbolKind::Data
-                            },
-                        });
-                    }
-                }
+        layout.pe_exports = pe_load::exports(data, &layout, directory, size);
+        let mut named = Vec::new();
+        for export in &layout.pe_exports {
+            let PeExportTarget::Address(address) = export.target else {
+                continue;
+            };
+            let Some(section) = layout.section(address) else {
+                continue;
+            };
+            let kind = if section.executable {
+                SymbolKind::Function
+            } else {
+                SymbolKind::Data
+            };
+            if export.names.is_empty() && section.executable {
+                layout.function_starts.push(address);
             }
+            named.extend(export.names.iter().map(|label| Symbol {
+                name: label.clone(),
+                address: Some(address),
+                size: 0,
+                kind,
+            }));
         }
+        // The PE name table is sorted independently of ordinal order.
+        named.sort_by(|left, right| left.name.cmp(&right.name));
+        layout.symbols.extend(named);
     }
     // Harvest stripped Win64 function starts from Exception Directory (`.pdata`, index 3) or `.pdata` section.
     let pdata_regions: Vec<(usize, usize)> = if wide {
@@ -1044,9 +1185,13 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
             .then(|| {
                 let pdata_rva = optional.u32(directories + 24).unwrap_or(0);
                 let pdata_size = optional.u32(directories + 28).unwrap_or(0) as usize;
-                (pdata_rva != 0 && pdata_size >= 12)
-                    .then(|| rva_offset(pdata_rva, &layout.sections).map(|off| (off, pdata_size)))
-                    .flatten()
+                if pdata_rva == 0 || pdata_size < 12 || !pdata_size.is_multiple_of(12) {
+                    return None;
+                }
+                let first = rva_offset(pdata_rva, &layout.sections)?;
+                let last_rva = pdata_rva.checked_add(u32::try_from(pdata_size - 1).ok()?)?;
+                (rva_offset(last_rva, &layout.sections) == first.checked_add(pdata_size - 1))
+                    .then_some((first, pdata_size))
             })
             .flatten();
         if let Some(region) = from_dir {
@@ -1073,23 +1218,87 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
             if begin_rva == 0 || end_rva <= begin_rva {
                 continue;
             }
-            if let Some(addr) = base.checked_add(u64::from(begin_rva))
-                && layout.section(addr).is_some_and(|s| s.executable)
-            {
-                layout.function_starts.push(addr);
+            if let (Some(start), Some(end)) = (
+                base.checked_add(u64::from(begin_rva)),
+                base.checked_add(u64::from(end_rva)),
+            ) {
+                if architecture == Architecture::X86_64 {
+                    record_unwind_range(&mut layout, start, end);
+                    if layout.unwind_ends.get(&start) == Some(&end)
+                        && let Some(info) = entry
+                            .u32(8)
+                            .filter(|&rva| rva != 0 && rva.is_multiple_of(4))
+                            .and_then(|rva| base.checked_add(u64::from(rva)))
+                        && layout.file_offset(info).is_some()
+                    {
+                        layout
+                            .pe_unwind_info
+                            .entry(start)
+                            .and_modify(|prior| {
+                                if *prior != info {
+                                    *prior = 0;
+                                }
+                            })
+                            .or_insert(info);
+                    }
+                } else if layout
+                    .section(start)
+                    .is_some_and(|section| section.executable)
+                {
+                    layout.function_starts.push(start);
+                }
             }
         }
     }
-    layout.function_starts.sort_unstable();
-    layout.function_starts.dedup();
     // Harvest TLS callback addresses (Directory index 9) so pre-entry callbacks are never missed.
     if directory_count > 9 {
         let tls_rva = optional.u32(directories + 72).unwrap_or(0);
         let tls_entry_size = if wide { 40 } else { 24 };
         if tls_rva != 0
+            && optional.u32(directories + 76).unwrap_or(0) >= tls_entry_size as u32
             && let Some(offset) = rva_offset(tls_rva, &layout.sections)
+            && let Some(last) = tls_rva.checked_add(tls_entry_size as u32 - 1)
+            && rva_offset(last, &layout.sections) == offset.checked_add(tls_entry_size - 1)
             && let Some(tls) = file.record(offset, tls_entry_size)
         {
+            layout.pe_tls_template = (|| {
+                let word = if wide { 8 } else { 4 };
+                let start = tls.word(0, wide)?;
+                let end = tls.word(word, wide)?;
+                let index = tls.word(2 * word, wide)?;
+                let index_section = layout.section(index)?;
+                if !index_section.writable || !index_section.contains(index.checked_add(3)?) {
+                    return None;
+                }
+                let length = end.checked_sub(start)?;
+                let initialized = if length == 0 {
+                    0..0
+                } else {
+                    let section = layout.section(start)?;
+                    if !section.contains(end - 1) {
+                        return None;
+                    }
+                    let local = usize::try_from(start - section.address).ok()?;
+                    let backed = u64::try_from(section.file_size.saturating_sub(local))
+                        .ok()?
+                        .min(length) as usize;
+                    let offset = section.offset.checked_add(local)?;
+                    if backed == 0 {
+                        0..0
+                    } else {
+                        offset..offset.checked_add(backed)?
+                    }
+                };
+                let zero_fill =
+                    u64::from(tls.u32(4 * word)?).checked_add(length - initialized.len() as u64)?;
+                let alignment = (tls.u32(4 * word + 4)? >> 20) & 0xf;
+                Some(PeTlsTemplate {
+                    initialized,
+                    index,
+                    zero_fill,
+                    alignment: 1 << alignment.saturating_sub(1).min(13),
+                })
+            })();
             let callbacks_va = tls.word(if wide { 24 } else { 12 }, wide).unwrap_or(0);
             if let Some(rva) = callbacks_va
                 .checked_sub(base)
@@ -1106,6 +1315,7 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
                     };
                     if layout.section(cb_va).is_some_and(|s| s.executable) {
                         layout.function_starts.push(cb_va);
+                        layout.pe_tls_callbacks.push(cb_va);
                         layout.symbols.push(Symbol {
                             name: format!("tls_callback_{idx}"),
                             address: Some(cb_va),
@@ -1117,6 +1327,12 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
             }
         }
     }
+    layout.pe_seh_funclets = pe_unwind::c_exception_funclets(data, &layout);
+    layout.pe_seh_funclets.sort_unstable();
+    layout.pe_seh_funclets.dedup();
+    layout.function_starts.extend(&layout.pe_seh_funclets);
+    layout.function_starts.sort_unstable();
+    layout.function_starts.dedup();
     Ok(layout)
 }
 
@@ -1174,7 +1390,7 @@ mod tests {
 
     #[test]
     fn elf_parses_plt_relocation_stub_names_and_macho_arm64e_subtype() {
-        // Minimal 64-bit little-endian ELF with .shstrtab, .text, .plt, .dynsym, .dynstr, .rela.plt
+        // Minimal 64-bit little-endian ELF with a PLT and a non-allocated DWARF section.
         let mut elf = vec![0u8; 0x800];
         elf[0..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         elf[16..18].copy_from_slice(&2_u16.to_le_bytes()); // ET_EXEC
@@ -1185,11 +1401,11 @@ mod tests {
         elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
         elf[52..54].copy_from_slice(&64_u16.to_le_bytes());
         elf[58..60].copy_from_slice(&64_u16.to_le_bytes()); // e_shentsize
-        elf[60..62].copy_from_slice(&6_u16.to_le_bytes()); // e_shnum
+        elf[60..62].copy_from_slice(&7_u16.to_le_bytes()); // e_shnum
         elf[62..64].copy_from_slice(&1_u16.to_le_bytes()); // e_shstrndx = 1
 
         // Section name strings at 0x100
-        let shstr = b"\0.shstrtab\0.plt\0.dynsym\0.dynstr\0.rela.plt\0";
+        let shstr = b"\0.shstrtab\0.plt\0.dynsym\0.dynstr\0.rela.plt\0.debug_info\0";
         elf[0x100..0x100 + shstr.len()].copy_from_slice(shstr);
         // .dynstr at 0x180: "\0puts\0"
         elf[0x180..0x186].copy_from_slice(b"\0puts\0");
@@ -1225,8 +1441,12 @@ mod tests {
         write_shdr(&mut elf, 3, 16, 11, 2, 0x402000, 0x200, 48, 4, 24); // .dynsym -> link 4
         write_shdr(&mut elf, 4, 24, 3, 2, 0x402100, 0x180, 6, 0, 0); // .dynstr
         write_shdr(&mut elf, 5, 32, 4, 2, 0x402200, 0x280, 24, 3, 24); // .rela.plt -> link 3
+        let debug_name = (shstr.len() - b".debug_info\0".len()) as u32;
+        write_shdr(&mut elf, 6, debug_name, 1, 0, 0, 0x380, 4, 0, 0);
 
         let parsed = parse(&elf, None, None).unwrap();
+        assert_eq!(parsed.dwarf_sections[".debug_info"], 0x380..0x384);
+        assert_eq!(parsed.address_at(0x380), None);
         assert!(
             parsed
                 .symbols

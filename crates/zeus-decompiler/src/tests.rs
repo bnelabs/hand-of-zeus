@@ -15,6 +15,29 @@ fn raw(bytes: &[u8], architecture: Architecture) -> Analysis {
 }
 
 #[test]
+fn variadic_call_keeps_the_value_written_before_the_format_register_changes() {
+    let analysis = Analysis::analyze(
+        Arc::from(include_bytes!("../../../demo/signal-survey").as_slice()),
+        None,
+        None,
+    )
+    .unwrap();
+    let address = analysis.by_name("_print_report").unwrap();
+    let result = decompile_ssa(&analysis, address, None).unwrap();
+    let lines = &result.pseudocode.lines;
+    let print = lines
+        .iter()
+        .find(|line| line.text.contains("_printf("))
+        .unwrap();
+    assert_eq!(print.text.matches("Signal survey:").count(), 1);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.text.contains(" = _classify_signal("))
+    );
+}
+
+#[test]
 fn optimized_arm64_sample_recovers_the_loop_call_and_stack_frame() {
     let analysis = Analysis::analyze(
         Arc::from(include_bytes!("../../../demo/signal-survey").as_slice()),
@@ -85,9 +108,58 @@ fn x86_stack_slots_branches_and_indirect_calls_in_a_symbol_free_mapping() {
 }
 
 #[test]
+fn ssa_decompiler_tracks_native_store_and_call_on_one_side_of_a_join() {
+    use zeus_ir::middle::{MemoryEffect, MemoryLocation};
+
+    let analysis = raw(
+        &[
+            0x85, 0xff, // test edi, edi
+            0x74, 0x04, // je .join
+            0x89, 0x0e, // mov [rsi], ecx
+            0xff, 0xd0, // call rax
+            0x8b, 0x06, // .join: mov eax, [rsi]
+            0xc3, // ret
+        ],
+        Architecture::X86_64,
+    );
+    let result = decompile_ssa(&analysis, 0x4000, None).unwrap();
+    let blocks = &result.memory.blocks;
+    let side = blocks.iter().find(|block| block.address == 0x4004).unwrap();
+    let join = blocks.iter().find(|block| block.address == 0x4008).unwrap();
+    let [store, call] = side.accesses.as_slice() else {
+        panic!("the side block must contain a store and a call");
+    };
+    assert_eq!(store.address, 0x4004);
+    assert_eq!(store.input, 0);
+    assert_eq!(store.output, Some(call.input));
+    assert_eq!(call.address, 0x4006);
+    assert_eq!(call.effect, MemoryEffect::Call { target: None });
+    assert_eq!(call.output, Some(side.exit));
+    assert_eq!(join.phi_inputs.len(), 2);
+    assert!(join.phi_inputs.iter().any(|input| input.version == 0));
+    assert!(
+        join.phi_inputs
+            .iter()
+            .any(|input| { input.predecessor == Some(side.id) && input.version == side.exit })
+    );
+    let load = &join.accesses[0];
+    assert_eq!(load.address, 0x4008);
+    assert_eq!(load.input, join.entry);
+    assert_eq!(load.output, None);
+    assert_eq!(
+        load.effect,
+        MemoryEffect::Load {
+            location: MemoryLocation::Indirect,
+            lifted_bytes: Some(4),
+        }
+    );
+}
+
+#[test]
 fn conflicting_stack_offsets_at_a_join_use_the_live_stack_pointer() {
     let analysis = raw(
         &[
+            0x48, 0x83, 0xec, 0x20, // sub rsp, 32
             0x85, 0xff, // test edi, edi
             0x74, 0x04, // je next
             0x48, 0x83, 0xec, 0x10, // sub rsp, 16
@@ -99,6 +171,280 @@ fn conflicting_stack_offsets_at_a_join_use_the_live_stack_pointer() {
     let text = decompile(&analysis, 0x4000).unwrap().text("entry");
     assert!(text.contains("eax = load32(rsp + 0x4);"), "{text}");
     assert!(!text.contains("entry_sp"), "{text}");
+    let result = decompile_ssa(&analysis, 0x4000, None).unwrap();
+    let load = result
+        .memory
+        .blocks
+        .iter()
+        .flat_map(|block| &block.accesses)
+        .find(|access| access.address == 0x400c)
+        .unwrap();
+    assert_eq!(
+        load.effect,
+        zeus_ir::middle::MemoryEffect::Load {
+            location: zeus_ir::middle::MemoryLocation::Indirect,
+            lifted_bytes: Some(4),
+        }
+    );
+    assert!(
+        result
+            .pseudocode
+            .lines
+            .iter()
+            .any(|line| line.address == 0x4000 && line.text.contains(" - 0x20")),
+        "{:?}",
+        result.pseudocode.lines,
+    );
+}
+
+#[test]
+fn high_ir_recovers_the_type_of_a_call_to_an_undeclared_field_reader() {
+    use crate::hir::{ExpressionKind, StatementKind};
+    use zeus_ir::Op;
+    use zeus_types::{TypeFact, TypeKind, TypeLibrary};
+
+    let bytes: Vec<u8> = [
+        0xa9bf7bf3_u32, // stp x19, x30, [sp, #-16]!
+        0xaa0103f3,     // mov x19, x1
+        0x94000004,     // bl reader
+        0xb9000260,     // str w0, [x19]
+        0xa8c17bf3,     // ldp x19, x30, [sp], #16
+        0xd65f03c0,     // ret
+        0xb9400400,     // reader: ldr w0, [x0, #4]
+        0xd65f03c0,     // ret
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let analysis = raw(&bytes, Architecture::Arm64);
+    let mut library = TypeLibrary::default();
+    library.load_c_header(
+        "struct Parcel { uint32_t marker; uint32_t count; }; void entry(struct Parcel *packet, void *output);",
+    ).unwrap();
+    let result = decompile_ssa(&analysis, 0x4000, Some(&library)).unwrap();
+    let hir = &result.hir;
+    assert!(hir.declared_signature);
+    assert_eq!(hir.return_type, TypeFact::Concrete(TypeKind::Void));
+    let call = hir
+        .walk()
+        .find_map(|(id, _, _)| match &hir.statements[id].kind {
+            StatementKind::Instruction { instruction } if instruction.op == Op::Call => {
+                Some(instruction)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let produced = &hir.expressions[call.result.unwrap()];
+    assert_eq!(produced.address, 0x4008);
+    assert_eq!(
+        produced.ty,
+        TypeFact::Concrete(TypeKind::Int {
+            bits: 32,
+            signed: false
+        })
+    );
+    assert!(matches!(produced.kind, ExpressionKind::Variable { .. }));
+    assert!(
+        result
+            .pseudocode
+            .lines
+            .iter()
+            .any(|line| line.text == "return;")
+    );
+    assert_eq!(hir.render(), result.pseudocode.lines);
+}
+
+#[test]
+fn high_ir_distinguishes_float_register_views_from_local_names() {
+    use crate::hir::ExpressionKind;
+    use zeus_types::{TypeFact, TypeKind};
+
+    let bytes: Vec<_> = [
+        0x1e612000_u32, // fcmp d0, d1
+        0x1a9fa7e0,     // cset w0, lt
+        0xd65f03c0,     // ret
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let analysis = raw(&bytes, Architecture::Arm64);
+    let result = decompile_ssa(&analysis, 0x4000, None).unwrap();
+    for register in ["d0", "d1"] {
+        assert!(result.hir.expressions.iter().any(|expr| {
+            expr.ty == TypeFact::Concrete(TypeKind::Float { bits: 64 })
+                && matches!(&expr.kind, ExpressionKind::Variable { name, .. } if name == register)
+        }));
+    }
+}
+
+#[test]
+fn high_ir_keeps_zero_extension_from_an_arm64_word_write() {
+    use crate::hir::ExpressionKind;
+    use zeus_ir::Op;
+    use zeus_types::TypeFact;
+
+    let bytes: Vec<_> = [
+        0x2a0103e0_u32, // mov w0, w1
+        0xeb02001f,     // cmp x0, x2
+        0x1a9f17e0,     // cset w0, eq
+        0xd65f03c0,     // ret
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let analysis = raw(&bytes, Architecture::Arm64);
+    let result = decompile_ssa(&analysis, 0x4000, None).unwrap();
+    assert!(result.hir.expressions.iter().any(|expr| {
+        expr.ty == TypeFact::Bits(64)
+            && matches!(expr.kind, ExpressionKind::Operation { op: Op::ZExt, .. })
+    }));
+    assert!(
+        result
+            .pseudocode
+            .lines
+            .iter()
+            .any(|line| { line.text.contains("(uint32_t)(arg1)") && line.text.contains("arg2") })
+    );
+}
+
+#[test]
+fn high_ir_keeps_loop_header_stores_inside_the_loop() {
+    use crate::hir::{Jump, Region, StatementKind};
+    use zeus_ir::Op;
+
+    let bytes: Vec<u8> = [
+        0xd503201f_u32, // nop (function entry)
+        0xb9400008,     // head: ldr w8, [x0]
+        0x51000508,     // sub w8, w8, #1
+        0xb9000008,     // str w8, [x0]
+        0x34000068,     // cbz w8, exit
+        0x11000421,     // add w1, w1, #1
+        0x17fffffb,     // b head
+        0x2a0103e0,     // exit: mov w0, w1
+        0xd65f03c0,     // ret
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let analysis = raw(&bytes, Architecture::Arm64);
+    let result = decompile_ssa(&analysis, 0x4000, None).unwrap();
+    let hir = &result.hir;
+    let loop_body = hir
+        .statements
+        .iter()
+        .find_map(|statement| match &statement.kind {
+            StatementKind::Region {
+                header: Region::While { .. },
+                body,
+                ..
+            } => Some(body),
+            _ => None,
+        })
+        .unwrap();
+    assert!(loop_body.iter().any(|&id| {
+        let statement = &hir.statements[id];
+        statement.address == 0x400c && matches!(
+            &statement.kind, StatementKind::Instruction { instruction } if instruction.op == Op::Store
+        )
+    }), "{:?}", result.pseudocode.lines);
+    assert!(loop_body.iter().any(|&id| matches!(
+        &hir.statements[id].kind,
+        StatementKind::ConditionalJump {
+            jump: Jump::Break,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn reaching_store_survives_a_disjoint_frame_write_and_stops_at_partial_overlap() {
+    for (displacement, expected) in [(8, Some(0x4004)), (1, None)] {
+        let analysis = raw(
+            &[
+                0x48,
+                0x83,
+                0xec,
+                0x20, // sub rsp, 32
+                0x89,
+                0x3c,
+                0x24, // mov [rsp], edi
+                0x85,
+                0xd2, // test edx, edx
+                0x74,
+                0x05, // je .join
+                0x40,
+                0x88,
+                0x74,
+                0x24,
+                displacement, // mov [rsp + displacement], sil
+                0x8b,
+                0x04,
+                0x24, // .join: mov eax, [rsp]
+                0x48,
+                0x83,
+                0xc4,
+                0x20, // add rsp, 32
+                0xc3, // ret
+            ],
+            Architecture::X86_64,
+        );
+        let result = decompile_ssa(&analysis, 0x4000, None).unwrap();
+        let join = result
+            .memory
+            .blocks
+            .iter()
+            .find(|block| block.address == 0x4010)
+            .unwrap();
+        assert_eq!(join.phi_inputs.len(), 2);
+        let load = &join.accesses[0];
+        assert_eq!(
+            load.effect,
+            zeus_ir::middle::MemoryEffect::Load {
+                location: zeus_ir::middle::MemoryLocation::LiftedFrame { offset: -32 },
+                lifted_bytes: Some(4),
+            }
+        );
+        assert_eq!(
+            result
+                .memory
+                .definitions()
+                .reaching_store(load)
+                .map(|store| store.address),
+            expected
+        );
+    }
+}
+
+#[test]
+fn expression_folding_keeps_a_widened_load_before_the_store() {
+    let analysis = raw(
+        &[
+            0x0f, 0xbe, 0x07, // movsx eax, byte ptr [rdi]
+            0x83, 0xc0, 0x01, // add eax, 1
+            0x40, 0x88, 0x37, // mov byte ptr [rdi], sil
+            0xc3, // ret
+        ],
+        Architecture::X86_64,
+    );
+    let result = decompile_ssa(&analysis, 0x4000, None).unwrap();
+    let accesses = &result.memory.blocks[0].accesses;
+    let zeus_ir::middle::MemoryEffect::Load { lifted_bytes, .. } = accesses[0].effect else {
+        panic!("movsx must read the source byte");
+    };
+    assert_eq!(lifted_bytes, Some(1));
+    let lines = &result.pseudocode.lines;
+    assert!(
+        lines.iter().any(|line| line.address < 0x4006
+            && line.text.contains("arg0")
+            && line.text.contains('*')),
+        "{lines:?}",
+    );
+    assert!(
+        lines.iter().any(|line| line.address == 0x4009
+            && line.text.starts_with("return ")
+            && !line.text.contains('*')),
+        "{lines:?}",
+    );
 }
 
 #[test]

@@ -5,6 +5,10 @@ use crate::demangle;
 use serde::{Deserialize, Serialize};
 use zeus_core::arch::{Architecture, Endian, Layout};
 
+mod cpp;
+pub(crate) use cpp::macho_got_import;
+pub use cpp::{CppAbi, CppBase, CppBaseLocation, CppClass, CppVirtualSlot, CppVtable};
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObjcClassInfo {
     pub name: String,
@@ -19,6 +23,8 @@ pub struct RuntimeMetadata {
     pub go_functions: Vec<(u64, String)>,
     pub swift_types: Vec<String>,
     pub cpp_vtables: Vec<(u64, String)>,
+    #[serde(default)]
+    pub cpp_classes: Vec<CppClass>,
 }
 
 impl RuntimeMetadata {
@@ -27,6 +33,7 @@ impl RuntimeMetadata {
             && self.go_functions.is_empty()
             && self.swift_types.is_empty()
             && self.cpp_vtables.is_empty()
+            && self.cpp_classes.is_empty()
     }
 }
 
@@ -37,6 +44,7 @@ pub fn extract_runtime_metadata(bytes: &[u8], layout: &Layout) -> RuntimeMetadat
     extract_go_pclntab(bytes, layout, &mut meta.go_functions);
     extract_swift_types(bytes, layout, &mut meta.swift_types);
     extract_cpp_vtables(layout, &mut meta.cpp_vtables);
+    meta.cpp_classes = cpp::recover(bytes, layout);
     meta
 }
 

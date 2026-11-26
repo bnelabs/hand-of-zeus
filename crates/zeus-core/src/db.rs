@@ -1,6 +1,6 @@
 use crate::{
     arch::RawOptions,
-    mapping::Mapping,
+    mapping::{Mapping, MemoryBank},
     patch::{Patch, PatchLayer},
     project::{Annotation, Project, Sample},
 };
@@ -97,6 +97,8 @@ pub struct ProjectMeta {
     pub slice: usize,
     pub raw: Option<RawOptions>,
     pub firmware: Option<Mapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banks: Vec<MemoryBank>,
     pub address: u64,
 }
 
@@ -444,6 +446,7 @@ impl ZeusDb {
             slice: project.slice,
             raw: project.raw,
             firmware: project.firmware,
+            banks: project.banks.clone(),
             address: project.address,
         };
         let encoded_meta = serde_json::to_string(&meta).map_err(|error| error.to_string())?;
@@ -507,6 +510,7 @@ impl ZeusDb {
             slice: meta.slice,
             raw: meta.raw,
             firmware: meta.firmware,
+            banks: meta.banks,
             address: meta.address,
             annotations,
         })
@@ -529,6 +533,7 @@ mod tests {
             slice: 0,
             raw: None,
             firmware: None,
+            banks: Vec::new(),
             address: 0x100000498,
             annotations: BTreeMap::from([(
                 0x100000498,

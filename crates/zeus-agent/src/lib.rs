@@ -15,14 +15,13 @@ use zeus_core::ByteSource;
 use zeus_formats::artifact::Comparison;
 use zeus_script::{DEFAULT_FUEL, WasmPlugin, ZeusScript};
 
-pub const USAGE: &str =
-    "       zeus --mcp [--file | --project | --firmware] [--output-dir DIRECTORY] [--] [INPUT]";
+pub const USAGE: &str = "       zeus --mcp [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--output-dir DIRECTORY] [--] [INPUT]";
 pub const CLI_USAGE: &str = "\
-       zeus inspect [--file | --project | --firmware] [--] [INPUT]
-       zeus index --output NEW.zeusdb [--file | --project | --firmware] [--] [INPUT]
+       zeus inspect [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
+       zeus index --output NEW.zeusdb [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
        zeus compare BEFORE AFTER
        zeus tools
-       zeus tool TOOL [--args JSON] [--file | --project | --firmware] [--] [INPUT]
+       zeus tool TOOL [--args JSON] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
        zeus run SCRIPT [--func NAME] [--file | --project | --firmware] [--] [INPUT]
        zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]
        zeus metadata [--file | --project | --firmware] [--] [INPUT]
@@ -33,6 +32,7 @@ pub const CLI_USAGE: &str = "\
 struct Launch {
     input: Option<PathBuf>,
     kind: InputKind,
+    raw: Option<zeus_core::arch::RawOptions>,
     output_dir: Option<PathBuf>,
 }
 
@@ -45,6 +45,46 @@ pub enum InputKind {
     Firmware,
 }
 
+fn parse_raw_flag(spec: &str) -> Result<zeus_core::arch::RawOptions, String> {
+    let mut parts = spec.split(':');
+    let arch_str = parts
+        .next()
+        .ok_or("Supply --raw ARCH:BASE[:ENDIAN] (e.g. --raw ebpf:0x1000:little).")?;
+    let base_str = parts
+        .next()
+        .ok_or("Supply --raw ARCH:BASE[:ENDIAN] (e.g. --raw ebpf:0x1000:little).")?;
+    let endian_str = parts.next();
+    if parts.next().is_some() {
+        return Err("Invalid --raw format; expected ARCH:BASE[:ENDIAN].".into());
+    }
+    let architecture = zeus_core::arch::Architecture::from_name(arch_str)
+        .ok_or_else(|| format!("Unknown architecture '{arch_str}' in --raw."))?;
+    let base = if let Some(hex) = base_str
+        .strip_prefix("0x")
+        .or_else(|| base_str.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+    } else {
+        base_str.parse::<u64>()
+    }
+    .map_err(|_| format!("Invalid base address '{base_str}' in --raw."))?;
+    let endian = match endian_str.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None => None,
+        Some("little" | "le") => Some(zeus_core::arch::Endian::Little),
+        Some("big" | "be") => Some(zeus_core::arch::Endian::Big),
+        Some(other) => {
+            return Err(format!(
+                "Unknown endian '{other}' in --raw (use little or big)."
+            ));
+        }
+    };
+    Ok(zeus_core::arch::RawOptions {
+        architecture,
+        base,
+        endian,
+    })
+}
+
 impl Launch {
     fn args(&self) -> Vec<OsString> {
         let mut args = vec!["--mcp".into()];
@@ -53,6 +93,22 @@ impl Launch {
             InputKind::File => args.push("--file".into()),
             InputKind::Project => args.push("--project".into()),
             InputKind::Firmware => args.push("--firmware".into()),
+        }
+        if let Some(raw) = self.raw {
+            let endian_suffix = match raw.endian {
+                Some(zeus_core::arch::Endian::Little) => ":little",
+                Some(zeus_core::arch::Endian::Big) => ":big",
+                None => "",
+            };
+            args.extend([
+                "--raw".into(),
+                format!(
+                    "{}:0x{:X}{endian_suffix}",
+                    raw.architecture.label(),
+                    raw.base
+                )
+                .into(),
+            ]);
         }
         if let Some(dir) = &self.output_dir {
             args.extend(["--output-dir".into(), dir.as_os_str().into()]);
@@ -75,6 +131,14 @@ impl Launch {
                 launch.kind = InputKind::Project;
             } else if options && launch.kind == InputKind::Auto && arg == "--file" {
                 launch.kind = InputKind::File;
+            } else if options && arg == "--raw" && launch.raw.is_none() {
+                let raw_val = args
+                    .next()
+                    .ok_or("Supply ARCH:BASE[:ENDIAN] after --raw.")?;
+                let raw_text = raw_val
+                    .into_string()
+                    .map_err(|_| "Expected UTF-8 text after --raw.".to_string())?;
+                launch.raw = Some(parse_raw_flag(&raw_text)?);
             } else if options && arg == "--output-dir" && launch.output_dir.is_none() {
                 let dir = args
                     .next()
@@ -123,6 +187,7 @@ pub fn configuration(
             .transpose()
             .map_err(|error| format!("Could not locate the input. {error}"))?,
         kind,
+        raw: None,
         output_dir: output_dir.map(Path::to_owned),
     }
     .args();
@@ -456,6 +521,9 @@ const TOOLS: &[&str] = &[
     "zeus_patch",
     "zeus_script",
     "zeus_metadata",
+    "zeus_banks",
+    "zeus_map_bank",
+    "zeus_sleigh_compile",
     "zeus_debug_info",
     "zeus_debug_gdb",
 ];
@@ -593,7 +661,8 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                         "region": {"type": "integer", "minimum": 0, "description": "Reported region index for region mode."},
                         "file_offset": {"type": "integer", "minimum": 0, "description": "Start of the range in raw mode."},
                         "length": {"type": "integer", "minimum": 1, "description": "Range size in bytes in raw mode."},
-                        "architecture": {"enum": ["Arm64", "Arm", "Thumb", "X86", "X86_64", "RiscV32", "RiscV64", "Mips32", "Mips64", "Avr"]},
+                        "architecture": {"enum": ["Arm64", "Arm", "Thumb", "X86", "X86_64", "RiscV32", "RiscV64", "Mips32", "Mips64", "Avr", "Ebpf"]},
+                        "endian": {"enum": ["Little", "Big"], "description": "Optional byte order override in raw mode."},
                         "base": {"type": "string", "description": "0x-prefixed virtual load address in raw mode."},
                         "code_start": {"type": "integer", "minimum": 0, "description": "Optional offset from the range start where instructions begin."},
                         "entry": {"type": "integer", "minimum": 0, "description": "Optional entry offset from the range start. Defaults to code_start."}
@@ -801,6 +870,48 @@ fn tools_list(can_save: bool) -> Vec<Value> {
             true,
         ),
         tool(
+            "zeus_banks",
+            "List configured memory banks and overlays on the current mapping, including active virtual windows and linear ROM bases.",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool(
+            "zeus_map_bank",
+            "Register a memory bank/overlay or switch the active bank mapped at a virtual base address.",
+            json!({
+                "action": {"enum": ["add", "switch"]},
+                "id": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "virtual_base": {"type": "string", "description": "0x-prefixed hex virtual base address."},
+                "size": {"type": "integer", "minimum": 1},
+                "file_offset": {"type": "integer", "minimum": 0},
+                "file_size": {"type": "integer", "minimum": 0},
+                "name": {"type": "string"},
+                "group": {"type": "string"},
+                "executable": {"type": "boolean"},
+                "writable": {"type": "boolean"},
+                "active": {"type": "boolean"},
+                "overlay": {"type": "boolean"},
+                "linear_base": {"type": "string"}
+            }),
+            &["action", "id", "virtual_base"],
+            false,
+        ),
+        tool(
+            "zeus_sleigh_compile",
+            "Compile a pure-Rust SLEIGH .slaspec or .sla XML specification and optionally decode and lift hex bytes into ZIR.",
+            json!({
+                "source": {"type": "string"},
+                "format": {"enum": ["slaspec", "sla_xml"], "default": "slaspec"},
+                "hex": {"type": "string", "description": "Optional hex bytes to decode and lift."},
+                "address": {"type": "string", "description": "Optional 0x-prefixed start address."},
+                "endian": {"enum": ["little", "big"]},
+                "context": {"type": "integer", "minimum": 0}
+            }),
+            &["source"],
+            true,
+        ),
+        tool(
             "zeus_debug_info",
             "Inspect host platform pure-Rust live debugging capabilities (Mach / ptrace / GDB RSP).",
             json!({}),
@@ -825,4 +936,157 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         tools.push(tool("zeus_save_findings", "Save a new project in the configured findings folder. The project holds this mapping and its draft notes.", json!({}), &[], false));
     }
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zeus_analysis::Document;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn raw_flag_parses_arch_base_and_endian() {
+        let parsed = parse_raw_flag("ebpf:0x1000:little").expect("parse ebpf little");
+        assert_eq!(parsed.architecture, zeus_core::arch::Architecture::Ebpf);
+        assert_eq!(parsed.base, 0x1000);
+        assert_eq!(parsed.endian, Some(zeus_core::arch::Endian::Little));
+
+        let parsed_be = parse_raw_flag("arm64:4096:be").expect("parse arm64 big");
+        assert_eq!(parsed_be.architecture, zeus_core::arch::Architecture::Arm64);
+        assert_eq!(parsed_be.base, 4096);
+        assert_eq!(parsed_be.endian, Some(zeus_core::arch::Endian::Big));
+
+        let parsed_default = parse_raw_flag("riscv64:0x8000").expect("parse default endian");
+        assert_eq!(parsed_default.endian, None);
+        assert!(parse_raw_flag("ebpf:0x1000:pdp").is_err());
+    }
+
+    #[test]
+    fn sleigh_compile_and_bank_suite_tools_roundtrip() {
+        let spec = r#"
+define endian=little;
+define alignment=1;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+define register offset=0x0 size=4 [ r0 r1 ];
+define token op(8) opc=(0,7);
+:noop is opc=0x90 { r0 = r0 + 1; }
+:ret  is opc=0xc3 { return [r0]; }
+"#;
+        let compiled = suite_tools::run_sleigh_compile(suite_tools::SleighCompileArgs {
+            source: spec.into(),
+            format: Some("slaspec".into()),
+            hex: Some("90 c3".into()),
+            address: Some("0x1000".into()),
+            endian: None,
+            context: None,
+        })
+        .expect("sleigh compile tool");
+        assert_eq!(compiled["instructions"].as_array().map(Vec::len), Some(2));
+        assert!(compiled["zir_count"].as_u64().unwrap_or(0) >= 2);
+
+        let dir = std::env::temp_dir().join(format!(
+            "zeus_agent_bank_test_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let rom_path = dir.join("banks.bin");
+        let mut rom = vec![0x90u8; 64];
+        rom[0] = 0xAA;
+        rom[32] = 0xBB;
+        std::fs::write(&rom_path, &rom).expect("write rom");
+
+        let mut doc = Arc::new(
+            Document::open(
+                rom_path,
+                None,
+                Some(zeus_core::arch::RawOptions {
+                    architecture: zeus_core::arch::Architecture::Ebpf,
+                    base: 0x1000,
+                    endian: Some(zeus_core::arch::Endian::Little),
+                }),
+                None,
+            )
+            .expect("open raw"),
+        );
+        let mut rev = 0u64;
+        let mut cached = None;
+
+        suite_tools::run_map_bank(
+            &mut doc,
+            &mut rev,
+            &mut cached,
+            suite_tools::MapBankArgs {
+                action: "add".into(),
+                id: 0,
+                virtual_base: "0x4000".into(),
+                size: Some(32),
+                file_offset: Some(0),
+                file_size: Some(32),
+                name: Some("rom0".into()),
+                group: None,
+                executable: Some(true),
+                writable: Some(false),
+                active: Some(true),
+                overlay: Some(false),
+                linear_base: Some("0x0000".into()),
+            },
+        )
+        .expect("add bank 0");
+        suite_tools::run_map_bank(
+            &mut doc,
+            &mut rev,
+            &mut cached,
+            suite_tools::MapBankArgs {
+                action: "add".into(),
+                id: 1,
+                virtual_base: "0x4000".into(),
+                size: Some(32),
+                file_offset: Some(32),
+                file_size: Some(32),
+                name: Some("rom1".into()),
+                group: None,
+                executable: Some(true),
+                writable: Some(false),
+                active: Some(true),
+                overlay: Some(false),
+                linear_base: Some("0x4000".into()),
+            },
+        )
+        .expect("add bank 1");
+
+        let listed = suite_tools::run_banks(&doc).expect("list banks");
+        assert_eq!(listed["count"], 2);
+        assert_eq!(listed["banks"][1]["active"], true);
+
+        let switched = suite_tools::run_map_bank(
+            &mut doc,
+            &mut rev,
+            &mut cached,
+            suite_tools::MapBankArgs {
+                action: "switch".into(),
+                id: 0,
+                virtual_base: "0x4000".into(),
+                size: None,
+                file_offset: None,
+                file_size: None,
+                name: None,
+                group: None,
+                executable: None,
+                writable: None,
+                active: None,
+                overlay: None,
+                linear_base: None,
+            },
+        )
+        .expect("switch to bank 0");
+        assert_eq!(switched["banks"][0]["active"], true);
+        assert_eq!(switched["banks"][1]["active"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

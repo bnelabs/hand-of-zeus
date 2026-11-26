@@ -56,6 +56,9 @@ fn cli_tools_exposes_all_suite_tools() {
         "zeus_patch",
         "zeus_script",
         "zeus_metadata",
+        "zeus_banks",
+        "zeus_map_bank",
+        "zeus_sleigh_compile",
         "zeus_debug_info",
         "zeus_debug_gdb",
     ];

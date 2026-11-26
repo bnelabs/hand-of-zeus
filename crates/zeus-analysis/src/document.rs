@@ -8,6 +8,7 @@ use zeus_core::{
     ByteSource,
     arch::RawOptions,
     db::ProjectIndex,
+    mapping::MemoryBank,
     project::{Annotation, Project, Sample, is_zeusdb},
 };
 pub use zeus_core::{file_title, project::is_project};
@@ -111,13 +112,16 @@ impl Document {
             Reuse::None
         };
         let document = match &project.binary {
-            Some(binary) => Self::read_with(binary, selection, false, reuse, stage)?,
-            None => Self::from_sample(
+            Some(binary) => {
+                Self::read_with_banks(binary, selection, false, reuse, &project.banks, stage)?
+            }
+            None => Self::from_sample_with_banks(
                 project
                     .sample
                     .unwrap_or_else(|| Self::default_sample(selection)),
                 selection,
                 reuse,
+                &project.banks,
                 stage,
             )?,
         };
@@ -141,9 +145,20 @@ impl Document {
 
     fn read_with(
         path: &Path,
+        selection: Selection,
+        recover_invalid_header: bool,
+        reuse: Reuse<'_>,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Result<Self, String> {
+        Self::read_with_banks(path, selection, recover_invalid_header, reuse, &[], stage)
+    }
+
+    fn read_with_banks(
+        path: &Path,
         mut selection: Selection,
         recover_invalid_header: bool,
         reuse: Reuse<'_>,
+        banks: &[MemoryBank],
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
         stage("read_file");
@@ -160,26 +175,28 @@ impl Document {
             && selection.raw.is_none()
             && binary::has_native_header(&bytes)
         {
-            let error = match Self::build(
+            let error = match Self::build_with_banks(
                 title.clone(),
                 Some(path.clone()),
                 None,
                 bytes.clone(),
                 selection,
                 Reuse::None,
+                banks,
                 stage,
             ) {
                 Ok(document) => return Ok(document),
                 Err(error) => error,
             };
             selection.firmware = Some(Mapping::Image);
-            let mut document = Self::build(
+            let mut document = Self::build_with_banks(
                 title,
                 Some(path),
                 None,
                 bytes,
                 selection,
                 Reuse::None,
+                banks,
                 stage,
             )?;
             document.analysis.warnings.insert(
@@ -188,17 +205,27 @@ impl Document {
             );
             return Ok(document);
         }
-        Self::build(title, Some(path), None, bytes, selection, reuse, stage)
+        Self::build_with_banks(
+            title,
+            Some(path),
+            None,
+            bytes,
+            selection,
+            reuse,
+            banks,
+            stage,
+        )
     }
 
     pub fn builtin(
         selection: Selection,
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
-        Self::from_sample(
+        Self::from_sample_with_banks(
             Self::default_sample(selection),
             selection,
             Reuse::None,
+            &[],
             stage,
         )
     }
@@ -211,10 +238,11 @@ impl Document {
         }
     }
 
-    fn from_sample(
+    fn from_sample_with_banks(
         sample: Sample,
         selection: Selection,
         reuse: Reuse<'_>,
+        banks: &[MemoryBank],
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
         stage("load_sample");
@@ -222,13 +250,14 @@ impl Document {
             Sample::Firmware => ("sensor-controller.img", firmware::sample(DEMO)?),
             Sample::Executable => ("signal-survey", Arc::from(DEMO)),
         };
-        Self::build(
+        Self::build_with_banks(
             title.into(),
             None,
             Some(sample),
             bytes.into(),
             selection,
             reuse,
+            banks,
             stage,
         )
     }
@@ -240,6 +269,20 @@ impl Document {
         bytes: ByteSource,
         selection: Selection,
         reuse: Reuse<'_>,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Result<Self, String> {
+        Self::build_with_banks(title, path, sample, bytes, selection, reuse, &[], stage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_banks(
+        title: String,
+        path: Option<PathBuf>,
+        sample: Option<Sample>,
+        bytes: ByteSource,
+        selection: Selection,
+        reuse: Reuse<'_>,
+        extra_banks: &[MemoryBank],
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
         let cached = match reuse {
@@ -257,7 +300,7 @@ impl Document {
             .firmware
             .or_else(|| (non_native && artifact.is_none()).then_some(Mapping::Image));
         stage("map_file");
-        let (layout, firmware) = match mapping {
+        let (mut layout, firmware) = match mapping {
             Some(mapping) => {
                 let layout = mapping.layout(&bytes, selection.slice)?;
                 let report = cached
@@ -291,6 +334,24 @@ impl Document {
                 (layout, None)
             }
         };
+        if !extra_banks.is_empty() {
+            for bank in extra_banks {
+                if !layout
+                    .banks
+                    .iter()
+                    .any(|b| b.id == bank.id && b.virtual_base == bank.virtual_base)
+                {
+                    layout.banks.push(bank.clone());
+                } else if bank.active {
+                    for existing in &mut layout.banks {
+                        if existing.virtual_base == bank.virtual_base && existing.size == bank.size
+                        {
+                            existing.active = existing.id == bank.id;
+                        }
+                    }
+                }
+            }
+        }
         stage("fingerprint_file");
         let hash = bytes
             .sha256()
@@ -398,6 +459,7 @@ impl Document {
             slice: selection.slice.unwrap_or_default(),
             raw: selection.raw,
             firmware: selection.firmware,
+            banks: self.analysis.layout.banks.clone(),
             address,
             annotations,
         }

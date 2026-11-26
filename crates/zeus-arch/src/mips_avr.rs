@@ -24,6 +24,7 @@ pub fn decode_mips(endian: Endian, bytes: &[u8], address: u64) -> Option<Instruc
             flow: Flow::Linear,
             target: None,
             data_target: None,
+            sleigh: None,
         });
     }
 
@@ -401,6 +402,7 @@ pub fn decode_mips(endian: Endian, bytes: &[u8], address: u64) -> Option<Instruc
         flow,
         target,
         data_target: None,
+        sleigh: None,
     })
 }
 
@@ -432,6 +434,7 @@ pub fn decode_avr(bytes: &[u8], address: u64) -> Option<Instruction> {
         flow,
         target: None,
         data_target: None,
+        sleigh: None,
     })
 }
 

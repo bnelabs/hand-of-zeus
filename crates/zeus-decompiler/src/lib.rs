@@ -250,10 +250,27 @@ fn statement(
                 Architecture::RiscV32 | Architecture::RiscV64 => "a0",
                 Architecture::Mips32 | Architecture::Mips64 => "$v0",
                 Architecture::Avr => "r24",
+                Architecture::Mos6502
+                | Architecture::Z80
+                | Architecture::Sm83
+                | Architecture::Mcs51 => "a",
+                Architecture::Wdc65816 => "c",
+                Architecture::M68k => "d0",
+                Architecture::PowerPc32 | Architecture::PowerPc64 => "r3",
+                Architecture::SuperH
+                | Architecture::Hexagon
+                | Architecture::Ebpf
+                | Architecture::Wasm => "r0",
+                Architecture::Xtensa => "a2",
+                Architecture::TriCore => "d2",
+                Architecture::Sparc32 | Architecture::Sparc64 => "i0",
+                Architecture::S390x => "r2",
                 Architecture::Other(_) => return unlifted(),
             };
             match row.mnemonic.as_str() {
-                "ret" if row.operands.is_empty() => control(format!("return {register};")),
+                "ret" | "exit" | "rts" | "rtl" | "blr" if row.operands.is_empty() => {
+                    control(format!("return {register};"))
+                }
                 "ret" if matches!(architecture, Architecture::X86 | Architecture::X86_64) => {
                     control(format!(
                         "return_with_cleanup({register}, {});",

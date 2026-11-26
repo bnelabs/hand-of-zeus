@@ -10,6 +10,7 @@ cpp_demangle.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
 gimli.workspace = true
+lz4_flex.workspace = true
 memchr.workspace = true
 msvc-demangler.workspace = true
 pdb.workspace = true

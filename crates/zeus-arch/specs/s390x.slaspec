@@ -1,0 +1,160 @@
+define endian=big;
+define alignment=2;
+define space ram type=ram_space size=8 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=8 [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+];
+define register offset=0x90 size=1 [ cc ];
+
+# Distinct halfword tokens for 2-byte, 4-byte, and 6-byte z/Architecture instructions
+define token hw0(16)
+    h0 = (0,15) hex
+    op8 = (8,15)
+    r1 = (4,7)
+    r2 = (0,3)
+    m1 = (4,7)
+    sub4 = (0,3)
+;
+
+define token hw1(16)
+    h1 = (0,15) hex
+    i16_s = (0,15) signed hex
+    i16_u = (0,15) hex
+    h1_op8 = (8,15)
+    h1_r1 = (4,7)
+    h1_r2 = (0,3)
+    b2 = (12,15)
+    dh12 = (0,11) hex
+;
+
+define token hw2(16)
+    h2 = (0,15) hex
+    h2_u = (0,15) hex
+    dl8 = (8,15) signed hex
+    op_lo = (0,7)
+;
+
+attach variables [ r1 r2 h1_r1 h1_r2 b2 ] [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+];
+
+macro set_cc_signed(a, b) {
+    cc = 0;
+    if (a s< b) goto <lt>;
+    if (a s> b) goto <gt>;
+    goto <done>;
+    <lt> cc = 1; goto <done>;
+    <gt> cc = 2;
+    <done>
+}
+
+macro set_cc_arith(res) {
+    local v:8 = res;
+    cc = 0;
+    if (v s< 0) goto <lt>;
+    if (v s> 0) goto <gt>;
+    goto <done>;
+    <lt> cc = 1; goto <done>;
+    <gt> cc = 2;
+    <done>
+}
+
+# 2-byte RR / Branch
+:nopr is op8=0x07 & m1=0 { }
+:br r2 is op8=0x07 & m1=15 & r2=14 { return [r2]; }
+:br r2 is op8=0x07 & m1=15 & r2!=0 & r2!=14 { goto [r2]; }
+:lr   r1, r2 is op8=0x18 & r1 & r2 { r1 = (r1 & 0xFFFFFFFF00000000) | zext(r2:4); }
+:cr   r1, r2 is op8=0x19 & r1 & r2 { local a4:4=r1:4; local b4:4=r2:4; set_cc_signed(a4, b4); }
+:ar   r1, r2 is op8=0x1A & r1 & r2 { local res:4 = r1:4 + r2:4; r1 = (r1 & 0xFFFFFFFF00000000) | zext(res); set_cc_arith(sext(res)); }
+:sr   r1, r2 is op8=0x1B & r1 & r2 { local res:4 = r1:4 - r2:4; r1 = (r1 & 0xFFFFFFFF00000000) | zext(res); set_cc_arith(sext(res)); }
+:nr   r1, r2 is op8=0x14 & r1 & r2 { r1 = (r1 & 0xFFFFFFFF00000000) | (r1:4 & r2:4); }
+:or   r1, r2 is op8=0x16 & r1 & r2 { r1 = (r1 & 0xFFFFFFFF00000000) | (r1:4 | r2:4); }
+:xr   r1, r2 is op8=0x17 & r1 & r2 { r1 = (r1 & 0xFFFFFFFF00000000) | (r1:4 ^ r2:4); }
+:basr r1, r2 is op8=0x0D & r1 & r2!=0 { r1 = inst_next; call [r2]; }
+
+# 4-byte RRE (0xB9xx)
+:lgr  h1_r1, h1_r2 is h0=0xB904 ; h1_op8=0 & h1_r1 & h1_r2 { h1_r1 = h1_r2; }
+:agr  h1_r1, h1_r2 is h0=0xB908 ; h1_op8=0 & h1_r1 & h1_r2 { h1_r1 = h1_r1 + h1_r2; set_cc_arith(h1_r1); }
+:sgr  h1_r1, h1_r2 is h0=0xB909 ; h1_op8=0 & h1_r1 & h1_r2 { h1_r1 = h1_r1 - h1_r2; set_cc_arith(h1_r1); }
+:msgr h1_r1, h1_r2 is h0=0xB90C ; h1_op8=0 & h1_r1 & h1_r2 { h1_r1 = h1_r1 * h1_r2; }
+:cgr  h1_r1, h1_r2 is h0=0xB920 ; h1_op8=0 & h1_r1 & h1_r2 { set_cc_signed(h1_r1, h1_r2); }
+:clgr h1_r1, h1_r2 is h0=0xB921 ; h1_op8=0 & h1_r1 & h1_r2 {
+    cc = 0;
+    if (h1_r1 < h1_r2) goto <lt>;
+    if (h1_r1 > h1_r2) goto <gt>;
+    goto <done>;
+    <lt> cc = 1; goto <done>;
+    <gt> cc = 2;
+    <done>
+}
+:ngr  h1_r1, h1_r2 is h0=0xB980 ; h1_op8=0 & h1_r1 & h1_r2 { h1_r1 = h1_r1 & h1_r2; cc = (h1_r1 != 0); }
+:ogr  h1_r1, h1_r2 is h0=0xB981 ; h1_op8=0 & h1_r1 & h1_r2 { h1_r1 = h1_r1 | h1_r2; cc = (h1_r1 != 0); }
+:xgr  h1_r1, h1_r2 is h0=0xB982 ; h1_op8=0 & h1_r1 & h1_r2 { h1_r1 = h1_r1 ^ h1_r2; cc = (h1_r1 != 0); }
+
+# 4-byte RI (0xA7x): lhi, lghi, ahi, aghi, mhi, mghi, chi, cghi, brc, bras, brct, brctg
+ri_tgt: tgt is i16_s [ tgt = inst_start + (i16_s * 2); ] { export tgt; }
+:lhi   r1, i16_s is op8=0xA7 & r1 & sub4=8   ; i16_s { r1 = (r1 & 0xFFFFFFFF00000000) | zext((sext(i16_s:2)):4); }
+:lghi  r1, i16_s is op8=0xA7 & r1 & sub4=9   ; i16_s { r1 = sext(i16_s:2); }
+:ahi   r1, i16_s is op8=0xA7 & r1 & sub4=0xA ; i16_s { local r:4 = r1:4 + sext(i16_s:2); r1 = (r1 & 0xFFFFFFFF00000000) | zext(r); set_cc_arith(sext(r)); }
+:aghi  r1, i16_s is op8=0xA7 & r1 & sub4=0xB ; i16_s { r1 = r1 + sext(i16_s:2); set_cc_arith(r1); }
+:mhi   r1, i16_s is op8=0xA7 & r1 & sub4=0xC ; i16_s { local r:4 = r1:4 * sext(i16_s:2); r1 = (r1 & 0xFFFFFFFF00000000) | zext(r); }
+:mghi  r1, i16_s is op8=0xA7 & r1 & sub4=0xD ; i16_s { r1 = r1 * sext(i16_s:2); }
+:chi   r1, i16_s is op8=0xA7 & r1 & sub4=0xE ; i16_s { local a4:4=r1:4; local b4:4=sext(i16_s:2); set_cc_signed(a4, b4); }
+:cghi  r1, i16_s is op8=0xA7 & r1 & sub4=0xF ; i16_s { local b8:8=sext(i16_s:2); set_cc_signed(r1, b8); }
+:brc   m1, ri_tgt is op8=0xA7 & m1 & sub4=4 ; ri_tgt {
+    local bit:1 = ((m1 >> (3 - cc)) & 1):1;
+    if (bit != 0) goto ri_tgt;
+}
+:bras  r1, ri_tgt is op8=0xA7 & r1 & sub4=5 ; ri_tgt { r1 = inst_next; call ri_tgt; }
+:brct  r1, ri_tgt is op8=0xA7 & r1 & sub4=6 ; ri_tgt {
+    local c:4 = r1:4 - 1;
+    r1 = (r1 & 0xFFFFFFFF00000000) | zext(c);
+    if (c != 0) goto ri_tgt;
+}
+:brctg r1, ri_tgt is op8=0xA7 & r1 & sub4=7 ; ri_tgt {
+    r1 = r1 - 1;
+    if (r1 != 0) goto ri_tgt;
+}
+
+# 6-byte RXY (0xE3) & RSY (0xEB) & RIL (0xC0)
+:lg  r1, dl8"("r2","b2")"  is op8=0xE3 & r1 & r2 ; b2 & dh12 ; dl8 & op_lo=0x04 {
+    local disp:8 = (sext(dl8:1) << 12) | zext(dh12:2);
+    local ea:8 = disp;
+    if (r2 != 0) goto <add_x>; goto <chk_b>; <add_x> ea = ea + r2; <chk_b>
+    if (b2 == 0) goto <done>; ea = ea + b2; <done>
+    r1 = *:8 ea;
+}
+:stg r1, dl8"("r2","b2")"  is op8=0xE3 & r1 & r2 ; b2 & dh12 ; dl8 & op_lo=0x24 {
+    local disp:8 = (sext(dl8:1) << 12) | zext(dh12:2);
+    local ea:8 = disp;
+    if (r2 != 0) goto <add_x>; goto <chk_b>; <add_x> ea = ea + r2; <chk_b>
+    if (b2 == 0) goto <done>; ea = ea + b2; <done>
+    *:8 ea = r1;
+}
+:lay r1, dl8"("r2","b2")" is op8=0xE3 & r1 & r2 ; b2 & dh12 ; dl8 & op_lo=0x71 {
+    local disp:8 = (sext(dl8:1) << 12) | zext(dh12:2);
+    local ea:8 = disp;
+    if (r2 != 0) goto <add_x>; goto <chk_b>; <add_x> ea = ea + r2; <chk_b>
+    if (b2 == 0) goto <done>; ea = ea + b2; <done>
+    r1 = ea;
+}
+:sllg r1, r2, dh12"("b2")" is op8=0xEB & r1 & r2 ; b2 & dh12 ; dl8 & op_lo=0x0D {
+    local sh:8 = zext(dh12:2);
+    if (b2 == 0) goto <done>; sh = sh + b2; <done>
+    r1 = r2 << (sh & 63);
+}
+:srlg r1, r2, dh12"("b2")" is op8=0xEB & r1 & r2 ; b2 & dh12 ; dl8 & op_lo=0x0C {
+    local sh:8 = zext(dh12:2);
+    if (b2 == 0) goto <done>; sh = sh + b2; <done>
+    r1 = r2 >> (sh & 63);
+}
+:srag r1, r2, dh12"("b2")" is op8=0xEB & r1 & r2 ; b2 & dh12 ; dl8 & op_lo=0x0A {
+    local sh:8 = zext(dh12:2);
+    if (b2 == 0) goto <done>; sh = sh + b2; <done>
+    r1 = r2 s>> (sh & 63);
+}
+:lgfi r1, i16_s is op8=0xC0 & r1 & sub4=1 ; i16_s ; h2_u {
+    r1 = (sext(i16_s:2) << 16) | zext(h2_u:2);
+}

@@ -852,7 +852,7 @@ impl Analysis {
             .layout
             .sections
             .iter()
-            .filter(|s| s.executable && s.file_size != 0)
+            .filter(|s| s.executable && s.backed_size() != 0)
             .cloned()
             .collect();
         let total_exec_bytes: usize = exec_sections
@@ -879,7 +879,13 @@ impl Analysis {
                 | Architecture::RiscV32
                 | Architecture::RiscV64
                 | Architecture::Mips32
-                | Architecture::Mips64 => Some(4usize),
+                | Architecture::Mips64
+                | Architecture::PowerPc32
+                | Architecture::PowerPc64
+                | Architecture::Sparc32
+                | Architecture::Sparc64
+                | Architecture::Hexagon => Some(4usize),
+                Architecture::Ebpf => Some(8usize),
                 _ => None,
             };
 
@@ -968,6 +974,7 @@ impl Analysis {
                                     flow: Flow::Linear,
                                     target: None,
                                     data_target: None,
+                                    sleigh: None,
                                 });
                                 rel += sz;
                             }
@@ -987,16 +994,16 @@ impl Analysis {
             let existing_start = self
                 .instructions
                 .partition_point(|ins| ins.address < section.address);
-            let existing_end = self
-                .instructions
-                .partition_point(|ins| ins.address < section.address + section.file_size as u64);
+            let existing_end = self.instructions.partition_point(|ins| {
+                ins.address < section.address + section.backed_size() as u64
+            });
             let cap = proportional
                 .clamp(4_096, MAX_INSTRUCTIONS)
                 .max(existing_end.saturating_sub(existing_start));
             let mut local = Vec::new();
             let complete = decoder.section(sec_bytes, section.address, cap, &mut local);
             let covered_end = if complete {
-                section.address + section.file_size as u64
+                section.address + section.backed_size() as u64
             } else {
                 local
                     .last()
@@ -1279,6 +1286,7 @@ impl Analysis {
             flow: Flow::Linear,
             target: None,
             data_target: None,
+            sleigh: None,
         });
         self.instructions.sort_by_key(|ins| ins.address);
         self.instructions.dedup_by_key(|ins| ins.address);
@@ -1365,6 +1373,7 @@ impl Analysis {
                     flow: Flow::Linear,
                     target: None,
                     data_target: None,
+                    sleigh: None,
                 });
                 emitted += 1;
             } else {
@@ -1384,6 +1393,7 @@ impl Analysis {
                         flow: Flow::Linear,
                         target: None,
                         data_target: None,
+                        sleigh: None,
                     });
                     emitted += 1;
                 }
@@ -1483,6 +1493,7 @@ impl Analysis {
                         flow: Flow::Linear,
                         target: None,
                         data_target: None,
+                        sleigh: None,
                     });
                 }
             }
@@ -1498,6 +1509,7 @@ impl Analysis {
                     flow: Flow::Linear,
                     target: None,
                     data_target: None,
+                    sleigh: None,
                 });
             }
         }
@@ -1599,9 +1611,18 @@ impl Analysis {
     ) -> Result<FunctionBody<'_>, String> {
         let mut indexed_body = false;
         let instructions = if self.has_loaded_body(function.start) {
-            let range = self.instruction_range(function.start, function.end);
+            let mut range = self.instruction_range(function.start, function.end);
             if range.len() > instruction_limit {
-                return Err("The function exceeds the instruction budget.".into());
+                if let Some(trimmed) = trim_to_reachable_span(
+                    &self.instructions[range.clone()],
+                    self.outgoing(function.start, function.end),
+                    self.exception_entries(function),
+                    instruction_limit,
+                ) {
+                    range.end = range.start + trimmed;
+                } else {
+                    return Err("The function exceeds the instruction budget.".into());
+                }
             }
             Cow::Borrowed(&self.instructions[range])
         } else if let Some((mut rows, mut coverage)) = self
@@ -1701,7 +1722,7 @@ impl Analysis {
             .section(address)
             .filter(|section| section.executable && section.contains_file_address(address))
             .ok_or("The entry is outside file-backed executable code.")?;
-        let section_end = section.address.saturating_add(section.file_size as u64);
+        let section_end = section.address.saturating_add(section.backed_size() as u64);
         let next = self
             .functions
             .partition_point(|function| function.start <= address);
@@ -1892,6 +1913,46 @@ impl Analysis {
     }
 
     pub fn bytes_at(&self, address: u64, count: usize) -> &[u8] {
+        if let Some(bank) = self
+            .layout
+            .banks
+            .iter()
+            .rev()
+            .find(|bank| bank.active && bank.contains_virtual(address))
+            .or_else(|| {
+                self.layout
+                    .banks
+                    .iter()
+                    .find(|bank| bank.contains_linear(address))
+            })
+        {
+            let base = if bank.active && bank.contains_virtual(address) {
+                bank.virtual_base
+            } else {
+                bank.linear_base.unwrap_or(bank.virtual_base)
+            };
+            let delta = (address - base) as usize;
+            if delta < bank.file_size {
+                let start = self
+                    .layout
+                    .slice
+                    .start
+                    .saturating_add(bank.file_offset + delta);
+                let avail = (bank.file_size - delta).min(count);
+                return self.bytes.get(start..start + avail).unwrap_or_default();
+            }
+        }
+        if let Some(section) = self
+            .layout
+            .section(address)
+            .filter(|s| s.data.is_some() && s.contains_file_address(address))
+            && let Some(data) = &section.data
+        {
+            let delta = (address - section.address) as usize;
+            return data
+                .get(delta..delta.saturating_add(count).min(data.len()))
+                .unwrap_or_default();
+        }
         let Some(offset) = self.layout.file_offset(address) else {
             return &[];
         };
@@ -1899,6 +1960,86 @@ impl Analysis {
             .get(offset..offset.saturating_add(count))
             .unwrap_or_default()
     }
+}
+
+pub(crate) fn trim_to_reachable_span(
+    instructions: &[Instruction],
+    references: &[Reference],
+    entries: impl IntoIterator<Item = u64>,
+    instruction_limit: usize,
+) -> Option<usize> {
+    if instructions.is_empty() || instruction_limit == 0 {
+        return None;
+    }
+    let mut pending = vec![0usize];
+    for addr in entries {
+        if let Ok(idx) = instructions.binary_search_by_key(&addr, |row| row.address) {
+            pending.push(idx);
+        }
+    }
+    let mut visited = BTreeSet::new();
+    let mut max_idx = 0usize;
+    while let Some(mut idx) = pending.pop() {
+        while idx < instructions.len() && visited.insert(idx) {
+            if visited.len() > instruction_limit {
+                return None;
+            }
+            max_idx = max_idx.max(idx);
+            let row = &instructions[idx];
+            if matches!(row.flow, Flow::Conditional | Flow::Jump) {
+                if let Some(target) = row.target
+                    && let Ok(t_idx) = instructions.binary_search_by_key(&target, |r| r.address)
+                {
+                    pending.push(t_idx);
+                } else if row.flow == Flow::Jump && row.target.is_none() {
+                    let first = references.partition_point(|r| r.from < row.address);
+                    for reference in references[first..]
+                        .iter()
+                        .take_while(|r| r.from == row.address)
+                    {
+                        if reference.kind == ReferenceKind::Branch
+                            && let Ok(t_idx) =
+                                instructions.binary_search_by_key(&reference.to, |r| r.address)
+                        {
+                            pending.push(t_idx);
+                        }
+                    }
+                }
+            }
+            if row.delay_slots() == 1
+                && matches!(row.flow, Flow::Conditional | Flow::Jump | Flow::Return)
+                && let Some(slot) = instructions.get(idx + 1)
+                && row.address.saturating_add(u64::from(row.size)) == slot.address
+            {
+                if visited.insert(idx + 1) {
+                    if visited.len() > instruction_limit {
+                        return None;
+                    }
+                    max_idx = max_idx.max(idx + 1);
+                }
+                if row.flow == Flow::Conditional
+                    && let Some(next) = instructions.get(idx + 2)
+                    && slot.address.saturating_add(u64::from(slot.size)) == next.address
+                {
+                    idx += 2;
+                    continue;
+                }
+                break;
+            }
+            if matches!(row.flow, Flow::Jump | Flow::Return) {
+                break;
+            }
+            if let Some(next) = instructions.get(idx + 1)
+                && row.address.saturating_add(u64::from(row.size)) == next.address
+            {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let span = max_idx + 1;
+    (span <= instruction_limit).then_some(span)
 }
 
 fn contains_exception_entries(rows: &[Instruction], entries: &[u64]) -> bool {
@@ -2077,9 +2218,9 @@ pub(crate) fn collect_functions(
     for section in layout
         .sections
         .iter()
-        .filter(|s| s.executable && s.file_size != 0)
+        .filter(|s| s.executable && s.backed_size() != 0)
     {
-        let end = section.address + section.file_size as u64;
+        let end = section.address + section.backed_size() as u64;
         if seeds.range(section.address..end).next().is_none() && is_seed(section.address) {
             seeds.insert(section.address, (section.name.clone(), 0, "Section start"));
         }
@@ -2097,7 +2238,7 @@ pub(crate) fn collect_functions(
         }) else {
             continue;
         };
-        let section_end = section.address.saturating_add(section.file_size as u64);
+        let section_end = section.address.saturating_add(section.backed_size() as u64);
         let decoded_end = if on_demand {
             section_end
         } else {
@@ -2344,15 +2485,7 @@ pub(crate) fn discover_jump_tables(
     payload: &[u8],
 ) -> Vec<Reference> {
     let mut jump_refs = Vec::new();
-    let ptr_bytes = match layout.architecture {
-        Architecture::X86
-        | Architecture::Arm
-        | Architecture::Thumb
-        | Architecture::RiscV32
-        | Architecture::Mips32
-        | Architecture::Avr => 4,
-        _ => 8,
-    };
+    let ptr_bytes = if layout.bits >= 64 { 8 } else { 4 };
     let read_u32 = |off: usize| -> Option<u32> {
         let s: [u8; 4] = payload.get(off..off + 4)?.try_into().ok()?;
         Some(match layout.endian {
@@ -2779,14 +2912,23 @@ impl Graph {
                 "This function exceeds the decoding budget for this view. Use linear code to inspect it.",
             );
         }
-        let range = analysis.instruction_range(function.start, function.end);
+        let mut range = analysis.instruction_range(function.start, function.end);
         if range.is_empty() {
             return Err("This function has no decoded instructions.");
         }
         if range.len() > instruction_limit {
-            return Err(
-                "This function exceeds the instruction limit for this view. Use linear code to inspect it.",
-            );
+            if let Some(trimmed) = trim_to_reachable_span(
+                &analysis.instructions[range.clone()],
+                analysis.outgoing(function.start, function.end),
+                analysis.exception_entries(function),
+                instruction_limit,
+            ) {
+                range.end = range.start + trimmed;
+            } else {
+                return Err(
+                    "This function exceeds the instruction limit for this view. Use linear code to inspect it.",
+                );
+            }
         }
         let instructions = &analysis.instructions[range.clone()];
         if instructions[0].address != function.start {
@@ -2836,7 +2978,9 @@ impl Graph {
                 .into_iter()
                 .filter(|entry| locations.contains(entry)),
         );
-        for (index, instruction) in instructions.iter().enumerate() {
+        let mut index = 0;
+        while index < instructions.len() {
+            let instruction = &instructions[index];
             if matches!(instruction.flow, Flow::Conditional | Flow::Jump) {
                 if let Some(target) = instruction
                     .target
@@ -2853,6 +2997,23 @@ impl Graph {
                     }
                 }
             }
+            if instruction.delay_slots() == 1
+                && matches!(
+                    instruction.flow,
+                    Flow::Conditional | Flow::Jump | Flow::Return
+                )
+                && let Some(slot) = instructions.get(index + 1)
+                && instruction
+                    .address
+                    .saturating_add(u64::from(instruction.size))
+                    == slot.address
+            {
+                if let Some(after) = instructions.get(index + 2) {
+                    starts.insert(after.address);
+                }
+                index += 2;
+                continue;
+            }
             if let Some(next) = instructions.get(index + 1)
                 && (matches!(
                     instruction.flow,
@@ -2864,6 +3025,7 @@ impl Graph {
             {
                 starts.insert(next.address);
             }
+            index += 1;
         }
         if starts.len() > block_limit {
             return Err(
@@ -2890,13 +3052,26 @@ impl Graph {
             .collect();
         let mut edges = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
-            let row = &instructions[node.instructions.end - 1 - base_index];
-            if matches!(row.flow, Flow::Conditional | Flow::Jump) {
-                if let Some(to) = row
+            let end_idx = node.instructions.end - 1 - base_index;
+            let last_row = &instructions[end_idx];
+            let branch_row = if node.instructions.len() >= 2 {
+                let prev = &instructions[end_idx - 1];
+                if prev.delay_slots() == 1
+                    && matches!(prev.flow, Flow::Conditional | Flow::Jump | Flow::Return)
+                {
+                    prev
+                } else {
+                    last_row
+                }
+            } else {
+                last_row
+            };
+            if matches!(branch_row.flow, Flow::Conditional | Flow::Jump) {
+                if let Some(to) = branch_row
                     .target
                     .and_then(|address| by_start.get(&address).copied())
                 {
-                    let kind = if row.flow == Flow::Conditional {
+                    let kind = if branch_row.flow == Flow::Conditional {
                         EdgeKind::Taken
                     } else {
                         EdgeKind::Jump
@@ -2906,9 +3081,9 @@ impl Graph {
                         to,
                         kind,
                     });
-                } else if row.flow == Flow::Jump && row.target.is_none() {
+                } else if branch_row.flow == Flow::Jump && branch_row.target.is_none() {
                     let mut seen_targets = BTreeSet::new();
-                    for reference in outgoing(row.address) {
+                    for reference in outgoing(branch_row.address) {
                         if reference.kind == ReferenceKind::Branch
                             && let Some(&to) = by_start.get(&reference.to)
                             && seen_targets.insert(to)
@@ -2922,9 +3097,9 @@ impl Graph {
                     }
                 }
             }
-            if !matches!(row.flow, Flow::Jump | Flow::Return)
+            if !matches!(branch_row.flow, Flow::Jump | Flow::Return)
                 && nodes.get(index + 1).is_some_and(|next| {
-                    row.address.saturating_add(u64::from(row.size)) == next.address
+                    last_row.address.saturating_add(u64::from(last_row.size)) == next.address
                 })
             {
                 edges.push(GraphEdge {
@@ -3074,6 +3249,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base: 0x4000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -3102,6 +3278,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base,
+                endian: None,
             }),
         )
         .unwrap();
@@ -3162,6 +3339,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Thumb,
                 base: 0x4000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -3183,7 +3361,7 @@ mod tests {
 
     #[test]
     fn all_raw_processor_modes_decode_an_instruction() {
-        let fixtures: [(Architecture, &[u8], &str); 10] = [
+        let fixtures: [(Architecture, &[u8], &str); 27] = [
             (Architecture::Arm64, &[0xc0, 0x03, 0x5f, 0xd6], "ret"),
             (Architecture::Arm, &[0x1e, 0xff, 0x2f, 0xe1], "bx"),
             (Architecture::Thumb, &[0x70, 0x47], "bx"),
@@ -3194,6 +3372,27 @@ mod tests {
             (Architecture::Mips32, &[0x08, 0x00, 0xe0, 0x03], "jr"),
             (Architecture::Mips64, &[0x08, 0x00, 0xe0, 0x03], "jr"),
             (Architecture::Avr, &[0x08, 0x95], "ret"),
+            (Architecture::Mos6502, &[0x60], "rts"),
+            (Architecture::Wdc65816, &[0x6b], "rtl"),
+            (Architecture::Z80, &[0xc9], "ret"),
+            (Architecture::Sm83, &[0xc9], "ret"),
+            (Architecture::M68k, &[0x4e, 0x75], "rts"),
+            (Architecture::PowerPc32, &[0x4e, 0x80, 0x00, 0x20], "blr"),
+            (Architecture::PowerPc64, &[0x4e, 0x80, 0x00, 0x20], "blr"),
+            (Architecture::SuperH, &[0x0b, 0x00], "rts"),
+            (Architecture::Xtensa, &[0x0d, 0xf0], "ret.n"),
+            (Architecture::TriCore, &[0x00, 0x90], "ret"),
+            (Architecture::Mcs51, &[0x22], "ret"),
+            (Architecture::Sparc32, &[0x01, 0x00, 0x00, 0x00], "nop"),
+            (Architecture::Sparc64, &[0x01, 0x00, 0x00, 0x00], "nop"),
+            (Architecture::S390x, &[0x07, 0xfe], "br"),
+            (Architecture::Hexagon, &[0x00, 0xc0, 0x9f, 0x52], "jumpr"),
+            (
+                Architecture::Ebpf,
+                &[0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                "exit",
+            ),
+            (Architecture::Wasm, &[0x01], "nop"),
         ];
         assert_eq!(
             fixtures.map(|(architecture, _, _)| architecture),
@@ -3206,6 +3405,7 @@ mod tests {
                 Some(RawOptions {
                     architecture,
                     base: 0x4000,
+                    endian: None,
                 }),
             )
             .unwrap();
@@ -3327,6 +3527,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base: 0x2000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -3412,6 +3613,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x10000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -3457,6 +3659,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x10000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -3497,6 +3700,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x10000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -3546,6 +3750,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x10000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -3590,6 +3795,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x10000,
+                endian: None,
             }),
         )
         .unwrap();

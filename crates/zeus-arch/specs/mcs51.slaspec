@@ -1,0 +1,108 @@
+define endian=little;
+define alignment=1;
+define space ram type=ram_space size=2 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=1 [
+    a b r0 r1 r2 r3 r4 r5 r6 r7 s cy ac ov
+];
+define register offset=0x20 size=2 [ dptr ];
+
+define token op8(8)
+    opc = (0,7)
+    top5 = (3,7)
+    rn = (0,2)
+;
+define token data8(8)
+    imm8 = (0,7) hex
+    dir8 = (0,7) hex
+    rel8 = (0,7) signed hex
+;
+define token hi8_tok(8)
+    addr_hi = (0,7) hex
+;
+define token lo8_tok(8)
+    addr_lo = (0,7) hex
+;
+
+attach variables [ rn ] [ r0 r1 r2 r3 r4 r5 r6 r7 ];
+
+rel_tgt: tgt is rel8 [ tgt = (inst_next + rel8) & 0xFFFF; ] { export tgt; }
+abs16_tgt: tgt is addr_hi ; addr_lo [ tgt = (addr_hi * 256) | addr_lo; ] { export tgt; }
+
+:nop  is opc=0x00 { }
+:ret  is opc=0x22 { s = s - 2; return [a]; }
+:reti is opc=0x32 { s = s - 2; return [a]; }
+
+# MOV
+:mov "a,#"imm8    is opc=0x74 ; imm8 { a = imm8:1; }
+:mov rn, "#"imm8  is top5=0x0F & rn ; imm8 { rn = imm8:1; }
+:mov dir8, "#"imm8 is opc=0x75 ; dir8!=0xF0 ; imm8 { *:1 (zext(dir8:1)) = imm8:1; }
+:mov "b,#"imm8    is opc=0x75 ; dir8=0xF0 ; imm8 { b = imm8:1; }
+:mov "a,"rn       is top5=0x1D & rn { a = rn; }
+:mov rn, "a"      is top5=0x1E & rn { rn = a; }
+:mov "a,"dir8     is opc=0xE5 ; dir8 { a = *:1 (zext(dir8:1)); }
+:mov dir8",a"     is opc=0xF5 ; dir8 { *:1 (zext(dir8:1)) = a; }
+:mov "dptr,#"abs16_tgt is opc=0x90 ; addr_hi ; addr_lo { dptr = ((addr_hi:2 << 8) | zext(addr_lo:1)); }
+:mov "a,@r0"      is opc=0xE6 { a = *:1 (zext(r0)); }
+:mov "a,@r1"      is opc=0xE7 { a = *:1 (zext(r1)); }
+:mov "@r0,a"      is opc=0xF6 { *:1 (zext(r0)) = a; }
+:mov "@r1,a"      is opc=0xF7 { *:1 (zext(r1)) = a; }
+
+# Stack
+:push dir8 is opc=0xC0 ; dir8 { s = s + 1; *:1 (zext(s)) = *:1 (zext(dir8:1)); }
+:pop  dir8 is opc=0xD0 ; dir8 { *:1 (zext(dir8:1)) = *:1 (zext(s)); s = s - 1; }
+
+# ALU
+:add "a,#"imm8 is opc=0x24 ; imm8 { local sum:2 = zext(a) + zext(imm8:1); cy = (sum > 0xFF); a = sum:1; }
+:add "a,"rn    is top5=0x05 & rn { local sum:2 = zext(a) + zext(rn); cy = (sum > 0xFF); a = sum:1; }
+:add "a,"dir8  is opc=0x25 ; dir8 { local sum:2 = zext(a) + zext(*:1 (zext(dir8:1))); cy = (sum > 0xFF); a = sum:1; }
+:addc "a,#"imm8 is opc=0x34 ; imm8 { local sum:2 = zext(a) + zext(imm8:1) + zext(cy); cy = (sum > 0xFF); a = sum:1; }
+:subb "a,#"imm8 is opc=0x94 ; imm8 { local d:2 = zext(a) - zext(imm8:1) - zext(cy); cy = (d > 0xFF); a = d:1; }
+:anl "a,#"imm8  is opc=0x54 ; imm8 { a = a & imm8:1; }
+:orl "a,#"imm8  is opc=0x44 ; imm8 { a = a | imm8:1; }
+:xrl "a,#"imm8  is opc=0x64 ; imm8 { a = a ^ imm8:1; }
+:mul "ab" is opc=0xA4 {
+    local p:2 = zext(a) * zext(b);
+    a = p:1;
+    b = (p >> 8):1;
+    ov = (b != 0);
+    cy = 0;
+}
+:div "ab" is opc=0x84 {
+    local q:1 = a / b;
+    local r:1 = a % b;
+    a = q;
+    b = r;
+    cy = 0;
+}
+:inc "a" is opc=0x04 { a = a + 1; }
+:dec "a" is opc=0x14 { a = a - 1; }
+:inc rn  is top5=0x01 & rn { rn = rn + 1; }
+:dec rn  is top5=0x03 & rn { rn = rn - 1; }
+:clr "a" is opc=0xE4 { a = 0; }
+:cpl "a" is opc=0xF4 { a = ~a; }
+:clr "c" is opc=0xC3 { cy = 0; }
+:setb "c" is opc=0xD3 { cy = 1; }
+:swap "a" is opc=0xC4 { a = ((a & 0x0F) << 4) | ((a >> 4) & 0x0F); }
+
+# Control Flow
+:sjmp rel_tgt  is opc=0x80 ; rel_tgt { goto rel_tgt; }
+:jz   rel_tgt  is opc=0x60 ; rel_tgt { if (a == 0) goto rel_tgt; }
+:jnz  rel_tgt  is opc=0x70 ; rel_tgt { if (a != 0) goto rel_tgt; }
+:jc   rel_tgt  is opc=0x40 ; rel_tgt { if (cy != 0) goto rel_tgt; }
+:jnc  rel_tgt  is opc=0x50 ; rel_tgt { if (cy == 0) goto rel_tgt; }
+:djnz rn, rel_tgt is top5=0x1B & rn ; rel_tgt {
+    rn = rn - 1;
+    if (rn != 0) goto rel_tgt;
+}
+:cjne "a,#"imm8","rel_tgt is opc=0xB4 ; imm8 ; rel_tgt {
+    cy = (a < imm8:1);
+    if (a != imm8:1) goto rel_tgt;
+}
+:ljmp abs16_tgt is opc=0x02 ; abs16_tgt { goto abs16_tgt; }
+:lcall abs16_tgt is opc=0x12 ; abs16_tgt {
+    s = s + 1; *:1 (zext(s)) = (inst_next & 0xFF):1;
+    s = s + 1; *:1 (zext(s)) = ((inst_next >> 8) & 0xFF):1;
+    call abs16_tgt;
+}

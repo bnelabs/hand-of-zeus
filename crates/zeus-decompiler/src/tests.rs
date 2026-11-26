@@ -9,6 +9,7 @@ fn raw(bytes: &[u8], architecture: Architecture) -> Analysis {
         Some(RawOptions {
             architecture,
             base: 0x4000,
+            endian: None,
         }),
     )
     .unwrap()

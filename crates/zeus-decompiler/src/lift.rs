@@ -67,10 +67,7 @@ pub fn lower(
         }
         Architecture::X86 | Architecture::X86_64 => x86::lower(arch, row, &args, previous, frame),
         Architecture::RiscV32 | Architecture::RiscV64 => riscv::lower(arch, row, &args, frame),
-        Architecture::Mips32
-        | Architecture::Mips64
-        | Architecture::Avr
-        | Architecture::Other(_) => None,
+        _ => None,
     }
 }
 
@@ -109,10 +106,7 @@ pub fn condition(
             _ => x86::flag_condition(arch, mnemonic.strip_prefix('j')?, previous, frame),
         },
         Architecture::RiscV32 | Architecture::RiscV64 => riscv::condition(arch, mnemonic, &args),
-        Architecture::Mips32
-        | Architecture::Mips64
-        | Architecture::Avr
-        | Architecture::Other(_) => None,
+        _ => None,
     }
 }
 

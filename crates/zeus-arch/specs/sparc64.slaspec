@@ -1,0 +1,156 @@
+define endian=big;
+define alignment=4;
+define space ram type=ram_space size=8 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=8 [
+    g0 g1 g2 g3 g4 g5 g6 g7
+    o0 o1 o2 o3 o4 o5 o6 o7
+    l0 l1 l2 l3 l4 l5 l6 l7
+    i0 i1 i2 i3 i4 i5 i6 i7
+    y
+];
+define register offset=0x120 size=1 [ icc_n icc_z icc_v icc_c xcc_n xcc_z xcc_v xcc_c ];
+
+define token op32(32)
+    w32 = (0,31) hex
+    op = (30,31)
+    op2 = (22,24)
+    op3 = (19,24)
+    rd = (25,29)
+    rs1 = (14,18)
+    i_bit = (13,13)
+    x_bit = (12,12)
+    rs2 = (0,4)
+    shcnt6 = (0,5)
+    simm13 = (0,12) signed hex
+    imm22 = (0,21) hex
+    disp22 = (0,21) signed hex
+    disp19 = (0,18) signed hex
+    disp30 = (0,29) signed hex
+    cond = (25,28)
+    a_bit = (29,29)
+    cc1 = (20,21)
+    rcond = (25,27)
+    d16hi = (20,21)
+    d16lo = (0,13)
+;
+
+attach variables [ rd rs1 rs2 ] [
+    g0 g1 g2 g3 g4 g5 g6 g7
+    o0 o1 o2 o3 o4 o5 o6 o7
+    l0 l1 l2 l3 l4 l5 l6 l7
+    i0 i1 i2 i3 i4 i5 i6 i7
+];
+
+macro write_rd(val) {
+    local res:8 = val;
+    rd = res;
+    g0 = 0;
+}
+
+macro set_cc_add(a, b, res) {
+    icc_z = (res:4 == 0); icc_n = (res:4 s< 0);
+    icc_c = (res:4 < a:4);
+    icc_v = (((~(a:4 ^ b:4)) & (a:4 ^ res:4)) s< 0);
+    xcc_z = (res == 0); xcc_n = (res s< 0);
+    xcc_c = (res < a);
+    xcc_v = (((~(a ^ b)) & (a ^ res)) s< 0);
+}
+
+macro set_cc_sub(a, b, res) {
+    icc_z = (res:4 == 0); icc_n = (res:4 s< 0);
+    icc_c = (a:4 < b:4);
+    icc_v = (((a:4 ^ b:4) & (a:4 ^ res:4)) s< 0);
+    xcc_z = (res == 0); xcc_n = (res s< 0);
+    xcc_c = (a < b);
+    xcc_v = (((a ^ b) & (a ^ res)) s< 0);
+}
+
+macro test_xcc(c4, out) {
+    out = 0;
+    if (c4 == 8) goto <c_ba>;
+    if (c4 == 9) goto <c_bne>;
+    if (c4 == 1) goto <c_be>;
+    if (c4 == 10) goto <c_bg>;
+    if (c4 == 2) goto <c_ble>;
+    if (c4 == 11) goto <c_bge>;
+    if (c4 == 3) goto <c_bl>;
+    goto <c_done>;
+    <c_ba>  out = 1; goto <c_done>;
+    <c_bne> out = (xcc_z == 0); goto <c_done>;
+    <c_be>  out = (xcc_z != 0); goto <c_done>;
+    <c_bg>  out = ((xcc_z == 0) & (xcc_n == xcc_v)); goto <c_done>;
+    <c_ble> out = ((xcc_z != 0) | (xcc_n != xcc_v)); goto <c_done>;
+    <c_bge> out = (xcc_n == xcc_v); goto <c_done>;
+    <c_bl>  out = (xcc_n != xcc_v);
+    <c_done>
+}
+
+:nop is w32=0x01000000 { }
+:sethi imm22, rd is op=0 & op2=4 & rd!=0 & imm22 { rd = zext(imm22) << 10; }
+
+# ALU & 64-bit Shifts & Multiply
+:add rd, rs1, rs2     is op=2 & op3=0x00 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 + rs2); }
+:add rd, rs1, simm13  is op=2 & op3=0x00 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 + sext(simm13:2)); }
+:addcc rd, rs1, rs2   is op=2 & op3=0x10 & i_bit=0 & rd & rs1 & rs2 { local r:8 = rs1 + rs2; set_cc_add(rs1, rs2, r); write_rd(r); }
+:sub rd, rs1, rs2     is op=2 & op3=0x04 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 - rs2); }
+:sub rd, rs1, simm13  is op=2 & op3=0x04 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 - sext(simm13:2)); }
+:subcc rd, rs1, simm13 is op=2 & op3=0x14 & i_bit=1 & rd & rs1 & simm13 { local s2:8 = sext(simm13:2); local r:8 = rs1 - s2; set_cc_sub(rs1, s2, r); write_rd(r); }
+:and rd, rs1, rs2     is op=2 & op3=0x01 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 & rs2); }
+:or  rd, rs1, rs2     is op=2 & op3=0x02 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 | rs2); }
+:or  rd, rs1, simm13  is op=2 & op3=0x02 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 | sext(simm13:2)); }
+:xor rd, rs1, rs2     is op=2 & op3=0x03 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 ^ rs2); }
+:mulx rd, rs1, rs2    is op=2 & op3=0x09 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 * rs2); }
+:sdivx rd, rs1, rs2   is op=2 & op3=0x2D & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 s/ rs2); }
+:udivx rd, rs1, rs2   is op=2 & op3=0x0D & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 / rs2); }
+:sllx rd, rs1, rs2    is op=2 & op3=0x25 & i_bit=0 & x_bit=1 & rd & rs1 & rs2 { write_rd(rs1 << (rs2 & 63)); }
+:sllx rd, rs1, shcnt6 is op=2 & op3=0x25 & i_bit=1 & x_bit=1 & rd & rs1 & shcnt6 { write_rd(rs1 << shcnt6); }
+:srlx rd, rs1, shcnt6 is op=2 & op3=0x26 & i_bit=1 & x_bit=1 & rd & rs1 & shcnt6 { write_rd(rs1 >> shcnt6); }
+:srax rd, rs1, shcnt6 is op=2 & op3=0x27 & i_bit=1 & x_bit=1 & rd & rs1 & shcnt6 { write_rd(rs1 s>> shcnt6); }
+
+:save rd, rs1, simm13 is op=2 & op3=0x3C & i_bit=1 & rd & rs1 & simm13 {
+    local new_sp:8 = rs1 + sext(simm13:2);
+    i0 = o0; i1 = o1; i2 = o2; i3 = o3; i4 = o4; i5 = o5; i6 = o6; i7 = o7;
+    write_rd(new_sp);
+}
+:restore rd, rs1, rs2 is op=2 & op3=0x3D & i_bit=0 & rd & rs1 & rs2 {
+    local res:8 = rs1 + rs2;
+    o0 = i0; o1 = i1; o2 = i2; o3 = i3; o4 = i4; o5 = i5; o6 = i6; o7 = i7;
+    write_rd(res);
+}
+
+# Loads & Stores (32-bit & 64-bit ldx/stx)
+:ldx "["rs1"+"rs2"],"rd    is op=3 & op3=0x0B & i_bit=0 & rd & rs1 & rs2 { write_rd(*:8 (rs1 + rs2)); }
+:ldx "["rs1"+"simm13"],"rd is op=3 & op3=0x0B & i_bit=1 & rd & rs1 & simm13 { write_rd(*:8 (rs1 + sext(simm13:2))); }
+:lduw "["rs1"+"simm13"],"rd is op=3 & op3=0x00 & i_bit=1 & rd & rs1 & simm13 { write_rd(zext(*:4 (rs1 + sext(simm13:2)))); }
+:ldsw "["rs1"+"simm13"],"rd is op=3 & op3=0x08 & i_bit=1 & rd & rs1 & simm13 { write_rd(sext(*:4 (rs1 + sext(simm13:2)))); }
+:stx rd, "["rs1"+"rs2"]"    is op=3 & op3=0x0E & i_bit=0 & rd & rs1 & rs2 { *:8 (rs1 + rs2) = rd; }
+:stx rd, "["rs1"+"simm13"]" is op=3 & op3=0x0E & i_bit=1 & rd & rs1 & simm13 { *:8 (rs1 + sext(simm13:2)) = rd; }
+:stw rd, "["rs1"+"simm13"]" is op=3 & op3=0x04 & i_bit=1 & rd & rs1 & simm13 { *:4 (rs1 + sext(simm13:2)) = rd:4; }
+
+sp_call_tgt: tgt is disp30 [ tgt = inst_start + (disp30 * 4); ] { export tgt; }
+sp_b22_tgt: tgt  is disp22 [ tgt = inst_start + (disp22 * 4); ] { export tgt; }
+sp_b19_tgt: tgt  is disp19 [ tgt = inst_start + (disp19 * 4); ] { export tgt; }
+
+:call sp_call_tgt is op=1 & sp_call_tgt { o7 = inst_start; delayslot(1); call sp_call_tgt; }
+:ret  is w32=0x81C7E008 { delayslot(1); return [o0]; }
+:retl is w32=0x81C3E008 { delayslot(1); return [o0]; }
+:bpcc cond, sp_b19_tgt is op=0 & op2=1 & a_bit=0 & cc1=2 & cond & sp_b19_tgt {
+    local taken:1 = 0; test_xcc(cond, taken);
+    delayslot(1);
+    if (taken != 0) goto sp_b19_tgt;
+}
+:bcc cond, sp_b22_tgt is op=0 & op2=2 & a_bit=0 & cond & sp_b22_tgt {
+    local taken:1 = 0;
+    if (cond == 8) goto <ba>;
+    if (cond == 9) goto <bne>;
+    if (cond == 1) goto <be>;
+    goto <done>;
+    <ba>  taken = 1; goto <done>;
+    <bne> taken = (icc_z == 0); goto <done>;
+    <be>  taken = (icc_z != 0);
+    <done>
+    delayslot(1);
+    if (taken != 0) goto sp_b22_tgt;
+}

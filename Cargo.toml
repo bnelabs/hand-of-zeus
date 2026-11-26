@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/zeus-core",
+    "crates/zeus-sleigh",
     "crates/zeus-formats",
     "crates/zeus-arch",
     "crates/zeus-ir",
@@ -66,6 +67,7 @@ yaxpeax-arm = "0.5"
 yaxpeax-avr = "0.1"
 
 zeus-core = { path = "crates/zeus-core" }
+zeus-sleigh = { path = "crates/zeus-sleigh" }
 zeus-formats = { path = "crates/zeus-formats" }
 zeus-arch = { path = "crates/zeus-arch" }
 zeus-ir = { path = "crates/zeus-ir" }

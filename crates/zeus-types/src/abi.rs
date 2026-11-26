@@ -12,6 +12,14 @@ pub enum CallingConvention {
     Cdecl,
     Stdcall,
     Fastcall,
+    PowerPcSysV,
+    SuperHAbi,
+    SparcAbi,
+    S390xAbi,
+    XtensaAbi,
+    TriCoreAbi,
+    HexagonAbi,
+    EbpfAbi,
     Unknown,
 }
 
@@ -23,6 +31,14 @@ pub fn default_convention(arch: Architecture, format: &str) -> CallingConvention
         (Architecture::Arm | Architecture::Thumb, _) => CallingConvention::Aapcs32,
         (Architecture::RiscV32 | Architecture::RiscV64, _) => CallingConvention::RiscVLp64,
         (Architecture::X86, _) => CallingConvention::Cdecl,
+        (Architecture::PowerPc32 | Architecture::PowerPc64, _) => CallingConvention::PowerPcSysV,
+        (Architecture::SuperH, _) => CallingConvention::SuperHAbi,
+        (Architecture::Sparc32 | Architecture::Sparc64, _) => CallingConvention::SparcAbi,
+        (Architecture::S390x, _) => CallingConvention::S390xAbi,
+        (Architecture::Xtensa, _) => CallingConvention::XtensaAbi,
+        (Architecture::TriCore, _) => CallingConvention::TriCoreAbi,
+        (Architecture::Hexagon, _) => CallingConvention::HexagonAbi,
+        (Architecture::Ebpf, _) => CallingConvention::EbpfAbi,
         _ => CallingConvention::Unknown,
     }
 }
@@ -35,6 +51,14 @@ pub fn param_registers(conv: CallingConvention) -> &'static [&'static str] {
         CallingConvention::Aapcs32 => &["r0", "r1", "r2", "r3"],
         CallingConvention::RiscVLp64 => &["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"],
         CallingConvention::Fastcall => &["ecx", "edx"],
+        CallingConvention::PowerPcSysV => &["r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"],
+        CallingConvention::SuperHAbi => &["r4", "r5", "r6", "r7"],
+        CallingConvention::SparcAbi => &["o0", "o1", "o2", "o3", "o4", "o5"],
+        CallingConvention::S390xAbi => &["r2", "r3", "r4", "r5", "r6"],
+        CallingConvention::XtensaAbi => &["a2", "a3", "a4", "a5", "a6", "a7"],
+        CallingConvention::TriCoreAbi => &["d4", "d5", "d6", "d7"],
+        CallingConvention::HexagonAbi => &["r0", "r1", "r2", "r3", "r4", "r5"],
+        CallingConvention::EbpfAbi => &["r1", "r2", "r3", "r4", "r5"],
         CallingConvention::Cdecl | CallingConvention::Stdcall | CallingConvention::Unknown => &[],
     }
 }
@@ -43,8 +67,15 @@ pub fn return_register(conv: CallingConvention) -> &'static str {
     match conv {
         CallingConvention::SysVAmd64 | CallingConvention::Win64 => "rax",
         CallingConvention::Aapcs64 => "x0",
-        CallingConvention::Aapcs32 => "r0",
+        CallingConvention::Aapcs32
+        | CallingConvention::SuperHAbi
+        | CallingConvention::HexagonAbi
+        | CallingConvention::EbpfAbi => "r0",
         CallingConvention::RiscVLp64 => "a0",
+        CallingConvention::PowerPcSysV => "r3",
+        CallingConvention::SparcAbi => "o0",
+        CallingConvention::S390xAbi | CallingConvention::TriCoreAbi => "r2",
+        CallingConvention::XtensaAbi => "a2",
         CallingConvention::Cdecl | CallingConvention::Stdcall | CallingConvention::Fastcall => {
             "eax"
         }

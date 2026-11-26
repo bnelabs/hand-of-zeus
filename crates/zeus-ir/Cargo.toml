@@ -9,3 +9,4 @@ description = "Zeus IR (ZIR), control-flow graphs, dominators, SSA form, and opt
 serde.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true
+zeus-sleigh.workspace = true

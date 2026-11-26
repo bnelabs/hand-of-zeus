@@ -273,6 +273,18 @@ pub(crate) fn registers(arch: Architecture) -> (&'static str, Option<&'static st
         Architecture::X86_64 => ("rsp", Some("rbp")),
         Architecture::RiscV32 | Architecture::RiscV64 => ("sp", Some("s0")),
         Architecture::Mips32 | Architecture::Mips64 => ("$sp", Some("$fp")),
+        Architecture::M68k => ("a7", Some("a6")),
+        Architecture::PowerPc32 | Architecture::PowerPc64 => ("r1", Some("r31")),
+        Architecture::SuperH => ("r15", Some("r14")),
+        Architecture::Xtensa => ("a1", Some("a15")),
+        Architecture::TriCore => ("a10", None),
+        Architecture::Sparc32 | Architecture::Sparc64 => ("o6", Some("i6")),
+        Architecture::S390x => ("r15", Some("r11")),
+        Architecture::Hexagon => ("r29", Some("r30")),
+        Architecture::Ebpf => ("r10", None),
+        Architecture::Wasm => ("sp", None),
+        Architecture::Z80 | Architecture::Sm83 => ("sp", Some("ix")),
+        Architecture::Mos6502 | Architecture::Wdc65816 | Architecture::Mcs51 => ("s", None),
         Architecture::Avr | Architecture::Other(_) => ("", None),
     }
 }

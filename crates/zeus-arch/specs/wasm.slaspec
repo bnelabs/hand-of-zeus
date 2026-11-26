@@ -1,0 +1,152 @@
+define endian=little;
+define alignment=1;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=4 [ r0 sp ];
+define register offset=0x10 size=8 [
+    l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11 l12 l13 l14 l15
+];
+
+define token op8(8)
+    opc = (0,7)
+;
+
+define token leb0(8) b0 = (0,7) b0c = (7,7) b0v = (0,6) ;
+define token leb1(8) b1 = (0,7) b1c = (7,7) b1v = (0,6) ;
+define token leb2(8) b2 = (0,7) b2c = (7,7) b2v = (0,6) ;
+define token leb3(8) b3 = (0,7) b3c = (7,7) b3v = (0,6) ;
+
+uleb: val is b0c=0 & b0v [ val = b0v; ] { local v:4 = b0v:4; export v; }
+uleb: val is b0c=1 & b0v ; b1c=0 & b1v [ val = b0v | (b1v * 128); ] {
+    local v:4 = zext(b0v:1) | (zext(b1v:1) << 7); export v;
+}
+uleb: val is b0c=1 & b0v ; b1c=1 & b1v ; b2c=0 & b2v [ val = b0v | (b1v * 128) | (b2v * 16384); ] {
+    local v:4 = zext(b0v:1) | (zext(b1v:1) << 7) | (zext(b2v:1) << 14); export v;
+}
+
+sleb32: val is b0c=0 & b0v [ val = b0v; ] {
+    local v:4 = b0v:4;
+    if ((v & 0x40) == 0) goto <done>;
+    v = v | 0xFFFFFF80;
+    <done>
+    export v;
+}
+sleb32: val is b0c=1 & b0v ; b1c=0 & b1v [ val = b0v | (b1v * 128); ] {
+    local v:4 = zext(b0v:1) | (zext(b1v:1) << 7);
+    if ((v & 0x2000) == 0) goto <done>;
+    v = v | 0xFFFFC000;
+    <done>
+    export v;
+}
+sleb32: val is b0c=1 & b0v ; b1c=1 & b1v ; b2c=0 & b2v [ val = b0v | (b1v * 128) | (b2v * 16384); ] {
+    local v:4 = zext(b0v:1) | (zext(b1v:1) << 7) | (zext(b2v:1) << 14);
+    if ((v & 0x100000) == 0) goto <done>;
+    v = v | 0xFFE00000;
+    <done>
+    export v;
+}
+
+sleb64: val is b0c=0 & b0v [ val = b0v; ] {
+    local v:8 = zext(b0v:1);
+    if ((v & 0x40) == 0) goto <done>;
+    v = v | 0xFFFFFFFFFFFFFF80;
+    <done>
+    export v;
+}
+sleb64: val is b0c=1 & b0v ; b1c=0 & b1v [ val = b0v | (b1v * 128); ] {
+    local v:8 = zext(b0v:1) | (zext(b1v:1) << 7);
+    if ((v & 0x2000) == 0) goto <done>;
+    v = v | 0xFFFFFFFFFFFFC000;
+    <done>
+    export v;
+}
+
+local_var: "l"b0v is b0c=0 & b0v=0 { export l0; }
+local_var: "l"b0v is b0c=0 & b0v=1 { export l1; }
+local_var: "l"b0v is b0c=0 & b0v=2 { export l2; }
+local_var: "l"b0v is b0c=0 & b0v=3 { export l3; }
+local_var: "l"b0v is b0c=0 & b0v=4 { export l4; }
+local_var: "l"b0v is b0c=0 & b0v=5 { export l5; }
+local_var: "l"b0v is b0c=0 & b0v=6 { export l6; }
+local_var: "l"b0v is b0c=0 & b0v=7 { export l7; }
+
+macro push8(v) {
+    sp = sp - 8;
+    *:8 sp = v;
+}
+macro push32(v) {
+    sp = sp - 8;
+    *:8 sp = zext(v);
+}
+macro pop32(dst) {
+    dst = *:4 sp;
+    sp = sp + 8;
+}
+macro pop64(dst) {
+    dst = *:8 sp;
+    sp = sp + 8;
+}
+
+:nop    is opc=0x01 { }
+:end    is opc=0x0B { r0 = *:4 sp; return [r0]; }
+:return is opc=0x0F { r0 = *:4 sp; return [r0]; }
+:drop   is opc=0x1A { sp = sp + 8; }
+:select is opc=0x1B {
+    local c:4 = 0; pop32(c);
+    local v2:8 = 0; pop64(v2);
+    local v1:8 = 0; pop64(v1);
+    if (c == 0) goto <sec>;
+    push8(v1); goto <done>;
+    <sec>
+    push8(v2);
+    <done>
+}
+
+:local.get local_var is opc=0x20 ; local_var { push8(local_var); }
+:local.set local_var is opc=0x21 ; local_var { pop64(local_var); }
+:local.tee local_var is opc=0x22 ; local_var { local_var = *:8 sp; }
+
+:i32.const sleb32 is opc=0x41 ; sleb32 { push32(sleb32); }
+:i64.const sleb64 is opc=0x42 ; sleb64 { push8(sleb64); }
+
+:i32.load "align="a",off="off  is opc=0x28 ; a:uleb ; off:uleb { local p:4=0; pop32(p); push32(*:4 (p + off)); }
+:i64.load "align="a",off="off  is opc=0x29 ; a:uleb ; off:uleb { local p:4=0; pop32(p); push8(*:8 (p + off)); }
+:i32.store "align="a",off="off is opc=0x36 ; a:uleb ; off:uleb { local v:4=0; pop32(v); local p:4=0; pop32(p); *:4 (p + off) = v; }
+:i64.store "align="a",off="off is opc=0x37 ; a:uleb ; off:uleb { local v:8=0; pop64(v); local p:4=0; pop32(p); *:8 (p + off) = v; }
+
+# i32 arithmetic & comparisons
+:i32.eqz   is opc=0x45 { local a:4=0; pop32(a); push32(zext(a == 0)); }
+:i32.eq    is opc=0x46 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(zext(a == b)); }
+:i32.ne    is opc=0x47 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(zext(a != b)); }
+:i32.lt_s  is opc=0x48 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(zext(a s< b)); }
+:i32.lt_u  is opc=0x49 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(zext(a < b)); }
+:i32.gt_s  is opc=0x4A { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(zext(a s> b)); }
+:i32.gt_u  is opc=0x4B { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(zext(a > b)); }
+:i32.le_s  is opc=0x4C { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(zext(a s<= b)); }
+:i32.ge_s  is opc=0x4E { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(zext(a s>= b)); }
+
+:i32.add   is opc=0x6A { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a + b); }
+:i32.sub   is opc=0x6B { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a - b); }
+:i32.mul   is opc=0x6C { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a * b); }
+:i32.div_s is opc=0x6D { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a s/ b); }
+:i32.div_u is opc=0x6E { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a / b); }
+:i32.rem_s is opc=0x6F { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a s% b); }
+:i32.rem_u is opc=0x70 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a % b); }
+:i32.and   is opc=0x71 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a & b); }
+:i32.or    is opc=0x72 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a | b); }
+:i32.xor   is opc=0x73 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a ^ b); }
+:i32.shl   is opc=0x74 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a << (b & 31)); }
+:i32.shr_s is opc=0x75 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a s>> (b & 31)); }
+:i32.shr_u is opc=0x76 { local b:4=0; pop32(b); local a:4=0; pop32(a); push32(a >> (b & 31)); }
+
+# i64 arithmetic
+:i64.add   is opc=0x7C { local b:8=0; pop64(b); local a:8=0; pop64(a); push8(a + b); }
+:i64.sub   is opc=0x7D { local b:8=0; pop64(b); local a:8=0; pop64(a); push8(a - b); }
+:i64.mul   is opc=0x7E { local b:8=0; pop64(b); local a:8=0; pop64(a); push8(a * b); }
+:i64.and   is opc=0x83 { local b:8=0; pop64(b); local a:8=0; pop64(a); push8(a & b); }
+:i64.or    is opc=0x84 { local b:8=0; pop64(b); local a:8=0; pop64(a); push8(a | b); }
+:i64.xor   is opc=0x85 { local b:8=0; pop64(b); local a:8=0; pop64(a); push8(a ^ b); }
+:i64.shl   is opc=0x86 { local b:8=0; pop64(b); local a:8=0; pop64(a); push8(a << (b & 63)); }
+:i64.shr_s is opc=0x87 { local b:8=0; pop64(b); local a:8=0; pop64(a); push8(a s>> (b & 63)); }
+:i64.shr_u is opc=0x88 { local b:8=0; pop64(b); local a:8=0; pop64(a); push8(a >> (b & 63)); }

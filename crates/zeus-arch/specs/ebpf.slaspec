@@ -1,0 +1,291 @@
+define endian=little;
+define alignment=8;
+define space ram type=ram_space size=8 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=8 [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10
+];
+
+define token op64(64)
+    imm32 = (32,63) signed hex
+    off16 = (16,31) signed hex
+    src = (12,15)
+    dst = (8,11)
+    op = (0,7)
+    op_code = (4,7)
+    op_src = (3,3)
+    op_cls = (0,2)
+;
+
+define token imm64_ext(64)
+    imm_hi = (32,63) hex
+    res_hi = (0,31)
+;
+
+attach variables [ dst src ] [ r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 _ _ _ _ _ ];
+
+# 64-bit ALU imm (cls=7, src=0)
+:mov dst, imm32 is op_cls=7 & op_src=0 & op_code=0xb & dst & imm32 & off16=0 {
+    dst = sext(imm32:4);
+}
+:add dst, imm32 is op_cls=7 & op_src=0 & op_code=0x0 & dst & imm32 & off16=0 {
+    dst = dst + sext(imm32:4);
+}
+:sub dst, imm32 is op_cls=7 & op_src=0 & op_code=0x1 & dst & imm32 & off16=0 {
+    dst = dst - sext(imm32:4);
+}
+:mul dst, imm32 is op_cls=7 & op_src=0 & op_code=0x2 & dst & imm32 & off16=0 {
+    dst = dst * sext(imm32:4);
+}
+:div dst, imm32 is op_cls=7 & op_src=0 & op_code=0x3 & dst & imm32 & off16=0 {
+    dst = dst / sext(imm32:4);
+}
+:or dst, imm32 is op_cls=7 & op_src=0 & op_code=0x4 & dst & imm32 & off16=0 {
+    dst = dst | sext(imm32:4);
+}
+:and dst, imm32 is op_cls=7 & op_src=0 & op_code=0x5 & dst & imm32 & off16=0 {
+    dst = dst & sext(imm32:4);
+}
+:lsh dst, imm32 is op_cls=7 & op_src=0 & op_code=0x6 & dst & imm32 & off16=0 {
+    dst = dst << (imm32 & 63);
+}
+:rsh dst, imm32 is op_cls=7 & op_src=0 & op_code=0x7 & dst & imm32 & off16=0 {
+    dst = dst >> (imm32 & 63);
+}
+:neg dst is op_cls=7 & op_src=0 & op_code=0x8 & dst & off16=0 & imm32=0 {
+    dst = -dst;
+}
+:mod dst, imm32 is op_cls=7 & op_src=0 & op_code=0x9 & dst & imm32 & off16=0 {
+    dst = dst % sext(imm32:4);
+}
+:xor dst, imm32 is op_cls=7 & op_src=0 & op_code=0xa & dst & imm32 & off16=0 {
+    dst = dst ^ sext(imm32:4);
+}
+:arsh dst, imm32 is op_cls=7 & op_src=0 & op_code=0xc & dst & imm32 & off16=0 {
+    dst = dst s>> (imm32 & 63);
+}
+
+# 64-bit ALU reg (cls=7, src=1)
+:mov dst, src is op_cls=7 & op_src=1 & op_code=0xb & dst & src & off16=0 & imm32=0 {
+    dst = src;
+}
+:add dst, src is op_cls=7 & op_src=1 & op_code=0x0 & dst & src & off16=0 & imm32=0 {
+    dst = dst + src;
+}
+:sub dst, src is op_cls=7 & op_src=1 & op_code=0x1 & dst & src & off16=0 & imm32=0 {
+    dst = dst - src;
+}
+:mul dst, src is op_cls=7 & op_src=1 & op_code=0x2 & dst & src & off16=0 & imm32=0 {
+    dst = dst * src;
+}
+:div dst, src is op_cls=7 & op_src=1 & op_code=0x3 & dst & src & off16=0 & imm32=0 {
+    dst = dst / src;
+}
+:or dst, src is op_cls=7 & op_src=1 & op_code=0x4 & dst & src & off16=0 & imm32=0 {
+    dst = dst | src;
+}
+:and dst, src is op_cls=7 & op_src=1 & op_code=0x5 & dst & src & off16=0 & imm32=0 {
+    dst = dst & src;
+}
+:lsh dst, src is op_cls=7 & op_src=1 & op_code=0x6 & dst & src & off16=0 & imm32=0 {
+    dst = dst << (src & 63);
+}
+:rsh dst, src is op_cls=7 & op_src=1 & op_code=0x7 & dst & src & off16=0 & imm32=0 {
+    dst = dst >> (src & 63);
+}
+:mod dst, src is op_cls=7 & op_src=1 & op_code=0x9 & dst & src & off16=0 & imm32=0 {
+    dst = dst % src;
+}
+:xor dst, src is op_cls=7 & op_src=1 & op_code=0xa & dst & src & off16=0 & imm32=0 {
+    dst = dst ^ src;
+}
+:arsh dst, src is op_cls=7 & op_src=1 & op_code=0xc & dst & src & off16=0 & imm32=0 {
+    dst = dst s>> (src & 63);
+}
+
+# 32-bit ALU imm/reg (cls=4)
+:mov32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0xb & dst & imm32 & off16=0 {
+    dst = zext(imm32:4);
+}
+:add32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0x0 & dst & imm32 & off16=0 {
+    local t:4 = dst:4 + imm32:4;
+    dst = zext(t);
+}
+:sub32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0x1 & dst & imm32 & off16=0 {
+    local t:4 = dst:4 - imm32:4;
+    dst = zext(t);
+}
+:or32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0x4 & dst & imm32 & off16=0 {
+    local t:4 = dst:4 | imm32:4;
+    dst = zext(t);
+}
+:and32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0x5 & dst & imm32 & off16=0 {
+    local t:4 = dst:4 & imm32:4;
+    dst = zext(t);
+}
+:lsh32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0x6 & dst & imm32 & off16=0 {
+    local t:4 = dst:4 << (imm32:4 & 31);
+    dst = zext(t);
+}
+:rsh32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0x7 & dst & imm32 & off16=0 {
+    local t:4 = dst:4 >> (imm32:4 & 31);
+    dst = zext(t);
+}
+:xor32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0xa & dst & imm32 & off16=0 {
+    local t:4 = dst:4 ^ imm32:4;
+    dst = zext(t);
+}
+:mov32 dst, src is op_cls=4 & op_src=1 & op_code=0xb & dst & src & off16=0 & imm32=0 {
+    dst = zext(src:4);
+}
+:add32 dst, src is op_cls=4 & op_src=1 & op_code=0x0 & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 + src:4;
+    dst = zext(t);
+}
+:sub32 dst, src is op_cls=4 & op_src=1 & op_code=0x1 & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 - src:4;
+    dst = zext(t);
+}
+:or32 dst, src is op_cls=4 & op_src=1 & op_code=0x4 & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 | src:4;
+    dst = zext(t);
+}
+:and32 dst, src is op_cls=4 & op_src=1 & op_code=0x5 & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 & src:4;
+    dst = zext(t);
+}
+:xor32 dst, src is op_cls=4 & op_src=1 & op_code=0xa & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 ^ src:4;
+    dst = zext(t);
+}
+
+# Memory load/store (cls=1: LDX, cls=2: ST, cls=3: STX, cls=0: LDDW)
+:lddw dst, imm_hi is op=0x18 & dst & off16=0 & imm32 ; imm_hi & res_hi=0 {
+    dst = (zext(imm_hi:4) << 32) | zext(imm32:4);
+}
+:ldxb dst, [src + off16] is op=0x71 & dst & src & off16 & imm32=0 {
+    dst = zext(*:1 (src + sext(off16:2)));
+}
+:ldxh dst, [src + off16] is op=0x69 & dst & src & off16 & imm32=0 {
+    dst = zext(*:2 (src + sext(off16:2)));
+}
+:ldxw dst, [src + off16] is op=0x61 & dst & src & off16 & imm32=0 {
+    dst = zext(*:4 (src + sext(off16:2)));
+}
+:ldxdw dst, [src + off16] is op=0x79 & dst & src & off16 & imm32=0 {
+    dst = *:8 (src + sext(off16:2));
+}
+:stb [dst + off16], imm32 is op=0x72 & dst & src=0 & off16 & imm32 {
+    *:1 (dst + sext(off16:2)) = imm32:1;
+}
+:sth [dst + off16], imm32 is op=0x6a & dst & src=0 & off16 & imm32 {
+    *:2 (dst + sext(off16:2)) = imm32:2;
+}
+:stw [dst + off16], imm32 is op=0x62 & dst & src=0 & off16 & imm32 {
+    *:4 (dst + sext(off16:2)) = imm32:4;
+}
+:stdw [dst + off16], imm32 is op=0x7a & dst & src=0 & off16 & imm32 {
+    *:8 (dst + sext(off16:2)) = sext(imm32:4);
+}
+:stxb [dst + off16], src is op=0x73 & dst & src & off16 & imm32=0 {
+    *:1 (dst + sext(off16:2)) = src:1;
+}
+:stxh [dst + off16], src is op=0x6b & dst & src & off16 & imm32=0 {
+    *:2 (dst + sext(off16:2)) = src:2;
+}
+:stxw [dst + off16], src is op=0x63 & dst & src & off16 & imm32=0 {
+    *:4 (dst + sext(off16:2)) = src:4;
+}
+:stxdw [dst + off16], src is op=0x7b & dst & src & off16 & imm32=0 {
+    *:8 (dst + sext(off16:2)) = src;
+}
+
+# Jump / Branch (cls=5)
+jrel: target is off16 [ target = inst_next + off16 * 8; ] {
+    export target;
+}
+
+:ja jrel is op=0x05 & dst=0 & src=0 & jrel & imm32=0 {
+    goto jrel;
+}
+:jeq dst, imm32, jrel is op=0x15 & dst & src=0 & jrel & imm32 {
+    if (dst == sext(imm32:4)) goto jrel;
+}
+:jgt dst, imm32, jrel is op=0x25 & dst & src=0 & jrel & imm32 {
+    if (dst > sext(imm32:4)) goto jrel;
+}
+:jge dst, imm32, jrel is op=0x35 & dst & src=0 & jrel & imm32 {
+    if (dst >= sext(imm32:4)) goto jrel;
+}
+:jset dst, imm32, jrel is op=0x45 & dst & src=0 & jrel & imm32 {
+    if ((dst & sext(imm32:4)) != 0) goto jrel;
+}
+:jne dst, imm32, jrel is op=0x55 & dst & src=0 & jrel & imm32 {
+    if (dst != sext(imm32:4)) goto jrel;
+}
+:jsgt dst, imm32, jrel is op=0x65 & dst & src=0 & jrel & imm32 {
+    if (dst s> sext(imm32:4)) goto jrel;
+}
+:jsge dst, imm32, jrel is op=0x75 & dst & src=0 & jrel & imm32 {
+    if (dst s>= sext(imm32:4)) goto jrel;
+}
+:jlt dst, imm32, jrel is op=0xa5 & dst & src=0 & jrel & imm32 {
+    if (dst < sext(imm32:4)) goto jrel;
+}
+:jle dst, imm32, jrel is op=0xb5 & dst & src=0 & jrel & imm32 {
+    if (dst <= sext(imm32:4)) goto jrel;
+}
+:jslt dst, imm32, jrel is op=0xc5 & dst & src=0 & jrel & imm32 {
+    if (dst s< sext(imm32:4)) goto jrel;
+}
+:jsle dst, imm32, jrel is op=0xd5 & dst & src=0 & jrel & imm32 {
+    if (dst s<= sext(imm32:4)) goto jrel;
+}
+
+:jeq dst, src, jrel is op=0x1d & dst & src & jrel & imm32=0 {
+    if (dst == src) goto jrel;
+}
+:jgt dst, src, jrel is op=0x2d & dst & src & jrel & imm32=0 {
+    if (dst > src) goto jrel;
+}
+:jge dst, src, jrel is op=0x3d & dst & src & jrel & imm32=0 {
+    if (dst >= src) goto jrel;
+}
+:jset dst, src, jrel is op=0x4d & dst & src & jrel & imm32=0 {
+    if ((dst & src) != 0) goto jrel;
+}
+:jne dst, src, jrel is op=0x5d & dst & src & jrel & imm32=0 {
+    if (dst != src) goto jrel;
+}
+:jsgt dst, src, jrel is op=0x6d & dst & src & jrel & imm32=0 {
+    if (dst s> src) goto jrel;
+}
+:jsge dst, src, jrel is op=0x7d & dst & src & jrel & imm32=0 {
+    if (dst s>= src) goto jrel;
+}
+:jlt dst, src, jrel is op=0xad & dst & src & jrel & imm32=0 {
+    if (dst < src) goto jrel;
+}
+:jle dst, src, jrel is op=0xbd & dst & src & jrel & imm32=0 {
+    if (dst <= src) goto jrel;
+}
+:jslt dst, src, jrel is op=0xcd & dst & src & jrel & imm32=0 {
+    if (dst s< src) goto jrel;
+}
+:jsle dst, src, jrel is op=0xdd & dst & src & jrel & imm32=0 {
+    if (dst s<= src) goto jrel;
+}
+
+call_rel: target is imm32 [ target = inst_next + imm32 * 8; ] {
+    export target;
+}
+:call call_rel is op=0x85 & dst=0 & src=1 & off16=0 & call_rel {
+    call call_rel;
+}
+:call imm32 is op=0x85 & dst=0 & src=0 & off16=0 & imm32 {
+    call [imm32];
+}
+:exit is op=0x95 & dst=0 & src=0 & off16=0 & imm32=0 {
+    return [r0];
+}

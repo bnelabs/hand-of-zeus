@@ -1,7 +1,9 @@
+use crate::mapping::MemoryBank;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -16,11 +18,28 @@ pub enum Architecture {
     Mips32,
     Mips64,
     Avr,
+    Mos6502,
+    Wdc65816,
+    Z80,
+    Sm83,
+    M68k,
+    PowerPc32,
+    PowerPc64,
+    SuperH,
+    Xtensa,
+    TriCore,
+    Mcs51,
+    Sparc32,
+    Sparc64,
+    S390x,
+    Hexagon,
+    Ebpf,
+    Wasm,
     Other(u32),
 }
 
 impl Architecture {
-    pub const RAW: [Self; 10] = [
+    pub const RAW: [Self; 27] = [
         Self::Arm64,
         Self::Arm,
         Self::Thumb,
@@ -31,6 +50,23 @@ impl Architecture {
         Self::Mips32,
         Self::Mips64,
         Self::Avr,
+        Self::Mos6502,
+        Self::Wdc65816,
+        Self::Z80,
+        Self::Sm83,
+        Self::M68k,
+        Self::PowerPc32,
+        Self::PowerPc64,
+        Self::SuperH,
+        Self::Xtensa,
+        Self::TriCore,
+        Self::Mcs51,
+        Self::Sparc32,
+        Self::Sparc64,
+        Self::S390x,
+        Self::Hexagon,
+        Self::Ebpf,
+        Self::Wasm,
     ];
 
     pub fn label(self) -> &'static str {
@@ -45,24 +81,97 @@ impl Architecture {
             Self::Mips32 => "MIPS32",
             Self::Mips64 => "MIPS64",
             Self::Avr => "AVR",
+            Self::Mos6502 => "6502",
+            Self::Wdc65816 => "65C816",
+            Self::Z80 => "Z80",
+            Self::Sm83 => "SM83 (Game Boy)",
+            Self::M68k => "m68k",
+            Self::PowerPc32 => "PowerPC 32",
+            Self::PowerPc64 => "PowerPC 64",
+            Self::SuperH => "SuperH",
+            Self::Xtensa => "Xtensa",
+            Self::TriCore => "TriCore",
+            Self::Mcs51 => "8051",
+            Self::Sparc32 => "SPARC 32",
+            Self::Sparc64 => "SPARC 64",
+            Self::S390x => "s390x",
+            Self::Hexagon => "Hexagon",
+            Self::Ebpf => "eBPF",
+            Self::Wasm => "WebAssembly",
             Self::Other(_) => "Unknown CPU",
         }
     }
 
     pub fn bits(self) -> u8 {
         match self {
-            Self::Arm64 | Self::X86_64 | Self::RiscV64 | Self::Mips64 => 64,
-            Self::Avr => 16,
+            Self::Arm64
+            | Self::X86_64
+            | Self::RiscV64
+            | Self::Mips64
+            | Self::PowerPc64
+            | Self::Sparc64
+            | Self::S390x
+            | Self::Ebpf => 64,
+            Self::Avr | Self::Mos6502 | Self::Wdc65816 | Self::Z80 | Self::Sm83 | Self::Mcs51 => 16,
             _ => 32,
+        }
+    }
+
+    pub fn default_endian(self) -> Endian {
+        match self {
+            Self::M68k
+            | Self::PowerPc32
+            | Self::PowerPc64
+            | Self::Sparc32
+            | Self::Sparc64
+            | Self::S390x => Endian::Big,
+            _ => Endian::Little,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "arm64" | "aarch64" => Some(Self::Arm64),
+            "arm" | "arm32" | "armv7" => Some(Self::Arm),
+            "thumb" | "thumb2" => Some(Self::Thumb),
+            "x86" | "i386" | "x86_32" => Some(Self::X86),
+            "x86_64" | "x86-64" | "amd64" | "x64" => Some(Self::X86_64),
+            "riscv32" | "rv32" => Some(Self::RiscV32),
+            "riscv64" | "rv64" | "riscv" => Some(Self::RiscV64),
+            "mips32" | "mips" => Some(Self::Mips32),
+            "mips64" => Some(Self::Mips64),
+            "avr" => Some(Self::Avr),
+            "6502" | "mos6502" => Some(Self::Mos6502),
+            "65816" | "65c816" | "wdc65816" => Some(Self::Wdc65816),
+            "z80" => Some(Self::Z80),
+            "sm83" | "gb" | "gameboy" => Some(Self::Sm83),
+            "m68k" | "68k" | "68000" => Some(Self::M68k),
+            "ppc" | "ppc32" | "powerpc" | "powerpc32" => Some(Self::PowerPc32),
+            "ppc64" | "powerpc64" => Some(Self::PowerPc64),
+            "sh" | "sh2" | "sh4" | "superh" => Some(Self::SuperH),
+            "xtensa" | "esp32" => Some(Self::Xtensa),
+            "tricore" => Some(Self::TriCore),
+            "8051" | "mcs51" => Some(Self::Mcs51),
+            "sparc" | "sparc32" => Some(Self::Sparc32),
+            "sparc64" | "sparcv9" => Some(Self::Sparc64),
+            "s390x" | "s390" => Some(Self::S390x),
+            "hexagon" | "q6" => Some(Self::Hexagon),
+            "ebpf" | "bpf" => Some(Self::Ebpf),
+            "wasm" | "webassembly" => Some(Self::Wasm),
+            _ => None,
         }
     }
 
     pub fn macho(cpu: u32) -> Self {
         match cpu {
+            6 => Self::M68k,
             7 => Self::X86,
             0x01000007 => Self::X86_64,
             12 => Self::Arm,
             0x0100000c => Self::Arm64,
+            18 => Self::PowerPc32,
+            0x01000012 => Self::PowerPc64,
             _ => Self::Other(cpu),
         }
     }
@@ -85,6 +194,15 @@ pub struct Slice {
 pub struct RawOptions {
     pub architecture: Architecture,
     pub base: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endian: Option<Endian>,
+}
+
+impl RawOptions {
+    pub fn resolved_endian(self) -> Endian {
+        self.endian
+            .unwrap_or_else(|| self.architecture.default_endian())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -97,18 +215,27 @@ pub struct Section {
     pub file_size: usize,
     pub executable: bool,
     pub writable: bool,
+    /// Optional owned/decompressed/byte-swapped bytes overriding `file[offset..offset+file_size]`.
+    pub data: Option<Arc<[u8]>>,
 }
 
 impl Section {
+    pub fn backed_size(&self) -> usize {
+        self.data.as_ref().map_or(self.file_size, |d| d.len())
+    }
+
     pub fn contains(&self, address: u64) -> bool {
         address >= self.address && address - self.address < self.size
     }
 
     pub fn contains_file_address(&self, address: u64) -> bool {
-        address >= self.address && address - self.address < self.file_size as u64
+        address >= self.address && address - self.address < self.backed_size() as u64
     }
 
-    pub fn bytes<'a>(&self, file: &'a [u8]) -> &'a [u8] {
+    pub fn bytes<'a>(&'a self, file: &'a [u8]) -> &'a [u8] {
+        if let Some(data) = &self.data {
+            return data.as_ref();
+        }
         file.get(self.offset..self.offset.saturating_add(self.file_size))
             .unwrap_or_default()
     }
@@ -194,6 +321,7 @@ pub struct Layout {
     pub slices: Vec<Slice>,
     pub slice_index: usize,
     pub raw: Option<RawOptions>,
+    pub banks: Vec<MemoryBank>,
 }
 
 impl Layout {
@@ -229,6 +357,7 @@ impl Layout {
             slices: Vec::new(),
             slice_index: 0,
             raw: None,
+            banks: Vec::new(),
         }
     }
 
@@ -242,7 +371,7 @@ impl Layout {
         let section = self
             .sections
             .iter()
-            .find(|s| s.contains_file_address(address))?;
+            .find(|s| s.data.is_none() && s.contains_file_address(address))?;
         Some(self.slice.start + section.offset + (address - section.address) as usize)
     }
 
@@ -251,7 +380,7 @@ impl Layout {
         let section = self
             .sections
             .iter()
-            .find(|s| local >= s.offset && local - s.offset < s.file_size)?;
+            .find(|s| s.data.is_none() && local >= s.offset && local - s.offset < s.file_size)?;
         Some(section.address + (local - section.offset) as u64)
     }
 
@@ -271,6 +400,7 @@ impl Layout {
             file_size: length,
             executable: false,
             writable: false,
+            data: None,
         });
         layout
     }

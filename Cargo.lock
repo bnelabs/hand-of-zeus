@@ -6697,6 +6697,7 @@ dependencies = [
 name = "zeus-agent"
 version = "0.2.0"
 dependencies = [
+ "lz4_flex",
  "serde",
  "serde_json",
  "zeus-analysis",
@@ -6706,7 +6707,9 @@ dependencies = [
  "zeus-dynamic",
  "zeus-firmware",
  "zeus-formats",
+ "zeus-ir",
  "zeus-script",
+ "zeus-sleigh",
  "zeus-types",
 ]
 
@@ -6740,6 +6743,7 @@ dependencies = [
  "yaxpeax-arm",
  "yaxpeax-avr",
  "zeus-core",
+ "zeus-sleigh",
 ]
 
 [[package]]
@@ -6810,6 +6814,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "gimli 0.34.0",
+ "lz4_flex",
  "memchr",
  "msvc-demangler",
  "pdb",
@@ -6827,6 +6832,7 @@ dependencies = [
  "serde",
  "zeus-arch",
  "zeus-core",
+ "zeus-sleigh",
 ]
 
 [[package]]
@@ -6845,6 +6851,16 @@ dependencies = [
  "zeus-dynamic",
  "zeus-firmware",
  "zeus-types",
+]
+
+[[package]]
+name = "zeus-sleigh"
+version = "0.2.0"
+dependencies = [
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "zeus-core",
 ]
 
 [[package]]

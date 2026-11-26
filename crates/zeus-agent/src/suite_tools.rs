@@ -1179,3 +1179,237 @@ pub(crate) fn run_metadata(document: &Document) -> ToolResult {
         })).collect::<Vec<_>>()
     }))
 }
+
+pub(crate) fn run_banks(document: &Document) -> ToolResult {
+    let banks: Vec<Value> = document
+        .analysis
+        .layout
+        .banks
+        .iter()
+        .map(|bank| {
+            json!({
+                "id": bank.id,
+                "name": bank.name,
+                "group": bank.group,
+                "virtual_base": format!("0x{:X}", bank.virtual_base),
+                "size": bank.size,
+                "file_offset": bank.file_offset,
+                "file_size": bank.file_size,
+                "executable": bank.executable,
+                "writable": bank.writable,
+                "active": bank.active,
+                "overlay": bank.overlay,
+                "linear_base": bank.linear_base.map(|addr| format!("0x{addr:X}")),
+                "controller": bank.controller,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "count": banks.len(),
+        "banks": banks
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MapBankArgs {
+    pub action: String,
+    pub id: u16,
+    pub virtual_base: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub file_offset: Option<usize>,
+    #[serde(default)]
+    pub file_size: Option<usize>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub executable: Option<bool>,
+    #[serde(default)]
+    pub writable: Option<bool>,
+    #[serde(default)]
+    pub active: Option<bool>,
+    #[serde(default)]
+    pub overlay: Option<bool>,
+    #[serde(default)]
+    pub linear_base: Option<String>,
+}
+
+pub(crate) fn run_map_bank(
+    document: &mut Arc<Document>,
+    revision: &mut u64,
+    cached_code: &mut Option<(u64, Result<zeus_decompiler::Pseudocode, &'static str>)>,
+    args: MapBankArgs,
+) -> ToolResult {
+    let vbase = evidence::address(&args.virtual_base)?;
+    let doc = Arc::make_mut(document);
+    match args.action.as_str() {
+        "switch" => {
+            let mut found = false;
+            let mut window_size = 0u64;
+            for bank in &doc.analysis.layout.banks {
+                if bank.virtual_base == vbase && bank.id == args.id {
+                    found = true;
+                    window_size = bank.size;
+                    break;
+                }
+            }
+            if !found {
+                return Err(format!(
+                    "No bank {} registered at virtual base 0x{vbase:X}.",
+                    args.id
+                ));
+            }
+            for bank in &mut doc.analysis.layout.banks {
+                if bank.virtual_base == vbase && bank.size == window_size {
+                    bank.active = bank.id == args.id;
+                }
+            }
+            *revision += 1;
+            *cached_code = None;
+            run_banks(document)
+        }
+        "add" => {
+            let size = args
+                .size
+                .filter(|&s| s > 0)
+                .ok_or("Provide positive `size` when adding a bank.")?;
+            let file_offset = args.file_offset.unwrap_or(0);
+            let file_size = args
+                .file_size
+                .unwrap_or_else(|| usize::try_from(size).unwrap_or(0));
+            let active = args.active.unwrap_or(true);
+            let linear_base = args
+                .linear_base
+                .as_deref()
+                .map(evidence::address)
+                .transpose()?;
+            if active {
+                for existing in &mut doc.analysis.layout.banks {
+                    if existing.virtual_base == vbase && existing.size == size {
+                        existing.active = false;
+                    }
+                }
+            }
+            doc.analysis
+                .layout
+                .banks
+                .push(zeus_core::mapping::MemoryBank {
+                    id: args.id,
+                    name: args.name.unwrap_or_else(|| format!("bank_{}", args.id)),
+                    group: args.group.unwrap_or_else(|| "Bank".into()),
+                    virtual_base: vbase,
+                    size,
+                    file_offset,
+                    file_size,
+                    executable: args.executable.unwrap_or(true),
+                    writable: args.writable.unwrap_or(false),
+                    active,
+                    overlay: args.overlay.unwrap_or(false),
+                    linear_base,
+                    controller: zeus_core::mapping::BankController::Custom,
+                });
+            *revision += 1;
+            *cached_code = None;
+            run_banks(document)
+        }
+        other => Err(format!(
+            "Unknown map_bank action '{other}'. Use 'add' or 'switch'."
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SleighCompileArgs {
+    pub source: String,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub hex: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub endian: Option<String>,
+    #[serde(default)]
+    pub context: Option<u32>,
+}
+
+pub(crate) fn run_sleigh_compile(args: SleighCompileArgs) -> ToolResult {
+    let format = args.format.as_deref().unwrap_or("slaspec");
+    let engine = match format {
+        "slaspec" => zeus_sleigh::SleighEngine::from_slaspec(&args.source)?,
+        "sla_xml" => zeus_sleigh::SleighEngine::from_sla_xml(&args.source)?,
+        other => {
+            return Err(format!(
+                "Unknown SLEIGH format '{other}' (use 'slaspec' or 'sla_xml')."
+            ));
+        }
+    };
+    let endian = match args
+        .endian
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        None => engine.spec.endian,
+        Some("little" | "le") => zeus_core::arch::Endian::Little,
+        Some("big" | "be") => zeus_core::arch::Endian::Big,
+        Some(other) => return Err(format!("Unknown endian '{other}'.")),
+    };
+    let mut instructions = Vec::new();
+    let mut zir_insns = Vec::new();
+    if let Some(hex_str) = args.hex.as_deref() {
+        let cleaned: String = hex_str.chars().filter(|c| !c.is_whitespace()).collect();
+        if !cleaned.len().is_multiple_of(2) {
+            return Err("Hex byte string must have an even number of digits.".into());
+        }
+        let mut bytes = Vec::with_capacity(cleaned.len() / 2);
+        for chunk in cleaned.as_bytes().as_chunks::<2>().0 {
+            let s = std::str::from_utf8(chunk).unwrap();
+            let b = u8::from_str_radix(s, 16).map_err(|_| format!("Invalid hex byte '{s}'."))?;
+            bytes.push(b);
+        }
+        let base = args
+            .address
+            .as_deref()
+            .map(evidence::address)
+            .transpose()?
+            .unwrap_or(0);
+        let mut off = 0usize;
+        let mut ctx = args.context.unwrap_or(0);
+        let mut seq = 0u64;
+        let mut temps = BTreeMap::new();
+        while off < bytes.len() {
+            let addr = base.wrapping_add(off as u64);
+            let Some(lifted) = engine.lift(&bytes[off..], addr, Some(endian), ctx) else {
+                break;
+            };
+            ctx = lifted.decoded.context_out;
+            let sz = usize::from(lifted.decoded.size).max(1);
+            zeus_ir::sleigh::lower_sleigh_ops(
+                zeus_core::arch::Architecture::Other(0),
+                addr,
+                &lifted.ops,
+                &mut seq,
+                &mut temps,
+                &mut zir_insns,
+            );
+            instructions.push(lifted.decoded);
+            off += sz;
+        }
+    }
+    Ok(json!({
+        "endian": endian,
+        "alignment": engine.spec.alignment,
+        "pointer_bytes": engine.spec.pointer_bytes,
+        "registers": engine.spec.registers.len(),
+        "tokens": engine.spec.tokens.len(),
+        "tables": engine.spec.tables.len(),
+        "instructions": instructions,
+        "zir_count": zir_insns.len(),
+    }))
+}

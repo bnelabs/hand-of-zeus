@@ -11,6 +11,7 @@ use std::sync::Arc;
 use zeus_analysis::analysis::Analysis;
 use zeus_arch::decode::{Flow, immediate};
 use zeus_core::arch::{Architecture, Endian};
+use zeus_core::mapping::BankController;
 use zeus_core::memory::AddressSpace;
 use zeus_ir::arm64::{UNKNOWN_NZCV, canonical_register as arm64_register};
 use zeus_ir::{Op, Space, VarNode, ZirFunction, ZirInsn, lift_blocks};
@@ -373,6 +374,7 @@ pub struct ZirEmulator {
     win_extra_rw: Vec<std::ops::Range<u64>>,
     ram_overlay: BTreeMap<u64, u8>,
     backing: Option<AddressSpace>,
+    code_epoch: u64,
     windows_modules: BTreeMap<u64, AddressSpace>,
     written_addrs: BTreeSet<u64>,
     call_stubs: BTreeMap<u64, CallStub>,
@@ -386,25 +388,47 @@ fn stack_register(arch: Architecture) -> &'static str {
         Architecture::X86 => "esp",
         Architecture::X86_64 => "rsp",
         Architecture::Mips32 | Architecture::Mips64 => "$sp",
+        Architecture::Mos6502 | Architecture::Wdc65816 | Architecture::Mcs51 => "s",
+        Architecture::M68k => "a7",
+        Architecture::PowerPc32 | Architecture::PowerPc64 => "r1",
+        Architecture::SuperH | Architecture::S390x => "r15",
+        Architecture::Xtensa => "a1",
+        Architecture::TriCore => "a10",
+        Architecture::Sparc32 | Architecture::Sparc64 => "o6",
+        Architecture::Hexagon => "r29",
+        Architecture::Ebpf => "r10",
         _ => "sp",
+    }
+}
+
+fn default_stack_for_arch(arch: Architecture) -> u64 {
+    match arch {
+        Architecture::Mos6502 => 0x00FF,
+        Architecture::Wdc65816 => 0x01FF,
+        Architecture::Sm83 => 0xDFFF,
+        Architecture::Mcs51 => 0x0030,
+        Architecture::Z80 | Architecture::Avr => 0xFF00,
+        _ if arch.bits() <= 32 => 0x7FFF_0000,
+        _ => DEFAULT_STACK_BASE,
     }
 }
 
 impl ZirEmulator {
     pub fn new(architecture: Architecture, endian: Endian) -> Self {
         let mut cpu = CpuState::default();
+        let stack_base = default_stack_for_arch(architecture);
         let sp_name = stack_register(architecture);
-        cpu.registers.insert(sp_name.to_owned(), DEFAULT_STACK_BASE);
+        cpu.registers.insert(sp_name.to_owned(), stack_base);
         if matches!(architecture, Architecture::X86_64) {
-            cpu.registers.insert("rbp".to_owned(), DEFAULT_STACK_BASE);
+            cpu.registers.insert("rbp".to_owned(), stack_base);
         } else if matches!(architecture, Architecture::X86) {
-            cpu.registers.insert("ebp".to_owned(), DEFAULT_STACK_BASE);
+            cpu.registers.insert("ebp".to_owned(), stack_base);
         }
         Self {
             architecture,
             endian,
             cpu,
-            stack_base: DEFAULT_STACK_BASE,
+            stack_base,
             max_steps: DEFAULT_MAX_STEPS,
             trace: Vec::new(),
             exception_events: Vec::new(),
@@ -430,6 +454,7 @@ impl ZirEmulator {
             win_extra_rw: Vec::new(),
             ram_overlay: BTreeMap::new(),
             backing: None,
+            code_epoch: 1,
             windows_modules: BTreeMap::new(),
             written_addrs: BTreeSet::new(),
             call_stubs: BTreeMap::new(),
@@ -453,8 +478,9 @@ impl ZirEmulator {
 
     fn enter_root_frame(&mut self) {
         let register = stack_register(self.architecture);
+        let default_sp = default_stack_for_arch(self.architecture);
         let sp = self.get_reg(register);
-        if sp == DEFAULT_STACK_BASE {
+        if sp == default_sp {
             self.set_reg(register, self.stack_base);
         } else {
             self.stack_base = sp;
@@ -504,22 +530,90 @@ impl ZirEmulator {
     pub fn return_register_name(&self) -> &'static str {
         match self.architecture {
             Architecture::Arm64 => "x0",
-            Architecture::Arm | Architecture::Thumb => "r0",
+            Architecture::Arm
+            | Architecture::Thumb
+            | Architecture::SuperH
+            | Architecture::Hexagon
+            | Architecture::Ebpf
+            | Architecture::Wasm => "r0",
             Architecture::X86 => "eax",
             Architecture::X86_64 => "rax",
             Architecture::RiscV32 | Architecture::RiscV64 => "a0",
             Architecture::Mips32 | Architecture::Mips64 => "$v0",
             Architecture::Avr => "r24",
+            Architecture::Mos6502
+            | Architecture::Z80
+            | Architecture::Sm83
+            | Architecture::Mcs51 => "a",
+            Architecture::Wdc65816 => "c",
+            Architecture::M68k => "d0",
+            Architecture::PowerPc32 | Architecture::PowerPc64 => "r3",
+            Architecture::Xtensa => "a2",
+            Architecture::TriCore => "d2",
+            Architecture::Sparc32 | Architecture::Sparc64 => "o0",
+            Architecture::S390x => "r2",
             Architecture::Other(_) => "ret",
         }
     }
 
+    pub fn switch_bank(&mut self, virtual_base: u64, bank_id: u16) -> Result<(), String> {
+        let space = self
+            .backing
+            .as_mut()
+            .ok_or_else(|| "No backing AddressSpace attached to emulator.".to_string())?;
+        space.switch_bank(virtual_base, bank_id)?;
+        self.code_epoch = self.code_epoch.wrapping_add(1);
+        Ok(())
+    }
+
     pub fn write_memory(&mut self, address: u64, bytes: &[u8]) {
+        let mut wrote_ram = false;
         for (i, &b) in bytes.iter().enumerate() {
             let addr = address.wrapping_add(i as u64);
+            if self.try_mmio_bank_switch(addr, b) {
+                continue;
+            }
             self.ram_overlay.insert(addr, b);
             self.written_addrs.insert(addr);
+            wrote_ram = true;
         }
+        if wrote_ram {
+            self.code_epoch = self.code_epoch.wrapping_add(1);
+        }
+    }
+
+    fn try_mmio_bank_switch(&mut self, address: u64, value: u8) -> bool {
+        let Some(space) = self.backing.as_ref() else {
+            return false;
+        };
+        if space.banks().is_empty() {
+            return false;
+        }
+        let target: Option<(u64, u16)> =
+            space.banks().iter().find_map(|bank| match bank.controller {
+                BankController::GbMbc1 if (0x2000..=0x3FFF).contains(&address) => {
+                    let id = u16::from(value & 0x1F).max(1);
+                    (bank.id == id).then_some((bank.virtual_base, id))
+                }
+                BankController::GbMbc3 if (0x2000..=0x3FFF).contains(&address) => {
+                    let id = u16::from(value & 0x7F).max(1);
+                    (bank.id == id).then_some((bank.virtual_base, id))
+                }
+                BankController::GbMbc5 if (0x2000..=0x2FFF).contains(&address) => {
+                    let id = u16::from(value);
+                    (bank.id == id).then_some((bank.virtual_base, id))
+                }
+                BankController::NesUxRom if (0x8000..=0xFFFF).contains(&address) => {
+                    let id = u16::from(value & 0x0F);
+                    (bank.id == id).then_some((bank.virtual_base, id))
+                }
+                _ => None,
+            });
+        if let Some((vbase, id)) = target {
+            let _ = self.switch_bank(vbase, id);
+            return true;
+        }
+        false
     }
 
     /// Seed initial memory without marking bytes as emulator-written outputs.
@@ -2257,7 +2351,10 @@ impl ZirEmulator {
                 runtime
                     .memory
                     .page_is_executable(target, emu.stack_base, emu.heap_cursor)
-            }) {
+            }) || (windows.is_none()
+                && posix.is_none()
+                && emu.written_addrs.contains(&target))
+            {
                 Some(true)
             } else {
                 None
@@ -2271,17 +2368,41 @@ impl ZirEmulator {
             let epoch = windows
                 .map(|runtime| runtime.memory.code_epoch())
                 .or_else(|| posix.map(|runtime| runtime.memory.code_epoch()))
-                .unwrap_or(0);
+                .unwrap_or(emu.code_epoch);
+            let bank_switched = emu
+                .backing
+                .as_ref()
+                .is_some_and(|space| space.active_bank_at(address).is_some());
+            let raw_smc =
+                windows.is_none() && posix.is_none() && emu.written_addrs.contains(&address);
             let overridden = windows.is_some_and(|r| r.memory.is_overridden(address))
                 || posix.is_some_and(|r| r.memory.is_overridden(address));
-            let stale = funcs
-                .get(&address)
-                .is_some_and(|loaded| loaded.epoch != epoch && (loaded.epoch != 0 || overridden));
+            let stale = funcs.get(&address).is_some_and(|loaded| {
+                loaded.epoch != epoch
+                    && (loaded.epoch != 0 || overridden || bank_switched || raw_smc)
+            });
             if stale {
                 funcs.remove(&address);
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = funcs.entry(address) {
-                if let Some(runtime) = windows
+                if bank_switched || raw_smc {
+                    let is_exec = |addr| {
+                        emu.written_addrs.contains(&addr)
+                            || emu.backing.as_ref().is_some_and(|space| {
+                                space.active_bank_at(addr).is_some_and(|b| b.executable)
+                                    || space
+                                        .segment_at(addr)
+                                        .is_some_and(|s| s.permissions.execute)
+                            })
+                    };
+                    entry.insert(LoadedFunction::load_from_ram(
+                        emu,
+                        &is_exec,
+                        address,
+                        track_call_sites,
+                        epoch,
+                    )?);
+                } else if let Some(runtime) = windows
                     && (overridden || analysis_at(address).is_none())
                     && runtime
                         .memory
@@ -5285,6 +5406,14 @@ fn abi_arg_reg(arch: Architecture, format: &str, idx: usize) -> Option<&'static 
         (Architecture::Arm | Architecture::Thumb, _) => &["r0", "r1", "r2", "r3"],
         (Architecture::RiscV32 | Architecture::RiscV64, _) => &["a0", "a1", "a2", "a3", "a4", "a5"],
         (Architecture::Mips32 | Architecture::Mips64, _) => &["$a0", "$a1", "$a2", "$a3"],
+        (Architecture::PowerPc32 | Architecture::PowerPc64, _) => &["r3", "r4", "r5", "r6", "r7"],
+        (Architecture::SuperH, _) => &["r4", "r5", "r6", "r7"],
+        (Architecture::Sparc32 | Architecture::Sparc64, _) => &["o0", "o1", "o2", "o3", "o4", "o5"],
+        (Architecture::S390x, _) => &["r2", "r3", "r4", "r5", "r6"],
+        (Architecture::Xtensa, _) => &["a2", "a3", "a4", "a5", "a6", "a7"],
+        (Architecture::TriCore, _) => &["d4", "d5", "d6", "d7"],
+        (Architecture::Hexagon, _) => &["r0", "r1", "r2", "r3", "r4", "r5"],
+        (Architecture::Ebpf, _) => &["r1", "r2", "r3", "r4", "r5"],
         _ => &["eax", "ecx", "edx"],
     };
     regs.get(idx).copied()
@@ -5387,6 +5516,7 @@ mod tests {
                 Some(RawOptions {
                     architecture: Architecture::X86_64,
                     base: 0x1000,
+                    endian: None,
                 }),
             )
             .unwrap();
@@ -5465,6 +5595,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x4000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -5495,6 +5626,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x4000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -5533,6 +5665,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x4000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -5583,6 +5716,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base: 0x401000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -5627,6 +5761,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x1000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -5675,6 +5810,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x1000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -5930,6 +6066,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base: 0x401000,
+                endian: None,
             }),
         )
         .unwrap();

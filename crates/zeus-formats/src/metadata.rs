@@ -508,6 +508,7 @@ mod tests {
             file_size: 0x100,
             executable: false,
             writable: false,
+            data: None,
         });
 
         // Section 1: .swift5_types at VA 0x20000, file offset 0x100
@@ -526,6 +527,7 @@ mod tests {
             file_size: 0x100,
             executable: false,
             writable: false,
+            data: None,
         });
 
         layout.symbols.push(Symbol {
@@ -559,6 +561,7 @@ mod tests {
                 file_size: 0x100,
                 executable: true,
                 writable: false,
+                data: None,
             },
             Section {
                 group: "__TEXT".into(),
@@ -569,6 +572,7 @@ mod tests {
                 file_size: 0x100,
                 executable: false,
                 writable: false,
+                data: None,
             },
             Section {
                 group: "__TEXT".into(),
@@ -579,6 +583,7 @@ mod tests {
                 file_size: 0x100,
                 executable: false,
                 writable: false,
+                data: None,
             },
             Section {
                 group: "__DATA_CONST".into(),
@@ -589,6 +594,7 @@ mod tests {
                 file_size: 8,
                 executable: false,
                 writable: false,
+                data: None,
             },
             Section {
                 group: "__DATA".into(),
@@ -599,6 +605,7 @@ mod tests {
                 file_size: 0x200,
                 executable: false,
                 writable: true,
+                data: None,
             },
         ];
 

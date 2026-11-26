@@ -46,7 +46,7 @@ pub fn has_native_header(data: &[u8]) -> bool {
                     endian: Endian::Little,
                 })
                 .is_some())
-    })
+    }) || super::console::has_console_header(data)
 }
 
 pub fn embedded_extent(data: &[u8], format: Embedded) -> Option<usize> {

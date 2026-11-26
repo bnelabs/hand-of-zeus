@@ -1,4 +1,6 @@
 use super::{EdgeKind, Flow, IndexedBlock, Instruction};
+use zeus_arch::SleighPayload;
+use zeus_core::arch::Endian;
 
 fn invalid_code() -> String {
     "Invalid code record in the project index.".into()
@@ -13,15 +15,28 @@ pub(super) fn pack_instruction(row: &Instruction) -> Result<Vec<u8>, String> {
         Flow::Jump => 3,
         Flow::Return => 4,
     };
-    let flags =
-        flow | (u8::from(row.target.is_some()) << 3) | (u8::from(row.data_target.is_some()) << 4);
-    let mut data = Vec::with_capacity(19 + row.mnemonic.len() + row.operands.len());
+    let flags = flow
+        | (u8::from(row.target.is_some()) << 3)
+        | (u8::from(row.data_target.is_some()) << 4)
+        | (u8::from(row.sleigh.is_some()) << 5);
+    let mut data = Vec::with_capacity(28 + row.mnemonic.len() + row.operands.len());
     data.extend([row.size, flags, mnemonic_length]);
     if let Some(target) = row.target {
         data.extend(target.to_le_bytes());
     }
     if let Some(target) = row.data_target {
         data.extend(target.to_le_bytes());
+    }
+    if let Some(sleigh) = row.sleigh.as_deref() {
+        let bytes_len = u8::try_from(sleigh.bytes.len()).map_err(|_| invalid_code())?;
+        data.push(match sleigh.endian {
+            Endian::Little => 0,
+            Endian::Big => 1,
+        });
+        data.extend(sleigh.context.to_le_bytes());
+        data.push(sleigh.delay_slots);
+        data.push(bytes_len);
+        data.extend(&sleigh.bytes);
     }
     data.extend(row.mnemonic.as_bytes());
     data.extend(row.operands.as_bytes());
@@ -45,13 +60,35 @@ pub fn read_instruction(address: u64, data: &[u8]) -> Result<Instruction, String
         4 => Flow::Return,
         _ => return Err(invalid_code()),
     };
-    if size == 0 || flags & 0xe0 != 0 {
+    if size == 0 || flags & 0xc0 != 0 {
         return Err(invalid_code());
     }
     let target = (flags & 8 != 0).then(|| take_word(&mut data)).transpose()?;
     let data_target = (flags & 16 != 0)
         .then(|| take_word(&mut data))
         .transpose()?;
+    let sleigh = if flags & 32 != 0 {
+        let (&[endian_b, c0, c1, c2, c3, delay_slots, bytes_len], rest) =
+            data.split_first_chunk::<7>().ok_or_else(invalid_code)?;
+        let endian = match endian_b {
+            0 => Endian::Little,
+            1 => Endian::Big,
+            _ => return Err(invalid_code()),
+        };
+        let context = u32::from_le_bytes([c0, c1, c2, c3]);
+        let (raw_bytes, tail) = rest
+            .split_at_checked(usize::from(bytes_len))
+            .ok_or_else(invalid_code)?;
+        data = tail;
+        Some(Box::new(SleighPayload {
+            endian,
+            context,
+            delay_slots,
+            bytes: raw_bytes.to_vec(),
+        }))
+    } else {
+        None
+    };
     let (mnemonic, operands) = data
         .split_at_checked(usize::from(mnemonic_length))
         .ok_or_else(invalid_code)?;
@@ -68,6 +105,7 @@ pub fn read_instruction(address: u64, data: &[u8]) -> Result<Instruction, String
         flow,
         target,
         data_target,
+        sleigh,
     })
 }
 
@@ -115,4 +153,56 @@ pub fn read_block(mut data: &[u8]) -> Result<IndexedBlock, String> {
         instructions,
         successors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instruction_codec_roundtrip_sleigh_and_legacy() {
+        let legacy = Instruction {
+            address: 0x1000,
+            size: 4,
+            mnemonic: "add".into(),
+            operands: "x0, x1, #1".into(),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            sleigh: None,
+        };
+        let packed_legacy = pack_instruction(&legacy).expect("pack legacy");
+        assert_eq!(packed_legacy[1] & 0x20, 0);
+        let decoded_legacy = read_instruction(0x1000, &packed_legacy).expect("read legacy");
+        assert_eq!(decoded_legacy.mnemonic, "add");
+        assert_eq!(decoded_legacy.operands, "x0, x1, #1");
+        assert!(decoded_legacy.sleigh.is_none());
+
+        let with_sleigh = Instruction {
+            address: 0x2000,
+            size: 8,
+            mnemonic: "jne".into(),
+            operands: "r1, 0, -0x18".into(),
+            flow: Flow::Conditional,
+            target: Some(0x1ff0),
+            data_target: Some(0x3000),
+            sleigh: Some(Box::new(SleighPayload {
+                endian: Endian::Big,
+                context: 0xdead_beef,
+                delay_slots: 1,
+                bytes: vec![0x55, 0x01, 0xfd, 0xff, 0, 0, 0, 0],
+            })),
+        };
+        let packed_sleigh = pack_instruction(&with_sleigh).expect("pack sleigh");
+        assert_ne!(packed_sleigh[1] & 0x20, 0);
+        let decoded_sleigh = read_instruction(0x2000, &packed_sleigh).expect("read sleigh");
+        assert_eq!(decoded_sleigh.flow, Flow::Conditional);
+        assert_eq!(decoded_sleigh.target, Some(0x1ff0));
+        assert_eq!(decoded_sleigh.data_target, Some(0x3000));
+        let payload = decoded_sleigh.sleigh.expect("sleigh payload present");
+        assert_eq!(payload.endian, Endian::Big);
+        assert_eq!(payload.context, 0xdead_beef);
+        assert_eq!(payload.delay_slots, 1);
+        assert_eq!(payload.bytes, vec![0x55, 0x01, 0xfd, 0xff, 0, 0, 0, 0]);
+    }
 }

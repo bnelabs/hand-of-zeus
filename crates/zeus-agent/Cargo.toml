@@ -15,5 +15,10 @@ zeus-decompiler.workspace = true
 zeus-dynamic.workspace = true
 zeus-firmware.workspace = true
 zeus-formats.workspace = true
+zeus-ir.workspace = true
 zeus-script.workspace = true
+zeus-sleigh.workspace = true
 zeus-types.workspace = true
+
+[dev-dependencies]
+lz4_flex.workspace = true

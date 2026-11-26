@@ -6,13 +6,14 @@ pub mod middle;
 pub mod opt;
 pub mod range;
 pub mod simd;
+pub mod sleigh;
 pub mod ssa;
 pub mod x86;
 
 pub use ir::{Op, Space, VarNode, X86Repeat, X86StringOp, ZirBlock, ZirFunction, ZirInsn};
 pub use lift::{
     attach_call_arguments, attach_call_arguments_with_varargs, infer_entry_arity, lift_blocks,
-    lift_blocks_with_frame_transfers,
+    lift_blocks_with_frame_transfers, lift_blocks_with_sleigh,
 };
 pub use middle::{MemorySsa, MiddleIr};
 pub use opt::{OptStats, optimize};

@@ -1354,6 +1354,7 @@ impl Zeus {
                             start = Some(RawOptions {
                                 architecture: dialog.architecture,
                                 base,
+                                endian: None,
                             })
                         }
                         Err(_) => {
@@ -2154,6 +2155,7 @@ mod tests {
             slice: 0,
             raw: None,
             firmware: None,
+            banks: Vec::new(),
             address,
             annotations: BTreeMap::from([(address, annotation.clone())]),
         };
@@ -2214,6 +2216,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base,
+                endian: None,
             }),
             None,
         )
@@ -2291,6 +2294,7 @@ mod tests {
             options: RawOptions {
                 architecture: Architecture::Thumb,
                 base: cortex.base,
+                endian: None,
             },
             code_start: cortex.code_start,
             entry: cortex.reset,
@@ -2318,6 +2322,7 @@ mod tests {
             slice: 0,
             raw: None,
             firmware: Some(raw),
+            banks: Vec::new(),
             address: reset,
             annotations: BTreeMap::new(),
         };

@@ -178,7 +178,7 @@ pub fn parse_dwarf_from_payload(payload: &[u8], layout: &Layout) -> Option<Debug
     parse_dwarf(&sections, layout.endian).ok()
 }
 
-fn dwarf_sections<'a>(payload: &'a [u8], layout: &Layout) -> BTreeMap<String, &'a [u8]> {
+fn dwarf_sections<'a>(payload: &'a [u8], layout: &'a Layout) -> BTreeMap<String, &'a [u8]> {
     let mut sections: BTreeMap<_, _> = layout
         .dwarf_sections
         .iter()

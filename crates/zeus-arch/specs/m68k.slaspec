@@ -1,0 +1,367 @@
+define endian=big;
+define alignment=2;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=4 [
+    d0 d1 d2 d3 d4 d5 d6 d7
+    a0 a1 a2 a3 a4 a5 a6 a7
+];
+define register offset=0x40 size=2 [ sr ];
+define register offset=0x48 size=1 [ cf vf zf nf xf ];
+
+define token op16(16)
+    w16 = (0,15) hex
+    line = (12,15)
+    dst_reg = (9,11)
+    dst_mode = (6,8)
+    opmode = (6,8)
+    sz2 = (6,7)
+    ea_mode = (3,5)
+    ea_reg = (0,2)
+    cond4 = (8,11)
+    disp8 = (0,7) signed hex
+    data3 = (9,11)
+    imm8_lo = (0,7) signed hex
+    bit8 = (8,8)
+    bit4 = (4,4)
+    dr = (10,10)
+    movem_sz = (6,6)
+    shift_sz = (6,7)
+    shift_dr = (8,8)
+    shift_kind = (3,4)
+    shift_ir = (5,5)
+    mul_sz = (11,11)
+;
+
+define token ext16(16)
+    u16 = (0,15) hex
+    disp16 = (0,15) signed hex
+    mask16 = (0,15) hex
+    idx_da = (15,15)
+    idx_reg = (12,14)
+    idx_wl = (11,11)
+    idx_scale = (9,10)
+    idx_disp8 = (0,7) signed hex
+;
+
+define token ext32(32)
+    u32 = (0,31) hex
+    disp32 = (0,31) signed hex
+;
+
+attach variables [ dst_reg ea_reg ] [ d0 d1 d2 d3 d4 d5 d6 d7 ];
+# Alternate An table uses separate fields? No: we match ea_reg & a_reg as aliased token fields!
+define token op16_an(16)
+    a_dst = (9,11)
+    a_src = (0,2)
+;
+attach variables [ a_dst a_src ] [ a0 a1 a2 a3 a4 a5 a6 a7 ];
+attach values [ data3 ] [ 8 1 2 3 4 5 6 7 ];
+
+macro set_nz_l(v) { zf = (v == 0); nf = (v s< 0); }
+macro set_nz_w(v) { local w:2 = v; zf = (w == 0); nf = (w s< 0); }
+macro set_nz_b(v) { local b:1 = v; zf = (b == 0); nf = (b s< 0); }
+
+macro test_cond(c4, out) {
+    out = 0;
+    if (c4 == 0) goto <c_t>;
+    if (c4 == 1) goto <c_done>;
+    if (c4 == 2) goto <c_hi>;
+    if (c4 == 3) goto <c_ls>;
+    if (c4 == 4) goto <c_cc>;
+    if (c4 == 5) goto <c_cs>;
+    if (c4 == 6) goto <c_ne>;
+    if (c4 == 7) goto <c_eq>;
+    if (c4 == 8) goto <c_vc>;
+    if (c4 == 9) goto <c_vs>;
+    if (c4 == 10) goto <c_pl>;
+    if (c4 == 11) goto <c_mi>;
+    if (c4 == 12) goto <c_ge>;
+    if (c4 == 13) goto <c_lt>;
+    if (c4 == 14) goto <c_gt>;
+    out = ((zf != 0) | (nf != vf)); goto <c_done>;
+    <c_t>  out = 1; goto <c_done>;
+    <c_hi> out = ((cf == 0) & (zf == 0)); goto <c_done>;
+    <c_ls> out = ((cf != 0) | (zf != 0)); goto <c_done>;
+    <c_cc> out = (cf == 0); goto <c_done>;
+    <c_cs> out = (cf != 0); goto <c_done>;
+    <c_ne> out = (zf == 0); goto <c_done>;
+    <c_eq> out = (zf != 0); goto <c_done>;
+    <c_vc> out = (vf == 0); goto <c_done>;
+    <c_vs> out = (vf != 0); goto <c_done>;
+    <c_pl> out = (nf == 0); goto <c_done>;
+    <c_mi> out = (nf != 0); goto <c_done>;
+    <c_ge> out = (nf == vf); goto <c_done>;
+    <c_lt> out = (nf != vf); goto <c_done>;
+    <c_gt> out = ((zf == 0) & (nf == vf));
+    <c_done>
+}
+
+# Memory EA pointer tables (modes 2..7; mode 0=Dn and mode 1=An matched directly for reg R/W)
+mem_ea_l: "("a_src")"         is ea_mode=2 & a_src { export a_src; }
+mem_ea_l: "("a_src")+"        is ea_mode=3 & a_src { local p:4 = a_src; a_src = a_src + 4; export p; }
+mem_ea_l: "-("a_src")"        is ea_mode=4 & a_src { a_src = a_src - 4; export a_src; }
+mem_ea_l: disp16"("a_src")"   is ea_mode=5 & a_src ; disp16 { local p:4 = a_src + sext(disp16:2); export p; }
+mem_ea_l: u16".w"             is ea_mode=7 & ea_reg=0 ; u16 { local p:4 = sext(u16:2); export p; }
+mem_ea_l: u32".l"             is ea_mode=7 & ea_reg=1 ; u32 { local p:4 = u32:4; export p; }
+mem_ea_l: disp16"(pc)"        is ea_mode=7 & ea_reg=2 ; disp16 { local p:4 = (inst_start + 2):4 + sext(disp16:2); export p; }
+
+mem_ea_w: "("a_src")"         is ea_mode=2 & a_src { export a_src; }
+mem_ea_w: "("a_src")+"        is ea_mode=3 & a_src { local p:4 = a_src; a_src = a_src + 2; export p; }
+mem_ea_w: "-("a_src")"        is ea_mode=4 & a_src { a_src = a_src - 2; export a_src; }
+mem_ea_w: disp16"("a_src")"   is ea_mode=5 & a_src ; disp16 { local p:4 = a_src + sext(disp16:2); export p; }
+mem_ea_w: u16".w"             is ea_mode=7 & ea_reg=0 ; u16 { local p:4 = sext(u16:2); export p; }
+mem_ea_w: u32".l"             is ea_mode=7 & ea_reg=1 ; u32 { local p:4 = u32:4; export p; }
+mem_ea_w: disp16"(pc)"        is ea_mode=7 & ea_reg=2 ; disp16 { local p:4 = (inst_start + 2):4 + sext(disp16:2); export p; }
+
+mem_ea_b: "("a_src")"         is ea_mode=2 & a_src { export a_src; }
+mem_ea_b: "("a_src")+"        is ea_mode=3 & a_src { local p:4 = a_src; a_src = a_src + 1; export p; }
+mem_ea_b: "-("a_src")"        is ea_mode=4 & a_src { a_src = a_src - 1; export a_src; }
+mem_ea_b: disp16"("a_src")"   is ea_mode=5 & a_src ; disp16 { local p:4 = a_src + sext(disp16:2); export p; }
+mem_ea_b: u16".w"             is ea_mode=7 & ea_reg=0 ; u16 { local p:4 = sext(u16:2); export p; }
+mem_ea_b: u32".l"             is ea_mode=7 & ea_reg=1 ; u32 { local p:4 = u32:4; export p; }
+mem_ea_b: disp16"(pc)"        is ea_mode=7 & ea_reg=2 ; disp16 { local p:4 = (inst_start + 2):4 + sext(disp16:2); export p; }
+
+ctrl_ea: "("a_src")"          is ea_mode=2 & a_src { export a_src; }
+ctrl_ea: disp16"("a_src")"    is ea_mode=5 & a_src ; disp16 { local p:4 = a_src + sext(disp16:2); export p; }
+ctrl_ea: u16".w"              is ea_mode=7 & ea_reg=0 ; u16 { local p:4 = sext(u16:2); export p; }
+ctrl_ea: u32".l"              is ea_mode=7 & ea_reg=1 ; u32 { local p:4 = u32:4; export p; }
+ctrl_ea: disp16"(pc)"         is ea_mode=7 & ea_reg=2 ; disp16 { local p:4 = (inst_start + 2):4 + sext(disp16:2); export p; }
+
+src_l: ea_reg     is ea_mode=0 & ea_reg { export ea_reg; }
+src_l: a_src      is ea_mode=1 & a_src  { export a_src; }
+src_l: mem_ea_l   is mem_ea_l           { local v:4 = *:4 mem_ea_l; export v; }
+src_l: "#"u32     is ea_mode=7 & ea_reg=4 ; u32 { local v:4 = u32:4; export v; }
+
+src_w: ea_reg     is ea_mode=0 & ea_reg { local v:2 = ea_reg:2; export v; }
+src_w: a_src      is ea_mode=1 & a_src  { local v:2 = a_src:2; export v; }
+src_w: mem_ea_w   is mem_ea_w           { local v:2 = *:2 mem_ea_w; export v; }
+src_w: "#"u16     is ea_mode=7 & ea_reg=4 ; u16 { local v:2 = u16:2; export v; }
+
+src_b: ea_reg     is ea_mode=0 & ea_reg { local v:1 = ea_reg:1; export v; }
+src_b: mem_ea_b   is mem_ea_b           { local v:1 = *:1 mem_ea_b; export v; }
+src_b: "#"u16     is ea_mode=7 & ea_reg=4 ; u16 { local v:1 = u16:1; export v; }
+
+# Misc / Stack / Link / Unlk
+:nop is w16=0x4E71 { }
+:rts is w16=0x4E75 { a7 = a7 + 4; return [d0]; }
+:rtr is w16=0x4E77 { sr = *:2 a7; a7 = a7 + 6; return [d0]; }
+:rte is w16=0x4E73 { sr = *:2 a7; a7 = a7 + 6; return [d0]; }
+:trap "#"ea_reg is line=4 & dst_mode=7 & ea_mode=4 { trap(); }
+
+:link.w a_src, "#"disp16 is line=4 & dst_reg=7 & opmode=1 & ea_mode=2 & a_src ; disp16 {
+    a7 = a7 - 4;
+    *:4 a7 = a_src;
+    a_src = a7;
+    a7 = a7 + sext(disp16:2);
+}
+:unlk a_src is line=4 & dst_reg=7 & opmode=1 & ea_mode=3 & a_src {
+    a7 = a_src;
+    a_src = *:4 a7;
+    a7 = a7 + 4;
+}
+:swap ea_reg is line=4 & dst_reg=4 & opmode=1 & ea_mode=0 & ea_reg {
+    local v:4 = ea_reg;
+    ea_reg = ((v & 0xFFFF) << 16) | ((v >> 16) & 0xFFFF);
+    set_nz_l(ea_reg); vf=0; cf=0;
+}
+:ext.w ea_reg is line=4 & dst_reg=4 & opmode=2 & ea_mode=0 & ea_reg {
+    local w:2 = sext(ea_reg:1);
+    ea_reg = (ea_reg & 0xFFFF0000) | zext(w);
+    set_nz_w(w); vf=0; cf=0;
+}
+:ext.l ea_reg is line=4 & dst_reg=4 & opmode=3 & ea_mode=0 & ea_reg {
+    ea_reg = sext(ea_reg:2);
+    set_nz_l(ea_reg); vf=0; cf=0;
+}
+:extb.l ea_reg is line=4 & dst_reg=4 & opmode=7 & ea_mode=0 & ea_reg {
+    ea_reg = sext(ea_reg:1);
+    set_nz_l(ea_reg); vf=0; cf=0;
+}
+:lea ctrl_ea, a_dst is line=4 & opmode=7 & a_dst & ctrl_ea { a_dst = ctrl_ea; }
+:pea ctrl_ea        is line=4 & dst_reg=4 & opmode=1 & ctrl_ea { a7 = a7 - 4; *:4 a7 = ctrl_ea; }
+:jsr ctrl_ea        is line=4 & dst_reg=7 & opmode=2 & ctrl_ea {
+    local t:4 = ctrl_ea;
+    a7 = a7 - 4;
+    *:4 a7 = inst_next;
+    call [t];
+}
+:jmp ctrl_ea        is line=4 & dst_reg=7 & opmode=3 & ctrl_ea { local t:4 = ctrl_ea; goto [t]; }
+
+# MOVEM.L reglist, -(An) (dr=0) and MOVEM.L (An)+, reglist (dr=1)
+:movem.l "#"mask16, "-("a_src")" is line=4 & dst_reg=4 & dr=0 & movem_sz=1 & ea_mode=4 & a_src ; mask16 {
+    local p:4 = a_src;
+    local m:2 = mask16:2;
+    if ((m & 0x0001) == 0) goto <s0>; p = p - 4; *:4 p = a7; <s0>
+    if ((m & 0x0002) == 0) goto <s1>; p = p - 4; *:4 p = a6; <s1>
+    if ((m & 0x0004) == 0) goto <s2>; p = p - 4; *:4 p = a5; <s2>
+    if ((m & 0x0008) == 0) goto <s3>; p = p - 4; *:4 p = a4; <s3>
+    if ((m & 0x0010) == 0) goto <s4>; p = p - 4; *:4 p = a3; <s4>
+    if ((m & 0x0020) == 0) goto <s5>; p = p - 4; *:4 p = a2; <s5>
+    if ((m & 0x0040) == 0) goto <s6>; p = p - 4; *:4 p = a1; <s6>
+    if ((m & 0x0080) == 0) goto <s7>; p = p - 4; *:4 p = a0; <s7>
+    if ((m & 0x0100) == 0) goto <s8>; p = p - 4; *:4 p = d7; <s8>
+    if ((m & 0x0200) == 0) goto <s9>; p = p - 4; *:4 p = d6; <s9>
+    if ((m & 0x0400) == 0) goto <s10>; p = p - 4; *:4 p = d5; <s10>
+    if ((m & 0x0800) == 0) goto <s11>; p = p - 4; *:4 p = d4; <s11>
+    if ((m & 0x1000) == 0) goto <s12>; p = p - 4; *:4 p = d3; <s12>
+    if ((m & 0x2000) == 0) goto <s13>; p = p - 4; *:4 p = d2; <s13>
+    if ((m & 0x4000) == 0) goto <s14>; p = p - 4; *:4 p = d1; <s14>
+    if ((m & 0x8000) == 0) goto <s15>; p = p - 4; *:4 p = d0; <s15>
+    a_src = p;
+}
+:movem.l "("a_src")+", "#"mask16 is line=4 & dst_reg=6 & dr=1 & movem_sz=1 & ea_mode=3 & a_src ; mask16 {
+    local p:4 = a_src;
+    local m:2 = mask16:2;
+    if ((m & 0x0001) == 0) goto <l0>; d0 = *:4 p; p = p + 4; <l0>
+    if ((m & 0x0002) == 0) goto <l1>; d1 = *:4 p; p = p + 4; <l1>
+    if ((m & 0x0004) == 0) goto <l2>; d2 = *:4 p; p = p + 4; <l2>
+    if ((m & 0x0008) == 0) goto <l3>; d3 = *:4 p; p = p + 4; <l3>
+    if ((m & 0x0010) == 0) goto <l4>; d4 = *:4 p; p = p + 4; <l4>
+    if ((m & 0x0020) == 0) goto <l5>; d5 = *:4 p; p = p + 4; <l5>
+    if ((m & 0x0040) == 0) goto <l6>; d6 = *:4 p; p = p + 4; <l6>
+    if ((m & 0x0080) == 0) goto <l7>; d7 = *:4 p; p = p + 4; <l7>
+    if ((m & 0x0100) == 0) goto <l8>; a0 = *:4 p; p = p + 4; <l8>
+    if ((m & 0x0200) == 0) goto <l9>; a1 = *:4 p; p = p + 4; <l9>
+    if ((m & 0x0400) == 0) goto <l10>; a2 = *:4 p; p = p + 4; <l10>
+    if ((m & 0x0800) == 0) goto <l11>; a3 = *:4 p; p = p + 4; <l11>
+    if ((m & 0x1000) == 0) goto <l12>; a4 = *:4 p; p = p + 4; <l12>
+    if ((m & 0x2000) == 0) goto <l13>; a5 = *:4 p; p = p + 4; <l13>
+    if ((m & 0x4000) == 0) goto <l14>; a6 = *:4 p; p = p + 4; <l14>
+    if ((m & 0x8000) == 0) goto <l15>; a7 = *:4 p; p = p + 4; <l15>
+    a_src = p;
+}
+
+# MOVEQ & MOVE / MOVEA (line=1:.b, line=2:.l, line=3:.w)
+:moveq "#"imm8_lo, dst_reg is line=7 & bit8=0 & dst_reg & imm8_lo {
+    dst_reg = sext(imm8_lo:1);
+    set_nz_l(dst_reg); vf=0; cf=0;
+}
+:movea.l src_l, a_dst is line=2 & a_dst & dst_mode=1 & src_l { a_dst = src_l; }
+:movea.w src_w, a_dst is line=3 & a_dst & dst_mode=1 & src_w { a_dst = sext(src_w); }
+
+:move.l src_l, dst_reg     is line=2 & dst_mode=0 & dst_reg & src_l { dst_reg = src_l; set_nz_l(dst_reg); vf=0; cf=0; }
+:move.l src_l, "("a_dst")" is line=2 & dst_mode=2 & a_dst & src_l   { *:4 a_dst = src_l; set_nz_l(src_l); vf=0; cf=0; }
+:move.l src_l, "("a_dst")+" is line=2 & dst_mode=3 & a_dst & src_l  { *:4 a_dst = src_l; a_dst = a_dst + 4; set_nz_l(src_l); vf=0; cf=0; }
+:move.l src_l, "-("a_dst")" is line=2 & dst_mode=4 & a_dst & src_l  { a_dst = a_dst - 4; *:4 a_dst = src_l; set_nz_l(src_l); vf=0; cf=0; }
+:move.l ea_reg, disp16"("a_dst")" is line=2 & dst_mode=5 & a_dst & ea_mode=0 & ea_reg ; disp16 { *:4 (a_dst + sext(disp16:2)) = ea_reg; set_nz_l(ea_reg); vf=0; cf=0; }
+:move.l "#"u32, disp16"("a_dst")" is line=2 & dst_mode=5 & a_dst & ea_mode=7 & ea_reg=4 ; u32 ; disp16 { local v:4=u32:4; *:4 (a_dst + sext(disp16:2)) = v; set_nz_l(v); vf=0; cf=0; }
+
+:move.w src_w, dst_reg     is line=3 & dst_mode=0 & dst_reg & src_w { dst_reg = (dst_reg & 0xFFFF0000) | zext(src_w); set_nz_w(src_w); vf=0; cf=0; }
+:move.w src_w, "("a_dst")" is line=3 & dst_mode=2 & a_dst & src_w   { *:2 a_dst = src_w; set_nz_w(src_w); vf=0; cf=0; }
+:move.w src_w, "("a_dst")+" is line=3 & dst_mode=3 & a_dst & src_w  { *:2 a_dst = src_w; a_dst = a_dst + 2; set_nz_w(src_w); vf=0; cf=0; }
+:move.w src_w, "-("a_dst")" is line=3 & dst_mode=4 & a_dst & src_w  { a_dst = a_dst - 2; *:2 a_dst = src_w; set_nz_w(src_w); vf=0; cf=0; }
+:move.w ea_reg, disp16"("a_dst")" is line=3 & dst_mode=5 & a_dst & ea_mode=0 & ea_reg ; disp16 { local v:2=ea_reg:2; *:2 (a_dst + sext(disp16:2)) = v; set_nz_w(v); vf=0; cf=0; }
+
+:move.b src_b, dst_reg     is line=1 & dst_mode=0 & dst_reg & src_b { dst_reg = (dst_reg & 0xFFFFFF00) | zext(src_b); set_nz_b(src_b); vf=0; cf=0; }
+:move.b src_b, "("a_dst")" is line=1 & dst_mode=2 & a_dst & src_b   { *:1 a_dst = src_b; set_nz_b(src_b); vf=0; cf=0; }
+:move.b src_b, "("a_dst")+" is line=1 & dst_mode=3 & a_dst & src_b  { *:1 a_dst = src_b; a_dst = a_dst + 1; set_nz_b(src_b); vf=0; cf=0; }
+:move.b src_b, "-("a_dst")" is line=1 & dst_mode=4 & a_dst & src_b  { a_dst = a_dst - 1; *:1 a_dst = src_b; set_nz_b(src_b); vf=0; cf=0; }
+
+# CLR / TST / NEG / NOT
+:clr.l ea_reg   is line=4 & dst_reg=1 & opmode=2 & ea_mode=0 & ea_reg { ea_reg = 0; zf=1; nf=0; vf=0; cf=0; }
+:clr.w ea_reg   is line=4 & dst_reg=1 & opmode=1 & ea_mode=0 & ea_reg { ea_reg = ea_reg & 0xFFFF0000; zf=1; nf=0; vf=0; cf=0; }
+:clr.b ea_reg   is line=4 & dst_reg=1 & opmode=0 & ea_mode=0 & ea_reg { ea_reg = ea_reg & 0xFFFFFF00; zf=1; nf=0; vf=0; cf=0; }
+:tst.l src_l    is line=4 & dst_reg=5 & opmode=2 & src_l { set_nz_l(src_l); vf=0; cf=0; }
+:tst.w src_w    is line=4 & dst_reg=5 & opmode=1 & src_w { set_nz_w(src_w); vf=0; cf=0; }
+:tst.b src_b    is line=4 & dst_reg=5 & opmode=0 & src_b { set_nz_b(src_b); vf=0; cf=0; }
+:neg.l ea_reg   is line=4 & dst_reg=2 & opmode=2 & ea_mode=0 & ea_reg { cf = (ea_reg != 0); ea_reg = 0 - ea_reg; set_nz_l(ea_reg); }
+:not.l ea_reg   is line=4 & dst_reg=3 & opmode=2 & ea_mode=0 & ea_reg { ea_reg = ~ea_reg; set_nz_l(ea_reg); vf=0; cf=0; }
+
+# ADDQ / SUBQ
+:addq.l "#"data3, ea_reg is line=5 & bit8=0 & sz2=2 & data3 & ea_mode=0 & ea_reg { local r:4 = ea_reg + data3; cf=(r < ea_reg); ea_reg = r; set_nz_l(r); }
+:addq.l "#"data3, a_src  is line=5 & bit8=0 & sz2=2 & data3 & ea_mode=1 & a_src  { a_src = a_src + data3; }
+:subq.l "#"data3, ea_reg is line=5 & bit8=1 & sz2=2 & data3 & ea_mode=0 & ea_reg { cf=(ea_reg < data3); ea_reg = ea_reg - data3; set_nz_l(ea_reg); }
+:subq.l "#"data3, a_src  is line=5 & bit8=1 & sz2=2 & data3 & ea_mode=1 & a_src  { a_src = a_src - data3; }
+:addq.w "#"data3, ea_reg is line=5 & bit8=0 & sz2=1 & data3 & ea_mode=0 & ea_reg { local w:2 = ea_reg:2 + data3:2; ea_reg = (ea_reg & 0xFFFF0000) | zext(w); set_nz_w(w); }
+:subq.w "#"data3, ea_reg is line=5 & bit8=1 & sz2=1 & data3 & ea_mode=0 & ea_reg { local w:2 = ea_reg:2 - data3:2; ea_reg = (ea_reg & 0xFFFF0000) | zext(w); set_nz_w(w); }
+
+# ADD / ADDA / ADDI
+:add.l src_l, dst_reg  is line=13 & opmode=2 & dst_reg & src_l { local r:4 = dst_reg + src_l; cf=(r < dst_reg); dst_reg = r; set_nz_l(r); }
+:add.l dst_reg, mem_ea_l is line=13 & opmode=6 & dst_reg & mem_ea_l { local p:4 = mem_ea_l; local v:4 = *:4 p + dst_reg; *:4 p = v; set_nz_l(v); }
+:adda.l src_l, a_dst   is line=13 & opmode=7 & a_dst & src_l { a_dst = a_dst + src_l; }
+:addi.l "#"u32, ea_reg is line=0 & dst_reg=3 & opmode=2 & ea_mode=0 & ea_reg ; u32 { local r:4 = ea_reg + u32:4; cf=(r < ea_reg); ea_reg = r; set_nz_l(r); }
+
+# SUB / SUBA / SUBI
+:sub.l src_l, dst_reg  is line=9 & opmode=2 & dst_reg & src_l { cf=(dst_reg < src_l); dst_reg = dst_reg - src_l; set_nz_l(dst_reg); }
+:suba.l src_l, a_dst   is line=9 & opmode=7 & a_dst & src_l { a_dst = a_dst - src_l; }
+:subi.l "#"u32, ea_reg is line=0 & dst_reg=2 & opmode=2 & ea_mode=0 & ea_reg ; u32 { cf=(ea_reg < u32:4); ea_reg = ea_reg - u32:4; set_nz_l(ea_reg); }
+
+# CMP / CMPA / CMPI
+:cmp.l src_l, dst_reg  is line=11 & opmode=2 & dst_reg & src_l { local d:4 = dst_reg - src_l; cf=(dst_reg < src_l); vf=(((dst_reg^src_l)&(dst_reg^d)) s< 0); set_nz_l(d); }
+:cmpa.l src_l, a_dst   is line=11 & opmode=7 & a_dst & src_l { local d:4 = a_dst - src_l; cf=(a_dst < src_l); vf=(((a_dst^src_l)&(a_dst^d)) s< 0); set_nz_l(d); }
+:cmpi.l "#"u32, ea_reg is line=0 & dst_reg=6 & opmode=2 & ea_mode=0 & ea_reg ; u32 { local d:4 = ea_reg - u32:4; cf=(ea_reg < u32:4); vf=(((ea_reg^u32:4)&(ea_reg^d)) s< 0); set_nz_l(d); }
+
+# Logic (AND / OR / EOR)
+:and.l src_l, dst_reg  is line=12 & opmode=2 & dst_reg & src_l { dst_reg = dst_reg & src_l; set_nz_l(dst_reg); vf=0; cf=0; }
+:andi.l "#"u32, ea_reg is line=0 & dst_reg=1 & opmode=2 & ea_mode=0 & ea_reg ; u32 { ea_reg = ea_reg & u32:4; set_nz_l(ea_reg); vf=0; cf=0; }
+:or.l src_l, dst_reg   is line=8 & opmode=2 & dst_reg & src_l { dst_reg = dst_reg | src_l; set_nz_l(dst_reg); vf=0; cf=0; }
+:ori.l "#"u32, ea_reg  is line=0 & dst_reg=0 & opmode=2 & ea_mode=0 & ea_reg ; u32 { ea_reg = ea_reg | u32:4; set_nz_l(ea_reg); vf=0; cf=0; }
+:eor.l dst_reg, ea_reg is line=11 & opmode=6 & dst_reg & ea_mode=0 & ea_reg { ea_reg = ea_reg ^ dst_reg; set_nz_l(ea_reg); vf=0; cf=0; }
+:eori.l "#"u32, ea_reg is line=0 & dst_reg=5 & opmode=2 & ea_mode=0 & ea_reg ; u32 { ea_reg = ea_reg ^ u32:4; set_nz_l(ea_reg); vf=0; cf=0; }
+
+# MULU / MULS / DIVU
+:mulu.w src_w, dst_reg is line=12 & opmode=3 & dst_reg & src_w {
+    dst_reg = zext(dst_reg:2) * zext(src_w);
+    set_nz_l(dst_reg); vf=0; cf=0;
+}
+:muls.w src_w, dst_reg is line=12 & opmode=7 & dst_reg & src_w {
+    dst_reg = sext(dst_reg:2) * sext(src_w);
+    set_nz_l(dst_reg); vf=0; cf=0;
+}
+:divu.w src_w, dst_reg is line=8 & opmode=3 & dst_reg & src_w {
+    local d:4 = zext(src_w);
+    local q:2 = (dst_reg / d):2;
+    local r:2 = (dst_reg % d):2;
+    dst_reg = (zext(r) << 16) | zext(q);
+    set_nz_w(q); vf=0; cf=0;
+}
+
+# Shifts (line=14 register shifts)
+:lsl.l "#"data3, ea_reg is line=14 & shift_dr=1 & shift_sz=2 & shift_ir=0 & shift_kind=1 & data3 & ea_reg {
+    ea_reg = ea_reg << data3;
+    set_nz_l(ea_reg);
+}
+:lsr.l "#"data3, ea_reg is line=14 & shift_dr=0 & shift_sz=2 & shift_ir=0 & shift_kind=1 & data3 & ea_reg {
+    ea_reg = ea_reg >> data3;
+    set_nz_l(ea_reg);
+}
+:asl.l "#"data3, ea_reg is line=14 & shift_dr=1 & shift_sz=2 & shift_ir=0 & shift_kind=0 & data3 & ea_reg {
+    ea_reg = ea_reg << data3;
+    set_nz_l(ea_reg);
+}
+:asr.l "#"data3, ea_reg is line=14 & shift_dr=0 & shift_sz=2 & shift_ir=0 & shift_kind=0 & data3 & ea_reg {
+    ea_reg = ea_reg s>> data3;
+    set_nz_l(ea_reg);
+}
+
+# Branches & DBcc
+b8_tgt: target  is disp8  [ target = inst_start + 2 + disp8; ]  { export target; }
+b16_tgt: target is disp16 [ target = inst_start + 2 + disp16; ] { export target; }
+b32_tgt: target is disp32 [ target = inst_start + 2 + disp32; ] { export target; }
+
+:bra.s b8_tgt  is line=6 & cond4=0 & disp8!=0 & disp8!=-1 & b8_tgt  { goto b8_tgt; }
+:bra.w b16_tgt is line=6 & cond4=0 & disp8=0 ; b16_tgt                 { goto b16_tgt; }
+:bra.l b32_tgt is line=6 & cond4=0 & disp8=-1 ; b32_tgt                { goto b32_tgt; }
+:bsr.s b8_tgt  is line=6 & cond4=1 & disp8!=0 & disp8!=-1 & b8_tgt  { a7 = a7 - 4; *:4 a7 = inst_next; call b8_tgt; }
+:bsr.w b16_tgt is line=6 & cond4=1 & disp8=0 ; b16_tgt                 { a7 = a7 - 4; *:4 a7 = inst_next; call b16_tgt; }
+:bsr.l b32_tgt is line=6 & cond4=1 & disp8=-1 ; b32_tgt                { a7 = a7 - 4; *:4 a7 = inst_next; call b32_tgt; }
+
+:bcc.s cond4, b8_tgt is line=6 & cond4>=2 & disp8!=0 & disp8!=-1 & b8_tgt {
+    local ok:1 = 0; test_cond(cond4, ok);
+    if (ok != 0) goto b8_tgt;
+}
+:bcc.w cond4, b16_tgt is line=6 & cond4>=2 & disp8=0 ; b16_tgt {
+    local ok:1 = 0; test_cond(cond4, ok);
+    if (ok != 0) goto b16_tgt;
+}
+
+:dbcc cond4, ea_reg, b16_tgt is line=5 & cond4 & sz2=3 & ea_mode=1 & ea_reg ; b16_tgt {
+    local ok:1 = 0; test_cond(cond4, ok);
+    if (ok != 0) goto <done>;
+    local c:2 = ea_reg:2 - 1;
+    ea_reg = (ea_reg & 0xFFFF0000) | zext(c);
+    if (c != 0xFFFF) goto b16_tgt;
+    <done>
+}

@@ -1,0 +1,355 @@
+define endian=little;
+define alignment=1;
+define space ram type=ram_space size=3 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=2 [ c x y s d ];
+define register offset=0x10 size=1 [ dbr pbr eflag cf zf iflag df xflag mflag vf nf ];
+define register offset=0x20 size=4 [ contextreg ];
+
+define context contextreg
+    ctx_m = (0,0)
+    ctx_x = (1,1)
+;
+
+define token op8(8)
+    opc = (0,7)
+;
+
+define token data8(8)
+    imm8 = (0,7) hex
+    imm8_m = (5,5)
+    imm8_x = (4,4)
+    rel8 = (0,7) signed hex
+;
+
+define token op16(16)
+    imm16 = (0,15) hex
+    rel16 = (0,15) signed hex
+;
+
+define token op24(24)
+    imm24 = (0,23) hex
+;
+
+macro set_nz8(v) {
+    zf = (v == 0);
+    nf = (v s< 0);
+}
+
+macro set_nz16(v) {
+    zf = (v == 0);
+    nf = (v s< 0);
+}
+
+macro push8(v) {
+    *:1 (zext(s)) = v;
+    s = s - 1;
+}
+
+macro pop8(dst) {
+    s = s + 1;
+    dst = *:1 (zext(s));
+}
+
+macro push16(v) {
+    local val:2 = v;
+    push8(((val >> 8) & 0xFF):1);
+    push8((val & 0xFF):1);
+}
+
+macro pop16(dst) {
+    local lo:1 = 0;
+    local hi:1 = 0;
+    pop8(lo);
+    pop8(hi);
+    dst = (zext(hi) << 8) | zext(lo);
+}
+
+dp_ea: imm8 is imm8 {
+    local ea:3 = zext(d + zext(imm8:1));
+    export ea;
+}
+dpx_ea: imm8",X" is imm8 {
+    local ea:3 = zext(d + zext(imm8:1) + x);
+    export ea;
+}
+abs_ea: imm16 is imm16 {
+    local ea:3 = (zext(dbr) << 16) | zext(imm16:2);
+    export ea;
+}
+absx_ea: imm16",X" is imm16 {
+    local ea:3 = ((zext(dbr) << 16) | zext(imm16:2)) + zext(x);
+    export ea;
+}
+absy_ea: imm16",Y" is imm16 {
+    local ea:3 = ((zext(dbr) << 16) | zext(imm16:2)) + zext(y);
+    export ea;
+}
+long_ea: imm24 is imm24 {
+    local ea:3 = imm24:3;
+    export ea;
+}
+longx_ea: imm24",X" is imm24 {
+    local ea:3 = imm24:3 + zext(x);
+    export ea;
+}
+sr_ea: imm8",S" is imm8 {
+    local ea:3 = zext(s + zext(imm8:1));
+    export ea;
+}
+dp_indy_ea: "("imm8"),Y" is imm8 {
+    local p:3 = zext(d + zext(imm8:1));
+    local ptr16:2 = *:2 p;
+    local ea:3 = ((zext(dbr) << 16) | zext(ptr16)) + zext(y);
+    export ea;
+}
+dp_ind_long_ea: "["imm8"]" is imm8 {
+    local p:3 = zext(d + zext(imm8:1));
+    local ea:3 = *:3 p;
+    export ea;
+}
+
+rel8_tgt: target is rel8 [ target = (inst_next & 0xFF0000) | ((inst_next + rel8) & 0xFFFF); ] {
+    export target;
+}
+rel16_tgt: target is rel16 [ target = (inst_next & 0xFF0000) | ((inst_next + rel16) & 0xFFFF); ] {
+    export target;
+}
+
+# Processor status / context mode control
+:rep "#"imm8 is opc=0xC2 & ctx_m & ctx_x ; imm8 [
+    ctx_m = ctx_m & (1 - imm8_m);
+    ctx_x = ctx_x & (1 - imm8_x);
+] {
+    local m:1 = imm8:1;
+    if ((m & 0x01) != 0) goto <no_c>;
+    goto <done_c>;
+    <no_c> cf = 0; <done_c>
+    if ((m & 0x02) == 0) goto <done_z>; zf = 0; <done_z>
+    if ((m & 0x04) == 0) goto <done_i>; iflag = 0; <done_i>
+    if ((m & 0x08) == 0) goto <done_d>; df = 0; <done_d>
+    if ((m & 0x10) == 0) goto <done_x>; xflag = 0; <done_x>
+    if ((m & 0x20) == 0) goto <done_m>; mflag = 0; <done_m>
+    if ((m & 0x40) == 0) goto <done_v>; vf = 0; <done_v>
+    if ((m & 0x80) == 0) goto <done_n>; nf = 0; <done_n>
+}
+:sep "#"imm8 is opc=0xE2 & ctx_m & ctx_x ; imm8 [
+    ctx_m = ctx_m | imm8_m;
+    ctx_x = ctx_x | imm8_x;
+] {
+    local m:1 = imm8:1;
+    if ((m & 0x01) == 0) goto <done_c>; cf = 1; <done_c>
+    if ((m & 0x02) == 0) goto <done_z>; zf = 1; <done_z>
+    if ((m & 0x04) == 0) goto <done_i>; iflag = 1; <done_i>
+    if ((m & 0x08) == 0) goto <done_d>; df = 1; <done_d>
+    if ((m & 0x10) == 0) goto <done_x>; xflag = 1; <done_x>
+    if ((m & 0x20) == 0) goto <done_m>; mflag = 1; <done_m>
+    if ((m & 0x40) == 0) goto <done_v>; vf = 1; <done_v>
+    if ((m & 0x80) == 0) goto <done_n>; nf = 1; <done_n>
+}
+
+:xce is opc=0xFB {
+    local old_c:1 = cf;
+    cf = eflag;
+    eflag = old_c;
+}
+:xba is opc=0xEB {
+    local lo:2 = c & 0x00FF;
+    local hi:2 = (c >> 8) & 0x00FF;
+    c = (lo << 8) | hi;
+    set_nz8(c:1);
+}
+
+# Accumulator Loads (M=0: 16-bit, M=1: 8-bit)
+:lda "#"imm16 is opc=0xA9 & ctx_m=0 ; imm16 { c = imm16:2; set_nz16(c); }
+:lda "#"imm8  is opc=0xA9 & ctx_m=1 ; imm8  {
+    c = (c & 0xFF00) | zext(imm8:1);
+    set_nz8(imm8:1);
+}
+:lda dp_ea is opc=0xA5 & ctx_m=0 ; dp_ea { c = *:2 dp_ea; set_nz16(c); }
+:lda dp_ea is opc=0xA5 & ctx_m=1 ; dp_ea { local v:1 = *:1 dp_ea; c = (c & 0xFF00) | zext(v); set_nz8(v); }
+:lda abs_ea is opc=0xAD & ctx_m=0 ; abs_ea { c = *:2 abs_ea; set_nz16(c); }
+:lda abs_ea is opc=0xAD & ctx_m=1 ; abs_ea { local v:1 = *:1 abs_ea; c = (c & 0xFF00) | zext(v); set_nz8(v); }
+:lda long_ea is opc=0xAF & ctx_m=0 ; long_ea { c = *:2 long_ea; set_nz16(c); }
+:lda long_ea is opc=0xAF & ctx_m=1 ; long_ea { local v:1 = *:1 long_ea; c = (c & 0xFF00) | zext(v); set_nz8(v); }
+:lda sr_ea is opc=0xA3 & ctx_m=0 ; sr_ea { c = *:2 sr_ea; set_nz16(c); }
+:lda sr_ea is opc=0xA3 & ctx_m=1 ; sr_ea { local v:1 = *:1 sr_ea; c = (c & 0xFF00) | zext(v); set_nz8(v); }
+:lda dp_indy_ea is opc=0xB1 & ctx_m=0 ; dp_indy_ea { c = *:2 dp_indy_ea; set_nz16(c); }
+:lda dp_indy_ea is opc=0xB1 & ctx_m=1 ; dp_indy_ea { local v:1 = *:1 dp_indy_ea; c = (c & 0xFF00) | zext(v); set_nz8(v); }
+:lda dp_ind_long_ea is opc=0xA7 & ctx_m=0 ; dp_ind_long_ea { c = *:2 dp_ind_long_ea; set_nz16(c); }
+:lda absx_ea is opc=0xBD & ctx_m=0 ; absx_ea { c = *:2 absx_ea; set_nz16(c); }
+:lda absx_ea is opc=0xBD & ctx_m=1 ; absx_ea { local v:1 = *:1 absx_ea; c = (c & 0xFF00) | zext(v); set_nz8(v); }
+:lda longx_ea is opc=0xBF & ctx_m=0 ; longx_ea { c = *:2 longx_ea; set_nz16(c); }
+
+# Index Loads (X=0: 16-bit, X=1: 8-bit)
+:ldx "#"imm16 is opc=0xA2 & ctx_x=0 ; imm16 { x = imm16:2; set_nz16(x); }
+:ldx "#"imm8  is opc=0xA2 & ctx_x=1 ; imm8  { x = zext(imm8:1); set_nz8(imm8:1); }
+:ldx dp_ea    is opc=0xA6 & ctx_x=0 ; dp_ea { x = *:2 dp_ea; set_nz16(x); }
+:ldx dp_ea    is opc=0xA6 & ctx_x=1 ; dp_ea { local v:1 = *:1 dp_ea; x = zext(v); set_nz8(v); }
+:ldx abs_ea   is opc=0xAE & ctx_x=0 ; abs_ea { x = *:2 abs_ea; set_nz16(x); }
+:ldy "#"imm16 is opc=0xA0 & ctx_x=0 ; imm16 { y = imm16:2; set_nz16(y); }
+:ldy "#"imm8  is opc=0xA0 & ctx_x=1 ; imm8  { y = zext(imm8:1); set_nz8(imm8:1); }
+:ldy dp_ea    is opc=0xA4 & ctx_x=0 ; dp_ea { y = *:2 dp_ea; set_nz16(y); }
+:ldy abs_ea   is opc=0xAC & ctx_x=0 ; abs_ea { y = *:2 abs_ea; set_nz16(y); }
+
+# Stores
+:sta dp_ea    is opc=0x85 & ctx_m=0 ; dp_ea { *:2 dp_ea = c; }
+:sta dp_ea    is opc=0x85 & ctx_m=1 ; dp_ea { *:1 dp_ea = c:1; }
+:sta abs_ea   is opc=0x8D & ctx_m=0 ; abs_ea { *:2 abs_ea = c; }
+:sta abs_ea   is opc=0x8D & ctx_m=1 ; abs_ea { *:1 abs_ea = c:1; }
+:sta long_ea  is opc=0x8F & ctx_m=0 ; long_ea { *:2 long_ea = c; }
+:sta long_ea  is opc=0x8F & ctx_m=1 ; long_ea { *:1 long_ea = c:1; }
+:sta sr_ea    is opc=0x83 & ctx_m=0 ; sr_ea { *:2 sr_ea = c; }
+:sta sr_ea    is opc=0x83 & ctx_m=1 ; sr_ea { *:1 sr_ea = c:1; }
+:sta absx_ea  is opc=0x9D & ctx_m=0 ; absx_ea { *:2 absx_ea = c; }
+:sta absx_ea  is opc=0x9D & ctx_m=1 ; absx_ea { *:1 absx_ea = c:1; }
+:stx dp_ea    is opc=0x86 & ctx_x=0 ; dp_ea { *:2 dp_ea = x; }
+:stx abs_ea   is opc=0x8E & ctx_x=0 ; abs_ea { *:2 abs_ea = x; }
+:sty dp_ea    is opc=0x84 & ctx_x=0 ; dp_ea { *:2 dp_ea = y; }
+:sty abs_ea   is opc=0x8C & ctx_x=0 ; abs_ea { *:2 abs_ea = y; }
+:stz dp_ea    is opc=0x64 & ctx_m=0 ; dp_ea { *:2 dp_ea = 0; }
+:stz dp_ea    is opc=0x64 & ctx_m=1 ; dp_ea { *:1 dp_ea = 0; }
+:stz abs_ea   is opc=0x9C & ctx_m=0 ; abs_ea { *:2 abs_ea = 0; }
+:stz abs_ea   is opc=0x9C & ctx_m=1 ; abs_ea { *:1 abs_ea = 0; }
+
+# ALU (ADC/SBC/AND/ORA/EOR/CMP)
+macro adc16(opv) {
+    local op:2 = opv;
+    local sum:4 = zext(c) + zext(op) + zext(cf);
+    local res:2 = sum:2;
+    vf = (((~(c ^ op)) & (c ^ res)) >> 15):1 & 1;
+    cf = (sum > 0xFFFF);
+    c = res;
+    set_nz16(c);
+}
+macro adc8(opv) {
+    local op:1 = opv;
+    local a0:1 = c:1;
+    local sum:2 = zext(a0) + zext(op) + zext(cf);
+    local res:1 = sum:1;
+    vf = (((~(a0 ^ op)) & (a0 ^ res)) >> 7) & 1;
+    cf = (sum > 0xFF);
+    c = (c & 0xFF00) | zext(res);
+    set_nz8(res);
+}
+macro sbc16(opv) {
+    local op:2 = opv;
+    local diff:4 = zext(c) - zext(op) - zext(1 - cf);
+    local res:2 = diff:2;
+    vf = (((c ^ op) & (c ^ res)) >> 15):1 & 1;
+    cf = (diff < 0x10000);
+    c = res;
+    set_nz16(c);
+}
+macro sbc8(opv) {
+    local op:1 = opv;
+    local a0:1 = c:1;
+    local diff:2 = zext(a0) - zext(op) - zext(1 - cf);
+    local res:1 = diff:1;
+    vf = (((a0 ^ op) & (a0 ^ res)) >> 7) & 1;
+    cf = (diff < 0x100);
+    c = (c & 0xFF00) | zext(res);
+    set_nz8(res);
+}
+
+:adc "#"imm16 is opc=0x69 & ctx_m=0 ; imm16 { adc16(imm16:2); }
+:adc "#"imm8  is opc=0x69 & ctx_m=1 ; imm8  { adc8(imm8:1); }
+:adc dp_ea    is opc=0x65 & ctx_m=0 ; dp_ea { adc16(*:2 dp_ea); }
+:adc dp_ea    is opc=0x65 & ctx_m=1 ; dp_ea { adc8(*:1 dp_ea); }
+:adc abs_ea   is opc=0x6D & ctx_m=0 ; abs_ea { adc16(*:2 abs_ea); }
+:adc abs_ea   is opc=0x6D & ctx_m=1 ; abs_ea { adc8(*:1 abs_ea); }
+:adc sr_ea    is opc=0x63 & ctx_m=0 ; sr_ea { adc16(*:2 sr_ea); }
+
+:sbc "#"imm16 is opc=0xE9 & ctx_m=0 ; imm16 { sbc16(imm16:2); }
+:sbc "#"imm8  is opc=0xE9 & ctx_m=1 ; imm8  { sbc8(imm8:1); }
+:sbc dp_ea    is opc=0xE5 & ctx_m=0 ; dp_ea { sbc16(*:2 dp_ea); }
+:sbc abs_ea   is opc=0xED & ctx_m=0 ; abs_ea { sbc16(*:2 abs_ea); }
+
+:and "#"imm16 is opc=0x29 & ctx_m=0 ; imm16 { c = c & imm16:2; set_nz16(c); }
+:and "#"imm8  is opc=0x29 & ctx_m=1 ; imm8  { local v:1 = c:1 & imm8:1; c = (c & 0xFF00) | zext(v); set_nz8(v); }
+:ora "#"imm16 is opc=0x09 & ctx_m=0 ; imm16 { c = c | imm16:2; set_nz16(c); }
+:ora "#"imm8  is opc=0x09 & ctx_m=1 ; imm8  { local v:1 = c:1 | imm8:1; c = (c & 0xFF00) | zext(v); set_nz8(v); }
+:eor "#"imm16 is opc=0x49 & ctx_m=0 ; imm16 { c = c ^ imm16:2; set_nz16(c); }
+:eor "#"imm8  is opc=0x49 & ctx_m=1 ; imm8  { local v:1 = c:1 ^ imm8:1; c = (c & 0xFF00) | zext(v); set_nz8(v); }
+
+:cmp "#"imm16 is opc=0xC9 & ctx_m=0 ; imm16 { local r:2 = c - imm16:2; cf = (c >= imm16:2); set_nz16(r); }
+:cmp "#"imm8  is opc=0xC9 & ctx_m=1 ; imm8  { local r:1 = c:1 - imm8:1; cf = (c:1 >= imm8:1); set_nz8(r); }
+:cpx "#"imm16 is opc=0xE0 & ctx_x=0 ; imm16 { local r:2 = x - imm16:2; cf = (x >= imm16:2); set_nz16(r); }
+:cpy "#"imm16 is opc=0xC0 & ctx_x=0 ; imm16 { local r:2 = y - imm16:2; cf = (y >= imm16:2); set_nz16(r); }
+
+# Inc/Dec/Shifts
+:inc "a" is opc=0x1A { c = c + 1; set_nz16(c); }
+:dec "a" is opc=0x3A { c = c - 1; set_nz16(c); }
+:inx is opc=0xE8 { x = x + 1; set_nz16(x); }
+:dex is opc=0xCA { x = x - 1; set_nz16(x); }
+:iny is opc=0xC8 { y = y + 1; set_nz16(y); }
+:dey is opc=0x88 { y = y - 1; set_nz16(y); }
+:asl "a" is opc=0x0A { cf = (c >> 15):1 & 1; c = c << 1; set_nz16(c); }
+:lsr "a" is opc=0x4A { cf = c:1 & 1; c = c >> 1; set_nz16(c); }
+
+# Transfers & Stack
+:tcd is opc=0x5B { d = c; set_nz16(d); }
+:tdc is opc=0x7B { c = d; set_nz16(c); }
+:tcs is opc=0x1B { s = c; }
+:tsc is opc=0x3B { c = s; set_nz16(c); }
+:tax is opc=0xAA { x = c; set_nz16(x); }
+:txa is opc=0x8A { c = x; set_nz16(c); }
+:tay is opc=0xA8 { y = c; set_nz16(y); }
+:tya is opc=0x98 { c = y; set_nz16(c); }
+:txs is opc=0x9A { s = x; }
+:tsx is opc=0xBA { x = s; set_nz16(x); }
+:txy is opc=0x9B { y = x; set_nz16(y); }
+:tyx is opc=0xBB { x = y; set_nz16(x); }
+
+:pha is opc=0x48 & ctx_m=0 { push16(c); }
+:pha is opc=0x48 & ctx_m=1 { push8(c:1); }
+:pla is opc=0x68 & ctx_m=0 { pop16(c); set_nz16(c); }
+:pla is opc=0x68 & ctx_m=1 { local v:1 = 0; pop8(v); c = (c & 0xFF00) | zext(v); set_nz8(v); }
+:phx is opc=0xDA { push16(x); }
+:plx is opc=0xFA { pop16(x); set_nz16(x); }
+:phy is opc=0x5A { push16(y); }
+:ply is opc=0x7A { pop16(y); set_nz16(y); }
+:phb is opc=0x8B { push8(dbr); }
+:plb is opc=0xAB { pop8(dbr); }
+:phd is opc=0x0B { push16(d); }
+:pld is opc=0x2B { pop16(d); }
+:phk is opc=0x4B { push8(pbr); }
+:pea imm16 is opc=0xF4 ; imm16 { push16(imm16:2); }
+
+# Branches & Jumps & Calls
+:bpl rel8_tgt is opc=0x10 ; rel8_tgt { if (nf == 0) goto rel8_tgt; }
+:bmi rel8_tgt is opc=0x30 ; rel8_tgt { if (nf != 0) goto rel8_tgt; }
+:bvc rel8_tgt is opc=0x50 ; rel8_tgt { if (vf == 0) goto rel8_tgt; }
+:bvs rel8_tgt is opc=0x70 ; rel8_tgt { if (vf != 0) goto rel8_tgt; }
+:bra rel8_tgt is opc=0x80 ; rel8_tgt { goto rel8_tgt; }
+:bcc rel8_tgt is opc=0x90 ; rel8_tgt { if (cf == 0) goto rel8_tgt; }
+:bcs rel8_tgt is opc=0xB0 ; rel8_tgt { if (cf != 0) goto rel8_tgt; }
+:bne rel8_tgt is opc=0xD0 ; rel8_tgt { if (zf == 0) goto rel8_tgt; }
+:beq rel8_tgt is opc=0xF0 ; rel8_tgt { if (zf != 0) goto rel8_tgt; }
+:brl rel16_tgt is opc=0x82 ; rel16_tgt { goto rel16_tgt; }
+
+jmp_abs16: tgt is imm16 [ tgt = (inst_start & 0xFF0000) | imm16; ] { export tgt; }
+:jmp jmp_abs16 is opc=0x4C ; jmp_abs16 { goto jmp_abs16; }
+:jml imm24 is opc=0x5C ; imm24 { pbr = ((imm24 >> 16) & 0xFF):1; goto imm24; }
+:jsr jmp_abs16 is opc=0x20 ; jmp_abs16 {
+    push16((inst_next - 1):2);
+    call jmp_abs16;
+}
+:jsl imm24 is opc=0x22 ; imm24 {
+    push8(pbr);
+    push16((inst_next - 1):2);
+    call imm24;
+}
+:rts is opc=0x60 { s = s + 2; return [c]; }
+:rtl is opc=0x6B { s = s + 3; return [c]; }
+:rti is opc=0x40 { s = s + 4; return [c]; }
+
+:clc is opc=0x18 { cf = 0; }
+:sec is opc=0x38 { cf = 1; }
+:cli is opc=0x58 { iflag = 0; }
+:sei is opc=0x78 { iflag = 1; }
+:clv is opc=0xB8 { vf = 0; }
+:cld is opc=0xD8 { df = 0; }
+:sed is opc=0xF8 { df = 1; }
+:nop is opc=0xEA { }

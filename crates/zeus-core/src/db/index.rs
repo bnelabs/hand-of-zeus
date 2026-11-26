@@ -242,6 +242,7 @@ mod tests {
             slice: 0,
             raw: None,
             firmware: None,
+            banks: Vec::new(),
             address: 7,
             annotations: Default::default(),
         };

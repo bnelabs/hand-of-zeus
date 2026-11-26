@@ -15,3 +15,4 @@ yaxpeax-arch-02 = { package = "yaxpeax-arch", version = "0.2" }
 yaxpeax-arm.workspace = true
 yaxpeax-avr.workspace = true
 zeus-core.workspace = true
+zeus-sleigh.workspace = true

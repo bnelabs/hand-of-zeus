@@ -54,6 +54,26 @@ pub fn lift_blocks_with_frame_transfers(
     raw_blocks: &[NativeBlock<'_>],
     frame_transfers: &[(u64, u64)],
 ) -> ZirFunction {
+    lift_blocks_internal(name, architecture, raw_blocks, frame_transfers, None)
+}
+
+/// Lift blocks using a custom compiled `SleighEngine` (for declarative ISA tests and plugins).
+pub fn lift_blocks_with_sleigh(
+    name: impl Into<String>,
+    architecture: Architecture,
+    raw_blocks: &[NativeBlock<'_>],
+    engine: &zeus_sleigh::SleighEngine,
+) -> ZirFunction {
+    lift_blocks_internal(name, architecture, raw_blocks, &[], Some(engine))
+}
+
+fn lift_blocks_internal(
+    name: impl Into<String>,
+    architecture: Architecture,
+    raw_blocks: &[NativeBlock<'_>],
+    frame_transfers: &[(u64, u64)],
+    sleigh_engine: Option<&zeus_sleigh::SleighEngine>,
+) -> ZirFunction {
     let frames = Frame::with_transfers(architecture, raw_blocks, frame_transfers);
     let mut blocks: Vec<ZirBlock> = Vec::with_capacity(raw_blocks.len());
     let x86 = matches!(architecture, Architecture::X86 | Architecture::X86_64);
@@ -63,13 +83,57 @@ pub fn lift_blocks_with_frame_transfers(
     {
         let mut lifted = Vec::with_capacity(insns.len());
         let mut last_cmp: Option<CmpState> = None;
-        for insn in *insns {
+        let mut index = 0;
+        while index < insns.len() {
+            let insn = &insns[index];
+            if insn.sleigh.is_some() {
+                if insn.delay_slots() == 1 && index + 1 < insns.len() {
+                    let slot = &insns[index + 1];
+                    if !crate::sleigh::lift_sleigh_with_delay_slot(
+                        architecture,
+                        insn,
+                        slot,
+                        sleigh_engine,
+                        &mut lifted,
+                    ) {
+                        lifted.push(ZirInsn {
+                            address: insn.address,
+                            op: Op::Unimplemented,
+                            output: None,
+                            inputs: Vec::new(),
+                            note: Some(format!("{} {}", insn.mnemonic, insn.operands)),
+                        });
+                    }
+                    frame = frame.after(architecture, insn);
+                    frame = frame.after(architecture, slot);
+                    index += 2;
+                    continue;
+                }
+                if !crate::sleigh::lift_sleigh_instruction(
+                    architecture,
+                    insn,
+                    sleigh_engine,
+                    &mut lifted,
+                ) {
+                    lifted.push(ZirInsn {
+                        address: insn.address,
+                        op: Op::Unimplemented,
+                        output: None,
+                        inputs: Vec::new(),
+                        note: Some(format!("{} {}", insn.mnemonic, insn.operands)),
+                    });
+                }
+                frame = frame.after(architecture, insn);
+                index += 1;
+                continue;
+            }
             let output = if x86 { &mut native_ops } else { &mut lifted };
             lift_instruction(architecture, insn, &mut last_cmp, frame, output);
             if x86 {
                 x86_flags::lower_subregisters(architecture, &mut native_ops, &mut lifted);
             }
             frame = frame.after(architecture, insn);
+            index += 1;
         }
         blocks.push(ZirBlock {
             id,
@@ -78,6 +142,16 @@ pub fn lift_blocks_with_frame_transfers(
             predecessors: Vec::new(),
             successors: successors.clone(),
         });
+    }
+
+    if blocks.iter().any(|b| {
+        b.insns.iter().any(|i| {
+            i.note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("__sleigh_l"))
+        })
+    }) {
+        split_sleigh_local_blocks(&mut blocks);
     }
 
     let edges: Vec<(usize, usize)> = blocks
@@ -98,6 +172,126 @@ pub fn lift_blocks_with_frame_transfers(
         entry: 0,
         blocks,
         is_ssa: false,
+    }
+}
+
+fn parse_sleigh_marker(note: Option<&str>, prefix: &str) -> Option<u64> {
+    note?.strip_prefix(prefix)?.parse::<u64>().ok()
+}
+
+fn split_sleigh_local_blocks(blocks: &mut Vec<ZirBlock>) {
+    let orig_len = blocks.len();
+    let mut orig_succs = Vec::with_capacity(orig_len);
+    let mut block_chunks: Vec<Vec<usize>> = vec![Vec::new(); orig_len];
+    let mut label_map: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
+    let mut synth_idx = 1u64;
+
+    for orig_id in 0..orig_len {
+        let succs = std::mem::take(&mut blocks[orig_id].successors);
+        orig_succs.push(succs);
+        let insns = std::mem::take(&mut blocks[orig_id].insns);
+        let orig_start = blocks[orig_id].start_address;
+
+        let mut chunks: Vec<(Option<u64>, Vec<ZirInsn>)> = vec![(None, Vec::new())];
+        for insn in insns {
+            let note = insn.note.as_deref();
+            if let Some(key) = parse_sleigh_marker(note, "__sleigh_label:") {
+                let cur = chunks.last_mut().expect("non-empty chunks");
+                if cur.0.is_none() && cur.1.is_empty() {
+                    cur.0 = Some(key);
+                } else {
+                    chunks.push((Some(key), Vec::new()));
+                }
+            } else if parse_sleigh_marker(note, "__sleigh_lbr:").is_some()
+                || parse_sleigh_marker(note, "__sleigh_lcbr:").is_some()
+            {
+                chunks.last_mut().expect("non-empty chunks").1.push(insn);
+                chunks.push((None, Vec::new()));
+            } else {
+                chunks.last_mut().expect("non-empty chunks").1.push(insn);
+            }
+        }
+        if chunks.len() > 1
+            && chunks
+                .last()
+                .is_some_and(|(lbl, v)| lbl.is_none() && v.is_empty())
+        {
+            chunks.pop();
+        }
+
+        for (pos, (lbl, mut chunk_insns)) in chunks.into_iter().enumerate() {
+            let (bid, start_addr) = if pos == 0 {
+                blocks[orig_id].insns = chunk_insns;
+                (orig_id, orig_start)
+            } else {
+                let start_addr = 0xFFFF_8000_0000_0000u64 | synth_idx;
+                synth_idx += 1;
+                if chunk_insns.is_empty() {
+                    chunk_insns.push(ZirInsn {
+                        address: orig_start,
+                        op: Op::Nop,
+                        output: None,
+                        inputs: Vec::new(),
+                        note: None,
+                    });
+                }
+                let new_id = blocks.len();
+                blocks.push(ZirBlock {
+                    id: new_id,
+                    start_address: start_addr,
+                    insns: chunk_insns,
+                    predecessors: Vec::new(),
+                    successors: Vec::new(),
+                });
+                (new_id, start_addr)
+            };
+            if let Some(key) = lbl {
+                label_map.insert(key, (bid, start_addr));
+            }
+            block_chunks[orig_id].push(bid);
+        }
+    }
+
+    for (orig_id, chunk_ids) in block_chunks.iter().enumerate() {
+        for (pos, &bid) in chunk_ids.iter().enumerate() {
+            let next_bid = chunk_ids.get(pos + 1).copied();
+            let mut new_succs = Vec::new();
+            if let Some(last) = blocks[bid].insns.last_mut() {
+                if let Some(key) = parse_sleigh_marker(last.note.as_deref(), "__sleigh_lbr:") {
+                    last.note = None;
+                    if let Some(&(t_bid, t_addr)) = label_map.get(&key) {
+                        last.inputs = vec![VarNode::constant(t_addr, 8)];
+                        new_succs.push(t_bid);
+                    }
+                } else if let Some(key) =
+                    parse_sleigh_marker(last.note.as_deref(), "__sleigh_lcbr:")
+                {
+                    last.note = None;
+                    if let Some(nb) = next_bid {
+                        new_succs.push(nb);
+                    } else {
+                        new_succs.extend(orig_succs[orig_id].iter().copied());
+                    }
+                    if let Some(&(t_bid, t_addr)) = label_map.get(&key) {
+                        if last.inputs.len() >= 2 {
+                            last.inputs[1] = VarNode::constant(t_addr, 8);
+                        }
+                        if !new_succs.contains(&t_bid) {
+                            new_succs.push(t_bid);
+                        }
+                    }
+                } else if let Some(nb) = next_bid {
+                    new_succs.push(nb);
+                } else {
+                    new_succs.extend(orig_succs[orig_id].iter().copied());
+                }
+            } else if let Some(nb) = next_bid {
+                new_succs.push(nb);
+            } else {
+                new_succs.extend(orig_succs[orig_id].iter().copied());
+            }
+            blocks[bid].successors = new_succs;
+        }
     }
 }
 
@@ -355,7 +549,7 @@ pub fn infer_entry_arity(arch: Architecture, insns: &[Instruction], abi_regs: &[
         .map_or(0, |idx| idx + 1)
 }
 
-fn word_bytes(arch: Architecture) -> u16 {
+pub(crate) fn word_bytes(arch: Architecture) -> u16 {
     u16::from(arch.bits() / 8).max(2)
 }
 
@@ -369,6 +563,20 @@ pub fn return_reg(arch: Architecture) -> VarNode {
         Architecture::RiscV32 | Architecture::RiscV64 => VarNode::reg("a0", w),
         Architecture::Mips32 | Architecture::Mips64 => VarNode::reg("$v0", w),
         Architecture::Avr => VarNode::reg("r24", 2),
+        Architecture::Mos6502 | Architecture::Z80 | Architecture::Sm83 | Architecture::Mcs51 => {
+            VarNode::reg("a", 1)
+        }
+        Architecture::Wdc65816 => VarNode::reg("c", 2),
+        Architecture::M68k => VarNode::reg("d0", 4),
+        Architecture::PowerPc32 | Architecture::PowerPc64 => VarNode::reg("r3", w),
+        Architecture::SuperH => VarNode::reg("r0", 4),
+        Architecture::Xtensa => VarNode::reg("a2", 4),
+        Architecture::TriCore => VarNode::reg("d2", 4),
+        Architecture::Sparc32 | Architecture::Sparc64 => VarNode::reg("o0", w),
+        Architecture::S390x => VarNode::reg("r2", 8),
+        Architecture::Hexagon => VarNode::reg("r0", 4),
+        Architecture::Ebpf => VarNode::reg("r0", 8),
+        Architecture::Wasm => VarNode::reg("r0", 4),
         Architecture::Other(_) => VarNode::reg("ret", w),
     }
 }
@@ -379,6 +587,15 @@ fn sp_reg(arch: Architecture) -> VarNode {
         Architecture::X86 => VarNode::reg("esp", 4),
         Architecture::X86_64 => VarNode::reg("rsp", 8),
         Architecture::Mips32 | Architecture::Mips64 => VarNode::reg("$sp", w),
+        Architecture::Mos6502 | Architecture::Wdc65816 => VarNode::reg("s", w),
+        Architecture::M68k => VarNode::reg("a7", 4),
+        Architecture::PowerPc32 | Architecture::PowerPc64 => VarNode::reg("r1", w),
+        Architecture::SuperH | Architecture::S390x => VarNode::reg("r15", w),
+        Architecture::Xtensa => VarNode::reg("a1", 4),
+        Architecture::TriCore => VarNode::reg("a10", 4),
+        Architecture::Sparc32 | Architecture::Sparc64 => VarNode::reg("o6", w),
+        Architecture::Hexagon => VarNode::reg("r29", 4),
+        Architecture::Ebpf => VarNode::reg("r10", 8),
         _ => VarNode::reg("sp", w),
     }
 }
@@ -396,7 +613,7 @@ fn parse_atom(arch: Architecture, text: &str) -> VarNode {
     if trimmed == "wzr" {
         return VarNode::constant(0, 4);
     }
-    if matches!(trimmed, "xzr" | "zero") {
+    if matches!(trimmed, "xzr" | "zero" | "$zero") {
         return VarNode::constant(0, w);
     }
     let no_hash = trimmed.trim_start_matches('#');
@@ -456,7 +673,7 @@ fn parse_fp_atom(arch: Architecture, text: &str, fp_bytes: u16) -> VarNode {
     node
 }
 
-fn canonical_reg_name(arch: Architecture, reg: &str) -> String {
+pub(crate) fn canonical_reg_name(arch: Architecture, reg: &str) -> String {
     let lower = reg.trim().to_ascii_lowercase();
     match arch {
         Architecture::X86 | Architecture::X86_64 => match lower.as_str() {
@@ -2161,17 +2378,19 @@ fn lift_instruction(
         {
             arm64_flags::lift_shift(mnem, &ops, addr, &mut seq, out);
         }
-        "add" | "adds" | "addi" | "addw" | "addiw" | "c.addi" | "c.add" | "sub" | "subw"
-        | "c.sub" | "mul" | "imul" | "sdiv" | "udiv" | "rem" | "remu" | "and" | "ands" | "andi"
-        | "or" | "orr" | "orrs" | "ori" | "xor" | "eor" | "eors" | "xori" | "xorps" | "xorpd"
-        | "pxor" | "shl" | "lsl" | "sll" | "slli" | "shr" | "lsr" | "srl" | "srli" | "sar"
-        | "asr" | "sra" | "srai" | "fadd" | "fsub" | "fmul" | "fdiv" | "addss" | "addsd"
-        | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd"
+        "add" | "adds" | "addi" | "addiu" | "addu" | "daddiu" | "daddu" | "addw" | "addiw"
+        | "c.addi" | "c.add" | "sub" | "subu" | "dsubu" | "subw" | "c.sub" | "mul" | "imul"
+        | "sdiv" | "udiv" | "rem" | "remu" | "and" | "ands" | "andi" | "or" | "orr" | "orrs"
+        | "ori" | "xor" | "eor" | "eors" | "xori" | "xorps" | "xorpd" | "pxor" | "shl" | "lsl"
+        | "sll" | "slli" | "shr" | "lsr" | "srl" | "srli" | "sar" | "asr" | "sra" | "srai"
+        | "fadd" | "fsub" | "fmul" | "fdiv" | "addss" | "addsd" | "subss" | "subsd" | "mulss"
+        | "mulsd" | "divss" | "divsd"
             if ops.len() >= 2 =>
         {
             let op = match mnem {
-                "add" | "adds" | "addi" | "addw" | "addiw" | "c.addi" | "c.add" => Op::Add,
-                "sub" | "subw" | "c.sub" => Op::Sub,
+                "add" | "adds" | "addi" | "addiu" | "addu" | "daddiu" | "daddu" | "addw"
+                | "addiw" | "c.addi" | "c.add" => Op::Add,
+                "sub" | "subu" | "dsubu" | "subw" | "c.sub" => Op::Sub,
                 "mul" | "imul" => Op::Mul,
                 "sdiv" => Op::SDiv,
                 "udiv" => Op::UDiv,
@@ -2660,6 +2879,7 @@ mod tests {
             flow,
             target: None,
             data_target: None,
+            sleigh: None,
         }
     }
 

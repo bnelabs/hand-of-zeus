@@ -1417,6 +1417,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base: 0x2000,
+                endian: None,
             }),
         )
         .unwrap();

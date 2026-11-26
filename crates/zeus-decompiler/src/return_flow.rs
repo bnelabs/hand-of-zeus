@@ -92,6 +92,14 @@ fn banks(convention: CallingConvention) -> &'static [&'static str] {
         CallingConvention::Cdecl | CallingConvention::Stdcall | CallingConvention::Fastcall => {
             &["eax"]
         }
+        CallingConvention::PowerPcSysV => &["r3", "r4", "f1"],
+        CallingConvention::SuperHAbi => &["r0", "fr0"],
+        CallingConvention::SparcAbi => &["o0", "i0", "f0"],
+        CallingConvention::S390xAbi => &["r2", "f0"],
+        CallingConvention::XtensaAbi => &["a2", "a3"],
+        CallingConvention::TriCoreAbi => &["d2", "d3", "a2"],
+        CallingConvention::HexagonAbi => &["r0", "r1"],
+        CallingConvention::EbpfAbi => &["r0"],
         CallingConvention::Unknown => &[],
     }
 }

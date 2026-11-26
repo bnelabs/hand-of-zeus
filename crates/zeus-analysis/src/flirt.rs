@@ -265,6 +265,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::Arm64,
                 base: 0x10000,
+                endian: None,
             }),
         )
         .unwrap();

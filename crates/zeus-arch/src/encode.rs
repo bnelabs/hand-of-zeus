@@ -17,7 +17,7 @@ pub fn nop_bytes(arch: Architecture) -> Option<&'static [u8]> {
         Architecture::RiscV32 | Architecture::RiscV64 => Some(&[0x13, 0x00, 0x00, 0x00]),
         Architecture::Mips32 | Architecture::Mips64 => Some(&[0x00, 0x00, 0x00, 0x00]),
         Architecture::Avr => Some(&[0x00, 0x00]),
-        Architecture::Other(_) => None,
+        _ => None,
     }
 }
 

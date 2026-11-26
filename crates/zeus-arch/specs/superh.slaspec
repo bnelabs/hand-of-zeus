@@ -1,0 +1,166 @@
+define endian=big;
+define alignment=2;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=4 [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    pr gbr vbr mach macl fpul
+];
+define register offset=0x60 size=4 [
+    fr0 fr1 fr2 fr3 fr4 fr5 fr6 fr7 fr8 fr9 fr10 fr11 fr12 fr13 fr14 fr15
+];
+define register offset=0xA0 size=1 [ sr_t ];
+
+define token op16(16)
+    w16 = (0,15) hex
+    top4 = (12,15)
+    rn = (8,11)
+    rm = (4,7)
+    lo4 = (0,3)
+    lo8 = (0,7)
+    imm8 = (0,7) signed hex
+    uimm8 = (0,7) hex
+    disp8_u = (0,7) hex
+    disp4 = (0,3) hex
+    disp8_s = (0,7) signed hex
+    disp12_s = (0,11) signed hex
+    fn = (8,11)
+    fm = (4,7)
+;
+
+attach variables [ rn rm ] [ r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 ];
+attach variables [ fn fm ] [ fr0 fr1 fr2 fr3 fr4 fr5 fr6 fr7 fr8 fr9 fr10 fr11 fr12 fr13 fr14 fr15 ];
+
+# Core / Fixed
+:nop  is w16=0x0009 { }
+:clrt is w16=0x0008 { sr_t = 0; }
+:sett is w16=0x0018 { sr_t = 1; }
+:rts  is w16=0x000B { delayslot(1); return [r0]; }
+:rte  is w16=0x002B { delayslot(1); return [r0]; }
+:movt rn is top4=0 & rn & lo8=0x29 { rn = zext(sr_t); }
+:sts "mach,"rn is top4=0 & rn & lo8=0x0A { rn = mach; }
+:sts "macl,"rn is top4=0 & rn & lo8=0x1A { rn = macl; }
+:sts "pr,"rn   is top4=0 & rn & lo8=0x2A { rn = pr; }
+:sts "fpul,"rn is top4=0 & rn & lo8=0x5A { rn = fpul; }
+:lds rn,"mach" is top4=4 & rn & lo8=0x0A { mach = rn; }
+:lds rn,"macl" is top4=4 & rn & lo8=0x1A { macl = rn; }
+:lds rn,"pr"   is top4=4 & rn & lo8=0x2A { pr = rn; }
+:lds rn,"fpul" is top4=4 & rn & lo8=0x5A { fpul = rn; }
+:sts.l "pr,@-"rn is top4=4 & rn & lo8=0x22 { rn = rn - 4; *:4 rn = pr; }
+:lds.l "@"rn"+,pr" is top4=4 & rn & lo8=0x26 { pr = *:4 rn; rn = rn + 4; }
+
+# Moves (imm, reg, mem, literal pools)
+:mov "#"imm8","rn is top4=14 & rn & imm8 { rn = sext(imm8:1); }
+lit_w: ea is disp8_u [ ea = inst_start + 4 + (disp8_u * 2); ] { export ea; }
+lit_l: ea is disp8_u [ ea = ((inst_start + 4) & 0xFFFFFFFC) + (disp8_u * 4); ] { export ea; }
+:mov.w "@("lit_w",PC),"rn is top4=9 & rn & lit_w  { rn = sext(*:2 lit_w); }
+:mov.l "@("lit_l",PC),"rn is top4=13 & rn & lit_l { rn = *:4 lit_l; }
+:mova  "@("lit_l",PC),r0" is top4=12 & rn=7 & lit_l { r0 = lit_l; }
+
+:mov rm, rn            is top4=6 & rn & rm & lo4=3 { rn = rm; }
+:mov.b rm, "@"rn       is top4=2 & rn & rm & lo4=0 { *:1 rn = rm:1; }
+:mov.w rm, "@"rn       is top4=2 & rn & rm & lo4=1 { *:2 rn = rm:2; }
+:mov.l rm, "@"rn       is top4=2 & rn & rm & lo4=2 { *:4 rn = rm; }
+:mov.b rm, "@-"rn      is top4=2 & rn & rm & lo4=4 { rn = rn - 1; *:1 rn = rm:1; }
+:mov.w rm, "@-"rn      is top4=2 & rn & rm & lo4=5 { rn = rn - 2; *:2 rn = rm:2; }
+:mov.l rm, "@-"rn      is top4=2 & rn & rm & lo4=6 { rn = rn - 4; *:4 rn = rm; }
+:mov.b "@"rm","rn      is top4=6 & rn & rm & lo4=0 { rn = sext(*:1 rm); }
+:mov.w "@"rm","rn      is top4=6 & rn & rm & lo4=1 { rn = sext(*:2 rm); }
+:mov.l "@"rm","rn      is top4=6 & rn & rm & lo4=2 { rn = *:4 rm; }
+:mov.b "@"rm"+,"rn     is top4=6 & rn & rm & lo4=4 { rn = sext(*:1 rm); rm = rm + 1; }
+:mov.w "@"rm"+,"rn     is top4=6 & rn & rm & lo4=5 { rn = sext(*:2 rm); rm = rm + 2; }
+:mov.l "@"rm"+,"rn     is top4=6 & rn & rm & lo4=6 { rn = *:4 rm; rm = rm + 4; }
+:mov.l rm, "@("disp4","rn")" is top4=1 & rn & rm & disp4 { *:4 (rn + (disp4 * 4)) = rm; }
+:mov.l "@("disp4","rm"),"rn is top4=5 & rn & rm & disp4 { rn = *:4 (rm + (disp4 * 4)); }
+
+:swap.b rm, rn is top4=6 & rn & rm & lo4=8 { rn = (rm & 0xFFFF0000) | ((rm & 0xFF) << 8) | ((rm >> 8) & 0xFF); }
+:swap.w rm, rn is top4=6 & rn & rm & lo4=9 { rn = ((rm & 0xFFFF) << 16) | ((rm >> 16) & 0xFFFF); }
+:exts.b rm, rn is top4=6 & rn & rm & lo4=14 { rn = sext(rm:1); }
+:exts.w rm, rn is top4=6 & rn & rm & lo4=15 { rn = sext(rm:2); }
+:extu.b rm, rn is top4=6 & rn & rm & lo4=12 { rn = zext(rm:1); }
+:extu.w rm, rn is top4=6 & rn & rm & lo4=13 { rn = zext(rm:2); }
+
+# ALU & Shifts & Compares
+:add rm, rn        is top4=3 & rn & rm & lo4=12 { rn = rn + rm; }
+:add "#"imm8","rn  is top4=7 & rn & imm8 { rn = rn + sext(imm8:1); }
+:sub rm, rn        is top4=3 & rn & rm & lo4=8 { rn = rn - rm; }
+:neg rm, rn        is top4=6 & rn & rm & lo4=11 { rn = 0 - rm; }
+:dt rn             is top4=4 & rn & lo8=0x10 { rn = rn - 1; sr_t = (rn == 0); }
+:and rm, rn        is top4=2 & rn & rm & lo4=9 { rn = rn & rm; }
+:and "#"uimm8",r0" is top4=12 & rn=9 & uimm8 { r0 = r0 & uimm8; }
+:or  rm, rn        is top4=2 & rn & rm & lo4=11 { rn = rn | rm; }
+:or  "#"uimm8",r0" is top4=12 & rn=11 & uimm8 { r0 = r0 | uimm8; }
+:xor rm, rn        is top4=2 & rn & rm & lo4=10 { rn = rn ^ rm; }
+:xor "#"uimm8",r0" is top4=12 & rn=10 & uimm8 { r0 = r0 ^ uimm8; }
+:not rm, rn        is top4=6 & rn & rm & lo4=7 { rn = ~rm; }
+:tst rm, rn        is top4=2 & rn & rm & lo4=8 { sr_t = ((rn & rm) == 0); }
+:mul.l rm, rn      is top4=0 & rn & rm & lo4=7 { macl = rn * rm; }
+:mulu.w rm, rn     is top4=2 & rn & rm & lo4=14 { macl = zext(rn:2) * zext(rm:2); }
+:muls.w rm, rn     is top4=2 & rn & rm & lo4=15 { macl = sext(rn:2) * sext(rm:2); }
+
+:shll  rn   is top4=4 & rn & lo8=0x00 { sr_t = ((rn >> 31) & 1):1; rn = rn << 1; }
+:shlr  rn   is top4=4 & rn & lo8=0x01 { sr_t = (rn & 1):1; rn = rn >> 1; }
+:shar  rn   is top4=4 & rn & lo8=0x21 { sr_t = (rn & 1):1; rn = rn s>> 1; }
+:shll2 rn   is top4=4 & rn & lo8=0x08 { rn = rn << 2; }
+:shlr2 rn   is top4=4 & rn & lo8=0x09 { rn = rn >> 2; }
+:shll8 rn   is top4=4 & rn & lo8=0x18 { rn = rn << 8; }
+:shlr8 rn   is top4=4 & rn & lo8=0x19 { rn = rn >> 8; }
+:shll16 rn  is top4=4 & rn & lo8=0x28 { rn = rn << 16; }
+:shlr16 rn  is top4=4 & rn & lo8=0x29 { rn = rn >> 16; }
+:shad rm, rn is top4=4 & rn & rm & lo4=12 {
+    if (rm s< 0) goto <right>;
+    rn = rn << (rm & 31); goto <done>;
+    <right>
+    rn = rn s>> ((0 - rm) & 31);
+    <done>
+}
+:shld rm, rn is top4=4 & rn & rm & lo4=13 {
+    if (rm s< 0) goto <right>;
+    rn = rn << (rm & 31); goto <done>;
+    <right>
+    rn = rn >> ((0 - rm) & 31);
+    <done>
+}
+
+:cmp/eq "#"imm8",r0" is top4=8 & rn=8 & imm8 { sr_t = (r0 == sext(imm8:1)); }
+:cmp/eq rm, rn is top4=3 & rn & rm & lo4=0 { sr_t = (rn == rm); }
+:cmp/hs rm, rn is top4=3 & rn & rm & lo4=2 { sr_t = (rn >= rm); }
+:cmp/ge rm, rn is top4=3 & rn & rm & lo4=3 { sr_t = (rn s>= rm); }
+:cmp/hi rm, rn is top4=3 & rn & rm & lo4=6 { sr_t = (rn > rm); }
+:cmp/gt rm, rn is top4=3 & rn & rm & lo4=7 { sr_t = (rn s> rm); }
+:cmp/pz rn     is top4=4 & rn & lo8=0x11 { sr_t = (rn s>= 0); }
+:cmp/pl rn     is top4=4 & rn & lo8=0x15 { sr_t = (rn s> 0); }
+
+# Control Flow (non-delayed & delayed branch/call/jump)
+sh_b8: tgt  is disp8_s  [ tgt = inst_start + 4 + (disp8_s * 2); ] { export tgt; }
+sh_b12: tgt is disp12_s [ tgt = inst_start + 4 + (disp12_s * 2); ] { export tgt; }
+
+:bt   sh_b8 is top4=8 & rn=9  & sh_b8 { if (sr_t != 0) goto sh_b8; }
+:bf   sh_b8 is top4=8 & rn=11 & sh_b8 { if (sr_t == 0) goto sh_b8; }
+:bt/s sh_b8 is top4=8 & rn=13 & sh_b8 { local t:1 = (sr_t != 0); delayslot(1); if (t != 0) goto sh_b8; }
+:bf/s sh_b8 is top4=8 & rn=15 & sh_b8 { local t:1 = (sr_t == 0); delayslot(1); if (t != 0) goto sh_b8; }
+:bra  sh_b12 is top4=10 & sh_b12 { delayslot(1); goto sh_b12; }
+:bsr  sh_b12 is top4=11 & sh_b12 { pr = inst_start + 4; delayslot(1); call sh_b12; }
+:jmp  "@"rn  is top4=4 & rn & lo8=0x2B { local t:4 = rn; delayslot(1); goto [t]; }
+:jsr  "@"rn  is top4=4 & rn & lo8=0x0B { local t:4 = rn; pr = inst_start + 4; delayslot(1); call [t]; }
+
+# SH-4 FPU (float32, 0xFxxx)
+:fadd fm, fn     is top4=15 & fn & fm & lo4=0  { fn = fn f+ fm; }
+:fsub fm, fn     is top4=15 & fn & fm & lo4=1  { fn = fn f- fm; }
+:fmul fm, fn     is top4=15 & fn & fm & lo4=2  { fn = fn f* fm; }
+:fdiv fm, fn     is top4=15 & fn & fm & lo4=3  { fn = fn f/ fm; }
+:fcmp/eq fm, fn  is top4=15 & fn & fm & lo4=4  { sr_t = (fn f== fm); }
+:fcmp/gt fm, fn  is top4=15 & fn & fm & lo4=5  { sr_t = (fn f> fm); }
+:fmov.s "@"rm","fn is top4=15 & fn & rm & lo4=8 { fn = *:4 rm; }
+:fmov.s fm, "@"rn  is top4=15 & rn & fm & lo4=10 { *:4 rn = fm; }
+:fmov   fm, fn     is top4=15 & fn & fm & lo4=12 { fn = fm; }
+:fmac  "fr0,"fm","fn is top4=15 & fn & fm & lo4=14 { fn = (fr0 f* fm) f+ fn; }
+:flds  fn, "fpul"  is top4=15 & fn & lo8=0x1D { fpul = fn; }
+:fsts  "fpul,"fn   is top4=15 & fn & lo8=0x0D { fn = fpul; }
+:float "fpul,"fn   is top4=15 & fn & lo8=0x2D { fn = int2float(fpul); }
+:ftrc  fn, "fpul"  is top4=15 & fn & lo8=0x3D { fpul = trunc(fn); }
+:fneg  fn          is top4=15 & fn & lo8=0x4D { fn = fn ^ 0x80000000; }
+:fabs  fn          is top4=15 & fn & lo8=0x5D { fn = fn & 0x7FFFFFFF; }
+:fldi0 fn          is top4=15 & fn & lo8=0x8D { fn = 0x00000000; }
+:fldi1 fn          is top4=15 & fn & lo8=0x9D { fn = 0x3F800000; }

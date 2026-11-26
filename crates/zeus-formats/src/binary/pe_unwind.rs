@@ -376,7 +376,7 @@ fn read_exception_sites(
 
 fn unwind_record<'a>(
     image: &'a [u8],
-    layout: &Layout,
+    layout: &'a Layout,
     base: u64,
     mut start: u64,
 ) -> Option<UnwindRecord<'a>> {
@@ -434,7 +434,7 @@ pub(super) fn executable(layout: &Layout, address: u64) -> bool {
     })
 }
 
-pub(super) fn record<'a>(image: &'a [u8], layout: &Layout, address: u64) -> Option<Reader<'a>> {
+pub(super) fn record<'a>(image: &'a [u8], layout: &'a Layout, address: u64) -> Option<Reader<'a>> {
     let section = layout
         .sections
         .iter()
@@ -507,6 +507,7 @@ mod tests {
             file_size: 0x40,
             executable: false,
             writable: false,
+            data: None,
         });
         layout.sections.push(Section {
             group: String::new(),
@@ -517,6 +518,7 @@ mod tests {
             file_size: 0x500,
             executable: true,
             writable: false,
+            data: None,
         });
         layout.unwind_ends.insert(base + 0x1000, base + 0x1100);
         layout.unwind_ends.insert(base + 0x1200, base + 0x1300);

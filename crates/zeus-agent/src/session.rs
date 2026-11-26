@@ -19,7 +19,7 @@ use zeus_analysis::{
 };
 use zeus_core::{
     ByteSource,
-    arch::{Architecture, RawOptions},
+    arch::{Architecture, Endian, RawOptions},
     db::ZeusDb,
     patch::PatchLayer,
     project::{self, Annotation},
@@ -213,6 +213,10 @@ impl Session {
             return Err("Choose a findings folder in AI access settings to save a project.".into());
         }
         match name {
+            "zeus_sleigh_compile" => {
+                stage("compile_sleigh_spec");
+                return suite_tools::run_sleigh_compile(inputs(arguments)?).map(SessionReply::Json);
+            }
             "zeus_debug_info" => {
                 inputs::<Empty>(arguments)?;
                 stage("query_debug_backend");
@@ -374,6 +378,23 @@ impl Session {
                 inputs::<Empty>(arguments)?;
                 suite_tools::run_metadata(&case.document)
             }
+            "zeus_banks" => {
+                inputs::<Empty>(arguments)?;
+                stage("list_memory_banks");
+                suite_tools::run_banks(&case.document)
+            }
+            "zeus_map_bank" => {
+                stage("map_memory_bank");
+                let args: suite_tools::MapBankArgs = inputs(arguments)?;
+                let res = suite_tools::run_map_bank(
+                    &mut case.document,
+                    &mut case.revision,
+                    &mut case.cached_code,
+                    args,
+                )?;
+                case.cached_ssa.clear();
+                Ok(res)
+            }
             _ => Err("Unknown tool.".into()),
         }
         .map(SessionReply::Json)
@@ -392,6 +413,7 @@ fn finish_stage(stages: &mut Vec<Stage>, current: Option<(&'static str, Instant)
 impl Case {
     fn open(launch: &Launch, stage: &mut dyn FnMut(&'static str)) -> Result<Self, String> {
         let selection = Selection {
+            raw: launch.raw,
             firmware: (launch.kind == InputKind::Firmware).then_some(Mapping::Image),
             ..Selection::default()
         };
@@ -923,6 +945,7 @@ impl Case {
                 length,
                 architecture,
                 base,
+                endian,
                 code_start,
                 entry,
             } => {
@@ -938,6 +961,7 @@ impl Case {
                         options: RawOptions {
                             architecture,
                             base: evidence::address(&base)?,
+                            endian,
                         },
                         code_start,
                         entry: entry.unwrap_or(code_start),
@@ -1112,6 +1136,8 @@ enum Remap {
         length: usize,
         architecture: Architecture,
         base: String,
+        #[serde(default)]
+        endian: Option<Endian>,
         #[serde(default)]
         code_start: usize,
         entry: Option<usize>,

@@ -117,7 +117,7 @@ pub fn decompile_ssa_with_overrides(
 
     let conv = default_convention(arch, analysis.layout.format);
     let abi_regs = param_registers(conv);
-    let ptr_bytes = u64::from(arch.bits() / 8).max(4);
+    let ptr_bytes = u64::from(arch.bits() / 8).max(2);
     let default_types = TypeLibrary::default();
     let debug = analysis.embedded_debug();
     let embedded_types = debug.zip(types).and_then(|(debug, configured)| {
@@ -4115,6 +4115,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base: 0x4000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -4181,6 +4182,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base: 0x6000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -4292,6 +4294,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base: 0x7000,
+                endian: None,
             }),
         )
         .unwrap();
@@ -4334,6 +4337,7 @@ mod tests {
             Some(RawOptions {
                 architecture: Architecture::X86_64,
                 base: 0x8000,
+                endian: None,
             }),
         )
         .unwrap();

@@ -1,6 +1,8 @@
-use crate::{arm64, armv7, mips_avr, riscv, x86};
+use crate::{arm64, armv7, mips_avr, riscv, sleigh_registry, x86};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use zeus_core::arch::{Architecture, Endian};
+use zeus_sleigh::{SleighEngine, SleighFlow};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Flow {
@@ -12,6 +14,14 @@ pub enum Flow {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SleighPayload {
+    pub endian: Endian,
+    pub context: u32,
+    pub delay_slots: u8,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Instruction {
     pub address: u64,
     pub size: u8,
@@ -20,6 +30,14 @@ pub struct Instruction {
     pub flow: Flow,
     pub target: Option<u64>,
     pub data_target: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleigh: Option<Box<SleighPayload>>,
+}
+
+impl Instruction {
+    pub fn delay_slots(&self) -> u8 {
+        self.sleigh.as_ref().map_or(0, |s| s.delay_slots)
+    }
 }
 
 /// 100% pure-Rust multi-architecture instruction decoder (zero external C libraries).
@@ -27,6 +45,8 @@ pub struct Decoder {
     architecture: Architecture,
     endian: Endian,
     invalid_stride: usize,
+    custom_sleigh: Option<Arc<SleighEngine>>,
+    context: u32,
 }
 
 impl Decoder {
@@ -35,23 +55,77 @@ impl Decoder {
             Architecture::Arm64
             | Architecture::Arm
             | Architecture::Mips32
-            | Architecture::Mips64 => 4,
+            | Architecture::Mips64
+            | Architecture::PowerPc32
+            | Architecture::PowerPc64
+            | Architecture::Sparc32
+            | Architecture::Sparc64
+            | Architecture::Hexagon => 4,
             Architecture::Thumb
             | Architecture::RiscV32
             | Architecture::RiscV64
-            | Architecture::Avr => 2,
-            Architecture::X86 | Architecture::X86_64 => 1,
+            | Architecture::Avr
+            | Architecture::M68k
+            | Architecture::SuperH
+            | Architecture::TriCore
+            | Architecture::S390x => 2,
+            Architecture::X86
+            | Architecture::X86_64
+            | Architecture::Mos6502
+            | Architecture::Wdc65816
+            | Architecture::Z80
+            | Architecture::Sm83
+            | Architecture::Xtensa
+            | Architecture::Mcs51
+            | Architecture::Wasm => 1,
+            Architecture::Ebpf => 8,
             Architecture::Other(cpu) => {
                 return Err(format!(
                     "CPU 0x{cpu:X} has no supported pure-Rust instruction decoder."
                 ));
             }
         };
+        if !matches!(
+            architecture,
+            Architecture::Arm64
+                | Architecture::Arm
+                | Architecture::Thumb
+                | Architecture::X86
+                | Architecture::X86_64
+                | Architecture::RiscV32
+                | Architecture::RiscV64
+                | Architecture::Mips32
+                | Architecture::Mips64
+                | Architecture::Avr
+        ) && sleigh_registry::engine_for(architecture).is_none()
+        {
+            return Err(format!(
+                "{} declarative ISA pack is not yet registered.",
+                architecture.label()
+            ));
+        }
         Ok(Self {
             architecture,
             endian,
             invalid_stride,
+            custom_sleigh: None,
+            context: 0,
         })
+    }
+
+    pub fn with_custom_sleigh(
+        architecture: Architecture,
+        endian: Endian,
+        engine: Arc<SleighEngine>,
+    ) -> Self {
+        let invalid_stride = usize::from(engine.spec.alignment.max(1));
+        Self {
+            architecture,
+            endian,
+            invalid_stride,
+            custom_sleigh: Some(engine),
+            context: 0,
+        }
     }
 
     pub fn architecture(&self) -> Architecture {
@@ -62,10 +136,50 @@ impl Decoder {
         self.invalid_stride
     }
 
+    pub fn context(&self) -> u32 {
+        self.context
+    }
+
+    pub fn set_context(&mut self, context: u32) {
+        self.context = context;
+    }
+
     /// Decode a single instruction at `address` from the head of `bytes`.
     pub fn decode_one(&mut self, bytes: &[u8], address: u64) -> Option<Instruction> {
         if bytes.is_empty() {
             return None;
+        }
+        if let Some(engine) = self
+            .custom_sleigh
+            .as_deref()
+            .or_else(|| sleigh_registry::engine_for(self.architecture))
+        {
+            let ctx_in = self.context;
+            let decoded = engine.decode(bytes, address, Some(self.endian), ctx_in)?;
+            self.context = decoded.context_out;
+            let size = usize::from(decoded.size);
+            let raw_bytes = bytes.get(..size)?.to_vec();
+            return Some(Instruction {
+                address,
+                size: decoded.size,
+                mnemonic: decoded.mnemonic,
+                operands: decoded.operands,
+                flow: match decoded.flow {
+                    SleighFlow::Linear => Flow::Linear,
+                    SleighFlow::Call => Flow::Call,
+                    SleighFlow::Conditional => Flow::Conditional,
+                    SleighFlow::Jump => Flow::Jump,
+                    SleighFlow::Return => Flow::Return,
+                },
+                target: decoded.target,
+                data_target: decoded.data_target,
+                sleigh: Some(Box::new(SleighPayload {
+                    endian: self.endian,
+                    context: ctx_in,
+                    delay_slots: decoded.delay_slots,
+                    bytes: raw_bytes,
+                })),
+            });
         }
         match self.architecture {
             Architecture::X86 | Architecture::X86_64 => {
@@ -82,7 +196,7 @@ impl Decoder {
                 mips_avr::decode_mips(self.endian, bytes, address)
             }
             Architecture::Avr => mips_avr::decode_avr(bytes, address),
-            Architecture::Other(_) => None,
+            _ => None,
         }
     }
 
@@ -119,6 +233,7 @@ impl Decoder {
                     flow: Flow::Linear,
                     target: None,
                     data_target: None,
+                    sleigh: None,
                 });
                 offset += size;
             }

@@ -109,11 +109,30 @@ pub(crate) fn decode_body(
                 }
                 let flow = row.flow;
                 let target = row.target;
+                let delay_slots = row.delay_slots();
                 decoded.insert(address, row);
                 if matches!(flow, Flow::Conditional | Flow::Jump)
                     && let Some(target) = target.filter(|&target| can_branch_to(target))
                 {
                     pending.push(target);
+                }
+                if delay_slots == 1 && matches!(flow, Flow::Conditional | Flow::Jump | Flow::Return)
+                {
+                    if let Some(slot_tail) = bytes.get((next - function.start) as usize..)
+                        && let Some(slot) = decoder
+                            .decode_one(slot_tail, next)
+                            .filter(|s| s.size > 0 && usize::from(s.size) <= slot_tail.len())
+                        && let Some(after_slot) = next.checked_add(u64::from(slot.size))
+                        && can_branch_to(next)
+                        && decoded.len() < budget
+                    {
+                        decoded.insert(next, slot);
+                        if flow == Flow::Conditional {
+                            address = after_slot;
+                            continue;
+                        }
+                    }
+                    break;
                 }
                 if matches!(flow, Flow::Jump | Flow::Return)
                     || (flow == Flow::Call

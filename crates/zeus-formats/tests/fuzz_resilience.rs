@@ -69,6 +69,7 @@ fn format_parsers_never_panic_on_adversarial_mutations() {
             let raw_opts = binary::RawOptions {
                 architecture: Architecture::RAW[case % Architecture::RAW.len()],
                 base: 0x1000,
+                endian: None,
             };
             let _ = binary::parse(&buf, None, Some(raw_opts));
         }

@@ -82,6 +82,7 @@ impl MappingDialog {
             options: RawOptions {
                 architecture: self.architecture,
                 base,
+                endian: None,
             },
             code_start,
             entry,

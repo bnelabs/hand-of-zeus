@@ -4,6 +4,7 @@ pub use zeus_core::arch::{
 };
 use zeus_core::arch::{PeExportTarget, PeTlsTemplate};
 
+mod console;
 mod embedded;
 mod macho_unwind;
 mod pe_cpp;
@@ -194,10 +195,22 @@ pub fn parse(
         return Err("The selected file is empty.".into());
     }
     if let Some(options) = raw {
+        if console::is_text_hex_format(data)
+            && let Some(parsed) = console::parse_console(data, Some(options))
+        {
+            let mut layout = parsed?;
+            layout
+                .sections
+                .retain(|section| section.address.checked_add(section.size).is_some());
+            layout.sections.sort_by_key(|section| section.address);
+            layout.slice = 0..data.len();
+            layout.raw = Some(options);
+            return Ok(layout);
+        }
         let mut layout = Layout::new(
             "Raw binary",
             options.architecture,
-            Endian::Little,
+            options.resolved_endian(),
             options.architecture.bits(),
         );
         options
@@ -216,6 +229,7 @@ pub fn parse(
             file_size: data.len(),
             executable: true,
             writable: false,
+            data: None,
         });
         return Ok(layout);
     }
@@ -249,7 +263,13 @@ pub fn parse(
         Some([0xfe, 0xed, 0xfa, 0xce]) => macho(payload, Endian::Big, false),
         Some(b"\x7fELF") => elf(payload),
         _ if payload.starts_with(b"MZ") => pe(payload),
-        _ => Err("This file has no recognized Mach-O, ELF, or PE header. Use Open raw if you know its CPU.".into()),
+        _ => {
+            if let Some(result) = console::parse_console(payload, None) {
+                result
+            } else {
+                Err("This file has no recognized Mach-O, ELF, PE, console, or embedded header. Use Open raw if you know its CPU.".into())
+            }
+        }
     }?;
     layout
         .sections
@@ -362,6 +382,7 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
                         file_size,
                         executable,
                         writable: protection & 2 != 0,
+                        data: None,
                     });
                 }
             }
@@ -599,25 +620,43 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
         .record(0, if wide { 64 } else { 52 })
         .ok_or("Truncated ELF header.")?;
     let architecture = match header.u16(18).unwrap() {
+        2 => Architecture::Sparc32,
         3 => Architecture::X86,
+        4 => Architecture::M68k,
         8 if wide => Architecture::Mips64,
         8 => Architecture::Mips32,
+        20 => Architecture::PowerPc32,
+        21 => Architecture::PowerPc64,
+        22 => Architecture::S390x,
         40 => Architecture::Arm,
+        42 => Architecture::SuperH,
+        43 => Architecture::Sparc64,
+        44 => Architecture::TriCore,
         62 => Architecture::X86_64,
         83 => Architecture::Avr,
+        94 => Architecture::Xtensa,
+        164 => Architecture::Hexagon,
+        165 => Architecture::Mcs51,
         183 => Architecture::Arm64,
         243 if wide => Architecture::RiscV64,
         243 => Architecture::RiscV32,
+        247 => Architecture::Ebpf,
         other => Architecture::Other(other.into()),
     };
     let mut layout = Layout::new("ELF", architecture, endian, if wide { 64 } else { 32 });
+    let elf_type = header.u16(16).unwrap_or(0);
+    if elf_type == 0xFFA0 {
+        layout.subtype = Some("PSP PRX".into());
+    } else if elf_type == 0xFF80 {
+        layout.subtype = Some("PS2 IRX".into());
+    }
     let entry = header.word(24, wide).unwrap();
     layout.entry = (entry != 0).then_some(if architecture == Architecture::Arm {
         entry & !1
     } else {
         entry
     });
-    let relocatable = header.u16(16) == Some(1);
+    let relocatable = elf_type == 1;
     let section_offset = usize::try_from(header.word(if wide { 40 } else { 32 }, wide).unwrap())
         .map_err(|_| "Invalid ELF section table offset.")?;
     let positions = if wide { [58, 60, 62] } else { [46, 48, 50] };
@@ -712,7 +751,50 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
             file_size,
             executable: flags & 4 != 0,
             writable: flags & 1 != 0,
+            data: None,
         });
+    }
+    if !relocatable {
+        let mut by_va: std::collections::BTreeMap<u64, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, sec) in layout.sections.iter().enumerate() {
+            if sec.executable && sec.file_size > 0 {
+                by_va.entry(sec.address).or_default().push(idx);
+            }
+        }
+        let mut to_remove = Vec::new();
+        let mut bank_seq = 1u16;
+        for (va, indices) in by_va {
+            if indices.len() < 2 {
+                continue;
+            }
+            for (slot, &sec_idx) in indices.iter().enumerate() {
+                let sec = &layout.sections[sec_idx];
+                layout.banks.push(zeus_core::mapping::MemoryBank {
+                    id: bank_seq,
+                    name: sec.name.clone(),
+                    group: "Overlay".into(),
+                    virtual_base: va,
+                    size: sec.size,
+                    file_offset: sec.offset,
+                    file_size: sec.file_size,
+                    executable: true,
+                    writable: sec.writable,
+                    active: slot == 0,
+                    overlay: true,
+                    linear_base: Some(0x1000_0000 + u64::from(bank_seq) * 0x0100_0000),
+                    controller: zeus_core::mapping::BankController::PsxOverlay,
+                });
+                bank_seq = bank_seq.saturating_add(1);
+                if slot > 0 {
+                    to_remove.push(sec_idx);
+                }
+            }
+        }
+        to_remove.sort_unstable();
+        for idx in to_remove.into_iter().rev() {
+            layout.sections.remove(idx);
+        }
     }
     if layout.sections.is_empty() {
         let offset = usize::try_from(header.word(if wide { 32 } else { 28 }, wide).unwrap())
@@ -747,6 +829,7 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
                 file_size,
                 executable: flags & 1 != 0,
                 writable: flags & 2 != 0,
+                data: None,
             });
         }
     }
@@ -1062,6 +1145,7 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
             file_size,
             executable: flags & 0x20000000 != 0,
             writable: flags & 0x80000000 != 0,
+            data: None,
         });
     }
     let directory_count = optional.u32(if wide { 108 } else { 92 }).unwrap_or(0);

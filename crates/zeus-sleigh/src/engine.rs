@@ -1,0 +1,1525 @@
+use crate::ast::*;
+use std::collections::BTreeMap;
+use zeus_core::arch::Endian;
+
+pub struct SleighEngine {
+    pub spec: SleighSpec,
+    sorted_tables: BTreeMap<String, Vec<ConstructorDef>>,
+}
+
+struct MatchEnv<'a> {
+    ctor: &'a ConstructorDef,
+    byte_len: usize,
+    token_values: BTreeMap<String, i64>,
+    subtables: BTreeMap<String, MatchEnv<'a>>,
+    context_out: u32,
+}
+
+#[derive(Clone)]
+enum EvalVal {
+    Var(SleighVar),
+    Label(u32),
+}
+
+struct EmitCtx {
+    pointer_bytes: u16,
+    inst_start: u64,
+    inst_next: u64,
+    inst_next2: u64,
+    next_temp: u64,
+    next_label: u32,
+    locals: BTreeMap<String, SleighVar>,
+    labels: BTreeMap<String, u32>,
+    ops: Vec<SleighPcodeOp>,
+    exported: Option<SleighVar>,
+    exported_ref: Option<(SleighVar, u16)>,
+    delay_slots: u8,
+}
+
+impl SleighEngine {
+    pub fn from_spec(spec: SleighSpec) -> Self {
+        let mut sorted_tables = BTreeMap::new();
+        for (name, ctors) in &spec.tables {
+            let mut list = ctors.clone();
+            list.sort_by(|a, b| {
+                b.specificity
+                    .cmp(&a.specificity)
+                    .then_with(|| a.ordinal.cmp(&b.ordinal))
+            });
+            sorted_tables.insert(name.clone(), list);
+        }
+        Self {
+            spec,
+            sorted_tables,
+        }
+    }
+
+    pub fn decode(
+        &self,
+        bytes: &[u8],
+        address: u64,
+        endian_override: Option<Endian>,
+        initial_context: u32,
+    ) -> Option<SleighDecoded> {
+        self.lift(bytes, address, endian_override, initial_context)
+            .map(|lifted| lifted.decoded)
+    }
+
+    pub fn lift(
+        &self,
+        bytes: &[u8],
+        address: u64,
+        endian_override: Option<Endian>,
+        initial_context: u32,
+    ) -> Option<SleighLifted> {
+        self.lift_result(bytes, address, endian_override, initial_context)
+            .ok()
+    }
+
+    pub fn lift_result(
+        &self,
+        bytes: &[u8],
+        address: u64,
+        endian_override: Option<Endian>,
+        initial_context: u32,
+    ) -> Result<SleighLifted, String> {
+        let mut matched = self
+            .match_table("instruction", bytes, 0, endian_override, initial_context, 0)
+            .ok_or_else(|| format!("No matching SLEIGH constructor at 0x{address:X}"))?;
+        if matched.byte_len == 0 || matched.byte_len > bytes.len() {
+            return Err(format!("Matched length {} out of bounds", matched.byte_len));
+        }
+        let size =
+            u8::try_from(matched.byte_len).map_err(|_| "Instruction too long".to_string())?;
+        let inst_next = address.wrapping_add(u64::from(size));
+        self.resolve_computed_symbols(&mut matched, address, inst_next);
+        let inst_next2 = if bytes.len() > matched.byte_len {
+            let next_len = self
+                .match_table(
+                    "instruction",
+                    bytes,
+                    matched.byte_len,
+                    endian_override,
+                    matched.context_out,
+                    0,
+                )
+                .map_or(usize::from(self.spec.alignment.max(1)), |m| m.byte_len);
+            inst_next.wrapping_add(next_len as u64)
+        } else {
+            inst_next
+        };
+
+        let (mnemonic, operands) = self.format_display(&matched, address, inst_next);
+        let mut ctx = EmitCtx {
+            pointer_bytes: self.spec.pointer_bytes,
+            inst_start: address,
+            inst_next,
+            inst_next2,
+            next_temp: 1,
+            next_label: 1,
+            locals: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            ops: Vec::new(),
+            exported: None,
+            exported_ref: None,
+            delay_slots: 0,
+        };
+
+        if !matched.ctor.unimpl {
+            self.emit_env(&matched, &mut ctx)?;
+        }
+
+        let (flow, target, data_target) = summarize_flow(&ctx.ops, inst_next);
+        Ok(SleighLifted {
+            decoded: SleighDecoded {
+                address,
+                size,
+                mnemonic,
+                operands,
+                flow,
+                target,
+                data_target,
+                delay_slots: ctx.delay_slots,
+                context_out: matched.context_out,
+            },
+            ops: ctx.ops,
+        })
+    }
+
+    fn match_table<'a>(
+        &'a self,
+        table: &str,
+        bytes: &[u8],
+        offset: usize,
+        endian_override: Option<Endian>,
+        context: u32,
+        depth: usize,
+    ) -> Option<MatchEnv<'a>> {
+        if depth > 16 {
+            return None;
+        }
+        let ctors = self.sorted_tables.get(table)?;
+        for ctor in ctors {
+            if let Some(mut env) = self.match_pattern(
+                &ctor.pattern,
+                ctor,
+                bytes,
+                offset,
+                endian_override,
+                context,
+                depth,
+            ) {
+                env.context_out = self.apply_context_actions(&ctor.context_actions, &env, context);
+                return Some(env);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_pattern<'a>(
+        &'a self,
+        pat: &PatternExpr,
+        ctor: &'a ConstructorDef,
+        bytes: &[u8],
+        offset: usize,
+        endian_override: Option<Endian>,
+        context: u32,
+        depth: usize,
+    ) -> Option<MatchEnv<'a>> {
+        match pat {
+            PatternExpr::Any => Some(MatchEnv {
+                ctor,
+                byte_len: 0,
+                token_values: BTreeMap::new(),
+                subtables: BTreeMap::new(),
+                context_out: context,
+            }),
+            PatternExpr::BitConstraint {
+                token,
+                field,
+                op,
+                value,
+            } => {
+                let tok_def = self.spec.tokens.get(token)?;
+                let field_def = tok_def.fields.iter().find(|f| &f.name == field)?;
+                let tok_bytes = usize::from(tok_def.bit_size / 8);
+                let slice = bytes.get(offset..offset.checked_add(tok_bytes)?)?;
+                let endian = endian_override
+                    .or(tok_def.endian)
+                    .unwrap_or(self.spec.endian);
+                let word = read_token_word(slice, endian)?;
+                let extracted = extract_field(word, field_def);
+                if !cmp_i64(extracted, *op, *value) {
+                    return None;
+                }
+                let mut token_values = BTreeMap::new();
+                for f in &tok_def.fields {
+                    token_values.insert(f.name.clone(), extract_field(word, f));
+                }
+                Some(MatchEnv {
+                    ctor,
+                    byte_len: tok_bytes,
+                    token_values,
+                    subtables: BTreeMap::new(),
+                    context_out: context,
+                })
+            }
+            PatternExpr::ContextConstraint { field, op, value } => {
+                let field_def = self.spec.context_fields.get(field)?;
+                let extracted = extract_field(u64::from(context), field_def);
+                if !cmp_i64(extracted, *op, *value) {
+                    return None;
+                }
+                let mut token_values = BTreeMap::new();
+                token_values.insert(field.clone(), extracted);
+                Some(MatchEnv {
+                    ctor,
+                    byte_len: 0,
+                    token_values,
+                    subtables: BTreeMap::new(),
+                    context_out: context,
+                })
+            }
+            PatternExpr::SubtableRef {
+                binding_name,
+                table_name,
+            } => {
+                let sub = self.match_table(
+                    table_name,
+                    bytes,
+                    offset,
+                    endian_override,
+                    context,
+                    depth + 1,
+                )?;
+                let byte_len = sub.byte_len;
+                let ctx_out = sub.context_out;
+                let mut subtables = BTreeMap::new();
+                subtables.insert(binding_name.clone(), sub);
+                Some(MatchEnv {
+                    ctor,
+                    byte_len,
+                    token_values: BTreeMap::new(),
+                    subtables,
+                    context_out: ctx_out,
+                })
+            }
+            PatternExpr::And(lhs, rhs) => {
+                let mut a =
+                    self.match_pattern(lhs, ctor, bytes, offset, endian_override, context, depth)?;
+                let b =
+                    self.match_pattern(rhs, ctor, bytes, offset, endian_override, context, depth)?;
+                a.byte_len = a.byte_len.max(b.byte_len);
+                a.token_values.extend(b.token_values);
+                a.subtables.extend(b.subtables);
+                if b.context_out != context {
+                    a.context_out = b.context_out;
+                }
+                Some(a)
+            }
+            PatternExpr::Or(lhs, rhs) => self
+                .match_pattern(lhs, ctor, bytes, offset, endian_override, context, depth)
+                .or_else(|| {
+                    self.match_pattern(rhs, ctor, bytes, offset, endian_override, context, depth)
+                }),
+            PatternExpr::Concat(lhs, rhs) => {
+                let mut a =
+                    self.match_pattern(lhs, ctor, bytes, offset, endian_override, context, depth)?;
+                let next_off = offset + a.byte_len;
+                let b = self.match_pattern(
+                    rhs,
+                    ctor,
+                    bytes,
+                    next_off,
+                    endian_override,
+                    a.context_out,
+                    depth,
+                )?;
+                a.byte_len += b.byte_len;
+                a.token_values.extend(b.token_values);
+                a.subtables.extend(b.subtables);
+                a.context_out = b.context_out;
+                Some(a)
+            }
+        }
+    }
+
+    fn resolve_computed_symbols(&self, env: &mut MatchEnv<'_>, inst_start: u64, inst_next: u64) {
+        for sub in env.subtables.values_mut() {
+            self.resolve_computed_symbols(sub, inst_start, inst_next);
+        }
+        for action in &env.ctor.context_actions {
+            if let ContextAction::Assign { field, expr } = action
+                && !self.spec.context_fields.contains_key(field)
+                && let Some(val) = eval_ctx_expr(expr, env, inst_start, inst_next)
+            {
+                env.token_values.insert(field.clone(), val);
+            }
+        }
+    }
+
+    fn apply_context_actions(
+        &self,
+        actions: &[ContextAction],
+        env: &MatchEnv<'_>,
+        mut ctx: u32,
+    ) -> u32 {
+        for action in actions {
+            if let ContextAction::Assign { field, expr } = action
+                && let Some(def) = self.spec.context_fields.get(field)
+                && let Some(val) = eval_ctx_expr(expr, env, 0, 0)
+            {
+                let width = def.bit_len();
+                let mask = if width >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << width) - 1
+                };
+                ctx &= !(mask << def.bit_start);
+                ctx |= ((val as u32) & mask) << def.bit_start;
+            }
+        }
+        ctx
+    }
+
+    fn format_display(&self, env: &MatchEnv<'_>, address: u64, inst_next: u64) -> (String, String) {
+        let raw = self.render_display(env, address, inst_next);
+        let trimmed = raw.trim();
+        if let Some((m, ops)) = trimmed.split_once(char::is_whitespace) {
+            (m.to_string(), ops.trim().to_string())
+        } else {
+            (trimmed.to_string(), String::new())
+        }
+    }
+
+    fn render_display(&self, env: &MatchEnv<'_>, address: u64, inst_next: u64) -> String {
+        let mut out = String::new();
+        for piece in &env.ctor.display {
+            match piece {
+                DisplayPiece::Literal(text) => out.push_str(text),
+                DisplayPiece::MnemonicSep => {
+                    if !out.ends_with(' ') && !out.is_empty() {
+                        out.push(' ');
+                    }
+                }
+                DisplayPiece::Symbol(sym) => {
+                    if sym == "inst_start" {
+                        out.push_str(&format!("0x{address:X}"));
+                    } else if sym == "inst_next" {
+                        out.push_str(&format!("0x{inst_next:X}"));
+                    } else if let Some(sub) = env.subtables.get(sym) {
+                        out.push_str(&self.render_display(sub, address, inst_next));
+                    } else if let Some(val) = env.token_values.get(sym).copied() {
+                        out.push_str(&self.format_field_value(sym, val));
+                    } else {
+                        out.push_str(sym);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn format_field_value(&self, field: &str, val: i64) -> String {
+        if let Some(attach) = self.spec.attachments.get(field) {
+            let idx = usize::try_from(val).ok();
+            match (attach, idx) {
+                (AttachKind::Variables(regs), Some(i)) => {
+                    if let Some(Some(name)) = regs.get(i) {
+                        return name.clone();
+                    }
+                }
+                (AttachKind::Values(vals), Some(i)) => {
+                    if let Some(Some(v)) = vals.get(i) {
+                        return format_i64(*v, true);
+                    }
+                }
+                (AttachKind::Names(names), Some(i)) => {
+                    if let Some(Some(n)) = names.get(i) {
+                        return n.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let hex = self
+            .spec
+            .field_tokens
+            .get(field)
+            .and_then(|t| self.spec.tokens.get(t))
+            .and_then(|tok| tok.fields.iter().find(|f| f.name == field))
+            .is_some_and(|f| f.hex)
+            || self.spec.context_fields.get(field).is_some_and(|f| f.hex);
+        format_i64(val, hex)
+    }
+
+    fn emit_env(&self, env: &MatchEnv<'_>, ctx: &mut EmitCtx) -> Result<(), String> {
+        let mut sub_exports = BTreeMap::<String, SleighVar>::new();
+        let mut sub_mem_exports = BTreeMap::<String, (SleighVar, u16)>::new();
+        // Pre-populate locals for statements in this constructor
+        let saved_locals = ctx.locals.clone();
+        for stmt in &env.ctor.semantics {
+            if let PcodeStmt::LocalDecl { name, size } = stmt {
+                let id = ctx.next_temp;
+                ctx.next_temp += 1;
+                ctx.locals.insert(name.clone(), SleighVar::temp(id, *size));
+            }
+            if let PcodeStmt::Label(label) = stmt {
+                let lid = ctx.next_label;
+                ctx.next_label += 1;
+                ctx.labels.insert(label.clone(), lid);
+            }
+        }
+
+        // If constructor does NOT explicitly `build` a subtable, materialize subtable exports upfront
+        let has_explicit_build: Vec<&str> = env
+            .ctor
+            .semantics
+            .iter()
+            .filter_map(|s| match s {
+                PcodeStmt::Build(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for (sub_name, sub_env) in &env.subtables {
+            if !has_explicit_build.contains(&sub_name.as_str()) {
+                let prev_export = ctx.exported.take();
+                let prev_ref = ctx.exported_ref.take();
+                self.emit_env(sub_env, ctx)?;
+                if let Some(exp) = ctx.exported.take() {
+                    sub_exports.insert(sub_name.clone(), exp);
+                }
+                if let Some(mref) = ctx.exported_ref.take() {
+                    sub_mem_exports.insert(sub_name.clone(), mref);
+                }
+                ctx.exported = prev_export;
+                ctx.exported_ref = prev_ref;
+            }
+        }
+
+        for stmt in &env.ctor.semantics {
+            match stmt {
+                PcodeStmt::LocalDecl { .. } | PcodeStmt::Nop => {}
+                PcodeStmt::Label(name) => {
+                    let id = *ctx.labels.get(name).unwrap();
+                    ctx.ops.push(SleighPcodeOp::LocalLabel(id));
+                }
+                PcodeStmt::Build(sub_name) => {
+                    if let Some(sub_env) = env.subtables.get(sub_name) {
+                        let prev_export = ctx.exported.take();
+                        let prev_ref = ctx.exported_ref.take();
+                        self.emit_env(sub_env, ctx)?;
+                        if let Some(exp) = ctx.exported.take() {
+                            sub_exports.insert(sub_name.clone(), exp);
+                        }
+                        if let Some(mref) = ctx.exported_ref.take() {
+                            sub_mem_exports.insert(sub_name.clone(), mref);
+                        }
+                        ctx.exported = prev_export;
+                        ctx.exported_ref = prev_ref;
+                    }
+                }
+                PcodeStmt::DelaySlot(n) => {
+                    ctx.delay_slots = ctx.delay_slots.max(*n);
+                    ctx.ops.push(SleighPcodeOp::DelaySlot(*n));
+                }
+                PcodeStmt::Export(expr) => {
+                    if let PcodeExpr::Load { size, addr, .. } = expr {
+                        let addr_v =
+                            self.eval_expr(addr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                        ctx.exported_ref = Some((addr_v, *size));
+                    } else {
+                        let var = self.eval_expr(expr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                        ctx.exported = Some(var);
+                    }
+                }
+                PcodeStmt::Assign { dst, expr } => {
+                    let rhs = self.eval_expr(expr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    self.emit_assign(dst, rhs, env, &sub_exports, &sub_mem_exports, ctx)?;
+                }
+                PcodeStmt::Store {
+                    space: _,
+                    size,
+                    addr,
+                    val,
+                } => {
+                    let addr_v = self.eval_expr(addr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    let mut val_v =
+                        self.eval_expr(val, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    if val_v.size != *size {
+                        val_v = coerce_size(val_v, *size, &mut ctx.next_temp, &mut ctx.ops);
+                    }
+                    ctx.ops.push(SleighPcodeOp::Store {
+                        addr: addr_v,
+                        value: val_v,
+                    });
+                }
+                PcodeStmt::Branch(target) => match self.resolve_branch_target(
+                    target,
+                    env,
+                    &sub_exports,
+                    &sub_mem_exports,
+                    ctx,
+                )? {
+                    EvalVal::Label(id) => ctx.ops.push(SleighPcodeOp::LocalBranch(id)),
+                    EvalVal::Var(v) if v.space == SleighSpace::Constant => {
+                        ctx.ops.push(SleighPcodeOp::Branch { target: v.offset });
+                    }
+                    EvalVal::Var(v) => ctx.ops.push(SleighPcodeOp::BranchInd { target: v }),
+                },
+                PcodeStmt::CBranch { cond, target } => {
+                    let cond_v = self.eval_expr(cond, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    match self.resolve_branch_target(
+                        target,
+                        env,
+                        &sub_exports,
+                        &sub_mem_exports,
+                        ctx,
+                    )? {
+                        EvalVal::Label(id) => ctx.ops.push(SleighPcodeOp::LocalCBranch {
+                            cond: cond_v,
+                            label: id,
+                        }),
+                        EvalVal::Var(v) if v.space == SleighSpace::Constant => {
+                            ctx.ops.push(SleighPcodeOp::CBranch {
+                                cond: cond_v,
+                                target: v.offset,
+                            });
+                        }
+                        EvalVal::Var(_) => {
+                            return Err("Indirect conditional branch not supported".into());
+                        }
+                    }
+                }
+                PcodeStmt::BranchInd(expr) => {
+                    let v = self.eval_expr(expr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    ctx.ops.push(SleighPcodeOp::BranchInd { target: v });
+                }
+                PcodeStmt::Call(target) => match self.resolve_branch_target(
+                    target,
+                    env,
+                    &sub_exports,
+                    &sub_mem_exports,
+                    ctx,
+                )? {
+                    EvalVal::Var(v) if v.space == SleighSpace::Constant => {
+                        ctx.ops.push(SleighPcodeOp::Call { target: v.offset });
+                    }
+                    EvalVal::Var(v) => ctx.ops.push(SleighPcodeOp::CallInd { target: v }),
+                    EvalVal::Label(_) => return Err("Cannot call a local p-code label".into()),
+                },
+                PcodeStmt::CallInd(expr) => {
+                    let v = self.eval_expr(expr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    ctx.ops.push(SleighPcodeOp::CallInd { target: v });
+                }
+                PcodeStmt::Return(_) => {
+                    ctx.ops.push(SleighPcodeOp::Return);
+                }
+                PcodeStmt::UserOp { name, dst, args } => {
+                    let mut inputs = Vec::with_capacity(args.len());
+                    for a in args {
+                        inputs.push(self.eval_expr(a, env, &sub_exports, &sub_mem_exports, ctx)?);
+                    }
+                    let output = match dst {
+                        Some(PcodeLhs::Sym { name: lhs, size }) => {
+                            let mut v = self.resolve_lhs_var(lhs, *size, env, &sub_exports, ctx)?;
+                            if let Some(sz) = size {
+                                v.size = *sz;
+                            }
+                            Some(v)
+                        }
+                        _ => None,
+                    };
+                    ctx.ops.push(SleighPcodeOp::UserOp {
+                        name: name.clone(),
+                        output,
+                        inputs,
+                    });
+                }
+            }
+        }
+        ctx.locals = saved_locals;
+        Ok(())
+    }
+
+    fn resolve_branch_target(
+        &self,
+        target: &BranchTarget,
+        env: &MatchEnv<'_>,
+        sub_exports: &BTreeMap<String, SleighVar>,
+        sub_mem_exports: &BTreeMap<String, (SleighVar, u16)>,
+        ctx: &mut EmitCtx,
+    ) -> Result<EvalVal, String> {
+        match target {
+            BranchTarget::LocalLabel(name) => {
+                let id = *ctx
+                    .labels
+                    .get(name)
+                    .ok_or_else(|| format!("Undefined local label <{name}>"))?;
+                Ok(EvalVal::Label(id))
+            }
+            BranchTarget::Direct(expr) => {
+                if let PcodeExpr::Sym(name) = expr
+                    && let Some((addr, _)) = sub_mem_exports.get(name)
+                {
+                    return Ok(EvalVal::Var(addr.clone()));
+                }
+                let v = self.eval_expr(expr, env, sub_exports, sub_mem_exports, ctx)?;
+                Ok(EvalVal::Var(v))
+            }
+        }
+    }
+
+    fn emit_assign(
+        &self,
+        dst: &PcodeLhs,
+        mut rhs: SleighVar,
+        env: &MatchEnv<'_>,
+        sub_exports: &BTreeMap<String, SleighVar>,
+        sub_mem_exports: &BTreeMap<String, (SleighVar, u16)>,
+        ctx: &mut EmitCtx,
+    ) -> Result<(), String> {
+        match dst {
+            PcodeLhs::Sym { name, size } => {
+                if let Some((addr, mem_size)) = sub_mem_exports.get(name) {
+                    let target_sz = size.unwrap_or(*mem_size);
+                    if rhs.size != target_sz {
+                        rhs = coerce_size(rhs, target_sz, &mut ctx.next_temp, &mut ctx.ops);
+                    }
+                    ctx.ops.push(SleighPcodeOp::Store {
+                        addr: addr.clone(),
+                        value: rhs,
+                    });
+                    return Ok(());
+                }
+                let mut out = self.resolve_lhs_var(name, *size, env, sub_exports, ctx)?;
+                if let Some(sz) = size {
+                    out.size = *sz;
+                }
+                if !ctx.locals.contains_key(name)
+                    && !self.spec.registers.contains_key(name)
+                    && !sub_exports.contains_key(name)
+                {
+                    ctx.locals.insert(name.clone(), out.clone());
+                }
+                if rhs.size != out.size {
+                    rhs = coerce_size(rhs, out.size, &mut ctx.next_temp, &mut ctx.ops);
+                }
+                ctx.ops.push(SleighPcodeOp::Copy {
+                    output: out,
+                    input: rhs,
+                });
+            }
+            PcodeLhs::BitSlice {
+                name,
+                bit_offset,
+                bit_len,
+            } => {
+                let reg = self.resolve_lhs_var(name, None, env, sub_exports, ctx)?;
+                ctx.ops.push(SleighPcodeOp::InsertBits {
+                    output: reg.clone(),
+                    prev: reg,
+                    value: rhs,
+                    bit_offset: *bit_offset,
+                    bit_len: *bit_len,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_lhs_var(
+        &self,
+        name: &str,
+        explicit_size: Option<u16>,
+        env: &MatchEnv<'_>,
+        sub_exports: &BTreeMap<String, SleighVar>,
+        ctx: &mut EmitCtx,
+    ) -> Result<SleighVar, String> {
+        if let Some(local) = ctx.locals.get(name) {
+            return Ok(local.clone());
+        }
+        if let Some(exp) = sub_exports.get(name) {
+            return Ok(exp.clone());
+        }
+        if let Some(val) = env.token_values.get(name).copied()
+            && let Some(AttachKind::Variables(regs)) = self.spec.attachments.get(name)
+            && let Ok(idx) = usize::try_from(val)
+            && let Some(Some(reg_name)) = regs.get(idx)
+            && let Some(reg) = self.spec.registers.get(reg_name)
+        {
+            return Ok(SleighVar::reg(
+                reg.name.clone(),
+                reg.offset,
+                explicit_size.unwrap_or(reg.size),
+            ));
+        }
+        if let Some(reg) = self.spec.registers.get(name) {
+            return Ok(SleighVar::reg(
+                reg.name.clone(),
+                reg.offset,
+                explicit_size.unwrap_or(reg.size),
+            ));
+        }
+        let id = ctx.next_temp;
+        ctx.next_temp += 1;
+        Ok(SleighVar::temp(
+            id,
+            explicit_size.unwrap_or(self.spec.pointer_bytes),
+        ))
+    }
+
+    fn eval_expr(
+        &self,
+        expr: &PcodeExpr,
+        env: &MatchEnv<'_>,
+        sub_exports: &BTreeMap<String, SleighVar>,
+        sub_mem_exports: &BTreeMap<String, (SleighVar, u16)>,
+        ctx: &mut EmitCtx,
+    ) -> Result<SleighVar, String> {
+        if let PcodeExpr::Const(val, size) = expr {
+            return Ok(SleighVar::constant(*val, size.unwrap_or(ctx.pointer_bytes)));
+        }
+        match expr {
+            PcodeExpr::Const(..) => unreachable!(),
+            PcodeExpr::AddrOf { sym, size } => {
+                let sz = size.unwrap_or(ctx.pointer_bytes);
+                if let Some((addr, _)) = sub_mem_exports.get(sym) {
+                    return Ok(addr.clone());
+                }
+                if let Some(v) = sub_exports.get(sym) {
+                    return Ok(SleighVar::constant(v.offset, sz));
+                }
+                if let Some(val) = env.token_values.get(sym).copied() {
+                    return Ok(SleighVar::constant(val as u64, sz));
+                }
+                Ok(SleighVar::constant(0, sz))
+            }
+            PcodeExpr::Sym(name) => match name.as_str() {
+                "inst_start" => Ok(SleighVar::constant(ctx.inst_start, self.spec.pointer_bytes)),
+                "inst_next" => Ok(SleighVar::constant(ctx.inst_next, self.spec.pointer_bytes)),
+                "inst_next2" => Ok(SleighVar::constant(ctx.inst_next2, self.spec.pointer_bytes)),
+                _ => {
+                    if let Some((addr, size)) = sub_mem_exports.get(name) {
+                        let out = alloc_temp(ctx, *size);
+                        ctx.ops.push(SleighPcodeOp::Load {
+                            output: out.clone(),
+                            addr: addr.clone(),
+                        });
+                        return Ok(out);
+                    }
+                    if let Some(local) = ctx.locals.get(name) {
+                        return Ok(local.clone());
+                    }
+                    if let Some(exp) = sub_exports.get(name) {
+                        return Ok(exp.clone());
+                    }
+                    if let Some(val) = env.token_values.get(name).copied() {
+                        if let Some(attach) = self.spec.attachments.get(name)
+                            && let Ok(idx) = usize::try_from(val)
+                        {
+                            match attach {
+                                AttachKind::Variables(regs) => {
+                                    if let Some(Some(r)) = regs.get(idx)
+                                        && let Some(reg) = self.spec.registers.get(r)
+                                    {
+                                        return Ok(SleighVar::reg(
+                                            reg.name.clone(),
+                                            reg.offset,
+                                            reg.size,
+                                        ));
+                                    }
+                                }
+                                AttachKind::Values(vals) => {
+                                    if let Some(Some(v)) = vals.get(idx) {
+                                        return Ok(SleighVar::constant(
+                                            *v as u64,
+                                            self.spec.pointer_bytes,
+                                        ));
+                                    }
+                                }
+                                AttachKind::Names(_) => {}
+                            }
+                        }
+                        return Ok(SleighVar::constant(val as u64, self.spec.pointer_bytes));
+                    }
+                    if let Some(reg) = self.spec.registers.get(name) {
+                        return Ok(SleighVar::reg(reg.name.clone(), reg.offset, reg.size));
+                    }
+                    Err(format!("Undefined SLEIGH symbol '{name}'"))
+                }
+            },
+            PcodeExpr::BitSlice {
+                expr,
+                bit_offset,
+                bit_len,
+            } => {
+                let inner = self.eval_expr(expr, env, sub_exports, sub_mem_exports, ctx)?;
+                let out_bytes = (*bit_len).div_ceil(8).max(1);
+                if inner.space == SleighSpace::Constant {
+                    let mask = if *bit_len >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << *bit_len) - 1
+                    };
+                    return Ok(SleighVar::constant(
+                        (inner.offset >> *bit_offset) & mask,
+                        out_bytes,
+                    ));
+                }
+                let out = alloc_temp(ctx, out_bytes);
+                ctx.ops.push(SleighPcodeOp::ExtractBits {
+                    output: out.clone(),
+                    input: inner,
+                    bit_offset: *bit_offset,
+                    bit_len: *bit_len,
+                });
+                Ok(out)
+            }
+            PcodeExpr::Trunc { expr, bytes } => {
+                let inner = self.eval_expr(expr, env, sub_exports, sub_mem_exports, ctx)?;
+                if inner.space == SleighSpace::Constant {
+                    let bits = (*bytes).saturating_mul(8);
+                    let mask = if bits >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << bits) - 1
+                    };
+                    return Ok(SleighVar::constant(inner.offset & mask, *bytes));
+                }
+                if inner.size == *bytes {
+                    return Ok(inner);
+                }
+                let out = alloc_temp(ctx, *bytes);
+                let op = if *bytes < inner.size {
+                    SleighPcodeOp::Trunc {
+                        output: out.clone(),
+                        input: inner,
+                    }
+                } else {
+                    SleighPcodeOp::ZExt {
+                        output: out.clone(),
+                        input: inner,
+                    }
+                };
+                ctx.ops.push(op);
+                Ok(out)
+            }
+            PcodeExpr::Load {
+                space: _,
+                size,
+                addr,
+            } => {
+                let addr_v = self.eval_expr(addr, env, sub_exports, sub_mem_exports, ctx)?;
+                let out = alloc_temp(ctx, *size);
+                ctx.ops.push(SleighPcodeOp::Load {
+                    output: out.clone(),
+                    addr: addr_v,
+                });
+                Ok(out)
+            }
+            PcodeExpr::Unary(op, inner) => {
+                let v = self.eval_expr(inner, env, sub_exports, sub_mem_exports, ctx)?;
+                if v.space == SleighSpace::Constant {
+                    let mask = width_mask(v.size);
+                    let res = match op {
+                        UnaryOp::Not => (!v.offset) & mask,
+                        UnaryOp::Neg => (0u64.wrapping_sub(v.offset)) & mask,
+                        UnaryOp::BoolNot => u64::from((v.offset & mask) == 0),
+                    };
+                    return Ok(SleighVar::constant(
+                        res,
+                        if matches!(op, UnaryOp::BoolNot) {
+                            1
+                        } else {
+                            v.size
+                        },
+                    ));
+                }
+                let out_size = if matches!(op, UnaryOp::BoolNot) {
+                    1
+                } else {
+                    v.size
+                };
+                let out = alloc_temp(ctx, out_size);
+                ctx.ops.push(match op {
+                    UnaryOp::Not => SleighPcodeOp::Not {
+                        output: out.clone(),
+                        input: v,
+                    },
+                    UnaryOp::Neg => SleighPcodeOp::Neg {
+                        output: out.clone(),
+                        input: v,
+                    },
+                    UnaryOp::BoolNot => SleighPcodeOp::BoolNot {
+                        output: out.clone(),
+                        input: v,
+                    },
+                });
+                Ok(out)
+            }
+            PcodeExpr::Binary(op, lhs, rhs) => {
+                let mut l = self.eval_expr(lhs, env, sub_exports, sub_mem_exports, ctx)?;
+                let mut r = self.eval_expr(rhs, env, sub_exports, sub_mem_exports, ctx)?;
+                // Constant fold when both sides are constant
+                if l.space == SleighSpace::Constant
+                    && r.space == SleighSpace::Constant
+                    && let Some((val, sz)) = fold_const_binop(*op, &l, &r)
+                {
+                    return Ok(SleighVar::constant(val, sz));
+                }
+                if let PcodeExpr::Const(val, None) = rhs.as_ref()
+                    && l.space != SleighSpace::Constant
+                    && fits_in_bytes(*val, l.size)
+                {
+                    r = SleighVar::constant(*val & width_mask(l.size), l.size);
+                } else if let PcodeExpr::Const(val, None) = lhs.as_ref()
+                    && r.space != SleighSpace::Constant
+                    && fits_in_bytes(*val, r.size)
+                {
+                    l = SleighVar::constant(*val & width_mask(r.size), r.size);
+                }
+                let target_size = l.size.max(r.size);
+                if !matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr) {
+                    let signed_op = matches!(
+                        op,
+                        BinOp::SLt
+                            | BinOp::SLe
+                            | BinOp::SGt
+                            | BinOp::SGe
+                            | BinOp::SDiv
+                            | BinOp::SRem
+                    );
+                    if l.size < target_size {
+                        l = coerce_size_with_sign(
+                            l,
+                            target_size,
+                            signed_op,
+                            &mut ctx.next_temp,
+                            &mut ctx.ops,
+                        );
+                    }
+                    if r.size < target_size {
+                        r = coerce_size_with_sign(
+                            r,
+                            target_size,
+                            signed_op,
+                            &mut ctx.next_temp,
+                            &mut ctx.ops,
+                        );
+                    }
+                }
+                let is_cmp = matches!(
+                    op,
+                    BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::ULt
+                        | BinOp::ULe
+                        | BinOp::UGt
+                        | BinOp::UGe
+                        | BinOp::SLt
+                        | BinOp::SLe
+                        | BinOp::SGt
+                        | BinOp::SGe
+                        | BinOp::FEq
+                        | BinOp::FNe
+                        | BinOp::FLt
+                        | BinOp::FLe
+                        | BinOp::FGt
+                        | BinOp::FGe
+                        | BinOp::BoolAnd
+                        | BinOp::BoolOr
+                        | BinOp::BoolXor
+                );
+                let out = alloc_temp(ctx, if is_cmp { 1 } else { l.size });
+                let pcode = match op {
+                    BinOp::Add => SleighPcodeOp::Add {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::Sub => SleighPcodeOp::Sub {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::Mul => SleighPcodeOp::Mul {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::UDiv => SleighPcodeOp::UDiv {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::SDiv => SleighPcodeOp::SDiv {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::URem => SleighPcodeOp::URem {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::SRem => SleighPcodeOp::SRem {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::And => SleighPcodeOp::And {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::Or => SleighPcodeOp::Or {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::Xor => SleighPcodeOp::Xor {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::Shl => SleighPcodeOp::Shl {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::LShr => SleighPcodeOp::LShr {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::AShr => SleighPcodeOp::AShr {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::Eq => SleighPcodeOp::Eq {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::Ne => SleighPcodeOp::Ne {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::ULt => SleighPcodeOp::ULt {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::ULe => SleighPcodeOp::ULe {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::UGt => SleighPcodeOp::ULt {
+                        output: out.clone(),
+                        lhs: r,
+                        rhs: l,
+                    },
+                    BinOp::UGe => SleighPcodeOp::ULe {
+                        output: out.clone(),
+                        lhs: r,
+                        rhs: l,
+                    },
+                    BinOp::SLt => SleighPcodeOp::SLt {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::SLe => SleighPcodeOp::SLe {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::SGt => SleighPcodeOp::SLt {
+                        output: out.clone(),
+                        lhs: r,
+                        rhs: l,
+                    },
+                    BinOp::SGe => SleighPcodeOp::SLe {
+                        output: out.clone(),
+                        lhs: r,
+                        rhs: l,
+                    },
+                    BinOp::BoolAnd => SleighPcodeOp::BoolAnd {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::BoolOr => SleighPcodeOp::BoolOr {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::BoolXor => SleighPcodeOp::BoolXor {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::FAdd => SleighPcodeOp::FAdd {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::FSub => SleighPcodeOp::FSub {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::FMul => SleighPcodeOp::FMul {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::FDiv => SleighPcodeOp::FDiv {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::FEq => SleighPcodeOp::FCmpEq {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::FNe => {
+                        let eq = alloc_temp(ctx, 1);
+                        ctx.ops.push(SleighPcodeOp::FCmpEq {
+                            output: eq.clone(),
+                            lhs: l,
+                            rhs: r,
+                        });
+                        SleighPcodeOp::BoolNot {
+                            output: out.clone(),
+                            input: eq,
+                        }
+                    }
+                    BinOp::FLt => SleighPcodeOp::FCmpLt {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::FLe => SleighPcodeOp::FCmpLe {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    BinOp::FGt => SleighPcodeOp::FCmpLt {
+                        output: out.clone(),
+                        lhs: r,
+                        rhs: l,
+                    },
+                    BinOp::FGe => SleighPcodeOp::FCmpLe {
+                        output: out.clone(),
+                        lhs: r,
+                        rhs: l,
+                    },
+                };
+                ctx.ops.push(pcode);
+                Ok(out)
+            }
+            PcodeExpr::CallIntrinsic { name, args } => {
+                self.eval_intrinsic(name, args, env, sub_exports, sub_mem_exports, ctx)
+            }
+        }
+    }
+
+    fn eval_intrinsic(
+        &self,
+        name: &str,
+        args: &[PcodeExpr],
+        env: &MatchEnv<'_>,
+        sub_exports: &BTreeMap<String, SleighVar>,
+        sub_mem_exports: &BTreeMap<String, (SleighVar, u16)>,
+        ctx: &mut EmitCtx,
+    ) -> Result<SleighVar, String> {
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.eval_expr(a, env, sub_exports, sub_mem_exports, ctx)?);
+        }
+        match name {
+            "zext" => {
+                let v = vals.into_iter().next().ok_or("zext requires 1 argument")?;
+                let out = alloc_temp(ctx, self.spec.pointer_bytes.max(v.size));
+                ctx.ops.push(SleighPcodeOp::ZExt {
+                    output: out.clone(),
+                    input: v,
+                });
+                Ok(out)
+            }
+            "sext" => {
+                let v = vals.into_iter().next().ok_or("sext requires 1 argument")?;
+                let out = alloc_temp(ctx, self.spec.pointer_bytes.max(v.size));
+                ctx.ops.push(SleighPcodeOp::SExt {
+                    output: out.clone(),
+                    input: v,
+                });
+                Ok(out)
+            }
+            "carry" | "scarry" | "sborrow" => {
+                if vals.len() != 2 {
+                    return Err(format!("{name} requires 2 arguments"));
+                }
+                let out = alloc_temp(ctx, 1);
+                let l = vals[0].clone();
+                let r = vals[1].clone();
+                ctx.ops.push(match name {
+                    "carry" => SleighPcodeOp::Carry {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    "scarry" => SleighPcodeOp::SCarry {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                    _ => SleighPcodeOp::SBorrow {
+                        output: out.clone(),
+                        lhs: l,
+                        rhs: r,
+                    },
+                });
+                Ok(out)
+            }
+            "int2float" => {
+                let v = vals
+                    .into_iter()
+                    .next()
+                    .ok_or("int2float requires 1 argument")?;
+                let out = alloc_temp(ctx, self.spec.pointer_bytes);
+                ctx.ops.push(SleighPcodeOp::IntToFloat {
+                    output: out.clone(),
+                    input: v,
+                });
+                Ok(out)
+            }
+            "trunc" => {
+                let v = vals.into_iter().next().ok_or("trunc requires 1 argument")?;
+                let out = alloc_temp(ctx, self.spec.pointer_bytes);
+                ctx.ops.push(SleighPcodeOp::FloatToInt {
+                    output: out.clone(),
+                    input: v,
+                });
+                Ok(out)
+            }
+            _ => {
+                let out = alloc_temp(ctx, self.spec.pointer_bytes);
+                ctx.ops.push(SleighPcodeOp::UserOp {
+                    name: name.to_string(),
+                    output: Some(out.clone()),
+                    inputs: vals,
+                });
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn alloc_temp(ctx: &mut EmitCtx, size: u16) -> SleighVar {
+    let id = ctx.next_temp;
+    ctx.next_temp += 1;
+    SleighVar::temp(id, size.max(1))
+}
+
+fn fits_in_bytes(val: u64, bytes: u16) -> bool {
+    if bytes >= 8 {
+        return true;
+    }
+    let bits = bytes * 8;
+    val < (1u64 << bits)
+}
+
+fn coerce_size(
+    var: SleighVar,
+    target_size: u16,
+    next_temp: &mut u64,
+    ops: &mut Vec<SleighPcodeOp>,
+) -> SleighVar {
+    coerce_size_with_sign(var, target_size, false, next_temp, ops)
+}
+
+fn coerce_size_with_sign(
+    var: SleighVar,
+    target_size: u16,
+    signed: bool,
+    next_temp: &mut u64,
+    ops: &mut Vec<SleighPcodeOp>,
+) -> SleighVar {
+    if var.size == target_size {
+        return var;
+    }
+    if var.space == SleighSpace::Constant {
+        return SleighVar::constant(var.offset & width_mask(target_size), target_size);
+    }
+    let id = *next_temp;
+    *next_temp += 1;
+    let out = SleighVar::temp(id, target_size);
+    if target_size < var.size {
+        ops.push(SleighPcodeOp::Trunc {
+            output: out.clone(),
+            input: var,
+        });
+    } else if signed {
+        ops.push(SleighPcodeOp::SExt {
+            output: out.clone(),
+            input: var,
+        });
+    } else {
+        ops.push(SleighPcodeOp::ZExt {
+            output: out.clone(),
+            input: var,
+        });
+    }
+    out
+}
+
+fn width_mask(bytes: u16) -> u64 {
+    let bits = bytes.saturating_mul(8);
+    if bits >= 64 {
+        u64::MAX
+    } else if bits == 0 {
+        0
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+fn read_token_word(bytes: &[u8], endian: Endian) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    match endian {
+        Endian::Little => {
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Some(u64::from_le_bytes(buf))
+        }
+        Endian::Big => {
+            buf[8 - bytes.len()..].copy_from_slice(bytes);
+            Some(u64::from_be_bytes(buf))
+        }
+    }
+}
+
+fn extract_field(word: u64, field: &FieldDef) -> i64 {
+    let len = field.bit_len();
+    let raw = if len >= 64 {
+        word
+    } else {
+        (word >> field.bit_start) & ((1u64 << len) - 1)
+    };
+    if field.signed && len > 0 && len < 64 {
+        let shift = 64 - len;
+        ((raw << shift) as i64) >> shift
+    } else {
+        raw as i64
+    }
+}
+
+fn cmp_i64(lhs: i64, op: CmpOp, rhs: i64) -> bool {
+    match op {
+        CmpOp::Eq => lhs == rhs,
+        CmpOp::Ne => lhs != rhs,
+        CmpOp::Lt => lhs < rhs,
+        CmpOp::Gt => lhs > rhs,
+        CmpOp::Le => lhs <= rhs,
+        CmpOp::Ge => lhs >= rhs,
+        CmpOp::Any => true,
+    }
+}
+
+fn eval_ctx_expr(
+    expr: &ContextExpr,
+    env: &MatchEnv<'_>,
+    inst_start: u64,
+    inst_next: u64,
+) -> Option<i64> {
+    match expr {
+        ContextExpr::Const(v) => Some(*v),
+        ContextExpr::Sym(s) => match s.as_str() {
+            "inst_start" => Some(inst_start as i64),
+            "inst_next" => Some(inst_next as i64),
+            _ => env.token_values.get(s).copied(),
+        },
+        ContextExpr::Unary(op, inner) => {
+            let v = eval_ctx_expr(inner, env, inst_start, inst_next)?;
+            Some(match op {
+                UnaryOp::Neg => -v,
+                UnaryOp::Not => !v,
+                UnaryOp::BoolNot => i64::from(v == 0),
+            })
+        }
+        ContextExpr::Binary(op, l, r) => {
+            let lv = eval_ctx_expr(l, env, inst_start, inst_next)?;
+            let rv = eval_ctx_expr(r, env, inst_start, inst_next)?;
+            Some(match op {
+                BinOp::Add => lv.wrapping_add(rv),
+                BinOp::Sub => lv.wrapping_sub(rv),
+                BinOp::Mul => lv.wrapping_mul(rv),
+                BinOp::And => lv & rv,
+                BinOp::Or => lv | rv,
+                BinOp::Xor => lv ^ rv,
+                BinOp::Shl => lv.wrapping_shl(rv as u32),
+                BinOp::LShr => ((lv as u64).wrapping_shr(rv as u32)) as i64,
+                _ => return None,
+            })
+        }
+    }
+}
+
+fn format_i64(val: i64, hex: bool) -> String {
+    if val < 0 {
+        let abs = val.unsigned_abs();
+        if hex {
+            format!("-0x{abs:X}")
+        } else {
+            format!("-{abs}")
+        }
+    } else if hex {
+        format!("0x{val:X}")
+    } else {
+        format!("{val}")
+    }
+}
+
+fn fold_const_binop(op: BinOp, l: &SleighVar, r: &SleighVar) -> Option<(u64, u16)> {
+    let sz = l.size.max(r.size);
+    let mask = width_mask(sz);
+    let lv = l.offset & width_mask(l.size);
+    let rv = r.offset & width_mask(r.size);
+    let (val, out_sz) = match op {
+        BinOp::Add => (lv.wrapping_add(rv) & mask, sz),
+        BinOp::Sub => (lv.wrapping_sub(rv) & mask, sz),
+        BinOp::Mul => (lv.wrapping_mul(rv) & mask, sz),
+        BinOp::And => ((lv & rv) & mask, sz),
+        BinOp::Or => ((lv | rv) & mask, sz),
+        BinOp::Xor => ((lv ^ rv) & mask, sz),
+        BinOp::Shl => (lv.wrapping_shl(rv as u32) & mask, sz),
+        BinOp::LShr => (lv.wrapping_shr(rv as u32) & mask, sz),
+        BinOp::Eq => (u64::from(lv == rv), 1),
+        BinOp::Ne => (u64::from(lv != rv), 1),
+        BinOp::ULt => (u64::from(lv < rv), 1),
+        BinOp::ULe => (u64::from(lv <= rv), 1),
+        BinOp::UGt => (u64::from(lv > rv), 1),
+        BinOp::UGe => (u64::from(lv >= rv), 1),
+        _ => return None,
+    };
+    Some((val, out_sz))
+}
+
+fn summarize_flow(ops: &[SleighPcodeOp], inst_next: u64) -> (SleighFlow, Option<u64>, Option<u64>) {
+    let mut flow = SleighFlow::Linear;
+    let mut target = None;
+    let mut data_target = None;
+    for op in ops {
+        match op {
+            SleighPcodeOp::Call { target: t } => {
+                flow = SleighFlow::Call;
+                target = Some(*t);
+            }
+            SleighPcodeOp::CallInd { .. } => {
+                flow = SleighFlow::Call;
+                target = None;
+            }
+            SleighPcodeOp::Return => {
+                flow = SleighFlow::Return;
+                target = None;
+            }
+            SleighPcodeOp::CBranch { target: t, .. } => {
+                flow = SleighFlow::Conditional;
+                if *t != inst_next {
+                    target = Some(*t);
+                }
+            }
+            SleighPcodeOp::Branch { target: t } => {
+                if flow == SleighFlow::Linear {
+                    flow = SleighFlow::Jump;
+                    target = Some(*t);
+                } else if flow == SleighFlow::Conditional && target.is_none() && *t != inst_next {
+                    target = Some(*t);
+                }
+            }
+            SleighPcodeOp::BranchInd { .. } => {
+                if flow == SleighFlow::Linear {
+                    flow = SleighFlow::Jump;
+                    target = None;
+                }
+            }
+            SleighPcodeOp::Load { addr, .. } | SleighPcodeOp::Store { addr, .. }
+                if addr.space == SleighSpace::Constant && data_target.is_none() =>
+            {
+                data_target = Some(addr.offset);
+            }
+            _ => {}
+        }
+    }
+    (flow, target, data_target)
+}

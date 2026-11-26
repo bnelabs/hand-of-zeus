@@ -1,0 +1,222 @@
+#![forbid(unsafe_code)]
+
+pub mod ast;
+mod engine;
+mod parser;
+mod sla_xml;
+
+pub use ast::{
+    AttachKind, BinOp, BranchTarget, CmpOp, ConstructorDef, ContextAction, ContextExpr,
+    DisplayPiece, FieldDef, MacroDef, PatternExpr, PcodeExpr, PcodeLhs, PcodeStmt, RegisterDef,
+    SleighDecoded, SleighFlow, SleighLifted, SleighPcodeOp, SleighSpace, SleighSpec, SleighVar,
+    SpaceDef, SpaceKind, TokenDef, UnaryOp,
+};
+pub use engine::SleighEngine;
+
+impl SleighEngine {
+    pub fn from_slaspec(source: &str) -> Result<Self, String> {
+        let spec = parser::parse_slaspec(source, None)?;
+        Ok(Self::from_spec(spec))
+    }
+
+    pub fn from_slaspec_with_includes(
+        source: &str,
+        resolver: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        let spec = parser::parse_slaspec(source, Some(resolver))?;
+        Ok(Self::from_spec(spec))
+    }
+
+    pub fn from_sla_xml(xml: &str) -> Result<Self, String> {
+        let spec = sla_xml::parse_sla_xml(xml)?;
+        Ok(Self::from_spec(spec))
+    }
+
+    pub fn from_sla_json(json: &str) -> Result<Self, String> {
+        let spec: SleighSpec =
+            serde_json::from_str(json).map_err(|e| format!("Invalid .sla JSON: {e}"))?;
+        Ok(Self::from_spec(spec))
+    }
+
+    pub fn to_sla_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(&self.spec)
+            .map_err(|e| format!("Could not serialize .sla JSON: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeus_core::arch::Endian;
+
+    const TOY_SLASPEC: &str = r##"
+@define WORD_SIZE 4
+define endian=big;
+define alignment=2;
+define space ram type=ram_space size=$(WORD_SIZE) default;
+define space register type=register_space size=4;
+define register offset=0x00 size=4 [ r0 r1 r2 r3 sp lr ];
+define register offset=0x40 size=1 [ Z N ];
+define context regctx mode=(0,0) noflow;
+define pcodeop halt;
+
+define token op16(16)
+    op = (12,15)
+    rd = (8,11)
+    rs = (4,7)
+    imm4 = (0,3)
+    imm8 = (0,7) signed hex
+;
+define token ext16(16)
+    imm16 = (0,15) hex
+;
+
+attach variables [ rd rs ] [ r0 r1 r2 r3 sp lr _ _ ];
+
+macro set_zn(val) {
+    Z = (val == 0);
+    N = (val s< 0);
+}
+
+:mov rd, "#"^imm8 is op=0x1 & rd & imm8 {
+    local v:4 = sext(imm8:1);
+    rd = v;
+    set_zn(rd);
+}
+
+:add rd, rs is op=0x2 & rd & rs & imm4=0 {
+    rd = rd + rs;
+    set_zn(rd);
+}
+
+:ldi rd, "#"^imm16 is op=0x3 & rd & imm8=0 ; imm16 {
+    rd = imm16;
+}
+
+:ld rd, [rs] is op=0x4 & rd & rs & imm4=0 {
+    rd = *:4 rs;
+}
+
+:st [rd], rs is op=0x5 & rd & rs & imm4=0 {
+    *:4 rd = rs;
+}
+
+rel8: target is imm8 [ target = inst_next + imm8 * 2; ] {
+    export target;
+}
+
+:bra_ds rel8 is op=0x6 & rel8 {
+    delayslot(1);
+    goto rel8;
+}
+
+:beq inst_next + imm8 is op=0x7 & imm8 {
+    if (Z == 1) goto (inst_next + (sext(imm8:1) * 2));
+}
+
+:ret is op=0xF & rd=0 & rs=0 & imm4=0 {
+    return [lr];
+}
+
+:ctx_sw is op=0xE & imm8=1 [ mode = 1; ] {
+    halt();
+}
+
+:ctx_only is op=0xD & imm8=0 & mode=1 {
+    r0 = 99;
+}
+"##;
+
+    #[test]
+    fn compiles_decodes_and_lifts_variable_length_big_endian_and_delay_slot_slaspec() {
+        let engine = SleighEngine::from_slaspec(TOY_SLASPEC).unwrap();
+
+        // 1. mov r1, -4 (op=1, rd=1, imm8=0xFC) -> BE bytes 0x11, 0xFC
+        let mov = engine.lift_result(&[0x11, 0xFC], 0x1000, None, 0).unwrap();
+        assert_eq!(mov.decoded.size, 2);
+        assert_eq!(mov.decoded.mnemonic, "mov");
+        assert_eq!(mov.decoded.flow, SleighFlow::Linear);
+        assert!(mov.ops.iter().any(|op| matches!(op, SleighPcodeOp::Copy { output, .. } if output.name.as_deref() == Some("r1"))));
+
+        // 2. ldi r2, 0x1234 (op=3, rd=2, imm8=0, ext16=0x1234) -> 4 bytes
+        let ldi = engine
+            .lift_result(&[0x32, 0x00, 0x12, 0x34], 0x1002, None, 0)
+            .unwrap();
+        assert_eq!(ldi.decoded.size, 4);
+        assert_eq!(ldi.decoded.mnemonic, "ldi");
+        assert!(ldi.ops.iter().any(|op| matches!(op, SleighPcodeOp::Copy { output, input } if output.name.as_deref() == Some("r2") && input.offset == 0x1234)));
+
+        // 3. delay slot branch
+        let bra = engine
+            .lift_result(&[0x60, 0x04, 0x20, 0x10], 0x2000, None, 0)
+            .unwrap();
+        assert_eq!(bra.decoded.delay_slots, 1);
+        assert_eq!(bra.decoded.flow, SleighFlow::Jump);
+        assert!(
+            bra.ops
+                .iter()
+                .any(|op| matches!(op, SleighPcodeOp::DelaySlot(1)))
+        );
+
+        // 4. context switching
+        let ctx_sw = engine.decode(&[0xE0, 0x01], 0x3000, None, 0).unwrap();
+        assert_eq!(ctx_sw.context_out, 1);
+        assert!(engine.decode(&[0xD0, 0x00], 0x3002, None, 0).is_none());
+        let ctx_ok = engine.decode(&[0xD0, 0x00], 0x3002, None, 1).unwrap();
+        assert_eq!(ctx_ok.mnemonic, "ctx_only");
+
+        // 5. JSON round-trip
+        let json = engine.to_sla_json().unwrap();
+        let reloaded = SleighEngine::from_sla_json(&json).unwrap();
+        let ldi2 = reloaded
+            .lift(&[0x32, 0x00, 0x12, 0x34], 0x1002, Some(Endian::Big), 0)
+            .unwrap();
+        assert_eq!(ldi2.decoded.mnemonic, "ldi");
+    }
+
+    #[test]
+    fn loads_sla_xml_and_preprocessor_conditionals() {
+        let preproc = r##"
+@define ARCH64
+@ifdef ARCH64
+define endian=little;
+define space ram type=ram_space size=8 default;
+@else
+define endian=big;
+define space ram type=ram_space size=4 default;
+@endif
+define space register type=register_space size=4;
+define register offset=0 size=8 [ r0 ];
+define token op8(8) opc=(0,7);
+:nop is opc=0x90 { }
+"##;
+        let engine = SleighEngine::from_slaspec(preproc).unwrap();
+        assert_eq!(engine.spec.endian, Endian::Little);
+        assert_eq!(engine.spec.pointer_bytes, 8);
+        assert_eq!(engine.decode(&[0x90], 0, None, 0).unwrap().mnemonic, "nop");
+
+        let xml = r##"
+<sleigh bigendian="false" align="1">
+  <spaces defaultspace="ram">
+    <space name="ram" size="4" wordsize="1"/>
+  </spaces>
+  <symbol_table>
+    <token_field id="0x1" name="opc" bitstart="0" bitend="7" bigendian="false"/>
+    <subtable_sym id="0x2" name="instruction">
+      <constructor>
+        <print piece="nop"/>
+        <pat_block>
+          <mask_value sym="0x1" val="0x90"/>
+        </pat_block>
+      </constructor>
+    </subtable_sym>
+  </symbol_table>
+</table>
+"##;
+        let xml_fixed = xml.replace("</table>", "</sleigh>");
+        let xml_engine = SleighEngine::from_sla_xml(&xml_fixed).unwrap();
+        let decoded = xml_engine.decode(&[0x90], 0x10, None, 0).unwrap();
+        assert_eq!(decoded.mnemonic, "nop");
+        assert_eq!(decoded.size, 1);
+    }
+}

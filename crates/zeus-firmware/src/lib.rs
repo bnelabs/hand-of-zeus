@@ -81,6 +81,7 @@ impl MappingExt for Mapping {
                         file_size: code_start,
                         executable: false,
                         writable: false,
+                        data: None,
                     },
                 );
             }
@@ -195,6 +196,7 @@ impl Region {
                 options: RawOptions {
                     architecture: binary::Architecture::Thumb,
                     base: hint.base,
+                    endian: None,
                 },
                 code_start: hint.code_start,
                 entry: hint.reset,

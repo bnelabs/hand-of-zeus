@@ -1,0 +1,138 @@
+define endian=little;
+define alignment=2;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=4 [
+    d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15
+    a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15
+    psw
+];
+
+# 16-bit instructions have bit 0 == 0
+define token op16(16)
+    w16 = (0,15) hex
+    op16_opc = (0,7)
+    s_a = (8,11)
+    s_b = (12,15)
+    s_c4 = (12,15) signed hex
+    s_u4 = (12,15) hex
+    s_off4 = (12,15)
+    s_disp8 = (8,15) signed hex
+;
+
+# 32-bit instructions have bit 0 == 1
+define token op32(32)
+    w32 = (0,31) hex
+    op32_opc = (0,7)
+    f_a = (8,11)
+    f_b = (12,15)
+    f_d = (12,15)
+    f_c = (28,31)
+    f_op2_8 = (20,27)
+    f_op2_7 = (21,27)
+    f_op2_4 = (28,31)
+    f_imm16 = (12,27) hex
+    f_simm16 = (12,27) signed hex
+    f_off10lo = (16,21)
+    f_off10hi = (28,31)
+    f_disp24 = (8,31) signed hex
+    f_disp15 = (16,30) signed hex
+    f_op_b1 = (31,31)
+;
+
+define token op16_addr(16)
+    sa_a = (8,11)
+    sa_b = (12,15)
+;
+define token op32_addr(32)
+    fa_a = (8,11)
+    fa_b = (12,15)
+    fa_c = (28,31)
+;
+
+attach variables [ s_a s_b f_a f_b f_c f_d ] [
+    d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15
+];
+attach variables [ sa_a sa_b fa_a fa_b fa_c ] [
+    a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15
+];
+
+# 16-bit Core
+:nop is w16=0x0000 { }
+:ret is w16=0x9000 { return [d2]; }
+
+:mov s_a, "#"s_c4 is op16_opc=0x82 & s_a & s_c4 { s_a = sext(s_c4:1); }
+:mov s_a, s_b    is op16_opc=0x02 & s_a & s_b  { s_a = s_b; }
+:mov.d s_a, sa_b is op16_opc=0x4C & s_a & sa_b { s_a = sa_b; }
+:mov.a sa_a, s_b is op16_opc=0x60 & sa_a & s_b { sa_a = s_b; }
+:mov.aa sa_a, sa_b is op16_opc=0x40 & sa_a & sa_b { sa_a = sa_b; }
+
+:add s_a, s_b    is op16_opc=0x42 & s_a & s_b  { s_a = s_a + s_b; }
+:add s_a, "#"s_c4 is op16_opc=0xC2 & s_a & s_c4 { s_a = s_a + sext(s_c4:1); }
+:add.a sa_a, sa_b is op16_opc=0x30 & sa_a & sa_b { sa_a = sa_a + sa_b; }
+:sub s_a, s_b    is op16_opc=0xA2 & s_a & s_b  { s_a = s_a - s_b; }
+:and s_a, s_b    is op16_opc=0x26 & s_a & s_b  { s_a = s_a & s_b; }
+:or  s_a, s_b    is op16_opc=0xA6 & s_a & s_b  { s_a = s_a | s_b; }
+:eq  "d15,"s_a","s_b is op16_opc=0x3A & s_a & s_b { d15 = zext(s_a == s_b); }
+:sh  s_a, "#"s_c4 is op16_opc=0x06 & s_a & s_c4 {
+    local cnt:4 = sext(s_c4:1);
+    if (cnt s< 0) goto <shr>;
+    s_a = s_a << cnt; goto <done>;
+    <shr>
+    s_a = s_a s>> (0 - cnt);
+    <done>
+}
+:ld.w s_a, "["sa_b"]" is op16_opc=0xC4 & s_a & sa_b { s_a = *:4 sa_b; }
+:ld.w s_a, "["sa_b"+]" is op16_opc=0xD4 & s_a & sa_b { s_a = *:4 sa_b; sa_b = sa_b + 4; }
+:st.w "["sa_b"],"s_a is op16_opc=0xE4 & s_a & sa_b { *:4 sa_b = s_a; }
+:st.w "["sa_b"+],"s_a is op16_opc=0xF4 & s_a & sa_b { *:4 sa_b = s_a; sa_b = sa_b + 4; }
+:ld.w "d15,["sa_a"]+"s_off4 is op16_opc=0xC8 & sa_a & s_off4 { d15 = *:4 (sa_a + (s_off4 * 4)); }
+:st.w "["sa_a"]+"s_off4",d15" is op16_opc=0xE8 & sa_a & s_off4 { *:4 (sa_a + (s_off4 * 4)) = d15; }
+
+tc_j16: tgt is s_disp8 [ tgt = inst_start + (s_disp8 * 2); ] { export tgt; }
+tc_loop16: tgt is s_u4 [ tgt = inst_start + ((s_u4 - 16) * 2); ] { export tgt; }
+:j tc_j16 is op16_opc=0x3C & tc_j16 { goto tc_j16; }
+:jz "d15,"tc_j16 is op16_opc=0x6E & tc_j16 { if (d15 == 0) goto tc_j16; }
+:jnz "d15,"tc_j16 is op16_opc=0xEE & tc_j16 { if (d15 != 0) goto tc_j16; }
+:loop sa_a, tc_loop16 is op16_opc=0xFC & sa_a & tc_loop16 {
+    sa_a = sa_a - 1;
+    if (sa_a != 0) goto tc_loop16;
+}
+
+# 32-bit Core
+:mov f_c, "#"f_simm16   is op32_opc=0x3B & f_c & f_a=0 & f_simm16 { f_c = sext(f_simm16:2); }
+:mov.u f_c, "#"f_imm16  is op32_opc=0xBB & f_c & f_a=0 & f_imm16  { f_c = zext(f_imm16:2); }
+:movh f_c, "#"f_imm16   is op32_opc=0x7B & f_c & f_a=0 & f_imm16  { f_c = zext(f_imm16:2) << 16; }
+:movh.a fa_c, "#"f_imm16 is op32_opc=0x91 & fa_c & f_a=0 & f_imm16 { fa_c = zext(f_imm16:2) << 16; }
+:addi f_c, f_a, "#"f_simm16 is op32_opc=0x1B & f_c & f_a & f_simm16 { f_c = f_a + sext(f_simm16:2); }
+:add  f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x00 & f_c & f_a & f_b { f_c = f_a + f_b; }
+:sub  f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x08 & f_c & f_a & f_b { f_c = f_a - f_b; }
+:mul  f_c, f_a, f_b is op32_opc=0x73 & f_op2_8=0x0A & f_c & f_a & f_b { f_c = f_a * f_b; }
+:and  f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x08 & f_c & f_a & f_b { f_c = f_a & f_b; }
+:or   f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x0A & f_c & f_a & f_b { f_c = f_a | f_b; }
+:xor  f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x0C & f_c & f_a & f_b { f_c = f_a ^ f_b; }
+
+:ld.w f_a, "["fa_b"]"f_off10lo is op32_opc=0x19 & f_a & fa_b & f_off10lo & f_off10hi {
+    local off:4 = ((f_off10hi << 6) | f_off10lo);
+    if ((off & 0x200) == 0) goto <pos>;
+    off = off | 0xFFFFFC00;
+    <pos>
+    f_a = *:4 (fa_b + off);
+}
+:st.w "["fa_b"]"f_off10lo","f_a is op32_opc=0x59 & f_a & fa_b & f_off10lo & f_off10hi {
+    local off:4 = ((f_off10hi << 6) | f_off10lo);
+    if ((off & 0x200) == 0) goto <pos>;
+    off = off | 0xFFFFFC00;
+    <pos>
+    *:4 (fa_b + off) = f_a;
+}
+
+tc_j32: tgt is f_disp24 [ tgt = inst_start + (f_disp24 * 2); ] { export tgt; }
+tc_b32: tgt is f_disp15 [ tgt = inst_start + (f_disp15 * 2); ] { export tgt; }
+:j tc_j32    is op32_opc=0x1D & tc_j32 { goto tc_j32; }
+:call tc_j32 is op32_opc=0x6D & tc_j32 { a11 = inst_next; call tc_j32; }
+:jeq f_a, f_b, tc_b32 is op32_opc=0x5F & f_op_b1=0 & f_a & f_b & tc_b32 { if (f_a == f_b) goto tc_b32; }
+:jne f_a, f_b, tc_b32 is op32_opc=0x5F & f_op_b1=1 & f_a & f_b & tc_b32 { if (f_a != f_b) goto tc_b32; }
+:jlt f_a, f_b, tc_b32 is op32_opc=0xDF & f_op_b1=0 & f_a & f_b & tc_b32 { if (f_a s< f_b) goto tc_b32; }
+:jge f_a, f_b, tc_b32 is op32_opc=0xDF & f_op_b1=1 & f_a & f_b & tc_b32 { if (f_a s>= f_b) goto tc_b32; }

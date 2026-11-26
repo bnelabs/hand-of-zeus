@@ -115,6 +115,7 @@ pub(crate) fn identity(
         layout.raw,
         firmware,
         layout.image_base,
+        &layout.banks,
     ))
     .map_err(|error| format!("Could not fingerprint the analysis mapping. {error}"))?;
     Ok(sha256_hex(&identity))
@@ -232,8 +233,19 @@ pub fn build_project_index(
         } else {
             writer.code(&analysis.instructions, analysis.outgoing(0, u64::MAX))?;
             for function in &functions {
-                let rows = &analysis.instructions
+                let raw_rows = &analysis.instructions
                     [analysis.instruction_range(function.start, function.end)];
+                let trimmed = (raw_rows.len() > FUNCTION_BUDGET)
+                    .then(|| {
+                        crate::analysis::trim_to_reachable_span(
+                            raw_rows,
+                            analysis.outgoing(function.start, function.end),
+                            [],
+                            FUNCTION_BUDGET,
+                        )
+                    })
+                    .flatten();
+                let rows = trimmed.map_or(raw_rows, |len| &raw_rows[..len]);
                 let cap = rows.len().min(FUNCTION_BUDGET);
                 let end = rows[..cap]
                     .last()
@@ -365,7 +377,7 @@ fn discover_functions(analysis: &Analysis) -> Vec<Function> {
             if section.name.contains("stubs") || section.name.starts_with(".plt") {
                 continue;
             }
-            let end = section.address.saturating_add(section.file_size as u64);
+            let end = section.address.saturating_add(section.backed_size() as u64);
             functions.insert(
                 target,
                 Function {

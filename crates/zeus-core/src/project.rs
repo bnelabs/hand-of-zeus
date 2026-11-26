@@ -1,4 +1,7 @@
-use crate::{arch::RawOptions, mapping::Mapping};
+use crate::{
+    arch::RawOptions,
+    mapping::{Mapping, MemoryBank},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -34,6 +37,8 @@ pub struct Project {
     pub raw: Option<RawOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware: Option<Mapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banks: Vec<MemoryBank>,
     pub address: u64,
     pub annotations: BTreeMap<u64, Annotation>,
 }

@@ -2667,9 +2667,24 @@ fn parse_xbox360_xex2(data: &[u8]) -> Result<Layout, String> {
                 }
                 out
             }
+            2 => {
+                // XEX2 Normal (MS-LZX): window_size at info_off+8, first_block_size at info_off+12
+                let window_sz = usize::try_from(be32(data, info_off + 8).unwrap_or(0x8000))
+                    .unwrap_or(0x8000)
+                    .clamp(32 * 1024, 2 * 1024 * 1024);
+                let first_blk_sz =
+                    usize::try_from(be32(data, info_off + 12).unwrap_or(0)).unwrap_or(0);
+                super::lzx::decompress_xex_normal(
+                    data,
+                    pe_data_off,
+                    window_sz,
+                    first_blk_sz,
+                    MAX_DECOMPRESSED_BYTES,
+                )?
+            }
             _ => {
                 return Err(
-                    "Xbox 360 XEX2 LZX/Delta compression requires a decrypted/uncompressed XEX2."
+                    "Xbox 360 XEX2 Delta compression requires an uncompressed/Basic/LZX XEX2."
                         .into(),
                 );
             }
@@ -2690,6 +2705,7 @@ fn parse_xbox360_xex2(data: &[u8]) -> Result<Layout, String> {
     layout.subtype = Some(match compression_type {
         0 => "Xenon Uncompressed".into(),
         1 => "Xenon Basic".into(),
+        2 => "Xenon LZX".into(),
         _ => "Xenon".into(),
     });
     if let Some(base) = base_override {
@@ -2709,6 +2725,7 @@ fn parse_xbox360_xex2(data: &[u8]) -> Result<Layout, String> {
             .checked_add(12)
             .and_then(|s| data.get(s..s.checked_add(str_tbl_sz)?))
     {
+        let mut libs: Vec<String> = Vec::new();
         let mut cursor = 0usize;
         for _ in 0..num_libs.min(256) {
             if cursor >= names_slice.len() {
@@ -2718,8 +2735,48 @@ fn parse_xbox360_xex2(data: &[u8]) -> Result<Layout, String> {
             let step = (lib.len() + 1 + 3) & !3;
             cursor = cursor.saturating_add(step.max(4));
             if !lib.is_empty() && !layout.libraries.contains(&lib) {
-                layout.libraries.push(lib);
+                layout.libraries.push(lib.clone());
             }
+            libs.push(lib);
+        }
+        // Parse XEX2 import library records & thunk VAs right after the string table.
+        let mut desc_off = imp_off.saturating_add(12).saturating_add(str_tbl_sz);
+        for _ in 0..num_libs.min(256) {
+            let Some(rec_sz) = be32(data, desc_off).and_then(|v| usize::try_from(v).ok()) else {
+                break;
+            };
+            if rec_sz < 40 || desc_off.checked_add(rec_sz).is_none_or(|e| e > data.len()) {
+                break;
+            }
+            let name_idx = usize::from(u16::from_be_bytes([
+                data[desc_off + 36],
+                data[desc_off + 37],
+            ]));
+            let rec_count = usize::from(u16::from_be_bytes([
+                data[desc_off + 38],
+                data[desc_off + 39],
+            ]));
+            let lib_name = libs
+                .get(name_idx)
+                .filter(|s| !s.is_empty())
+                .map_or("xex_imp", String::as_str);
+            for r_idx in 0..rec_count.min(4096) {
+                let r_off = desc_off + 40 + r_idx * 4;
+                if r_off + 4 > desc_off + rec_sz {
+                    break;
+                }
+                if let Some(thunk_va) = be32(data, r_off)
+                    && thunk_va != 0
+                {
+                    layout.symbols.push(Symbol {
+                        name: format!("{lib_name}_imp_{r_idx}"),
+                        kind: SymbolKind::Import,
+                        size: 4,
+                        address: Some(u64::from(thunk_va)),
+                    });
+                }
+            }
+            desc_off += rec_sz;
         }
     }
     Ok(layout)

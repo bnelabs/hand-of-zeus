@@ -1638,6 +1638,279 @@ fn lift_instruction(
                 note: None,
             });
         }
+        "movz" | "movn"
+            if matches!(arch, Architecture::Mips32 | Architecture::Mips64) && ops.len() >= 3 =>
+        {
+            let dst = parse_atom(arch, ops[0]);
+            let src = parse_atom(arch, ops[1]);
+            let flag = parse_atom(arch, ops[2]);
+            let cond = next_temp(addr, &mut seq, 1);
+            out.push(ZirInsn {
+                address: addr,
+                op: if mnem == "movz" { Op::Eq } else { Op::Ne },
+                output: Some(cond.clone()),
+                inputs: vec![flag, VarNode::constant(0, w)],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Select,
+                output: Some(dst.clone()),
+                inputs: vec![cond, src, dst],
+                note: None,
+            });
+        }
+        "mult" | "multu" if ops.len() >= 2 => {
+            let lhs = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[0],
+                insn.data_target,
+                4,
+                frame,
+                out,
+            );
+            let rhs = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[1],
+                insn.data_target,
+                4,
+                frame,
+                out,
+            );
+            let ext_op = if mnem == "mult" { Op::SExt } else { Op::ZExt };
+            let l64 = next_temp(addr, &mut seq, 8);
+            let r64 = next_temp(addr, &mut seq, 8);
+            let prod = next_temp(addr, &mut seq, 8);
+            let hi64 = next_temp(addr, &mut seq, 8);
+            out.push(ZirInsn {
+                address: addr,
+                op: ext_op,
+                output: Some(l64.clone()),
+                inputs: vec![lhs],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: ext_op,
+                output: Some(r64.clone()),
+                inputs: vec![rhs],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Mul,
+                output: Some(prod.clone()),
+                inputs: vec![l64, r64],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Trunc,
+                output: Some(VarNode::reg("$lo", w)),
+                inputs: vec![prod.clone()],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::LShr,
+                output: Some(hi64.clone()),
+                inputs: vec![prod, VarNode::constant(32, 8)],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Trunc,
+                output: Some(VarNode::reg("$hi", w)),
+                inputs: vec![hi64],
+                note: None,
+            });
+        }
+        "div" | "divu"
+            if matches!(arch, Architecture::Mips32 | Architecture::Mips64) && ops.len() >= 2 =>
+        {
+            let lhs = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[0],
+                insn.data_target,
+                w,
+                frame,
+                out,
+            );
+            let rhs = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[1],
+                insn.data_target,
+                w,
+                frame,
+                out,
+            );
+            let (qop, rop) = if mnem == "div" {
+                (Op::SDiv, Op::SRem)
+            } else {
+                (Op::UDiv, Op::URem)
+            };
+            out.push(ZirInsn {
+                address: addr,
+                op: qop,
+                output: Some(VarNode::reg("$lo", w)),
+                inputs: vec![lhs.clone(), rhs.clone()],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: rop,
+                output: Some(VarNode::reg("$hi", w)),
+                inputs: vec![lhs, rhs],
+                note: None,
+            });
+        }
+        "mfhi" | "mflo" if !ops.is_empty() => {
+            let dst = parse_atom(arch, ops[0]);
+            let src = VarNode::reg(if mnem == "mfhi" { "$hi" } else { "$lo" }, dst.size);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Copy,
+                output: Some(dst),
+                inputs: vec![src],
+                note: None,
+            });
+        }
+        "mthi" | "mtlo" if !ops.is_empty() => {
+            let src = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[0],
+                insn.data_target,
+                w,
+                frame,
+                out,
+            );
+            let dst = VarNode::reg(if mnem == "mthi" { "$hi" } else { "$lo" }, w);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Copy,
+                output: Some(dst),
+                inputs: vec![src],
+                note: None,
+            });
+        }
+        "rotr" | "rotrv" if ops.len() >= 3 => {
+            let dst = parse_atom(arch, ops[0]);
+            let src = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[1],
+                insn.data_target,
+                4,
+                frame,
+                out,
+            );
+            let amt = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[2],
+                insn.data_target,
+                4,
+                frame,
+                out,
+            );
+            let m_amt = next_temp(addr, &mut seq, 4);
+            let neg_amt = next_temp(addr, &mut seq, 4);
+            let r_amt = next_temp(addr, &mut seq, 4);
+            let lo = next_temp(addr, &mut seq, 4);
+            let hi = next_temp(addr, &mut seq, 4);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::And,
+                output: Some(m_amt.clone()),
+                inputs: vec![amt, VarNode::constant(31, 4)],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Sub,
+                output: Some(neg_amt.clone()),
+                inputs: vec![VarNode::constant(32, 4), m_amt.clone()],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::And,
+                output: Some(r_amt.clone()),
+                inputs: vec![neg_amt, VarNode::constant(31, 4)],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::LShr,
+                output: Some(lo.clone()),
+                inputs: vec![src.clone(), m_amt],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Shl,
+                output: Some(hi.clone()),
+                inputs: vec![src, r_amt],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Or,
+                output: Some(dst),
+                inputs: vec![lo, hi],
+                note: None,
+            });
+        }
+        "nor" if ops.len() >= 3 => {
+            let dst = parse_atom(arch, ops[0]);
+            let lhs = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[1],
+                insn.data_target,
+                dst.size,
+                frame,
+                out,
+            );
+            let rhs = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[2],
+                insn.data_target,
+                dst.size,
+                frame,
+                out,
+            );
+            let or_t = next_temp(addr, &mut seq, dst.size);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Or,
+                output: Some(or_t.clone()),
+                inputs: vec![lhs, rhs],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Not,
+                output: Some(dst),
+                inputs: vec![or_t],
+                note: None,
+            });
+        }
         "mov" | "movs" | "movz" | "movzx" | "movsx" | "movsxd" | "movw" | "movn" | "fmov"
         | "movaps" | "movups" | "movapd" | "movupd" | "movss" | "movsd" | "movd" | "movq"
         | "adr" | "adrp" | "auipc" | "lui"
@@ -1682,7 +1955,11 @@ fn lift_instruction(
                     && rhs.space == crate::ir::Space::Constant
                 {
                     let shift = if mnem == "lui" {
-                        12
+                        if matches!(arch, Architecture::Mips32 | Architecture::Mips64) {
+                            16
+                        } else {
+                            12
+                        }
                     } else {
                         parse_lsl_shift(&ops[2..]).unwrap_or(0)
                     };
@@ -1692,6 +1969,9 @@ fn lift_instruction(
                         1 => raw & 0xff,
                         2 => raw & 0xffff,
                         4 => raw & 0xffff_ffff,
+                        8 if mnem == "lui" && arch == Architecture::Mips64 => {
+                            i64::from(raw as i32) as u64
+                        }
                         _ => raw,
                     };
                     rhs = VarNode::constant(masked, dst_node.size);

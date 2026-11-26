@@ -85,15 +85,32 @@ macro bc_eval(bo_v, bi_v, ok) {
     ok = (ctr_ok != 0) & (cond_ok != 0);
 }
 
+macro build_rlw_mask(mb_v, me_v, out) {
+    local left_m:4 = 0xFFFFFFFF >> mb_v;
+    local right_m:4 = 0xFFFFFFFF << (31 - me_v);
+    if (mb_v > me_v) goto <wrap>;
+    out = left_m & right_m;
+    goto <done>;
+    <wrap>
+    out = left_m | right_m;
+    <done>
+}
+
 :nop is w32=0x60000000 { }
 :li rd, simm16        is op=14 & rd & ra=0 & simm16 { rd = sext(simm16:2); }
 :addi rd, ra, simm16  is op=14 & rd & ra!=0 & simm16 { rd = ra + sext(simm16:2); }
 :lis rd, simm16       is op=15 & rd & ra=0 & simm16 { rd = sext(simm16:2) << 16; }
 :addis rd, ra, simm16 is op=15 & rd & ra!=0 & simm16 { rd = ra + (sext(simm16:2) << 16); }
+:addic rd, ra, simm16 is op=12 & rd & ra & simm16 { rd = ra + sext(simm16:2); }
+:addic. rd, ra, simm16 is op=13 & rd & ra & simm16 { rd = ra + sext(simm16:2); set_cr0(rd); }
+:subfic rd, ra, simm16 is op=8 & rd & ra & simm16 { rd = sext(simm16:2) - ra; }
+:mulli rd, ra, simm16 is op=7 & rd & ra & simm16 { rd = ra * sext(simm16:2); }
 :ori ra, rs, uimm16   is op=24 & rs & ra & uimm16 { ra = rs | zext(uimm16:2); }
 :oris ra, rs, uimm16  is op=25 & rs & ra & uimm16 { ra = rs | (zext(uimm16:2) << 16); }
 :xori ra, rs, uimm16  is op=26 & rs & ra & uimm16 { ra = rs ^ zext(uimm16:2); }
+:xoris ra, rs, uimm16 is op=27 & rs & ra & uimm16 { ra = rs ^ (zext(uimm16:2) << 16); }
 :andi. ra, rs, uimm16 is op=28 & rs & ra & uimm16 { ra = rs & zext(uimm16:2); set_cr0(ra); }
+:andis. ra, rs, uimm16 is op=29 & rs & ra & uimm16 { ra = rs & (zext(uimm16:2) << 16); set_cr0(ra); }
 
 # Compares (L=1 => 64-bit, L=0 => 32-bit sign/zero extended)
 :cmpdi bf, ra, simm16  is op=11 & bf & l_bit=1 & ra & simm16 { set_cr_s(bf, ra, sext(simm16:2)); }
@@ -103,25 +120,82 @@ macro bc_eval(bo_v, bi_v, ok) {
 :cmpd bf, ra, rb  is op=31 & xo10=0 & bf & l_bit=1 & ra & rb { set_cr_s(bf, ra, rb); }
 :cmpw bf, ra, rb  is op=31 & xo10=0 & bf & l_bit=0 & ra & rb { set_cr_s(bf, sext(ra:4), sext(rb:4)); }
 :cmpld bf, ra, rb is op=31 & xo10=32 & bf & l_bit=1 & ra & rb { set_cr_u(bf, ra, rb); }
+:cmplw bf, ra, rb is op=31 & xo10=32 & bf & l_bit=0 & ra & rb { set_cr_u(bf, zext(ra:4), zext(rb:4)); }
 
 # 64-bit & 32-bit Register ALU
 :add rd, ra, rb is op=31 & xo9=266 & rc_bit=0 & rd & ra & rb { rd = ra + rb; }
 :add. rd, ra, rb is op=31 & xo9=266 & rc_bit=1 & rd & ra & rb { rd = ra + rb; set_cr0(rd); }
 :subf rd, ra, rb is op=31 & xo9=40 & rc_bit=0 & rd & ra & rb { rd = rb - ra; }
+:subf. rd, ra, rb is op=31 & xo9=40 & rc_bit=1 & rd & ra & rb { rd = rb - ra; set_cr0(rd); }
 :neg rd, ra is op=31 & xo9=104 & rc_bit=0 & rd & ra & rb=0 { rd = 0 - ra; }
 :mulld rd, ra, rb is op=31 & xo9=233 & rc_bit=0 & rd & ra & rb { rd = ra * rb; }
 :mullw rd, ra, rb is op=31 & xo9=235 & rc_bit=0 & rd & ra & rb { rd = sext((ra:4 * rb:4)); }
+:mulhwu rd, ra, rb is op=31 & xo9=11 & rc_bit=0 & rd & ra & rb {
+    local p:8 = zext(ra:4) * zext(rb:4);
+    rd = (p >> 32) & 0xFFFFFFFF;
+}
+:mulhw rd, ra, rb is op=31 & xo9=75 & rc_bit=0 & rd & ra & rb {
+    local p:8 = sext(ra:4) * sext(rb:4);
+    rd = sext((p >> 32):4);
+}
+:mulhdu rd, ra, rb is op=31 & xo9=9 & rc_bit=0 & rd & ra & rb { rd = (ra * rb) >> 32; }
 :divd rd, ra, rb is op=31 & xo9=489 & rc_bit=0 & rd & ra & rb { rd = ra s/ rb; }
 :divdu rd, ra, rb is op=31 & xo9=457 & rc_bit=0 & rd & ra & rb { rd = ra / rb; }
+:divw rd, ra, rb is op=31 & xo9=491 & rc_bit=0 & rd & ra & rb { rd = zext(ra:4 s/ rb:4); }
+:divwu rd, ra, rb is op=31 & xo9=459 & rc_bit=0 & rd & ra & rb { rd = zext(ra:4 / rb:4); }
 :and ra, rs, rb is op=31 & xo10=28 & rc_bit=0 & rs & ra & rb { ra = rs & rb; }
+:and. ra, rs, rb is op=31 & xo10=28 & rc_bit=1 & rs & ra & rb { ra = rs & rb; set_cr0(ra); }
+:andc ra, rs, rb is op=31 & xo10=60 & rc_bit=0 & rs & ra & rb { ra = rs & (~rb); }
 :or ra, rs, rb is op=31 & xo10=444 & rc_bit=0 & rs & ra & rb { ra = rs | rb; }
+:or. ra, rs, rb is op=31 & xo10=444 & rc_bit=1 & rs & ra & rb { ra = rs | rb; set_cr0(ra); }
+:orc ra, rs, rb is op=31 & xo10=412 & rc_bit=0 & rs & ra & rb { ra = rs | (~rb); }
 :xor ra, rs, rb is op=31 & xo10=316 & rc_bit=0 & rs & ra & rb { ra = rs ^ rb; }
+:xor. ra, rs, rb is op=31 & xo10=316 & rc_bit=1 & rs & ra & rb { ra = rs ^ rb; set_cr0(ra); }
+:nor ra, rs, rb is op=31 & xo10=124 & rc_bit=0 & rs & ra & rb { ra = ~(rs | rb); }
 :extsb ra, rs is op=31 & xo10=954 & rc_bit=0 & rs & ra { ra = sext(rs:1); }
 :extsh ra, rs is op=31 & xo10=922 & rc_bit=0 & rs & ra { ra = sext(rs:2); }
 :extsw ra, rs is op=31 & xo10=986 & rc_bit=0 & rs & ra { ra = sext(rs:4); }
+:slw ra, rs, rb is op=31 & xo10=24 & rc_bit=0 & rs & ra & rb { ra = zext(rs:4 << (rb:4 & 31)); }
+:srw ra, rs, rb is op=31 & xo10=536 & rc_bit=0 & rs & ra & rb { ra = zext(rs:4 >> (rb:4 & 31)); }
+:sraw ra, rs, rb is op=31 & xo10=792 & rc_bit=0 & rs & ra & rb { ra = sext(rs:4 s>> (rb:4 & 31)); }
+:srawi ra, rs, sh5 is op=31 & xo10=824 & rc_bit=0 & rs & ra & sh5 { ra = sext(rs:4 s>> sh5); }
+:srawi. ra, rs, sh5 is op=31 & xo10=824 & rc_bit=1 & rs & ra & sh5 { ra = sext(rs:4 s>> sh5); set_cr0(ra); }
 :sld ra, rs, rb is op=31 & xo10=27 & rc_bit=0 & rs & ra & rb { ra = rs << (rb & 63); }
 :srd ra, rs, rb is op=31 & xo10=539 & rc_bit=0 & rs & ra & rb { ra = rs >> (rb & 63); }
 :srad ra, rs, rb is op=31 & xo10=794 & rc_bit=0 & rs & ra & rb { ra = rs s>> (rb & 63); }
+:sradi ra, rs, sh6_lo is op=31 & xo9=413 & rc_bit=0 & rs & ra & sh6_lo & sh6_hi {
+    local sh:8 = ((sh6_hi << 5) | sh6_lo):8;
+    ra = rs s>> sh;
+}
+
+# 32-bit Rotate left word immediate & mask (rlwinm / rlwimi / rlwnm -> zero-extends low 32 bits into GPR)
+:rlwinm ra, rs, sh5, mb5, me5 is op=21 & rc_bit=0 & rs & ra & sh5 & mb5 & me5 {
+    local v32:4 = rs:4;
+    local rot:4 = (v32 << sh5) | (v32 >> (32 - sh5));
+    local mask:4 = 0; build_rlw_mask(mb5, me5, mask);
+    ra = zext(rot & mask);
+}
+:rlwinm. ra, rs, sh5, mb5, me5 is op=21 & rc_bit=1 & rs & ra & sh5 & mb5 & me5 {
+    local v32:4 = rs:4;
+    local rot:4 = (v32 << sh5) | (v32 >> (32 - sh5));
+    local mask:4 = 0; build_rlw_mask(mb5, me5, mask);
+    local res:4 = rot & mask;
+    ra = zext(res);
+    set_cr0(ra);
+}
+:rlwimi ra, rs, sh5, mb5, me5 is op=20 & rc_bit=0 & rs & ra & sh5 & mb5 & me5 {
+    local v32:4 = rs:4;
+    local rot:4 = (v32 << sh5) | (v32 >> (32 - sh5));
+    local mask:4 = 0; build_rlw_mask(mb5, me5, mask);
+    ra = zext((rot & mask) | (ra:4 & (~mask)));
+}
+:rlwnm ra, rs, rb, mb5, me5 is op=23 & rc_bit=0 & rs & ra & rb & mb5 & me5 {
+    local sh:4 = rb:4 & 31;
+    local v32:4 = rs:4;
+    local rot:4 = (v32 << sh) | (v32 >> (32 - sh));
+    local mask:4 = 0; build_rlw_mask(mb5, me5, mask);
+    ra = zext(rot & mask);
+}
 
 # MD-form 64-bit rotates (op=30): rldicl (xo3=0), rldicr (xo3=1)
 :rldicl ra, rs, sh6_lo, mb6 is op=30 & xo3=0 & rc_bit=0 & rs & ra & sh6_lo & sh6_hi & mb6 {
@@ -130,6 +204,14 @@ macro bc_eval(bo_v, bi_v, ok) {
     local rot:8 = (rs << sh) | (rs >> (64 - sh));
     local mask:8 = 0xFFFFFFFFFFFFFFFF >> mb_d;
     ra = rot & mask;
+}
+:rldicl. ra, rs, sh6_lo, mb6 is op=30 & xo3=0 & rc_bit=1 & rs & ra & sh6_lo & sh6_hi & mb6 {
+    local sh:8 = ((sh6_hi << 5) | sh6_lo):8;
+    local mb_d:8 = ((mb6 & 1) << 5) | (mb6 >> 1);
+    local rot:8 = (rs << sh) | (rs >> (64 - sh));
+    local mask:8 = 0xFFFFFFFFFFFFFFFF >> mb_d;
+    ra = rot & mask;
+    set_cr0(ra);
 }
 :rldicr ra, rs, sh6_lo, mb6 is op=30 & xo3=1 & rc_bit=0 & rs & ra & sh6_lo & sh6_hi & mb6 {
     local sh:8 = ((sh6_hi << 5) | sh6_lo):8;
@@ -141,9 +223,14 @@ macro bc_eval(bo_v, bi_v, ok) {
 
 # Loads & Stores (32-bit & 64-bit DS-form op=58 ld/lwa/ldu, op=62 std/stdu)
 :lwz rd, simm16"("ra")" is op=32 & rd & ra!=0 & simm16 { rd = zext(*:4 (ra + sext(simm16:2))); }
+:lwz rd, simm16"(0)"    is op=32 & rd & ra=0  & simm16 { rd = zext(*:4 (sext(simm16:2))); }
+:lwzu rd, simm16"("ra")" is op=33 & rd & ra!=0 & simm16 { ra = ra + sext(simm16:2); rd = zext(*:4 ra); }
 :lbz rd, simm16"("ra")" is op=34 & rd & ra!=0 & simm16 { rd = zext(*:1 (ra + sext(simm16:2))); }
+:lbz rd, simm16"(0)"    is op=34 & rd & ra=0  & simm16 { rd = zext(*:1 (sext(simm16:2))); }
 :lhz rd, simm16"("ra")" is op=40 & rd & ra!=0 & simm16 { rd = zext(*:2 (ra + sext(simm16:2))); }
+:lha rd, simm16"("ra")" is op=42 & rd & ra!=0 & simm16 { rd = sext(*:2 (ra + sext(simm16:2))); }
 :stw rs, simm16"("ra")" is op=36 & rs & ra!=0 & simm16 { *:4 (ra + sext(simm16:2)) = rs:4; }
+:stw rs, simm16"(0)"    is op=36 & rs & ra=0  & simm16 { *:4 (sext(simm16:2)) = rs:4; }
 :stwu rs, simm16"("ra")" is op=37 & rs & ra!=0 & simm16 { local ea:8 = ra + sext(simm16:2); *:4 ea = rs:4; ra = ea; }
 :stb rs, simm16"("ra")" is op=38 & rs & ra!=0 & simm16 { *:1 (ra + sext(simm16:2)) = rs:1; }
 :sth rs, simm16"("ra")" is op=44 & rs & ra!=0 & simm16 { *:2 (ra + sext(simm16:2)) = rs:2; }
@@ -153,8 +240,17 @@ macro bc_eval(bo_v, bi_v, ok) {
 :lwa rd, ds14"("ra")" is op=58 & ds_sub=2 & rd & ra!=0 & ds14 { rd = sext(*:4 (ra + (sext(ds14:2) << 2))); }
 :std rs, ds14"("ra")" is op=62 & ds_sub=0 & rs & ra!=0 & ds14 { *:8 (ra + (sext(ds14:2) << 2)) = rs; }
 :stdu rs, ds14"("ra")" is op=62 & ds_sub=1 & rs & ra!=0 & ds14 { local ea:8 = ra + (sext(ds14:2) << 2); *:8 ea = rs; ra = ea; }
-:ldx rd, ra, rb is op=31 & xo10=21 & rd & ra!=0 & rb { rd = *:8 (ra + rb); }
+:ldx rd, ra, rb  is op=31 & xo10=21  & rd & ra!=0 & rb { rd = *:8 (ra + rb); }
 :stdx rs, ra, rb is op=31 & xo10=149 & rs & ra!=0 & rb { *:8 (ra + rb) = rs; }
+:lwzx rd, ra, rb is op=31 & xo10=23  & rd & ra!=0 & rb { rd = zext(*:4 (ra + rb)); }
+:lwzx rd, "0,"rb is op=31 & xo10=23  & rd & ra=0  & rb { rd = zext(*:4 rb); }
+:stwx rs, ra, rb is op=31 & xo10=151 & rs & ra!=0 & rb { *:4 (ra + rb) = rs:4; }
+:stwx rs, "0,"rb is op=31 & xo10=151 & rs & ra=0  & rb { *:4 rb = rs:4; }
+:lbzx rd, ra, rb is op=31 & xo10=87  & rd & ra!=0 & rb { rd = zext(*:1 (ra + rb)); }
+:lhzx rd, ra, rb is op=31 & xo10=279 & rd & ra!=0 & rb { rd = zext(*:2 (ra + rb)); }
+:lhax rd, ra, rb is op=31 & xo10=343 & rd & ra!=0 & rb { rd = sext(*:2 (ra + rb)); }
+:stbx rs, ra, rb is op=31 & xo10=215 & rs & ra!=0 & rb { *:1 (ra + rb) = rs:1; }
+:sthx rs, ra, rb is op=31 & xo10=407 & rs & ra!=0 & rb { *:2 (ra + rb) = rs:2; }
 
 :mflr rd  is op=31 & xo10=339 & rd & spr=256 { rd = lr; }
 :mtlr rs  is op=31 & xo10=467 & rs & spr=256 { lr = rs; }

@@ -219,4 +219,88 @@ define token op8(8) opc=(0,7);
         assert_eq!(decoded.mnemonic, "nop");
         assert_eq!(decoded.size, 1);
     }
+
+    #[test]
+    fn supports_nested_and_table_scoped_with_blocks_pcodeops_and_alternation() {
+        let spec = r##"
+define endian=little;
+define alignment=1;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+define register offset=0x00 size=4 [ r0 ctxreg ];
+define context ctxreg mode=(0,0);
+define pcodeop [ custom_barrier sync_all ];
+define token op8(8) opc=(0,7);
+define token imm8(8) val=(0,7);
+
+subop: val is (val=1 | val=2) { local x:4 = val; export x; }
+
+with : mode=1 {
+    with subop : val!=0 {
+        subop: val is val=3 { local y:4 = val + 10; export y; }
+    }
+    :hit subop is opc=0xAA ; subop { r0 = subop; custom_barrier(r0); }
+}
+:miss is opc=0xBB { sync_all(); }
+"##;
+        let eng = SleighEngine::from_slaspec(spec).unwrap();
+        assert!(eng.decode(&[0xAA, 0x02], 0, None, 0).is_none());
+        let l1 = eng.lift_result(&[0xAA, 0x02], 0x100, None, 1).unwrap();
+        assert_eq!(l1.decoded.size, 2);
+        assert!(l1.ops.iter().any(
+            |op| matches!(op, SleighPcodeOp::UserOp { name, .. } if name == "custom_barrier")
+        ));
+        // Table-scoped `with subop : val!=0` matches val=3 ONLY in subop under mode=1.
+        let l2 = eng.lift_result(&[0xAA, 0x03], 0x102, None, 1).unwrap();
+        assert_eq!(l2.decoded.size, 2);
+        let l3 = eng.lift_result(&[0xBB], 0x104, None, 0).unwrap();
+        assert!(
+            l3.ops
+                .iter()
+                .any(|op| matches!(op, SleighPcodeOp::UserOp { name, .. } if name == "sync_all"))
+        );
+    }
+
+    #[test]
+    fn widens_zext_and_sext_for_64bit_locals_on_32bit_spec() {
+        let spec = r##"
+define endian=big;
+define alignment=4;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+define register offset=0x00 size=4 [ r1 r2 r3 ];
+define token op32(32) w32=(0,31);
+
+:mulhwu_like is w32=0x11223344 {
+    local p:8 = zext(r1) * zext(r2);
+    r3 = (p >> 32):4;
+}
+:mulhw_like is w32=0x55667788 {
+    local p:8 = sext(r1) * sext(r2);
+    r3 = (p >> 32):4;
+}
+"##;
+        let eng = SleighEngine::from_slaspec(spec).unwrap();
+        let unsigned = eng
+            .lift_result(&[0x11, 0x22, 0x33, 0x44], 0x1000, None, 0)
+            .unwrap();
+        assert!(
+            unsigned
+                .ops
+                .iter()
+                .any(|op| matches!(op, SleighPcodeOp::ZExt { output, .. } if output.size == 8))
+        );
+        assert!(unsigned.ops.iter().any(|op| matches!(op, SleighPcodeOp::Mul { output, lhs, rhs } if output.size == 8 && lhs.size == 8 && rhs.size == 8)));
+
+        let signed = eng
+            .lift_result(&[0x55, 0x66, 0x77, 0x88], 0x1004, None, 0)
+            .unwrap();
+        assert!(
+            signed
+                .ops
+                .iter()
+                .any(|op| matches!(op, SleighPcodeOp::SExt { output, .. } if output.size == 8))
+        );
+        assert!(signed.ops.iter().any(|op| matches!(op, SleighPcodeOp::Mul { output, lhs, rhs } if output.size == 8 && lhs.size == 8 && rhs.size == 8)));
+    }
 }

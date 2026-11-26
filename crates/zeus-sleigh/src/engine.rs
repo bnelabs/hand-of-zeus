@@ -487,15 +487,18 @@ impl SleighEngine {
                 PcodeStmt::Export(expr) => {
                     if let PcodeExpr::Load { size, addr, .. } = expr {
                         let addr_v =
-                            self.eval_expr(addr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                            self.eval_expr(addr, None, env, &sub_exports, &sub_mem_exports, ctx)?;
                         ctx.exported_ref = Some((addr_v, *size));
                     } else {
-                        let var = self.eval_expr(expr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                        let var =
+                            self.eval_expr(expr, None, env, &sub_exports, &sub_mem_exports, ctx)?;
                         ctx.exported = Some(var);
                     }
                 }
                 PcodeStmt::Assign { dst, expr } => {
-                    let rhs = self.eval_expr(expr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    let hint = self.lhs_size_hint(dst, env, &sub_exports, &sub_mem_exports, ctx);
+                    let rhs =
+                        self.eval_expr(expr, hint, env, &sub_exports, &sub_mem_exports, ctx)?;
                     self.emit_assign(dst, rhs, env, &sub_exports, &sub_mem_exports, ctx)?;
                 }
                 PcodeStmt::Store {
@@ -504,9 +507,10 @@ impl SleighEngine {
                     addr,
                     val,
                 } => {
-                    let addr_v = self.eval_expr(addr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    let addr_v =
+                        self.eval_expr(addr, None, env, &sub_exports, &sub_mem_exports, ctx)?;
                     let mut val_v =
-                        self.eval_expr(val, env, &sub_exports, &sub_mem_exports, ctx)?;
+                        self.eval_expr(val, Some(*size), env, &sub_exports, &sub_mem_exports, ctx)?;
                     if val_v.size != *size {
                         val_v = coerce_size(val_v, *size, &mut ctx.next_temp, &mut ctx.ops);
                     }
@@ -529,7 +533,8 @@ impl SleighEngine {
                     EvalVal::Var(v) => ctx.ops.push(SleighPcodeOp::BranchInd { target: v }),
                 },
                 PcodeStmt::CBranch { cond, target } => {
-                    let cond_v = self.eval_expr(cond, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    let cond_v =
+                        self.eval_expr(cond, None, env, &sub_exports, &sub_mem_exports, ctx)?;
                     match self.resolve_branch_target(
                         target,
                         env,
@@ -553,7 +558,7 @@ impl SleighEngine {
                     }
                 }
                 PcodeStmt::BranchInd(expr) => {
-                    let v = self.eval_expr(expr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    let v = self.eval_expr(expr, None, env, &sub_exports, &sub_mem_exports, ctx)?;
                     ctx.ops.push(SleighPcodeOp::BranchInd { target: v });
                 }
                 PcodeStmt::Call(target) => match self.resolve_branch_target(
@@ -570,7 +575,7 @@ impl SleighEngine {
                     EvalVal::Label(_) => return Err("Cannot call a local p-code label".into()),
                 },
                 PcodeStmt::CallInd(expr) => {
-                    let v = self.eval_expr(expr, env, &sub_exports, &sub_mem_exports, ctx)?;
+                    let v = self.eval_expr(expr, None, env, &sub_exports, &sub_mem_exports, ctx)?;
                     ctx.ops.push(SleighPcodeOp::CallInd { target: v });
                 }
                 PcodeStmt::Return(_) => {
@@ -579,7 +584,14 @@ impl SleighEngine {
                 PcodeStmt::UserOp { name, dst, args } => {
                     let mut inputs = Vec::with_capacity(args.len());
                     for a in args {
-                        inputs.push(self.eval_expr(a, env, &sub_exports, &sub_mem_exports, ctx)?);
+                        inputs.push(self.eval_expr(
+                            a,
+                            None,
+                            env,
+                            &sub_exports,
+                            &sub_mem_exports,
+                            ctx,
+                        )?);
                     }
                     let output = match dst {
                         Some(PcodeLhs::Sym { name: lhs, size }) => {
@@ -625,10 +637,44 @@ impl SleighEngine {
                 {
                     return Ok(EvalVal::Var(addr.clone()));
                 }
-                let v = self.eval_expr(expr, env, sub_exports, sub_mem_exports, ctx)?;
+                let v = self.eval_expr(expr, None, env, sub_exports, sub_mem_exports, ctx)?;
                 Ok(EvalVal::Var(v))
             }
         }
+    }
+
+    fn lhs_size_hint(
+        &self,
+        dst: &PcodeLhs,
+        env: &MatchEnv<'_>,
+        sub_exports: &BTreeMap<String, SleighVar>,
+        sub_mem_exports: &BTreeMap<String, (SleighVar, u16)>,
+        ctx: &EmitCtx,
+    ) -> Option<u16> {
+        let PcodeLhs::Sym { name, size } = dst else {
+            return None;
+        };
+        if let Some(sz) = size {
+            return Some(*sz);
+        }
+        if let Some((_, mem_size)) = sub_mem_exports.get(name) {
+            return Some(*mem_size);
+        }
+        if let Some(local) = ctx.locals.get(name) {
+            return Some(local.size);
+        }
+        if let Some(exp) = sub_exports.get(name) {
+            return Some(exp.size);
+        }
+        if let Some(val) = env.token_values.get(name).copied()
+            && let Some(AttachKind::Variables(regs)) = self.spec.attachments.get(name)
+            && let Ok(idx) = usize::try_from(val)
+            && let Some(Some(reg_name)) = regs.get(idx)
+            && let Some(reg) = self.spec.registers.get(reg_name)
+        {
+            return Some(reg.size);
+        }
+        self.spec.registers.get(name).map(|reg| reg.size)
     }
 
     fn emit_assign(
@@ -733,6 +779,7 @@ impl SleighEngine {
     fn eval_expr(
         &self,
         expr: &PcodeExpr,
+        size_hint: Option<u16>,
         env: &MatchEnv<'_>,
         sub_exports: &BTreeMap<String, SleighVar>,
         sub_mem_exports: &BTreeMap<String, (SleighVar, u16)>,
@@ -815,7 +862,7 @@ impl SleighEngine {
                 bit_offset,
                 bit_len,
             } => {
-                let inner = self.eval_expr(expr, env, sub_exports, sub_mem_exports, ctx)?;
+                let inner = self.eval_expr(expr, None, env, sub_exports, sub_mem_exports, ctx)?;
                 let out_bytes = (*bit_len).div_ceil(8).max(1);
                 if inner.space == SleighSpace::Constant {
                     let mask = if *bit_len >= 64 {
@@ -838,7 +885,8 @@ impl SleighEngine {
                 Ok(out)
             }
             PcodeExpr::Trunc { expr, bytes } => {
-                let inner = self.eval_expr(expr, env, sub_exports, sub_mem_exports, ctx)?;
+                let inner =
+                    self.eval_expr(expr, Some(*bytes), env, sub_exports, sub_mem_exports, ctx)?;
                 if inner.space == SleighSpace::Constant {
                     let bits = (*bytes).saturating_mul(8);
                     let mask = if bits >= 64 {
@@ -871,7 +919,7 @@ impl SleighEngine {
                 size,
                 addr,
             } => {
-                let addr_v = self.eval_expr(addr, env, sub_exports, sub_mem_exports, ctx)?;
+                let addr_v = self.eval_expr(addr, None, env, sub_exports, sub_mem_exports, ctx)?;
                 let out = alloc_temp(ctx, *size);
                 ctx.ops.push(SleighPcodeOp::Load {
                     output: out.clone(),
@@ -880,7 +928,13 @@ impl SleighEngine {
                 Ok(out)
             }
             PcodeExpr::Unary(op, inner) => {
-                let v = self.eval_expr(inner, env, sub_exports, sub_mem_exports, ctx)?;
+                let inner_hint = if matches!(op, UnaryOp::BoolNot) {
+                    None
+                } else {
+                    size_hint
+                };
+                let v =
+                    self.eval_expr(inner, inner_hint, env, sub_exports, sub_mem_exports, ctx)?;
                 if v.space == SleighSpace::Constant {
                     let mask = width_mask(v.size);
                     let res = match op {
@@ -920,8 +974,24 @@ impl SleighEngine {
                 Ok(out)
             }
             PcodeExpr::Binary(op, lhs, rhs) => {
-                let mut l = self.eval_expr(lhs, env, sub_exports, sub_mem_exports, ctx)?;
-                let mut r = self.eval_expr(rhs, env, sub_exports, sub_mem_exports, ctx)?;
+                let (lhs_hint, rhs_hint) = match op {
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::UDiv
+                    | BinOp::SDiv
+                    | BinOp::URem
+                    | BinOp::SRem
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Xor => (size_hint, size_hint),
+                    BinOp::Shl | BinOp::LShr | BinOp::AShr => (size_hint, None),
+                    _ => (None, None),
+                };
+                let mut l =
+                    self.eval_expr(lhs, lhs_hint, env, sub_exports, sub_mem_exports, ctx)?;
+                let mut r =
+                    self.eval_expr(rhs, rhs_hint, env, sub_exports, sub_mem_exports, ctx)?;
                 // Constant fold when both sides are constant
                 if l.space == SleighSpace::Constant
                     && r.space == SleighSpace::Constant
@@ -1185,16 +1255,24 @@ impl SleighEngine {
                 ctx.ops.push(pcode);
                 Ok(out)
             }
-            PcodeExpr::CallIntrinsic { name, args } => {
-                self.eval_intrinsic(name, args, env, sub_exports, sub_mem_exports, ctx)
-            }
+            PcodeExpr::CallIntrinsic { name, args } => self.eval_intrinsic(
+                name,
+                args,
+                size_hint,
+                env,
+                sub_exports,
+                sub_mem_exports,
+                ctx,
+            ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_intrinsic(
         &self,
         name: &str,
         args: &[PcodeExpr],
+        size_hint: Option<u16>,
         env: &MatchEnv<'_>,
         sub_exports: &BTreeMap<String, SleighVar>,
         sub_mem_exports: &BTreeMap<String, (SleighVar, u16)>,
@@ -1202,12 +1280,16 @@ impl SleighEngine {
     ) -> Result<SleighVar, String> {
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
-            vals.push(self.eval_expr(a, env, sub_exports, sub_mem_exports, ctx)?);
+            vals.push(self.eval_expr(a, None, env, sub_exports, sub_mem_exports, ctx)?);
         }
         match name {
             "zext" => {
                 let v = vals.into_iter().next().ok_or("zext requires 1 argument")?;
-                let out = alloc_temp(ctx, self.spec.pointer_bytes.max(v.size));
+                let target_sz = size_hint.unwrap_or(self.spec.pointer_bytes).max(v.size);
+                if v.size == target_sz {
+                    return Ok(v);
+                }
+                let out = alloc_temp(ctx, target_sz);
                 ctx.ops.push(SleighPcodeOp::ZExt {
                     output: out.clone(),
                     input: v,
@@ -1216,7 +1298,11 @@ impl SleighEngine {
             }
             "sext" => {
                 let v = vals.into_iter().next().ok_or("sext requires 1 argument")?;
-                let out = alloc_temp(ctx, self.spec.pointer_bytes.max(v.size));
+                let target_sz = size_hint.unwrap_or(self.spec.pointer_bytes).max(v.size);
+                if v.size == target_sz {
+                    return Ok(v);
+                }
+                let out = alloc_temp(ctx, target_sz);
                 ctx.ops.push(SleighPcodeOp::SExt {
                     output: out.clone(),
                     input: v,

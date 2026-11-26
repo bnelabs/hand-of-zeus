@@ -3194,7 +3194,7 @@ impl ZirEmulator {
                         insn_idx += 1;
                         continue;
                     }
-                    let target = resolved_target;
+                    let mut target = resolved_target;
                     let resume_pc = cur_func.return_pcs.get(&insn.address).copied();
                     if let Some(runtime) = windows
                         && let Some(import) = runtime.import(target)
@@ -3799,6 +3799,21 @@ impl ZirEmulator {
                             }
                         }
                         continue;
+                    }
+                    if self.architecture == Architecture::PowerPc64
+                        && detached_entry(self, target).is_none()
+                        && analysis_at(target)
+                            .and_then(|image| image.layout.section(target))
+                            .is_some_and(|sec| sec.name == ".opd" && !sec.executable)
+                    {
+                        let opd_entry = self.read_int(target, 8);
+                        let opd_toc = self.read_int(target.wrapping_add(8), 8);
+                        if opd_entry != 0 && detached_entry(self, opd_entry).is_some() {
+                            target = opd_entry;
+                            if opd_toc != 0 {
+                                self.set_reg("r2", opd_toc);
+                            }
+                        }
                     }
                     if let Some(detached) = detached_entry(self, target) {
                         if call_stack.len() >= max_call_depth {

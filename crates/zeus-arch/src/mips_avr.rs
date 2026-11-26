@@ -62,7 +62,12 @@ pub fn decode_mips(endian: Endian, bytes: &[u8], address: u64) -> Option<Instruc
     let (mnem, operands, flow, target): (&str, String, Flow, Option<u64>) = match opc {
         0x00 => match funct {
             0x00 => ("sll", format!("{r_rd}, {r_rt}, {sa}"), Flow::Linear, None),
-            0x02 => ("srl", format!("{r_rd}, {r_rt}, {sa}"), Flow::Linear, None),
+            0x02 => (
+                if rs == 1 { "rotr" } else { "srl" },
+                format!("{r_rd}, {r_rt}, {sa}"),
+                Flow::Linear,
+                None,
+            ),
             0x03 => ("sra", format!("{r_rd}, {r_rt}, {sa}"), Flow::Linear, None),
             0x04 => (
                 "sllv",
@@ -71,7 +76,7 @@ pub fn decode_mips(endian: Endian, bytes: &[u8], address: u64) -> Option<Instruc
                 None,
             ),
             0x06 => (
-                "srlv",
+                if sa == 1 { "rotrv" } else { "srlv" },
                 format!("{r_rd}, {r_rt}, {r_rs}"),
                 Flow::Linear,
                 None,

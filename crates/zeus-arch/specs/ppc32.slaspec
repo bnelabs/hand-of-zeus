@@ -35,7 +35,7 @@ define token op32(32)
     rs = (21,25)
     ra = (16,20)
     rb = (11,15)
-    rc_sh = (6,10)
+    rc_sh = (11,15)
     rc_bit = (0,0)
     xo10 = (1,10)
     xo9 = (1,9)
@@ -160,6 +160,7 @@ macro build_rlw_mask(mb_v, me_v, out) {
 :lis rd, simm16    is vle=0 & op=15 & rd & ra=0 & simm16 { rd = sext(simm16:2) << 16; }
 :addis rd, ra, simm16 is vle=0 & op=15 & rd & ra!=0 & simm16 { rd = ra + (sext(simm16:2) << 16); }
 :addic rd, ra, simm16 is vle=0 & op=12 & rd & ra & simm16 { rd = ra + sext(simm16:2); }
+:addic. rd, ra, simm16 is vle=0 & op=13 & rd & ra & simm16 { rd = ra + sext(simm16:2); set_cr0(rd); }
 :subfic rd, ra, simm16 is vle=0 & op=8 & rd & ra & simm16 { rd = sext(simm16:2) - ra; }
 :mulli rd, ra, simm16 is vle=0 & op=7 & rd & ra & simm16 { rd = ra * sext(simm16:2); }
 
@@ -183,21 +184,37 @@ macro build_rlw_mask(mb_v, me_v, out) {
 :subf rd, ra, rb is vle=0 & op=31 & xo9=40 & rc_bit=0 & rd & ra & rb { rd = rb - ra; }
 :subf. rd, ra, rb is vle=0 & op=31 & xo9=40 & rc_bit=1 & rd & ra & rb { rd = rb - ra; set_cr0(rd); }
 :neg rd, ra is vle=0 & op=31 & xo9=104 & rc_bit=0 & rd & ra & rb=0 { rd = 0 - ra; }
+:neg. rd, ra is vle=0 & op=31 & xo9=104 & rc_bit=1 & rd & ra & rb=0 { rd = 0 - ra; set_cr0(rd); }
 :mullw rd, ra, rb is vle=0 & op=31 & xo9=235 & rc_bit=0 & rd & ra & rb { rd = ra * rb; }
+:mullw. rd, ra, rb is vle=0 & op=31 & xo9=235 & rc_bit=1 & rd & ra & rb { rd = ra * rb; set_cr0(rd); }
+:mulhwu rd, ra, rb is vle=0 & op=31 & xo9=11 & rc_bit=0 & rd & ra & rb {
+    local p:8 = zext(ra) * zext(rb);
+    rd = (p >> 32):4;
+}
+:mulhw rd, ra, rb is vle=0 & op=31 & xo9=75 & rc_bit=0 & rd & ra & rb {
+    local p:8 = sext(ra) * sext(rb);
+    rd = (p >> 32):4;
+}
 :divw rd, ra, rb is vle=0 & op=31 & xo9=491 & rc_bit=0 & rd & ra & rb { rd = ra s/ rb; }
 :divwu rd, ra, rb is vle=0 & op=31 & xo9=459 & rc_bit=0 & rd & ra & rb { rd = ra / rb; }
 :and ra, rs, rb is vle=0 & op=31 & xo10=28 & rc_bit=0 & rs & ra & rb { ra = rs & rb; }
 :and. ra, rs, rb is vle=0 & op=31 & xo10=28 & rc_bit=1 & rs & ra & rb { ra = rs & rb; set_cr0(ra); }
+:andc ra, rs, rb is vle=0 & op=31 & xo10=60 & rc_bit=0 & rs & ra & rb { ra = rs & (~rb); }
 :or ra, rs, rb is vle=0 & op=31 & xo10=444 & rc_bit=0 & rs & ra & rb { ra = rs | rb; }
 :or. ra, rs, rb is vle=0 & op=31 & xo10=444 & rc_bit=1 & rs & ra & rb { ra = rs | rb; set_cr0(ra); }
+:orc ra, rs, rb is vle=0 & op=31 & xo10=412 & rc_bit=0 & rs & ra & rb { ra = rs | (~rb); }
 :xor ra, rs, rb is vle=0 & op=31 & xo10=316 & rc_bit=0 & rs & ra & rb { ra = rs ^ rb; }
+:xor. ra, rs, rb is vle=0 & op=31 & xo10=316 & rc_bit=1 & rs & ra & rb { ra = rs ^ rb; set_cr0(ra); }
 :nor ra, rs, rb is vle=0 & op=31 & xo10=124 & rc_bit=0 & rs & ra & rb { ra = ~(rs | rb); }
+:nand ra, rs, rb is vle=0 & op=31 & xo10=476 & rc_bit=0 & rs & ra & rb { ra = ~(rs & rb); }
+:eqv ra, rs, rb is vle=0 & op=31 & xo10=284 & rc_bit=0 & rs & ra & rb { ra = ~(rs ^ rb); }
 :extsb ra, rs is vle=0 & op=31 & xo10=954 & rc_bit=0 & rs & ra { ra = sext(rs:1); }
 :extsh ra, rs is vle=0 & op=31 & xo10=922 & rc_bit=0 & rs & ra { ra = sext(rs:2); }
 :slw ra, rs, rb is vle=0 & op=31 & xo10=24 & rc_bit=0 & rs & ra & rb { ra = rs << (rb & 31); }
 :srw ra, rs, rb is vle=0 & op=31 & xo10=536 & rc_bit=0 & rs & ra & rb { ra = rs >> (rb & 31); }
 :sraw ra, rs, rb is vle=0 & op=31 & xo10=792 & rc_bit=0 & rs & ra & rb { ra = rs s>> (rb & 31); }
 :srawi ra, rs, rc_sh is vle=0 & op=31 & xo10=824 & rc_bit=0 & rs & ra & rc_sh { ra = rs s>> rc_sh; }
+:srawi. ra, rs, rc_sh is vle=0 & op=31 & xo10=824 & rc_bit=1 & rs & ra & rc_sh { ra = rs s>> rc_sh; set_cr0(ra); }
 
 # Rotate left word immediate then AND with mask (RLWINM) & RLWIMI
 :rlwinm ra, rs, rc_sh, mb, me is vle=0 & op=21 & rc_bit=0 & rs & ra & rc_sh & mb & me {
@@ -216,21 +233,38 @@ macro build_rlw_mask(mb_v, me_v, out) {
     local mask:4 = 0; build_rlw_mask(mb, me, mask);
     ra = (rot & mask) | (ra & (~mask));
 }
+:rlwnm ra, rs, rb, mb, me is vle=0 & op=23 & rc_bit=0 & rs & ra & rb & mb & me {
+    local sh:4 = rb & 31;
+    local rot:4 = (rs << sh) | (rs >> (32 - sh));
+    local mask:4 = 0; build_rlw_mask(mb, me, mask);
+    ra = rot & mask;
+}
 
 # Loads & Stores
 :lwz rd, simm16"("ra")" is vle=0 & op=32 & rd & ra!=0 & simm16 { rd = *:4 (ra + sext(simm16:2)); }
 :lwz rd, simm16"(0)"    is vle=0 & op=32 & rd & ra=0 & simm16  { rd = *:4 (sext(simm16:2)); }
 :lwzu rd, simm16"("ra")" is vle=0 & op=33 & rd & ra!=0 & simm16 { ra = ra + sext(simm16:2); rd = *:4 ra; }
 :lbz rd, simm16"("ra")" is vle=0 & op=34 & rd & ra!=0 & simm16 { rd = zext(*:1 (ra + sext(simm16:2))); }
+:lbz rd, simm16"(0)"    is vle=0 & op=34 & rd & ra=0 & simm16  { rd = zext(*:1 (sext(simm16:2))); }
 :lhz rd, simm16"("ra")" is vle=0 & op=40 & rd & ra!=0 & simm16 { rd = zext(*:2 (ra + sext(simm16:2))); }
+:lhz rd, simm16"(0)"    is vle=0 & op=40 & rd & ra=0 & simm16  { rd = zext(*:2 (sext(simm16:2))); }
 :lha rd, simm16"("ra")" is vle=0 & op=42 & rd & ra!=0 & simm16 { rd = sext(*:2 (ra + sext(simm16:2))); }
 :stw rs, simm16"("ra")" is vle=0 & op=36 & rs & ra!=0 & simm16 { *:4 (ra + sext(simm16:2)) = rs; }
 :stw rs, simm16"(0)"    is vle=0 & op=36 & rs & ra=0 & simm16  { *:4 (sext(simm16:2)) = rs; }
 :stwu rs, simm16"("ra")" is vle=0 & op=37 & rs & ra!=0 & simm16 { local ea:4 = ra + sext(simm16:2); *:4 ea = rs; ra = ea; }
 :stb rs, simm16"("ra")" is vle=0 & op=38 & rs & ra!=0 & simm16 { *:1 (ra + sext(simm16:2)) = rs:1; }
 :sth rs, simm16"("ra")" is vle=0 & op=44 & rs & ra!=0 & simm16 { *:2 (ra + sext(simm16:2)) = rs:2; }
-:lwzx rd, ra, rb is vle=0 & op=31 & xo10=23 & rd & ra!=0 & rb { rd = *:4 (ra + rb); }
-:stwx rs, ra, rb is vle=0 & op=31 & xo10=151 & rs & ra!=0 & rb { *:4 (ra + rb) = rs; }
+:lwzx rd, ra, rb  is vle=0 & op=31 & xo10=23  & rd & ra!=0 & rb { rd = *:4 (ra + rb); }
+:lwzx rd, "0,"rb  is vle=0 & op=31 & xo10=23  & rd & ra=0  & rb { rd = *:4 rb; }
+:stwx rs, ra, rb  is vle=0 & op=31 & xo10=151 & rs & ra!=0 & rb { *:4 (ra + rb) = rs; }
+:stwx rs, "0,"rb  is vle=0 & op=31 & xo10=151 & rs & ra=0  & rb { *:4 rb = rs; }
+:lbzx rd, ra, rb  is vle=0 & op=31 & xo10=87  & rd & ra!=0 & rb { rd = zext(*:1 (ra + rb)); }
+:lhzx rd, ra, rb  is vle=0 & op=31 & xo10=279 & rd & ra!=0 & rb { rd = zext(*:2 (ra + rb)); }
+:lhax rd, ra, rb  is vle=0 & op=31 & xo10=343 & rd & ra!=0 & rb { rd = sext(*:2 (ra + rb)); }
+:stbx rs, ra, rb  is vle=0 & op=31 & xo10=215 & rs & ra!=0 & rb { *:1 (ra + rb) = rs:1; }
+:sthx rs, ra, rb  is vle=0 & op=31 & xo10=407 & rs & ra!=0 & rb { *:2 (ra + rb) = rs:2; }
+:lwzux rd, ra, rb is vle=0 & op=31 & xo10=55  & rd & ra!=0 & rb { ra = ra + rb; rd = *:4 ra; }
+:stwux rs, ra, rb is vle=0 & op=31 & xo10=183 & rs & ra!=0 & rb { local ea:4 = ra + rb; *:4 ea = rs; ra = ea; }
 
 # SPR moves (LR=8=0x100<<? wait 10-bit split: 8<<5=256? IBM spr field = spr_hi(5)|spr_lo(5) swapped -> LR=0x0100 (8<<5 = 256), CTR=0x0120 (9<<5 = 288)!)
 :mflr rd  is vle=0 & op=31 & xo10=339 & rd & spr=256 { rd = lr; }

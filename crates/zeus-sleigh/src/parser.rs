@@ -387,6 +387,7 @@ impl<'a> Lexer<'a> {
 }
 
 struct WithContext {
+    table: Option<String>,
     pattern: PatternExpr,
     ctx_actions: Vec<ContextAction>,
 }
@@ -817,7 +818,7 @@ impl<'a> Parser<'a> {
         outer: Option<&WithContext>,
     ) -> Result<(), String> {
         self.expect_ident()?; // "with"
-        let _table = if !self.peek_sym(":") {
+        let table = if !self.peek_sym(":") {
             Some(self.expect_ident()?)
         } else {
             None
@@ -829,14 +830,18 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        if let Some(out) = outer {
+        let resolved_table = if let Some(out) = outer {
             pattern = PatternExpr::And(Box::new(out.pattern.clone()), Box::new(pattern));
             let mut combined = out.ctx_actions.clone();
             combined.extend(ctx_actions);
             ctx_actions = combined;
-        }
+            table.or_else(|| out.table.clone())
+        } else {
+            table
+        };
         self.expect_sym("{")?;
         let ctx = WithContext {
+            table: resolved_table,
             pattern,
             ctx_actions,
         };
@@ -884,7 +889,9 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        if let Some(ctx) = with_ctx {
+        if let Some(ctx) = with_ctx
+            && ctx.table.as_deref().is_none_or(|t| t == table)
+        {
             pattern = PatternExpr::And(Box::new(ctx.pattern.clone()), Box::new(pattern));
             let mut merged = ctx.ctx_actions.clone();
             merged.extend(context_actions);

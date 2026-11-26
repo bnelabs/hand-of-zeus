@@ -14,6 +14,8 @@ define register offset=0x0000 size=4 [
     r112 r113 r114 r115 r116 r117 r118 r119 r120 r121 r122 r123 r124 r125 r126 r127
 ];
 
+define pcodeop [ spu_rdch spu_wrch ];
+
 define token op32(32)
     w32 = (0,31) hex
     op11 = (21,31)
@@ -22,6 +24,7 @@ define token op32(32)
     op7 = (25,31)
     rb = (14,20)
     ra = (7,13)
+    ca = (7,13)
     rt = (0,6)
     i7 = (14,20) signed hex
     i7_u = (14,20) hex
@@ -107,3 +110,12 @@ spu_abs16: tgt is i16_u [ tgt = i16_u * 4; ] { export tgt; }
 :stqa rt, spu_abs16   is op9=0x41 & spu_abs16 & rt { *:4 (spu_abs16 & 0xFFFFFFF0) = rt; }
 :lqx  rt, ra, rb      is op11=0x1C4 & rb & ra & rt { local ea:4 = (ra + rb) & 0xFFFFFFF0; rt = *:4 ea; }
 :stqx rt, ra, rb      is op11=0x144 & rb & ra & rt { local ea:4 = (ra + rb) & 0xFFFFFFF0; *:4 ea = rt; }
+
+# Rotate left word, floating-point scalar/preferred slot, channels
+:rot  rt, ra, rb   is op11=0x058 & rb & ra & rt { local s:4 = rb & 31; rt = (ra << s) | (ra >> ((32 - s) & 31)); }
+:roti rt, ra, i7_u is op11=0x078 & i7_u & ra & rt { local s:4 = i7_u & 31; rt = (ra << s) | (ra >> ((32 - s) & 31)); }
+:fa   rt, ra, rb   is op11=0x2C4 & rb & ra & rt { rt = ra f+ rb; }
+:fs   rt, ra, rb   is op11=0x2C5 & rb & ra & rt { rt = ra f- rb; }
+:fm   rt, ra, rb   is op11=0x2C6 & rb & ra & rt { rt = ra f* rb; }
+:rdch rt, ca       is op11=0x00D & ca & rt { rt = spu_rdch(ca); }
+:wrch ca, rt       is op11=0x10D & ca & rt { spu_wrch(ca, rt); }

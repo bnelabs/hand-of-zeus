@@ -24,7 +24,9 @@ define token op32(32)
     simm13 = (0,12) signed hex
     imm22 = (0,21) hex
     disp22 = (0,21) signed hex
+    disp19 = (0,18) signed hex
     disp30 = (0,29) signed hex
+    cc2 = (20,21)
     cond = (25,28)
     a_bit = (29,29)
 ;
@@ -112,21 +114,48 @@ macro test_icc(c4, out) {
 
 :and rd, rs1, rs2     is op=2 & op3=0x01 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 & rs2); }
 :and rd, rs1, simm13  is op=2 & op3=0x01 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 & sext(simm13:2)); }
-:andcc rd, rs1, rs2   is op=2 & op3=0x11 & i_bit=0 & rd & rs1 & rs2 { local r:4 = rs1 & rs2; set_icc_logic(r); write_rd(r); }
+:andcc rd, rs1, rs2     is op=2 & op3=0x11 & i_bit=0 & rd & rs1 & rs2 { local r:4 = rs1 & rs2; set_icc_logic(r); write_rd(r); }
+:andcc rd, rs1, simm13  is op=2 & op3=0x11 & i_bit=1 & rd & rs1 & simm13 { local r:4 = rs1 & sext(simm13:2); set_icc_logic(r); write_rd(r); }
 :or rd, rs1, rs2      is op=2 & op3=0x02 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 | rs2); }
 :or rd, rs1, simm13   is op=2 & op3=0x02 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 | sext(simm13:2)); }
 :orcc rd, rs1, rs2    is op=2 & op3=0x12 & i_bit=0 & rd & rs1 & rs2 { local r:4 = rs1 | rs2; set_icc_logic(r); write_rd(r); }
+:orcc rd, rs1, simm13 is op=2 & op3=0x12 & i_bit=1 & rd & rs1 & simm13 { local r:4 = rs1 | sext(simm13:2); set_icc_logic(r); write_rd(r); }
 :xor rd, rs1, rs2     is op=2 & op3=0x03 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 ^ rs2); }
 :xor rd, rs1, simm13  is op=2 & op3=0x03 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 ^ sext(simm13:2)); }
+:xorcc rd, rs1, rs2   is op=2 & op3=0x13 & i_bit=0 & rd & rs1 & rs2 { local r:4 = rs1 ^ rs2; set_icc_logic(r); write_rd(r); }
+:xorcc rd, rs1, simm13 is op=2 & op3=0x13 & i_bit=1 & rd & rs1 & simm13 { local r:4 = rs1 ^ sext(simm13:2); set_icc_logic(r); write_rd(r); }
 :sll rd, rs1, rs2     is op=2 & op3=0x25 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 << (rs2 & 31)); }
 :sll rd, rs1, simm13  is op=2 & op3=0x25 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 << (simm13 & 31)); }
 :srl rd, rs1, rs2     is op=2 & op3=0x26 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 >> (rs2 & 31)); }
 :srl rd, rs1, simm13  is op=2 & op3=0x26 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 >> (simm13 & 31)); }
 :sra rd, rs1, rs2     is op=2 & op3=0x27 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 s>> (rs2 & 31)); }
 :sra rd, rs1, simm13  is op=2 & op3=0x27 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 s>> (simm13 & 31)); }
-:umul rd, rs1, rs2    is op=2 & op3=0x0A & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 * rs2); }
-:smul rd, rs1, rs2    is op=2 & op3=0x0B & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 * rs2); }
-:smul rd, rs1, simm13 is op=2 & op3=0x0B & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 * sext(simm13:2)); }
+:umul rd, rs1, rs2    is op=2 & op3=0x0A & i_bit=0 & rd & rs1 & rs2 {
+    local p:8 = zext(rs1) * zext(rs2);
+    y = (p >> 32):4;
+    write_rd(p:4);
+}
+:umul rd, rs1, simm13 is op=2 & op3=0x0A & i_bit=1 & rd & rs1 & simm13 {
+    local p:8 = zext(rs1) * zext(sext(simm13:2));
+    y = (p >> 32):4;
+    write_rd(p:4);
+}
+:smul rd, rs1, rs2    is op=2 & op3=0x0B & i_bit=0 & rd & rs1 & rs2 {
+    local p:8 = sext(rs1) * sext(rs2);
+    y = (p >> 32):4;
+    write_rd(p:4);
+}
+:smul rd, rs1, simm13 is op=2 & op3=0x0B & i_bit=1 & rd & rs1 & simm13 {
+    local p:8 = sext(rs1) * sext(simm13:2);
+    y = (p >> 32):4;
+    write_rd(p:4);
+}
+:udiv rd, rs1, rs2    is op=2 & op3=0x0E & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 / rs2); }
+:udiv rd, rs1, simm13 is op=2 & op3=0x0E & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 / zext(sext(simm13:2))); }
+:sdiv rd, rs1, rs2    is op=2 & op3=0x0F & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 s/ rs2); }
+:sdiv rd, rs1, simm13 is op=2 & op3=0x0F & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 s/ sext(simm13:2)); }
+:rd "%y,"rd          is op=2 & op3=0x28 & i_bit=0 & rs1=0 & rd { write_rd(y); }
+:wr rs1, rs2, "%y"    is op=2 & op3=0x30 & i_bit=0 & rd=0 & rs1 & rs2 { y = rs1 ^ rs2; }
 
 # SAVE / RESTORE (windowed register rotation o <-> i)
 :save rd, rs1, simm13 is op=2 & op3=0x3C & i_bit=1 & rd & rs1 & simm13 {
@@ -160,6 +189,7 @@ macro test_icc(c4, out) {
 # Branches, CALL, RET, RETL, JMPL (all delayed!)
 sp_call_tgt: tgt is disp30 [ tgt = inst_start + (disp30 * 4); ] { export tgt; }
 sp_br_tgt: tgt   is disp22 [ tgt = inst_start + (disp22 * 4); ] { export tgt; }
+sp_bp_tgt: tgt   is disp19 [ tgt = inst_start + (disp19 * 4); ] { export tgt; }
 
 :call sp_call_tgt is op=1 & sp_call_tgt { o7 = inst_start; delayslot(1); call sp_call_tgt; }
 :ret  is w32=0x81C7E008 { delayslot(1); return [o0]; }
@@ -169,6 +199,18 @@ sp_br_tgt: tgt   is disp22 [ tgt = inst_start + (disp22 * 4); ] { export tgt; }
     write_rd(inst_start);
     delayslot(1);
     goto [tgt];
+}
+:jmpl "["rs1"+"rs2"],"rd is op=2 & op3=0x38 & i_bit=0 & rd & rs1 & rs2 {
+    local tgt:4 = rs1 + rs2;
+    write_rd(inst_start);
+    delayslot(1);
+    goto [tgt];
+}
+:bpa sp_bp_tgt is op=0 & op2=1 & cc2=0 & cond=8 & a_bit=0 & sp_bp_tgt { delayslot(1); goto sp_bp_tgt; }
+:bpcc cond, sp_bp_tgt is op=0 & op2=1 & cc2=0 & cond!=8 & a_bit=0 & cond & sp_bp_tgt {
+    local taken:1 = 0; test_icc(cond, taken);
+    delayslot(1);
+    if (taken != 0) goto sp_bp_tgt;
 }
 :ba sp_br_tgt is op=0 & op2=2 & cond=8 & a_bit=0 & sp_br_tgt { delayslot(1); goto sp_br_tgt; }
 :bcc cond, sp_br_tgt is op=0 & op2=2 & cond!=8 & a_bit=0 & cond & sp_br_tgt {

@@ -159,6 +159,53 @@ attach variables [ dst src ] [ r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 _ _ _ _ _ ];
     local t:4 = dst:4 ^ src:4;
     dst = zext(t);
 }
+:mul32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0x2 & dst & imm32 & off16=0 {
+    local t:4 = dst:4 * imm32:4;
+    dst = zext(t);
+}
+:div32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0x3 & dst & imm32 & off16=0 {
+    local t:4 = dst:4 / imm32:4;
+    dst = zext(t);
+}
+:neg32 dst is op_cls=4 & op_src=0 & op_code=0x8 & dst & off16=0 & imm32=0 {
+    local t:4 = -dst:4;
+    dst = zext(t);
+}
+:mod32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0x9 & dst & imm32 & off16=0 {
+    local t:4 = dst:4 % imm32:4;
+    dst = zext(t);
+}
+:arsh32 dst, imm32 is op_cls=4 & op_src=0 & op_code=0xc & dst & imm32 & off16=0 {
+    local t:4 = dst:4 s>> (imm32:4 & 31);
+    dst = zext(t);
+}
+:mul32 dst, src is op_cls=4 & op_src=1 & op_code=0x2 & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 * src:4;
+    dst = zext(t);
+}
+:div32 dst, src is op_cls=4 & op_src=1 & op_code=0x3 & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 / src:4;
+    dst = zext(t);
+}
+:lsh32 dst, src is op_cls=4 & op_src=1 & op_code=0x6 & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 << (src:4 & 31);
+    dst = zext(t);
+}
+:rsh32 dst, src is op_cls=4 & op_src=1 & op_code=0x7 & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 >> (src:4 & 31);
+    dst = zext(t);
+}
+:mod32 dst, src is op_cls=4 & op_src=1 & op_code=0x9 & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 % src:4;
+    dst = zext(t);
+}
+:arsh32 dst, src is op_cls=4 & op_src=1 & op_code=0xc & dst & src & off16=0 & imm32=0 {
+    local t:4 = dst:4 s>> (src:4 & 31);
+    dst = zext(t);
+}
+:le16 dst is op=0xd4 & dst & off16=0 & imm32=16 { dst = zext(dst:2); }
+:le32 dst is op=0xd4 & dst & off16=0 & imm32=32 { dst = zext(dst:4); }
+:le64 dst is op=0xd4 & dst & off16=0 & imm32=64 { dst = dst; }
 
 # Memory load/store (cls=1: LDX, cls=2: ST, cls=3: STX, cls=0: LDDW)
 :lddw dst, imm_hi is op=0x18 & dst & off16=0 & imm32 ; imm_hi & res_hi=0 {
@@ -275,6 +322,74 @@ jrel: target is off16 [ target = inst_next + off16 * 8; ] {
 }
 :jsle dst, src, jrel is op=0xdd & dst & src & jrel & imm32=0 {
     if (dst s<= src) goto jrel;
+}
+
+# 32-bit Jumps (JMP32 cls=6)
+:jeq32 dst, imm32, jrel is op=0x16 & dst & src=0 & jrel & imm32 {
+    if (dst:4 == imm32:4) goto jrel;
+}
+:jgt32 dst, imm32, jrel is op=0x26 & dst & src=0 & jrel & imm32 {
+    if (dst:4 > imm32:4) goto jrel;
+}
+:jge32 dst, imm32, jrel is op=0x36 & dst & src=0 & jrel & imm32 {
+    if (dst:4 >= imm32:4) goto jrel;
+}
+:jset32 dst, imm32, jrel is op=0x46 & dst & src=0 & jrel & imm32 {
+    if ((dst:4 & imm32:4) != 0) goto jrel;
+}
+:jne32 dst, imm32, jrel is op=0x56 & dst & src=0 & jrel & imm32 {
+    if (dst:4 != imm32:4) goto jrel;
+}
+:jsgt32 dst, imm32, jrel is op=0x66 & dst & src=0 & jrel & imm32 {
+    if (dst:4 s> imm32:4) goto jrel;
+}
+:jsge32 dst, imm32, jrel is op=0x76 & dst & src=0 & jrel & imm32 {
+    if (dst:4 s>= imm32:4) goto jrel;
+}
+:jlt32 dst, imm32, jrel is op=0xa6 & dst & src=0 & jrel & imm32 {
+    if (dst:4 < imm32:4) goto jrel;
+}
+:jle32 dst, imm32, jrel is op=0xb6 & dst & src=0 & jrel & imm32 {
+    if (dst:4 <= imm32:4) goto jrel;
+}
+:jslt32 dst, imm32, jrel is op=0xc6 & dst & src=0 & jrel & imm32 {
+    if (dst:4 s< imm32:4) goto jrel;
+}
+:jsle32 dst, imm32, jrel is op=0xd6 & dst & src=0 & jrel & imm32 {
+    if (dst:4 s<= imm32:4) goto jrel;
+}
+:jeq32 dst, src, jrel is op=0x1e & dst & src & jrel & imm32=0 {
+    if (dst:4 == src:4) goto jrel;
+}
+:jgt32 dst, src, jrel is op=0x2e & dst & src & jrel & imm32=0 {
+    if (dst:4 > src:4) goto jrel;
+}
+:jge32 dst, src, jrel is op=0x3e & dst & src & jrel & imm32=0 {
+    if (dst:4 >= src:4) goto jrel;
+}
+:jset32 dst, src, jrel is op=0x4e & dst & src & jrel & imm32=0 {
+    if ((dst:4 & src:4) != 0) goto jrel;
+}
+:jne32 dst, src, jrel is op=0x5e & dst & src & jrel & imm32=0 {
+    if (dst:4 != src:4) goto jrel;
+}
+:jsgt32 dst, src, jrel is op=0x6e & dst & src & jrel & imm32=0 {
+    if (dst:4 s> src:4) goto jrel;
+}
+:jsge32 dst, src, jrel is op=0x7e & dst & src & jrel & imm32=0 {
+    if (dst:4 s>= src:4) goto jrel;
+}
+:jlt32 dst, src, jrel is op=0xae & dst & src & jrel & imm32=0 {
+    if (dst:4 < src:4) goto jrel;
+}
+:jle32 dst, src, jrel is op=0xbe & dst & src & jrel & imm32=0 {
+    if (dst:4 <= src:4) goto jrel;
+}
+:jslt32 dst, src, jrel is op=0xce & dst & src & jrel & imm32=0 {
+    if (dst:4 s< src:4) goto jrel;
+}
+:jsle32 dst, src, jrel is op=0xde & dst & src & jrel & imm32=0 {
+    if (dst:4 s<= src:4) goto jrel;
 }
 
 call_rel: target is imm32 [ target = inst_next + imm32 * 8; ] {

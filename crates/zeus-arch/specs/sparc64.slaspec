@@ -101,6 +101,17 @@ macro test_xcc(c4, out) {
 :or  rd, rs1, rs2     is op=2 & op3=0x02 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 | rs2); }
 :or  rd, rs1, simm13  is op=2 & op3=0x02 & i_bit=1 & rd & rs1 & simm13 { write_rd(rs1 | sext(simm13:2)); }
 :xor rd, rs1, rs2     is op=2 & op3=0x03 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 ^ rs2); }
+:umul rd, rs1, rs2    is op=2 & op3=0x0A & i_bit=0 & rd & rs1 & rs2 {
+    local p:8 = zext(rs1:4) * zext(rs2:4);
+    y = (p >> 32) & 0xFFFFFFFF;
+    write_rd(p & 0xFFFFFFFF);
+}
+:smul rd, rs1, rs2    is op=2 & op3=0x0B & i_bit=0 & rd & rs1 & rs2 {
+    local p:8 = sext(rs1:4) * sext(rs2:4);
+    y = (p >> 32) & 0xFFFFFFFF;
+    write_rd(p);
+}
+:rd "%y,"rd          is op=2 & op3=0x28 & i_bit=0 & rs1=0 & rd { write_rd(zext(y:4)); }
 :mulx rd, rs1, rs2    is op=2 & op3=0x09 & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 * rs2); }
 :sdivx rd, rs1, rs2   is op=2 & op3=0x2D & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 s/ rs2); }
 :udivx rd, rs1, rs2   is op=2 & op3=0x0D & i_bit=0 & rd & rs1 & rs2 { write_rd(rs1 / rs2); }
@@ -138,6 +149,27 @@ sp_b19_tgt: tgt  is disp19 [ tgt = inst_start + (disp19 * 4); ] { export tgt; }
 :retl is w32=0x81C3E008 { delayslot(1); return [o0]; }
 :bpcc cond, sp_b19_tgt is op=0 & op2=1 & a_bit=0 & cc1=2 & cond & sp_b19_tgt {
     local taken:1 = 0; test_xcc(cond, taken);
+    delayslot(1);
+    if (taken != 0) goto sp_b19_tgt;
+}
+:bpcc_icc cond, sp_b19_tgt is op=0 & op2=1 & a_bit=0 & cc1=0 & cond & sp_b19_tgt {
+    local taken:1 = 0;
+    if (cond == 8) goto <c_ba>;
+    if (cond == 9) goto <c_bne>;
+    if (cond == 1) goto <c_be>;
+    if (cond == 10) goto <c_bg>;
+    if (cond == 2) goto <c_ble>;
+    if (cond == 11) goto <c_bge>;
+    if (cond == 3) goto <c_bl>;
+    goto <c_done>;
+    <c_ba>  taken = 1; goto <c_done>;
+    <c_bne> taken = (icc_z == 0); goto <c_done>;
+    <c_be>  taken = (icc_z != 0); goto <c_done>;
+    <c_bg>  taken = ((icc_z == 0) & (icc_n == icc_v)); goto <c_done>;
+    <c_ble> taken = ((icc_z != 0) | (icc_n != icc_v)); goto <c_done>;
+    <c_bge> taken = (icc_n == icc_v); goto <c_done>;
+    <c_bl>  taken = (icc_n != icc_v);
+    <c_done>
     delayslot(1);
     if (taken != 0) goto sp_b19_tgt;
 }

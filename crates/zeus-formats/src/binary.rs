@@ -6,6 +6,7 @@ use zeus_core::arch::{PeExportTarget, PeTlsTemplate};
 
 mod console;
 mod embedded;
+mod lzx;
 mod macho_unwind;
 mod pe_cpp;
 mod pe_load;
@@ -709,6 +710,7 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
         .and_then(file_range)
         .map(|r| &data[r]);
     let mut bases = vec![None; count];
+    let mut sec_to_layout = vec![None; count];
     let mut next_reloc_base = 0x1000_u64;
     for (index, base) in bases.iter_mut().enumerate().skip(1) {
         let section = get_section(index).unwrap();
@@ -745,6 +747,7 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
             .then(|| file_range(section))
             .flatten();
         let (offset, file_size) = file_bytes.map(|r| (r.start, r.len())).unwrap_or_default();
+        sec_to_layout[index] = Some(layout.sections.len());
         layout.sections.push(Section {
             group: if relocatable {
                 "Object".into()
@@ -931,6 +934,20 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
             }
         }
     }
+    if relocatable {
+        apply_relocatable_elf_relocs(
+            data,
+            count,
+            wide,
+            endian,
+            architecture,
+            &bases,
+            &sec_to_layout,
+            &get_section,
+            &file_range,
+            &mut layout,
+        );
+    }
     harvest_elf_plt_stubs(
         data,
         count,
@@ -946,6 +963,217 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
     resolve_ppc64_opd(data, &mut layout);
     harvest_sce_dynlib(data, wide, endian, &header, &file, &mut layout);
     Ok(layout)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_relocatable_elf_relocs<'a>(
+    data: &'a [u8],
+    count: usize,
+    wide: bool,
+    endian: Endian,
+    architecture: Architecture,
+    bases: &[Option<u64>],
+    sec_to_layout: &[Option<usize>],
+    get_section: &impl Fn(usize) -> Option<Reader<'a>>,
+    file_range: &impl Fn(Reader<'a>) -> Option<Range<usize>>,
+    layout: &mut Layout,
+) {
+    let write_u32 = |buf: &mut [u8], off: usize, val: u32| {
+        if let Some(slot) = buf.get_mut(off..off + 4) {
+            let bytes = match endian {
+                Endian::Big => val.to_be_bytes(),
+                Endian::Little => val.to_le_bytes(),
+            };
+            slot.copy_from_slice(&bytes);
+        }
+    };
+    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+        Some(match endian {
+            Endian::Big => u32::from_be_bytes(bytes),
+            Endian::Little => u32::from_le_bytes(bytes),
+        })
+    };
+
+    for index in 1..count {
+        let Some(sec) = get_section(index) else {
+            continue;
+        };
+        let sh_type = sec.u32(4).unwrap_or(0);
+        if sh_type != 4 && sh_type != 9 {
+            continue;
+        }
+        let is_rela = sh_type == 4;
+        let symtab_idx = sec.u32(if wide { 40 } else { 24 }).unwrap_or(0) as usize;
+        let target_sec_idx = sec.u32(if wide { 44 } else { 28 }).unwrap_or(0) as usize;
+        let Some(layout_idx) = sec_to_layout.get(target_sec_idx).copied().flatten() else {
+            continue;
+        };
+        let Some(target_base) = bases.get(target_sec_idx).copied().flatten() else {
+            continue;
+        };
+        let Some(symtab_sec) = get_section(symtab_idx) else {
+            continue;
+        };
+        let Some(symtab_range) = file_range(symtab_sec) else {
+            continue;
+        };
+        let Some(symtab_bytes) = data.get(symtab_range) else {
+            continue;
+        };
+        let sym_entry_size = if wide { 24 } else { 16 };
+        let sym_stride = usize::try_from(
+            symtab_sec
+                .word(if wide { 56 } else { 36 }, wide)
+                .unwrap_or(0),
+        )
+        .unwrap_or(sym_entry_size)
+        .max(sym_entry_size);
+        let Some(rel_bytes) = file_range(sec).and_then(|r| data.get(r)) else {
+            continue;
+        };
+        let min_entry = if is_rela {
+            if wide { 24 } else { 12 }
+        } else if wide {
+            16
+        } else {
+            8
+        };
+        let rel_stride = usize::try_from(sec.word(if wide { 56 } else { 36 }, wide).unwrap_or(0))
+            .unwrap_or(min_entry)
+            .max(min_entry);
+
+        let resolve_sym = |sym_idx: usize| -> Option<u64> {
+            let start = sym_idx.checked_mul(sym_stride)?;
+            let sym = Reader {
+                data: symtab_bytes.get(start..start.checked_add(sym_entry_size)?)?,
+                endian,
+            };
+            let st_shndx = sym.u16(if wide { 6 } else { 14 })? as usize;
+            let st_value = sym.word(if wide { 8 } else { 4 }, wide)?;
+            bases
+                .get(st_shndx)
+                .copied()
+                .flatten()?
+                .checked_add(st_value)
+        };
+
+        let mut patched_sections: std::collections::BTreeMap<usize, Vec<u8>> =
+            std::collections::BTreeMap::new();
+
+        for chunk in rel_bytes.chunks_exact(rel_stride).take(500_000) {
+            let rec = Reader {
+                data: chunk,
+                endian,
+            };
+            let Some(r_offset) = rec.word(0, wide) else {
+                continue;
+            };
+            let Some(r_info) = rec.word(if wide { 8 } else { 4 }, wide) else {
+                continue;
+            };
+            let r_addend: i64 = if is_rela {
+                if wide {
+                    rec.word(16, true).unwrap_or(0) as i64
+                } else {
+                    rec.u32(8).unwrap_or(0) as i32 as i64
+                }
+            } else {
+                0
+            };
+            let (sym_idx, r_type) = if wide {
+                ((r_info >> 32) as usize, (r_info & 0xFFFF_FFFF) as u32)
+            } else {
+                ((r_info >> 8) as usize, (r_info & 0xFF) as u32)
+            };
+            let Some(sym_va) = resolve_sym(sym_idx) else {
+                continue;
+            };
+            let Some(reloc_va) = target_base.checked_add(r_offset) else {
+                continue;
+            };
+            let Ok(off) = usize::try_from(r_offset) else {
+                continue;
+            };
+
+            let buf = patched_sections
+                .entry(layout_idx)
+                .or_insert_with(|| layout.sections[layout_idx].bytes(data).to_vec());
+
+            match (architecture, r_type) {
+                (Architecture::Ebpf, 10) => {
+                    // R_BPF_64_32: patch imm32 in BPF-to-BPF call (opcode 0x85, src=1)
+                    if off.checked_add(8).is_some_and(|end| end <= buf.len())
+                        && buf[off] == 0x85
+                        && (buf[off + 1] >> 4) == 1
+                        && let Some(existing) = read_u32(buf, off + 4)
+                    {
+                        let imm = ((sym_va as i64).wrapping_sub(reloc_va as i64) / 8)
+                            .wrapping_add(i64::from(existing as i32))
+                            .wrapping_add(r_addend) as i32;
+                        write_u32(buf, off + 4, imm as u32);
+                    }
+                }
+                (Architecture::Sparc32 | Architecture::Sparc64, 7) => {
+                    // R_SPARC_WDISP30: 30-bit PC-relative word displacement
+                    if off.checked_add(4).is_some_and(|end| end <= buf.len())
+                        && let Some(orig) = read_u32(buf, off)
+                    {
+                        let disp = ((sym_va as i64)
+                            .wrapping_add(r_addend)
+                            .wrapping_sub(reloc_va as i64)
+                            >> 2) as u32;
+                        let patched = (orig & 0xC000_0000) | (disp & 0x3FFF_FFFF);
+                        write_u32(buf, off, patched);
+                    }
+                }
+                (Architecture::Sparc32 | Architecture::Sparc64, 8) => {
+                    // R_SPARC_WDISP22
+                    if off.checked_add(4).is_some_and(|end| end <= buf.len())
+                        && let Some(orig) = read_u32(buf, off)
+                    {
+                        let disp = ((sym_va as i64)
+                            .wrapping_add(r_addend)
+                            .wrapping_sub(reloc_va as i64)
+                            >> 2) as u32;
+                        let patched = (orig & 0xFFC0_0000) | (disp & 0x003F_FFFF);
+                        write_u32(buf, off, patched);
+                    }
+                }
+                (Architecture::Sparc32 | Architecture::Sparc64, 9) => {
+                    // R_SPARC_HI22
+                    if off.checked_add(4).is_some_and(|end| end <= buf.len())
+                        && let Some(orig) = read_u32(buf, off)
+                    {
+                        let val = ((sym_va as i64).wrapping_add(r_addend) as u32) >> 10;
+                        let patched = (orig & 0xFFC0_0000) | (val & 0x003F_FFFF);
+                        write_u32(buf, off, patched);
+                    }
+                }
+                (Architecture::Sparc32 | Architecture::Sparc64, 12) => {
+                    // R_SPARC_LO10
+                    if off.checked_add(4).is_some_and(|end| end <= buf.len())
+                        && let Some(orig) = read_u32(buf, off)
+                    {
+                        let val = ((sym_va as i64).wrapping_add(r_addend) as u32) & 0x3FF;
+                        let patched = (orig & 0xFFFF_FC00) | val;
+                        write_u32(buf, off, patched);
+                    }
+                }
+                (Architecture::Sparc32 | Architecture::Sparc64, 3)
+                    if off.checked_add(4).is_some_and(|end| end <= buf.len()) =>
+                {
+                    // R_SPARC_32
+                    let val = (sym_va as i64).wrapping_add(r_addend) as u32;
+                    write_u32(buf, off, val);
+                }
+                _ => {}
+            }
+        }
+        for (lidx, buf) in patched_sections {
+            layout.sections[lidx].data = Some(std::sync::Arc::from(buf));
+        }
+    }
 }
 
 fn resolve_ppc64_opd(data: &[u8], layout: &mut Layout) {
@@ -1060,6 +1288,8 @@ fn harvest_sce_dynlib(
     let mut strtab_sz: usize = 0;
     let mut symtab_off: Option<usize> = None;
     let mut symtab_sz: usize = 0;
+    let mut jmprel_off: Option<usize> = None;
+    let mut pltrel_sz: usize = 0;
     let mut needed_offsets: Vec<usize> = Vec::new();
 
     for entry in dyn_bytes.as_chunks::<16>().0.iter().take(4096) {
@@ -1081,6 +1311,10 @@ fn harvest_sce_dynlib(
             6 | 0x6100_0039 => symtab_off = usize::try_from(val).ok(),
             // DT_SCE_SYMTABSZ
             0x6100_003F => symtab_sz = usize::try_from(val).unwrap_or(0),
+            // DT_JMPREL / DT_SCE_JMPREL
+            23 | 0x6100_0029 => jmprel_off = usize::try_from(val).ok(),
+            // DT_PLTRELSZ / DT_SCE_PLTRELSZ
+            2 | 0x6100_002D => pltrel_sz = usize::try_from(val).unwrap_or(0),
             // DT_NEEDED / DT_SCE_NEEDED_MODULE (low 32 bits hold strtab offset)
             1 | 0x6100_000F => {
                 needed_offsets.push((val & 0xFFFF_FFFF) as usize);
@@ -1108,6 +1342,7 @@ fn harvest_sce_dynlib(
         }
     }
 
+    let mut sym_names: Vec<String> = Vec::new();
     if let Some(sym_off) = symtab_off
         && sym_off < dynlib_bytes.len()
     {
@@ -1131,11 +1366,10 @@ fn harvest_sce_dynlib(
             let st_shndx = rec.u16(6).unwrap_or(0);
             let st_value = rec.word(8, true).unwrap_or(0);
             let st_size = rec.word(16, true).unwrap_or(0);
-            let Some(sym_bytes) = strings.get(st_name..) else {
-                continue;
-            };
-            let label = name(sym_bytes);
-            if label.is_empty() {
+            let raw_label = strings.get(st_name..).map(name).unwrap_or_default();
+            let resolved = resolve_sce_nid_name(&raw_label);
+            sym_names.push(resolved.clone());
+            if resolved.is_empty() {
                 continue;
             }
             let kind = match (st_shndx, st_info & 0xf) {
@@ -1149,10 +1383,10 @@ fn harvest_sce_dynlib(
             if !layout
                 .symbols
                 .iter()
-                .any(|s| s.name == label && s.address == address)
+                .any(|s| s.name == resolved && s.address == address)
             {
                 layout.symbols.push(Symbol {
-                    name: label,
+                    name: resolved,
                     kind,
                     size: st_size,
                     address,
@@ -1160,6 +1394,92 @@ fn harvest_sce_dynlib(
             }
         }
     }
+
+    if let Some(rel_off) = jmprel_off
+        && rel_off < dynlib_bytes.len()
+    {
+        let rel_end = if pltrel_sz > 0 {
+            rel_off.saturating_add(pltrel_sz).min(dynlib_bytes.len())
+        } else {
+            dynlib_bytes.len()
+        };
+        for entry in dynlib_bytes[rel_off..rel_end]
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .take(100_000)
+        {
+            let rec = Reader {
+                data: entry,
+                endian,
+            };
+            let r_offset = rec.word(0, true).unwrap_or(0);
+            let r_info = rec.word(8, true).unwrap_or(0);
+            let sym_idx = (r_info >> 32) as usize;
+            if r_offset == 0 {
+                continue;
+            }
+            if let Some(label) = sym_names.get(sym_idx).filter(|s| !s.is_empty())
+                && !layout
+                    .symbols
+                    .iter()
+                    .any(|s| s.address == Some(r_offset) && s.name == *label)
+            {
+                layout.symbols.push(Symbol {
+                    name: label.clone(),
+                    kind: SymbolKind::Import,
+                    size: 8,
+                    address: Some(r_offset),
+                });
+            }
+        }
+    }
+}
+
+fn resolve_sce_nid_name(raw: &str) -> String {
+    let nid = raw.split('#').next().unwrap_or(raw);
+    const SCE_NIDS: &[(&str, &str)] = &[
+        ("1jfXLRVzisc", "sceKernelUsleep"),
+        ("_ZR-hG7aDHw", "sceKernelSleep"),
+        ("4J2sUJmuHZQ", "sceKernelGetProcessTime"),
+        ("fgxnMeTNUtY", "sceKernelGetProcessTimeCounter"),
+        ("wzvqT4UqKX8", "sceKernelLoadStartModule"),
+        ("QKd0qM58Qes", "sceKernelStopUnloadModule"),
+        ("LwG8g3niqwA", "sceKernelDlsym"),
+        ("OlftfYofqMI", "sceKernelCreateThread"),
+        ("V57qSpEs4Ko", "sceKernelStartThread"),
+        ("Nk4Ar0dg_iw", "sceKernelExitThread"),
+        ("188x57JYp0g", "sceKernelCreateSema"),
+        ("Zxa0VhQVTsk", "sceKernelWaitSema"),
+        ("4czppHBiriw", "sceKernelSignalSema"),
+        ("rTXw65xmLIA", "sceKernelAllocateDirectMemory"),
+        ("L_Q3LEjIbgA", "sceKernelMapDirectMemory"),
+        ("1G3lF1Gg1k8", "sceKernelOpen"),
+        ("Cg4srZ6TKbU", "sceKernelRead"),
+        ("4wSze92BhLI", "sceKernelWrite"),
+        ("UK2Tl2DWUns", "sceKernelClose"),
+        ("eV9wAD2riIA", "sceKernelStat"),
+        ("g8cM39EUZ6o", "sceSysmoduleLoadModule"),
+        ("eR2bZFAAU0Q", "sceSysmoduleUnloadModule"),
+        ("gQX-4GDQjpM", "malloc"),
+        ("2X5agFjKxMc", "calloc"),
+        ("Y7aJ1uydPMo", "realloc"),
+        ("tIhsqj0qsFE", "free"),
+        ("Q3VBxCXhUHs", "memcpy"),
+        ("8zTFvBIAIN8", "memset"),
+        ("-P6FRGH4LfA", "memmove"),
+        ("DfivPArhucg", "memcmp"),
+        ("j4ViWNHEgww", "strlen"),
+        ("Ovb2dSJOAuE", "strcmp"),
+        ("hcuQgD53UxM", "printf"),
+        ("eLdDw6l0_bU", "snprintf"),
+        ("uMei1W9uyNo", "exit"),
+        ("tsvEmnenz48", "__cxa_atexit"),
+    ];
+    SCE_NIDS
+        .iter()
+        .find_map(|&(k, v)| (k == nid).then(|| v.to_owned()))
+        .unwrap_or_else(|| raw.to_owned())
 }
 
 #[allow(clippy::too_many_arguments)]

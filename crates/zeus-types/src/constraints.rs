@@ -26,7 +26,21 @@ impl TypeFact {
                 } else if *b == TypeKind::Void {
                     Concrete(TypeKind::Pointer(a))
                 } else {
-                    Conflict
+                    match Concrete(*a).join(Concrete(*b)) {
+                        Concrete(joined) => Concrete(TypeKind::Pointer(Box::new(joined))),
+                        _ => Conflict,
+                    }
+                }
+            }
+            (Concrete(TypeKind::Pointer(ptr)), Concrete(TypeKind::Array { elem, .. }))
+            | (Concrete(TypeKind::Array { elem, .. }), Concrete(TypeKind::Pointer(ptr))) => {
+                if *ptr == TypeKind::Void {
+                    Concrete(TypeKind::Pointer(elem))
+                } else {
+                    match Concrete(*ptr).join(Concrete(*elem)) {
+                        Concrete(joined) => Concrete(TypeKind::Pointer(Box::new(joined))),
+                        _ => Conflict,
+                    }
                 }
             }
             _ => Conflict,
@@ -105,5 +119,49 @@ impl TypeConstraints {
             variable = grandparent;
         }
         variable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn i32_ty() -> TypeKind {
+        TypeKind::Int {
+            bits: 32,
+            signed: true,
+        }
+    }
+
+    fn u8_ty() -> TypeKind {
+        TypeKind::Int {
+            bits: 8,
+            signed: false,
+        }
+    }
+
+    fn ptr(ty: TypeKind) -> TypeKind {
+        TypeKind::Pointer(Box::new(ty))
+    }
+
+    #[test]
+    fn joins_nested_pointers_and_arrays_cleanly() {
+        let void_pp = TypeFact::Concrete(ptr(ptr(TypeKind::Void)));
+        let int_pp = TypeFact::Concrete(ptr(ptr(i32_ty())));
+        assert_eq!(void_pp.clone().join(int_pp.clone()), int_pp);
+        assert_eq!(int_pp.clone().join(void_pp), int_pp);
+
+        let arr = TypeKind::Array {
+            elem: Box::new(i32_ty()),
+            len: 4,
+        };
+        let int_p = TypeFact::Concrete(ptr(i32_ty()));
+        let void_p = TypeFact::Concrete(ptr(TypeKind::Void));
+        assert_eq!(int_p.clone().join(TypeFact::Concrete(arr.clone())), int_p);
+        assert_eq!(TypeFact::Concrete(arr.clone()).join(int_p.clone()), int_p);
+        assert_eq!(void_p.join(TypeFact::Concrete(arr)), int_p);
+
+        let byte_p = TypeFact::Concrete(ptr(u8_ty()));
+        assert_eq!(int_p.join(byte_p), TypeFact::Conflict);
     }
 }

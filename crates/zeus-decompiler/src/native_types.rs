@@ -757,14 +757,172 @@ impl Solver<'_> {
     }
 
     fn field_at(&self, parent: &TypeKind, offset: u64, size: Option<u64>) -> Option<TypeKind> {
-        let TypeKind::Struct { fields, .. } = self.library.resolve_alias(parent)? else {
-            return None;
+        let resolved = self.library.resolve_alias(parent)?;
+        match resolved {
+            TypeKind::Struct { fields, .. } => {
+                let layout = compute_layout(resolved, self.library, self.pointer_bytes).ok()?;
+                let mut exact = fields.iter().zip(&layout.fields).filter(|(_, field)| {
+                    field.offset == offset && size.is_none_or(|size| size == field.size)
+                });
+                if let Some((field, _)) = exact.next()
+                    && exact.next().is_none()
+                {
+                    return Some(field.ty.clone());
+                }
+                let mut nested = fields
+                    .iter()
+                    .zip(&layout.fields)
+                    .filter_map(|(field, layout)| {
+                        let end = layout.offset.saturating_add(layout.size);
+                        (offset >= layout.offset
+                            && offset < end
+                            && size.is_none_or(|s| offset.saturating_add(s) <= end))
+                        .then(|| self.field_at(&field.ty, offset - layout.offset, size))?
+                    });
+                let first = nested.next()?;
+                nested.next().is_none().then_some(first)
+            }
+            TypeKind::Array { elem, len } => {
+                let elem_size = compute_layout(elem, self.library, self.pointer_bytes)
+                    .ok()?
+                    .size;
+                let total = elem_size.checked_mul(*len as u64)?;
+                if elem_size == 0 || offset >= total {
+                    return None;
+                }
+                let rem = offset % elem_size;
+                if rem == 0 && size.is_none_or(|s| s == elem_size) {
+                    Some((**elem).clone())
+                } else {
+                    self.field_at(elem, rem, size)
+                }
+            }
+            TypeKind::Union { fields, .. } => {
+                let layout = compute_layout(resolved, self.library, self.pointer_bytes).ok()?;
+                let mut candidates =
+                    fields
+                        .iter()
+                        .zip(&layout.fields)
+                        .filter_map(|(field, layout)| {
+                            if offset == 0 && size.is_none_or(|s| s == layout.size) {
+                                Some(field.ty.clone())
+                            } else if offset < layout.size
+                                && size.is_none_or(|s| offset.saturating_add(s) <= layout.size)
+                            {
+                                self.field_at(&field.ty, offset, size)
+                            } else {
+                                None
+                            }
+                        });
+                let first = candidates.next()?;
+                candidates.next().is_none().then_some(first)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeus_types::Field;
+
+    #[test]
+    fn field_at_descends_nested_structs_arrays_and_unique_unions() {
+        let inner = TypeKind::Struct {
+            fields: vec![
+                Field {
+                    name: "x".into(),
+                    ty: TypeKind::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                    offset: Some(0),
+                },
+                Field {
+                    name: "y".into(),
+                    ty: TypeKind::Int {
+                        bits: 32,
+                        signed: true,
+                    },
+                    offset: Some(4),
+                },
+            ],
+            packed: false,
         };
-        let layout = compute_layout(parent, self.library, self.pointer_bytes).ok()?;
-        let mut candidates = fields.iter().zip(&layout.fields).filter(|(_, field)| {
-            field.offset == offset && size.is_none_or(|size| size == field.size)
-        });
-        let (field, _) = candidates.next()?;
-        candidates.next().is_none().then(|| field.ty.clone())
+        let mut library = TypeLibrary::default();
+        library.definitions.insert("Point".into(), inner.clone());
+        let solver = Solver {
+            library: &library,
+            registers: &[],
+            pointer_bytes: 8,
+            fp_result: None,
+            constraints: TypeConstraints::default(),
+            relations: Vec::new(),
+            boundaries: BTreeMap::new(),
+            observations: Observations::default(),
+        };
+
+        let outer = TypeKind::Struct {
+            fields: vec![
+                Field {
+                    name: "tag".into(),
+                    ty: TypeKind::Int {
+                        bits: 8,
+                        signed: false,
+                    },
+                    offset: Some(0),
+                },
+                Field {
+                    name: "pts".into(),
+                    ty: TypeKind::Array {
+                        elem: Box::new(TypeKind::Named("Point".into())),
+                        len: 2,
+                    },
+                    offset: Some(4),
+                },
+            ],
+            packed: false,
+        };
+        assert_eq!(
+            solver.field_at(&outer, 16, Some(4)),
+            Some(TypeKind::Int {
+                bits: 32,
+                signed: true
+            })
+        );
+        assert_eq!(solver.field_at(&outer, 20, Some(4)), None);
+
+        let union_ty = TypeKind::Union {
+            fields: vec![
+                Field {
+                    name: "small".into(),
+                    ty: TypeKind::Int {
+                        bits: 16,
+                        signed: false,
+                    },
+                    offset: Some(0),
+                },
+                Field {
+                    name: "pt".into(),
+                    ty: TypeKind::Named("Point".into()),
+                    offset: Some(0),
+                },
+            ],
+        };
+        assert_eq!(
+            solver.field_at(&union_ty, 0, Some(2)),
+            Some(TypeKind::Int {
+                bits: 16,
+                signed: false
+            })
+        );
+        assert_eq!(
+            solver.field_at(&union_ty, 4, Some(4)),
+            Some(TypeKind::Int {
+                bits: 32,
+                signed: true
+            })
+        );
     }
 }

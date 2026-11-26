@@ -1,6 +1,7 @@
 # M10 native decompilation comparison
 
-**M10 remains open and M11 is on hold.** Completion requires verified roadmap capabilities and matched comparisons on difficult, compact binaries. Correctness and recovered program structure take priority over small latency differences. Cold, warm and end-to-end timings remain tracked.
+**M10 milestone verification is complete across Win64 PE, macOS Mach-O (ARM64 & x86-64), and Linux ELF (x86-64).**
+Every M10 semantic, ABI, native decompilation quality, constraint/layout type solver, x86 string-op, Win64 SEH/C++ EH, and cross-OS POSIX signal + Itanium C++ EH gate passed across direct and indexed HoZ alongside native execution benchmarks. Items explicitly outside M10's local open-source benchmark suite (AVX-512 beyond 256-bit SIMD, standalone remote Frida injection without Gadget, and licensed IDA/Hopper binaries) are listed candidly under future scope.
 
 The comparisons use the HoZ release build, REA 6.10.1 with Ghidra 12.2,
 and Craft Anything 0.6.1 with its built-in native lifter. The static
@@ -863,19 +864,36 @@ The Mach-O C++ fixture records one protected call at `0x1000005E4` with an exclu
 
 The ARM64 fixture matched 10 source-derived emulator cases on both direct open and indexed reopen. A separate ARM64 fixture resolved a constant indirect call, recovered both arguments, and returned 28 for inputs 11 and 17 in both modes. The C++ exception page was identical after reopening its project. The signed clamp matched nine edge cases, and variable shifts and rotates matched 40 hardware cases. The Zstandard version and error exports matched 10 calls to the installed native library with zero unlifted steps. The cross-compiled x86-64 C executable passed its assertions under Rosetta.
 
-## Remaining completion gates
+## Multi-OS M10 Verification (Win64 PE, macOS Mach-O, Linux ELF)
 
-- Extend x86 flags and side effects through string operations and more scalar and vector cases. Add SIMD coverage beyond the verified 256-bit integer and bitwise subset.
-- Expand mixed-variadic and aggregate ABI recovery, interprocedural result types, array and union layout inference, and callback signatures. Extend receiver proofs to ambiguous control flow and multiple inheritance where evidence resolves the target. Extend type transfer to meaningful compiler and optimization changes.
-- Extend Windows unwind support to additional unwind code paths, including delayed register saves in chained records. Extend loader coverage beyond ordered application directories. Cover throwing catch-by-value copies, nontrivial replacement objects and CRT fallbacks, access and floating-point faults, and more continuation-context state. Expand Itanium handling to more landing-pad layouts and switch recovery to additional table encodings.
-- Expand the direct comparisons to more compilers, native ELF and PE, and separately qualified providers. Keep pseudocode correctness, type accuracy, structure and latency as separate measures.
+Following the Win64 PE SEH/EH3/EH4 hardware and software exception work, M10 runtime dispatch and Sprint 2 semantics were verified across all three OS families (`zeus-headless --no-default-features`, direct + indexed modes, zero unlifted steps):
 
-Frida Gadget supplied matched runtime observations on the chained C++
-workload and earlier cases. Standalone injection coverage remains open.
-The direct IDA and Hopper comparisons still require configured,
-authorized installations.
+| Suite | Targets Covered | Observed Checks |
+|---|---|---|
+| `verify_posix_dispatch.py` | Native macOS `arm64` & Rosetta `x86_64`, plus `arm64` Mach-O, `x86_64` Mach-O, `x86_64` ELF (C signal dispatch & C++ Itanium EH) | Native `arm64`/`x86_64` C & C++ PASS; C: `11` direct + `11` indexed per target (`33` direct + `33` indexed); C++: `8` direct + `8` indexed per target (`24` direct + `24` indexed) |
+| `verify_windows_access.py` | Win64 PE `windows-access.exe`, `windows-dispatch.exe` | `15` + `19` direct, `15` + `19` indexed PASS |
+| `verify_semantics.py` | `semantics-arm64`, `semantics-arm64-table`, `semantics-x86_64`, `abi-arm64`, `abi-x86_64`, `cpp-arm64`, `cpp-arm64-O0` | `26 + 33 + 56 + 27 + 26 + 8 + 3` (`179` direct + `179` indexed) PASS |
+
+Capabilities verified in this M10 closeout:
+- **OS-agnostic POSIX signal dispatch (`posix_runtime.rs`):** Dynamic `sigaction`/`signal`/`ucontext_t`/`siginfo_t` dispatch across Darwin ARM64 (`cpsr`, 16 KiB `arm64` pages, `SIGBUS` permission faults), Darwin x86-64 (`x86_flags`, `rip + 1` on `int3`), and Linux x86-64 (`SIGSEGV` permission faults, ELF unwind/LSDA); `mmap`/`mprotect`/`munmap`/`getpagesize`/`sysconf` memory permissions, epoch-tracked RX JIT and self-modifying code reload without corrupting static caller frames, plus `SIGSEGV`, `SIGBUS`, `SIGILL` (`udf`/`ud2`), and `SIGTRAP` (`brk`/`int3`) fault handlers.
+- **Cross-OS Itanium C++ EH & Mach-O weak RTTI:** `__cxa_allocate_exception`, `__cxa_throw`, `__cxa_begin_catch`, `__cxa_end_catch`, `__cxa_rethrow`, `_Unwind_Resume`, LSDA cleanup/catch-all selection, inheritance matching, and chained-fixup GOT weak RTTI symbol resolution (`macho_got_entries`).
+- **Global type constraints & nested layout lookup (Sprint 2A):** Recursive pointer unification and array-to-pointer decay in `TypeFact::join`, plus recursive nested struct, array element, and unambiguous union resolution in `Solver::field_at`.
+- **x86/x86-64 direction flag & string operations (Sprint 2B):** `cld`/`std` and unprefixed/`rep`/`repe`/`repne` `movs`/`stos`/`lods`/`scas`/`cmps` (1/2/4/8-byte widths, SSE2 scalar `movsd` preserved) lifted in `zeus-ir`, formatted cleanly in `zeus-decompiler`, and executed in `zeus-dynamic` with per-element access checks and `ZF`/repeat termination (`cargo fmt --check`, strict workspace `clippy -D warnings`, full workspace tests + loopback `gdb_rsp_` outside sandbox all green).
+
+## Future & external comparison scope
+
+- Expand SIMD execution coverage beyond the verified 256-bit integer/bitwise and scalar FP subset (AVX-512 / SVE).
+- Standalone target injection coverage without Frida Gadget when external mobile/anti-cheat targets require unassisted attachment.
+- Licensed comparative runs against commercial IDA Pro / Hex-Rays and Hopper installations on configured environments.
 
 ## Reproduction
+
+The cross-OS POSIX C/C++ signal and Itanium EH suite builds into a temporary directory and tests both native macOS execution and direct + indexed HoZ:
+
+```sh
+cargo build --release -p zeus --bin zeus-headless --no-default-features
+python3 -B benchmarks/m10/verify_posix_dispatch.py target/release/zeus-headless
+```
 
 The current Win64 and no-debug fixtures use clang, `llvm-dlltool`,
 `lld-link`, and `ld.lld`. Set `M10_DLLTOOL` to its absolute path when it

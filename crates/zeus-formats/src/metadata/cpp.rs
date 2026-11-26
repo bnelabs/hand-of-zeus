@@ -116,6 +116,45 @@ pub(crate) fn macho_got_import(file: &[u8], layout: &Layout, address: u64) -> Op
     image.import(word).map(str::to_owned)
 }
 
+/// Enumerate 64-bit Mach-O GOT slots with resolved chained import names or local rebased targets.
+pub fn macho_got_entries(file: &[u8], layout: &Layout) -> Vec<(u64, Option<String>, Option<u64>)> {
+    if layout.format != "Mach-O" || layout.bits != 64 {
+        return Vec::new();
+    }
+    let image = Image {
+        bytes: file,
+        layout,
+        width: 8,
+        imports: ChainedImports::new(file, layout),
+    };
+    let mut entries = Vec::new();
+    for section in &layout.sections {
+        if !matches!(
+            section.name.as_str(),
+            "__got" | "__auth_got" | "__la_symbol_ptr"
+        ) {
+            continue;
+        }
+        let end = section.address.saturating_add(section.file_size as u64);
+        let mut addr = section.address;
+        while addr.saturating_add(8) <= end && entries.len() < 65_536 {
+            if let Some(word) = image.word(addr) {
+                let imp = image.import(word).map(str::to_owned);
+                let target = if imp.is_none() {
+                    image.pointer(addr)
+                } else {
+                    None
+                };
+                if imp.is_some() || target.is_some_and(|t| t != word) {
+                    entries.push((addr, imp, target));
+                }
+            }
+            addr = addr.saturating_add(8);
+        }
+    }
+    entries
+}
+
 impl Image<'_> {
     fn data(&self, address: u64, length: usize) -> Option<&[u8]> {
         let section = self
@@ -373,6 +412,17 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
             ))
         })
         .collect();
+    let by_type_name: BTreeMap<_, _> = type_symbols
+        .iter()
+        .map(|(&addr, symbol)| (symbol.name.trim_start_matches('_'), addr))
+        .collect();
+    let resolve_type_info = |addr| {
+        image.pointer(addr).or_else(|| {
+            let word = image.word(addr)?;
+            let name = image.import(word)?;
+            by_type_name.get(name.trim_start_matches('_')).copied()
+        })
+    };
     let name_at = |address| {
         if let Some(symbol) = type_symbols.get(&address) {
             return itanium_name(&symbol.name);
@@ -412,7 +462,7 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
             match kind {
                 ItaniumKind::Class => Some(Vec::new()),
                 ItaniumKind::Single => {
-                    let base = image.pointer(extra)?;
+                    let base = resolve_type_info(extra)?;
                     if address == base {
                         return None;
                     }
@@ -435,7 +485,7 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
                     let mut entries = Vec::new();
                     for i in 0..count as u64 {
                         let field = extra.checked_add(8 + i * 2 * image.width)?;
-                        let base = image.pointer(field)?;
+                        let base = resolve_type_info(field)?;
                         if base == address {
                             return None;
                         }
@@ -507,7 +557,7 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
             let Some(type_slot) = header.checked_add(image.width) else {
                 break;
             };
-            let Some(type_info) = image.pointer(type_slot) else {
+            let Some(type_info) = resolve_type_info(type_slot) else {
                 continue;
             };
             let Some(class) = classes

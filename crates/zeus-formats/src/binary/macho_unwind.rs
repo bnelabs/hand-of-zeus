@@ -106,16 +106,9 @@ pub(super) fn function_offsets(section: Reader<'_>) -> Vec<u32> {
 }
 
 /// Read the call-site table owned by the function's compact-unwind entry.
-pub fn exception_sites(
-    file: &[u8],
-    layout: &Layout,
-    function: Range<u64>,
-) -> Option<Vec<ExceptionSite>> {
-    if layout.format != "Mach-O" {
-        return None;
-    }
+fn macho_compact_lsda(file: &[u8], layout: &Layout, function_start: u64) -> Option<u64> {
     let base = layout.image_base?;
-    let offset = u32::try_from(function.start.checked_sub(base)?).ok()?;
+    let offset = u32::try_from(function_start.checked_sub(base)?).ok()?;
     let image = file.get(layout.slice.clone())?;
     let unwind = layout
         .sections
@@ -149,7 +142,20 @@ pub fn exception_sites(
             table = Some(base.checked_add(u64::from(descriptions.u32(at + 4)?))?);
         }
     }
-    recover_sites(file, layout, function, table?)
+    table
+}
+
+pub fn exception_sites(
+    file: &[u8],
+    layout: &Layout,
+    function: Range<u64>,
+) -> Option<Vec<ExceptionSite>> {
+    if layout.format != "Mach-O" {
+        return None;
+    }
+    let table = macho_compact_lsda(file, layout, function.start)
+        .or_else(|| layout.itanium_lsda.get(&function.start).copied())?;
+    recover_sites(file, layout, function, table)
 }
 
 pub fn elf_exception_sites(

@@ -7,7 +7,9 @@ use zeus_core::arch::{Architecture, Endian, Layout};
 
 mod cpp;
 pub(crate) use cpp::macho_got_import;
-pub use cpp::{CppAbi, CppBase, CppBaseLocation, CppClass, CppVirtualSlot, CppVtable};
+pub use cpp::{
+    CppAbi, CppBase, CppBaseLocation, CppClass, CppVirtualSlot, CppVtable, macho_got_entries,
+};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObjcClassInfo {

@@ -3631,6 +3631,22 @@ impl<'a> Emitter<'a> {
             }
             Op::X86InvalidOpcode => Some(("__builtin_trap();".into(), LineKind::Control)),
             Op::X86Breakpoint => Some(("__debugbreak();".into(), LineKind::Control)),
+            Op::X86Direction(set) => Some((
+                if set {
+                    "std();".into()
+                } else {
+                    "cld();".into()
+                },
+                LineKind::Statement,
+            )),
+            Op::X86String {
+                op,
+                repeat,
+                elem_bytes,
+            } => Some((
+                format_x86_string(op, repeat, elem_bytes),
+                LineKind::Statement,
+            )),
             Op::Unimplemented => {
                 let note = insn.note.clone().unwrap_or_else(|| "op".into());
                 Some((format!("unlifted({note:?});"), LineKind::Review))
@@ -3985,6 +4001,34 @@ fn format_float_comparison(insn: &ZirInsn, a: &str, b: &str) -> String {
         "ordered" => format!("!isunordered({a}, {b})"),
         comparison => format!("{a} {comparison} {b}"),
     }
+}
+
+fn format_x86_string(
+    op: zeus_ir::X86StringOp,
+    repeat: zeus_ir::X86Repeat,
+    elem_bytes: u8,
+) -> String {
+    let prefix = match repeat {
+        zeus_ir::X86Repeat::None => "",
+        zeus_ir::X86Repeat::Rep => "rep_",
+        zeus_ir::X86Repeat::Repe => "repe_",
+        zeus_ir::X86Repeat::Repne => "repne_",
+    };
+    let stem = match op {
+        zeus_ir::X86StringOp::Movs => "movs",
+        zeus_ir::X86StringOp::Stos => "stos",
+        zeus_ir::X86StringOp::Lods => "lods",
+        zeus_ir::X86StringOp::Scas => "scas",
+        zeus_ir::X86StringOp::Cmps => "cmps",
+    };
+    let suffix = match elem_bytes {
+        1 => "b",
+        2 => "w",
+        4 => "d",
+        8 => "q",
+        _ => "",
+    };
+    format!("{prefix}{stem}{suffix}();")
 }
 
 fn format_ir_intrinsic(insn: &ZirInsn, inputs: impl Iterator<Item = String>) -> String {

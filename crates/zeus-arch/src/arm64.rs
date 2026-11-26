@@ -7,6 +7,17 @@ pub fn decode_one(endian: Endian, bytes: &[u8], address: u64) -> Option<Instruct
         Endian::Little => u32::from_le_bytes(raw),
         Endian::Big => u32::from_be_bytes(raw),
     };
+    if word >> 16 == 0 {
+        return Some(Instruction {
+            address,
+            size: 4,
+            mnemonic: "udf".into(),
+            operands: format!("#0x{:x}", word & 0xffff),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+        });
+    }
     let insn = disarm64::decoder::decode(word)?;
     let formatted = format!("{}", disarm64::InsnDisplay::display_at(&insn, address));
     let (mut mnemonic, mut operands) = split_arm64(&formatted);
@@ -119,5 +130,23 @@ fn classify_flow(mnemonic: &str) -> Flow {
         Flow::Conditional
     } else {
         Flow::Linear
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_udf_and_brk_fault_instructions() {
+        let udf = decode_one(Endian::Little, &0x0000_0000_u32.to_le_bytes(), 0x1000).unwrap();
+        assert_eq!(udf.mnemonic, "udf");
+        assert_eq!(udf.size, 4);
+        assert_eq!(udf.flow, Flow::Linear);
+
+        let brk = decode_one(Endian::Little, &0xd420_0020_u32.to_le_bytes(), 0x1004).unwrap();
+        assert_eq!(brk.mnemonic, "brk");
+        assert_eq!(brk.size, 4);
+        assert_eq!(brk.flow, Flow::Linear);
     }
 }

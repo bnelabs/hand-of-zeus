@@ -1030,7 +1030,25 @@ fn lift_instruction(
                 note: None,
             });
         }
+        "udf" if arch == Architecture::Arm64 => {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::X86InvalidOpcode,
+                output: None,
+                inputs: vec![],
+                note: None,
+            });
+        }
         "int3" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::X86Breakpoint,
+                output: None,
+                inputs: vec![],
+                note: None,
+            });
+        }
+        "brk" if arch == Architecture::Arm64 => {
             out.push(ZirInsn {
                 address: addr,
                 op: Op::X86Breakpoint,
@@ -1188,6 +1206,78 @@ fn lift_instruction(
             } else {
                 out.push(unimplemented(insn));
             }
+        }
+        "cld" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::X86Direction(false),
+                output: None,
+                inputs: vec![],
+                note: None,
+            });
+        }
+        "std" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::X86Direction(true),
+                output: None,
+                inputs: vec![],
+                note: None,
+            });
+        }
+        "rep" | "repe" | "repz" | "repne" | "repnz"
+            if matches!(arch, Architecture::X86 | Architecture::X86_64)
+                && parse_x86_string_op(
+                    insn.operands
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                )
+                .is_some() =>
+        {
+            let inner = insn
+                .operands
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (op, elem_bytes) = parse_x86_string_op(&inner).expect("checked is_some");
+            let repeat = match mnem {
+                "rep" => crate::X86Repeat::Rep,
+                "repe" | "repz" => crate::X86Repeat::Repe,
+                "repne" | "repnz" => crate::X86Repeat::Repne,
+                _ => unreachable!(),
+            };
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::X86String {
+                    op,
+                    repeat,
+                    elem_bytes,
+                },
+                output: None,
+                inputs: vec![],
+                note: None,
+            });
+        }
+        _ if matches!(arch, Architecture::X86 | Architecture::X86_64)
+            && parse_x86_string_op(mnem).is_some()
+            && (mnem != "movsd" || !insn.operands.to_ascii_lowercase().contains("xmm")) =>
+        {
+            let (op, elem_bytes) = parse_x86_string_op(mnem).expect("checked is_some");
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::X86String {
+                    op,
+                    repeat: crate::X86Repeat::None,
+                    elem_bytes,
+                },
+                output: None,
+                inputs: vec![],
+                note: None,
+            });
         }
         "mov" | "movs" | "movz" | "movzx" | "movsx" | "movsxd" | "movw" | "movn" | "fmov"
         | "movaps" | "movups" | "movapd" | "movupd" | "movss" | "movsd" | "movd" | "movq"
@@ -2484,6 +2574,33 @@ fn derive_branch_condition(
     }
 }
 
+fn parse_x86_string_op(mnem: &str) -> Option<(crate::X86StringOp, u8)> {
+    use crate::X86StringOp::*;
+    match mnem {
+        "movsb" => Some((Movs, 1)),
+        "movsw" => Some((Movs, 2)),
+        "movsd" => Some((Movs, 4)),
+        "movsq" => Some((Movs, 8)),
+        "stosb" => Some((Stos, 1)),
+        "stosw" => Some((Stos, 2)),
+        "stosd" => Some((Stos, 4)),
+        "stosq" => Some((Stos, 8)),
+        "lodsb" => Some((Lods, 1)),
+        "lodsw" => Some((Lods, 2)),
+        "lodsd" => Some((Lods, 4)),
+        "lodsq" => Some((Lods, 8)),
+        "scasb" => Some((Scas, 1)),
+        "scasw" => Some((Scas, 2)),
+        "scasd" => Some((Scas, 4)),
+        "scasq" => Some((Scas, 8)),
+        "cmpsb" => Some((Cmps, 1)),
+        "cmpsw" => Some((Cmps, 2)),
+        "cmpsd" => Some((Cmps, 4)),
+        "cmpsq" => Some((Cmps, 8)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2620,6 +2737,82 @@ mod tests {
                 .insns
                 .iter()
                 .all(|i| i.op != Op::Store || i.note.as_deref() != Some("sp_arg:0"))
+        );
+    }
+
+    #[test]
+    fn arm64_udf_and_brk_lift_to_trap_ops() {
+        let insns = vec![
+            mk_insn(0x1000, "udf", "#0x0", Flow::Linear),
+            mk_insn(0x1004, "brk", "#0x1", Flow::Linear),
+        ];
+        let zir = lift_blocks("traps", Architecture::Arm64, &[(0x1000, &insns, vec![])]);
+        let ops: Vec<_> = zir.blocks[0].insns.iter().map(|i| i.op).collect();
+        assert_eq!(ops, vec![Op::X86InvalidOpcode, Op::X86Breakpoint]);
+    }
+
+    #[test]
+    fn x86_string_ops_and_sse2_movsd_lift_distinctly() {
+        let insns = vec![
+            mk_insn(0x1000, "cld", "", Flow::Linear),
+            mk_insn(0x1001, "std", "", Flow::Linear),
+            mk_insn(
+                0x1002,
+                "rep",
+                "movsb byte ptr [rdi], byte ptr [rsi]",
+                Flow::Linear,
+            ),
+            mk_insn(0x1004, "rep", "stosq qword ptr [rdi], rax", Flow::Linear),
+            mk_insn(
+                0x1007,
+                "repe",
+                "cmpsb byte ptr [rsi], byte ptr [rdi]",
+                Flow::Linear,
+            ),
+            mk_insn(0x1009, "repne", "scasb al, byte ptr [rdi]", Flow::Linear),
+            mk_insn(
+                0x100b,
+                "movsd",
+                "dword ptr [rdi], dword ptr [rsi]",
+                Flow::Linear,
+            ),
+            mk_insn(0x100c, "movsd", "xmm0, qword ptr [rdi]", Flow::Linear),
+        ];
+        let zir = lift_blocks("strings", Architecture::X86_64, &[(0x1000, &insns, vec![])]);
+        let ops: Vec<_> = zir.blocks[0].insns.iter().map(|i| i.op).collect();
+        assert_eq!(
+            ops,
+            vec![
+                Op::X86Direction(false),
+                Op::X86Direction(true),
+                Op::X86String {
+                    op: crate::X86StringOp::Movs,
+                    repeat: crate::X86Repeat::Rep,
+                    elem_bytes: 1,
+                },
+                Op::X86String {
+                    op: crate::X86StringOp::Stos,
+                    repeat: crate::X86Repeat::Rep,
+                    elem_bytes: 8,
+                },
+                Op::X86String {
+                    op: crate::X86StringOp::Cmps,
+                    repeat: crate::X86Repeat::Repe,
+                    elem_bytes: 1,
+                },
+                Op::X86String {
+                    op: crate::X86StringOp::Scas,
+                    repeat: crate::X86Repeat::Repne,
+                    elem_bytes: 1,
+                },
+                Op::X86String {
+                    op: crate::X86StringOp::Movs,
+                    repeat: crate::X86Repeat::None,
+                    elem_bytes: 4,
+                },
+                Op::Load,
+                Op::ZExt,
+            ]
         );
     }
 }

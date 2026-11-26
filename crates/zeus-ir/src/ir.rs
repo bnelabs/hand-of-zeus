@@ -167,17 +167,47 @@ pub enum Op {
     },
     X86InvalidOpcode,
     X86Breakpoint,
+    X86Direction(bool),
+    X86String {
+        op: X86StringOp,
+        repeat: X86Repeat,
+        elem_bytes: u8,
+    },
     UAddCarry,
     /// Insert a fixed-width slice at a bit offset into the old output value.
     InsertBits,
     Vector(crate::simd::VectorOp),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum X86StringOp {
+    Movs,
+    Stos,
+    Lods,
+    Scas,
+    Cmps,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum X86Repeat {
+    None,
+    Rep,
+    Repe,
+    Repne,
+}
+
 impl Op {
     pub fn may_write_memory(self) -> bool {
         matches!(
             self,
-            Self::Store | Self::Call | Self::CallInd | Self::Unimplemented
+            Self::Store
+                | Self::Call
+                | Self::CallInd
+                | Self::Unimplemented
+                | Self::X86String {
+                    op: X86StringOp::Movs | X86StringOp::Stos,
+                    ..
+                }
         )
     }
 
@@ -192,6 +222,8 @@ impl Op {
                     | Self::X86Divide { .. }
                     | Self::X86InvalidOpcode
                     | Self::X86Breakpoint
+                    | Self::X86Direction(_)
+                    | Self::X86String { .. }
             )
     }
 }

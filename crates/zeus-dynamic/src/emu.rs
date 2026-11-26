@@ -15,6 +15,8 @@ use zeus_core::memory::AddressSpace;
 use zeus_ir::arm64::{UNKNOWN_NZCV, canonical_register as arm64_register};
 use zeus_ir::{Op, Space, VarNode, ZirFunction, ZirInsn, lift_blocks};
 
+#[path = "posix_runtime.rs"]
+mod posix_runtime;
 #[path = "windows_image.rs"]
 mod windows_image;
 #[path = "windows_seh.rs"]
@@ -60,6 +62,16 @@ pub enum EmuStopReason {
     UnhandledWindowsException {
         code: u32,
         address: u64,
+    },
+    UnhandledPosixSignal {
+        signal: i32,
+        code: i32,
+        address: u64,
+        fault_address: u64,
+    },
+    UnhandledPosixException {
+        address: u64,
+        type_name: Option<String>,
     },
     Exited(u32),
     Halted(String),
@@ -213,7 +225,7 @@ impl LoadedFunction {
 
     fn load_from_ram(
         emu: &ZirEmulator,
-        runtime: &windows_seh::Runtime<'_>,
+        page_is_executable: &dyn Fn(u64) -> bool,
         address: u64,
         track_call_sites: bool,
         epoch: u64,
@@ -231,10 +243,7 @@ impl LoadedFunction {
                 if decoded.len() >= max_insns || decoded.contains_key(&pc) {
                     break;
                 }
-                if !runtime
-                    .memory
-                    .page_is_executable(pc, emu.stack_base, emu.heap_cursor)
-                {
+                if !page_is_executable(pc) {
                     break;
                 }
                 let buf = emu.read_memory(pc, 15);
@@ -294,6 +303,7 @@ struct CallFrame {
     resume_pc: Option<u64>,
     caller_sp: Option<u64>,
     windows: Option<windows_seh::Registers>,
+    posix_saved: Option<posix_runtime::SavedRegs>,
 }
 
 enum ReturnDestination {
@@ -348,11 +358,13 @@ pub struct ZirEmulator {
     windows_funclet_depth: usize,
     x86_trap_flag: bool,
     x86_resume_flag: bool,
+    x86_direction_flag: bool,
     x86_dr: [u64; 4],
     x86_dr6: u64,
     x86_dr7: u64,
     pending_dr6_hits: u64,
     win_memory: Option<windows_seh::WinMemoryMap>,
+    posix_memory: Option<posix_runtime::PosixMemoryMap>,
     win_extra_rw: Vec<std::ops::Range<u64>>,
     ram_overlay: BTreeMap<u64, u8>,
     backing: Option<AddressSpace>,
@@ -403,11 +415,13 @@ impl ZirEmulator {
             windows_funclet_depth: 0,
             x86_trap_flag: false,
             x86_resume_flag: false,
+            x86_direction_flag: false,
             x86_dr: [0; 4],
             x86_dr6: 0,
             x86_dr7: 0,
             pending_dr6_hits: 0,
             win_memory: None,
+            posix_memory: None,
             win_extra_rw: Vec::new(),
             ram_overlay: BTreeMap::new(),
             backing: None,
@@ -645,38 +659,62 @@ impl ZirEmulator {
         len: usize,
         access: windows_seh::WinAccess,
     ) -> Result<(), EmuStopReason> {
-        let Some(memory) = &self.win_memory else {
-            return Ok(());
-        };
-        memory
-            .check_access(address, len, access, self.stack_base, self.heap_cursor)
-            .map_err(|fault| match fault {
-                windows_seh::WinMemoryFault::AccessViolation {
-                    operation,
-                    fault_address,
-                } => EmuStopReason::X86AccessViolation {
+        if let Some(memory) = &self.win_memory {
+            memory
+                .check_access(address, len, access, self.stack_base, self.heap_cursor)
+                .map_err(|fault| match fault {
+                    windows_seh::WinMemoryFault::AccessViolation {
+                        operation,
+                        fault_address,
+                    } => EmuStopReason::X86AccessViolation {
+                        address: self.cpu.pc,
+                        fault_address,
+                        operation,
+                    },
+                    windows_seh::WinMemoryFault::GuardPage {
+                        operation,
+                        fault_address,
+                    } => EmuStopReason::X86GuardPage {
+                        address: self.cpu.pc,
+                        fault_address,
+                        operation,
+                    },
+                })?;
+            if access == windows_seh::WinAccess::Write
+                && memory.page_is_executable(address, self.stack_base, self.heap_cursor)
+            {
+                memory.bump_code_epoch();
+            }
+            match access {
+                windows_seh::WinAccess::Read => self.record_hw_data_bp(address, len, false),
+                windows_seh::WinAccess::Write => self.record_hw_data_bp(address, len, true),
+                windows_seh::WinAccess::Execute => {}
+            }
+        } else if let Some(memory) = &self.posix_memory {
+            let posix_access = match access {
+                windows_seh::WinAccess::Read => posix_runtime::PosixAccess::Read,
+                windows_seh::WinAccess::Write => posix_runtime::PosixAccess::Write,
+                windows_seh::WinAccess::Execute => posix_runtime::PosixAccess::Execute,
+            };
+            memory
+                .check_access(
+                    address,
+                    len,
+                    posix_access,
+                    self.stack_base,
+                    self.heap_cursor,
+                )
+                .map_err(|fault| EmuStopReason::UnhandledPosixSignal {
+                    signal: fault.signal,
+                    code: fault.code,
                     address: self.cpu.pc,
-                    fault_address,
-                    operation,
-                },
-                windows_seh::WinMemoryFault::GuardPage {
-                    operation,
-                    fault_address,
-                } => EmuStopReason::X86GuardPage {
-                    address: self.cpu.pc,
-                    fault_address,
-                    operation,
-                },
-            })?;
-        if access == windows_seh::WinAccess::Write
-            && memory.page_is_executable(address, self.stack_base, self.heap_cursor)
-        {
-            memory.bump_code_epoch();
-        }
-        match access {
-            windows_seh::WinAccess::Read => self.record_hw_data_bp(address, len, false),
-            windows_seh::WinAccess::Write => self.record_hw_data_bp(address, len, true),
-            windows_seh::WinAccess::Execute => {}
+                    fault_address: fault.fault_address,
+                })?;
+            if access == windows_seh::WinAccess::Write
+                && memory.page_is_executable(address, self.stack_base, self.heap_cursor)
+            {
+                memory.bump_code_epoch();
+            }
         }
         Ok(())
     }
@@ -1059,6 +1097,156 @@ impl ZirEmulator {
         }
     }
 
+    /// Executes one x86/x86-64 string instruction (`movs`/`stos`/`lods`/`scas`/`cmps`),
+    /// checking read/write access on each element before mutating state.
+    fn exec_x86_string(
+        &mut self,
+        address: u64,
+        op: zeus_ir::X86StringOp,
+        repeat: zeus_ir::X86Repeat,
+        elem_bytes: u8,
+    ) -> StepControl {
+        const MAX_STRING_ITERS: u64 = 1_000_000;
+        let elem_len = usize::from(elem_bytes);
+        if !matches!(elem_bytes, 1 | 2 | 4 | 8) {
+            return StepControl::Stop(EmuStopReason::Halted(format!(
+                "Invalid x86 string element width {elem_bytes} at 0x{address:x}."
+            )));
+        }
+        let (src_reg, dst_reg, cnt_reg, acc_reg, addr_mask) = match self.architecture {
+            Architecture::X86_64 => ("rsi", "rdi", "rcx", "rax", u64::MAX),
+            Architecture::X86 => ("esi", "edi", "ecx", "eax", u64::from(u32::MAX)),
+            _ => {
+                return StepControl::Stop(EmuStopReason::Halted(format!(
+                    "x86 string instruction on unsupported architecture at 0x{address:x}."
+                )));
+            }
+        };
+        let repeated = repeat != zeus_ir::X86Repeat::None;
+        let mut count = if repeated {
+            self.get_reg(cnt_reg) & addr_mask
+        } else {
+            1
+        };
+        if repeated && count == 0 {
+            return StepControl::Next;
+        }
+        if repeated && count > MAX_STRING_ITERS {
+            return StepControl::Stop(EmuStopReason::Halted(format!(
+                "x86 string repeat count {count} exceeded {MAX_STRING_ITERS} at 0x{address:x}."
+            )));
+        }
+
+        let delta: u64 = if self.x86_direction_flag {
+            u64::from(elem_bytes).wrapping_neg()
+        } else {
+            u64::from(elem_bytes)
+        };
+        let mut rsi = self.get_reg(src_reg) & addr_mask;
+        let mut rdi = self.get_reg(dst_reg) & addr_mask;
+
+        let read_le = |emu: &mut Self, ptr: u64| -> Result<u64, EmuStopReason> {
+            emu.check_win_access(ptr, elem_len, windows_seh::WinAccess::Read)?;
+            let mut buf = [0u8; 8];
+            for (i, slot) in buf[..elem_len].iter_mut().enumerate() {
+                *slot = emu.read_byte(ptr.wrapping_add(i as u64));
+            }
+            Ok(u64::from_le_bytes(buf))
+        };
+        let write_le = |emu: &mut Self, ptr: u64, val: u64| -> Result<(), EmuStopReason> {
+            emu.check_win_access(ptr, elem_len, windows_seh::WinAccess::Write)?;
+            emu.write_memory(ptr, &val.to_le_bytes()[..elem_len]);
+            Ok(())
+        };
+
+        while count > 0 {
+            match op {
+                zeus_ir::X86StringOp::Movs => {
+                    let value = match read_le(self, rsi) {
+                        Ok(v) => v,
+                        Err(stop) => return StepControl::Stop(stop),
+                    };
+                    if let Err(stop) = write_le(self, rdi, value) {
+                        return StepControl::Stop(stop);
+                    }
+                    rsi = rsi.wrapping_add(delta) & addr_mask;
+                    rdi = rdi.wrapping_add(delta) & addr_mask;
+                    self.set_reg(src_reg, rsi);
+                    self.set_reg(dst_reg, rdi);
+                }
+                zeus_ir::X86StringOp::Stos => {
+                    let value = self.get_reg(acc_reg);
+                    if let Err(stop) = write_le(self, rdi, value) {
+                        return StepControl::Stop(stop);
+                    }
+                    rdi = rdi.wrapping_add(delta) & addr_mask;
+                    self.set_reg(dst_reg, rdi);
+                }
+                zeus_ir::X86StringOp::Lods => {
+                    let value = match read_le(self, rsi) {
+                        Ok(v) => v,
+                        Err(stop) => return StepControl::Stop(stop),
+                    };
+                    self.write_var(&VarNode::reg(acc_reg, u16::from(elem_bytes)), value);
+                    rsi = rsi.wrapping_add(delta) & addr_mask;
+                    self.set_reg(src_reg, rsi);
+                }
+                zeus_ir::X86StringOp::Scas => {
+                    let acc = self.get_reg(acc_reg);
+                    let mem = match read_le(self, rdi) {
+                        Ok(v) => v,
+                        Err(stop) => return StepControl::Stop(stop),
+                    };
+                    let flags = zeus_ir::x86::FlagOperation::Subtract.evaluate(
+                        acc,
+                        mem,
+                        u16::from(elem_bytes),
+                        0,
+                    );
+                    self.set_reg("x86_flags", flags);
+                    rdi = rdi.wrapping_add(delta) & addr_mask;
+                    self.set_reg(dst_reg, rdi);
+                }
+                zeus_ir::X86StringOp::Cmps => {
+                    let lhs = match read_le(self, rsi) {
+                        Ok(v) => v,
+                        Err(stop) => return StepControl::Stop(stop),
+                    };
+                    let rhs = match read_le(self, rdi) {
+                        Ok(v) => v,
+                        Err(stop) => return StepControl::Stop(stop),
+                    };
+                    let flags = zeus_ir::x86::FlagOperation::Subtract.evaluate(
+                        lhs,
+                        rhs,
+                        u16::from(elem_bytes),
+                        0,
+                    );
+                    self.set_reg("x86_flags", flags);
+                    rsi = rsi.wrapping_add(delta) & addr_mask;
+                    rdi = rdi.wrapping_add(delta) & addr_mask;
+                    self.set_reg(src_reg, rsi);
+                    self.set_reg(dst_reg, rdi);
+                }
+            }
+            count -= 1;
+            if repeated {
+                self.set_reg(cnt_reg, count);
+                if matches!(op, zeus_ir::X86StringOp::Scas | zeus_ir::X86StringOp::Cmps) {
+                    let zf = zeus_ir::x86::Condition::Equal
+                        .evaluate(self.get_reg("x86_flags"))
+                        .unwrap_or(false);
+                    match repeat {
+                        zeus_ir::X86Repeat::Rep | zeus_ir::X86Repeat::Repe if !zf => break,
+                        zeus_ir::X86Repeat::Repne if zf => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        StepControl::Next
+    }
+
     fn exec_vector(&mut self, insn: &ZirInsn) -> Option<StepControl> {
         if insn
             .inputs
@@ -1277,6 +1465,15 @@ impl ZirEmulator {
             Op::X86Breakpoint => StepControl::Stop(EmuStopReason::X86Breakpoint {
                 address: insn.address,
             }),
+            Op::X86Direction(set) => {
+                self.x86_direction_flag = set;
+                StepControl::Next
+            }
+            Op::X86String {
+                op,
+                repeat,
+                elem_bytes,
+            } => self.exec_x86_string(insn.address, op, repeat, elem_bytes),
             Op::Clobber => StepControl::Stop(EmuStopReason::Halted(format!(
                 "Unsupported execution of an abstract clobber at 0x{:x}",
                 insn.address,
@@ -1677,6 +1874,11 @@ impl ZirEmulator {
             if self.call_stubs.contains_key(&addr) {
                 continue;
             }
+            if let Some(os) = posix_runtime::PosixOs::from_layout(&analysis.layout)
+                && posix_runtime::PosixRuntime::is_handled_symbol(&sym.name, os.is_darwin())
+            {
+                continue;
+            }
             let base = sym
                 .name
                 .trim()
@@ -1849,7 +2051,12 @@ impl ZirEmulator {
             })
             .collect();
         let runtime = windows_seh::Runtime::for_images(analysis, modules, self);
+        let posix = runtime
+            .is_none()
+            .then(|| posix_runtime::PosixRuntime::for_analysis(analysis, self))
+            .flatten();
         self.win_memory = runtime.as_ref().map(|rt| rt.memory.clone());
+        self.posix_memory = posix.as_ref().map(|rt| rt.memory.clone());
         if let Some(runtime) = runtime.as_ref() {
             let mut dependencies = windows_image::initialization_order(modules);
             dependencies.retain(|module| module.analysis().layout.pe_is_dll);
@@ -1909,17 +2116,20 @@ impl ZirEmulator {
                 }
             }
         }
-        let stop = self.run_interprocedurally(
+        let stop = self.run_interprocedurally_with_posix(
             analysis,
             entry_addr,
             max_call_depth,
             runtime.as_ref(),
+            posix.as_ref(),
             false,
             None,
         );
         self.win_memory = None;
+        self.posix_memory = None;
         self.x86_trap_flag = false;
         self.x86_resume_flag = false;
+        self.x86_direction_flag = false;
         self.pending_dr6_hits = 0;
         self.x86_dr = [0; 4];
         self.x86_dr6 = 0;
@@ -1987,13 +2197,36 @@ impl ZirEmulator {
         max_call_depth: usize,
         windows: Option<&windows_seh::Runtime<'_>>,
         funclet: bool,
+        escaped: Option<&mut Option<windows_seh::Exception>>,
+    ) -> Result<EmuStopReason, String> {
+        self.run_interprocedurally_with_posix(
+            analysis,
+            entry_addr,
+            max_call_depth,
+            windows,
+            None,
+            funclet,
+            escaped,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_interprocedurally_with_posix(
+        &mut self,
+        analysis: &Analysis,
+        entry_addr: u64,
+        max_call_depth: usize,
+        windows: Option<&windows_seh::Runtime<'_>>,
+        posix: Option<&posix_runtime::PosixRuntime<'_>>,
+        funclet: bool,
         mut escaped: Option<&mut Option<windows_seh::Exception>>,
     ) -> Result<EmuStopReason, String> {
         let mut funcs = BTreeMap::<u64, LoadedFunction>::new();
         let has_x64_return_slot = self.architecture == Architecture::X86_64;
+        let track_call_sites = has_x64_return_slot || posix.is_some();
         let analysis_at =
             |address| windows.map_or(Some(analysis), |runtime| runtime.analysis(address));
-        let detached_entry = |target| {
+        let detached_entry = |emu: &Self, target| {
             let recognized = analysis_at(target).is_some_and(|image| {
                 image
                     .function(target)
@@ -2008,6 +2241,10 @@ impl ZirEmulator {
                 Some(false)
             } else if windows.is_some_and(|runtime| {
                 runtime.relocated_entry(target) || runtime.executable_entry(target)
+            }) || posix.is_some_and(|runtime| {
+                runtime
+                    .memory
+                    .page_is_executable(target, emu.stack_base, emu.heap_cursor)
             }) {
                 Some(true)
             } else {
@@ -2019,8 +2256,12 @@ impl ZirEmulator {
                               funcs: &mut BTreeMap<u64, LoadedFunction>,
                               metadata_entry: bool|
          -> Result<(), String> {
-            let epoch = windows.map_or(0, |runtime| runtime.memory.code_epoch());
-            let overridden = windows.is_some_and(|r| r.memory.is_overridden(address));
+            let epoch = windows
+                .map(|runtime| runtime.memory.code_epoch())
+                .or_else(|| posix.map(|runtime| runtime.memory.code_epoch()))
+                .unwrap_or(0);
+            let overridden = windows.is_some_and(|r| r.memory.is_overridden(address))
+                || posix.is_some_and(|r| r.memory.is_overridden(address));
             let stale = funcs
                 .get(&address)
                 .is_some_and(|loaded| loaded.epoch != epoch && (loaded.epoch != 0 || overridden));
@@ -2034,11 +2275,37 @@ impl ZirEmulator {
                         .memory
                         .page_is_executable(address, emu.stack_base, emu.heap_cursor)
                 {
+                    let is_exec = |addr| {
+                        runtime
+                            .memory
+                            .page_is_executable(addr, emu.stack_base, emu.heap_cursor)
+                    };
                     entry.insert(LoadedFunction::load_from_ram(
                         emu,
-                        runtime,
+                        &is_exec,
                         address,
-                        has_x64_return_slot,
+                        track_call_sites,
+                        epoch,
+                    )?);
+                } else if let Some(runtime) = posix
+                    && (overridden
+                        || analysis_at(address)
+                            .and_then(|a| a.function(address))
+                            .is_none())
+                    && runtime
+                        .memory
+                        .page_is_executable(address, emu.stack_base, emu.heap_cursor)
+                {
+                    let is_exec = |addr| {
+                        runtime
+                            .memory
+                            .page_is_executable(addr, emu.stack_base, emu.heap_cursor)
+                    };
+                    entry.insert(LoadedFunction::load_from_ram(
+                        emu,
+                        &is_exec,
+                        address,
+                        track_call_sites,
                         epoch,
                     )?);
                 } else {
@@ -2047,7 +2314,7 @@ impl ZirEmulator {
                     entry.insert(LoadedFunction::load(
                         analysis,
                         address,
-                        has_x64_return_slot,
+                        track_call_sites,
                         metadata_entry,
                     )?);
                 }
@@ -2288,6 +2555,7 @@ impl ZirEmulator {
                     callers.push(CallFrame {
                         func_addr: catch.function,
                         windows: Some(catch.registers.clone()),
+                        posix_saved: None,
                         caller_sp: None,
                         resume_pc: Some(catch.control_pc),
                         saved_temps: std::mem::take(&mut emu.temps),
@@ -2302,6 +2570,117 @@ impl ZirEmulator {
             };
             resume_windows_frame(emu, runtime, callers, funcs, function, target)
         };
+        let jump_posix_pc = |emu: &mut Self,
+                             runtime: &posix_runtime::PosixRuntime<'_>,
+                             function: u64,
+                             funcs: &mut BTreeMap<u64, LoadedFunction>,
+                             next_pc: u64|
+         -> Result<(u64, usize, usize), EmuStopReason> {
+            let epoch = runtime.memory.code_epoch();
+            let overridden = runtime.memory.is_overridden(next_pc);
+            if let Some((block, index)) = funcs
+                .get(&function)
+                .filter(|func| func.epoch == epoch || (!overridden && func.epoch == 0))
+                .and_then(|func| func.position(next_pc))
+            {
+                return Ok((function, block, index));
+            }
+            if !overridden && let Some(target_fn) = runtime.root.function(next_pc) {
+                let start = target_fn.start;
+                cache_function(emu, start, funcs, false).map_err(EmuStopReason::Halted)?;
+                if let Some((block, index)) = funcs[&start].position(next_pc) {
+                    return Ok((start, block, index));
+                }
+            }
+            if runtime
+                .memory
+                .page_is_executable(next_pc, emu.stack_base, emu.heap_cursor)
+            {
+                if let Some((block, index)) = funcs
+                    .get(&next_pc)
+                    .filter(|func| func.epoch == epoch)
+                    .and_then(|func| func.position(next_pc))
+                {
+                    return Ok((next_pc, block, index));
+                }
+                let is_exec = |addr| {
+                    runtime
+                        .memory
+                        .page_is_executable(addr, emu.stack_base, emu.heap_cursor)
+                };
+                if funcs.get(&function).is_some_and(|func| {
+                    func.epoch != epoch
+                        && (func.epoch != 0 || runtime.memory.is_overridden(function))
+                }) && next_pc >= function
+                    && next_pc < function.saturating_add(0x4000)
+                    && let Ok(reloaded) = LoadedFunction::load_from_ram(
+                        emu,
+                        &is_exec,
+                        function,
+                        track_call_sites,
+                        epoch,
+                    )
+                    && let Some((block, index)) = reloaded.position(next_pc)
+                {
+                    funcs.insert(function, reloaded);
+                    return Ok((function, block, index));
+                }
+                let loaded =
+                    LoadedFunction::load_from_ram(emu, &is_exec, next_pc, track_call_sites, epoch)
+                        .map_err(EmuStopReason::Halted)?;
+                let entry = loaded.code.entry;
+                funcs.insert(next_pc, loaded);
+                return Ok((next_pc, entry, 0));
+            }
+            Err(EmuStopReason::UnhandledPosixSignal {
+                signal: runtime.os.sig_segv(),
+                code: 1,
+                address: next_pc,
+                fault_address: next_pc,
+            })
+        };
+        let deliver_posix_fault = |emu: &mut Self,
+                                   runtime: &posix_runtime::PosixRuntime<'_>,
+                                   function: u64,
+                                   fault: posix_runtime::PosixFault,
+                                   fault_pc: u64,
+                                   funcs: &mut BTreeMap<u64, LoadedFunction>|
+         -> Result<(u64, usize, usize), EmuStopReason> {
+            let Some(next_pc) = runtime.dispatch_signal(emu, max_call_depth, fault, fault_pc)?
+            else {
+                return Err(EmuStopReason::UnhandledPosixSignal {
+                    signal: fault.signal,
+                    code: fault.code,
+                    address: fault_pc,
+                    fault_address: fault.fault_address,
+                });
+            };
+            jump_posix_pc(emu, runtime, function, funcs, next_pc)
+        };
+        let deliver_posix_catch = |emu: &mut Self,
+                                   runtime: &posix_runtime::PosixRuntime<'_>,
+                                   transfer: posix_runtime::CatchTransfer,
+                                   callers: &mut Vec<CallFrame>,
+                                   funcs: &mut BTreeMap<u64, LoadedFunction>|
+         -> Result<(u64, usize, usize), EmuStopReason> {
+            CallFrame::unwind_to(emu, callers, transfer.depth);
+            if let Some(saved) = transfer.saved_regs {
+                saved.restore(emu);
+            }
+            match runtime.os.arch() {
+                Architecture::Arm64 => {
+                    emu.set_reg("x0", transfer.header_addr);
+                    emu.set_reg("x1", transfer.selector);
+                }
+                Architecture::X86_64 => {
+                    emu.set_reg("rax", transfer.header_addr);
+                    emu.set_reg("rdx", transfer.selector);
+                }
+                _ => {}
+            }
+            emu.invalidate_flags();
+            jump_posix_pc(emu, runtime, transfer.function, funcs, transfer.landing_pad)
+        };
         struct InsnCheckpoint {
             address: u64,
             cpu: CpuState,
@@ -2309,6 +2688,7 @@ impl ZirEmulator {
             register_upper_lanes: BTreeMap<String, [u64; 2]>,
             x86_trap_flag: bool,
             x86_resume_flag: bool,
+            x86_direction_flag: bool,
             pending_dr6_hits: u64,
         }
         let fault_info = |reason: &EmuStopReason| -> Option<(u32, u64, Vec<u64>)> {
@@ -2378,76 +2758,107 @@ impl ZirEmulator {
                 self.cpu.pc = insn.address;
                 break EmuStopReason::BreakpointHit(insn.address);
             }
-            if let Some(runtime) = windows
-                && last_insn_addr != Some(insn.address)
-            {
-                let exec_hits = if !self.x86_resume_flag {
-                    self.match_hw_exec_bp(insn.address)
-                } else {
-                    0
-                };
-                if trap_armed || self.pending_dr6_hits != 0 || exec_hits != 0 {
-                    let tf_bit = if trap_armed { 0x4000 } else { 0 };
-                    self.x86_dr6 =
-                        (self.x86_dr6 & !0x400f) | self.pending_dr6_hits | exec_hits | tf_bit;
-                    trap_armed = false;
-                    self.x86_trap_flag = false;
-                    self.pending_dr6_hits = 0;
-                    self.x86_resume_flag = false;
-                    last_insn_addr = None;
-                    checkpoint = None;
-                    self.cpu.pc = insn.address;
-                    let raise = windows_seh::RaiseSite {
-                        function: cur_func_addr,
-                        address: insn.address,
-                        control_pc: insn.address,
-                        kind: windows_seh::RaiseKind::Hardware {
-                            code: 0x8000_0004,
-                            arguments: Vec::new(),
-                        },
+            if (windows.is_some() || posix.is_some()) && last_insn_addr != Some(insn.address) {
+                if let Some(runtime) = windows {
+                    let exec_hits = if !self.x86_resume_flag {
+                        self.match_hw_exec_bp(insn.address)
+                    } else {
+                        0
                     };
-                    match deliver_exception(
-                        self,
-                        runtime,
-                        raise,
-                        &mut call_stack,
-                        &mut funcs,
-                        escaped.as_deref_mut(),
-                    ) {
-                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
-                        Err(reason) => break reason,
+                    if trap_armed || self.pending_dr6_hits != 0 || exec_hits != 0 {
+                        let tf_bit = if trap_armed { 0x4000 } else { 0 };
+                        self.x86_dr6 =
+                            (self.x86_dr6 & !0x400f) | self.pending_dr6_hits | exec_hits | tf_bit;
+                        trap_armed = false;
+                        self.x86_trap_flag = false;
+                        self.pending_dr6_hits = 0;
+                        self.x86_resume_flag = false;
+                        last_insn_addr = None;
+                        checkpoint = None;
+                        self.cpu.pc = insn.address;
+                        let raise = windows_seh::RaiseSite {
+                            function: cur_func_addr,
+                            address: insn.address,
+                            control_pc: insn.address,
+                            kind: windows_seh::RaiseKind::Hardware {
+                                code: 0x8000_0004,
+                                arguments: Vec::new(),
+                            },
+                        };
+                        match deliver_exception(
+                            self,
+                            runtime,
+                            raise,
+                            &mut call_stack,
+                            &mut funcs,
+                            escaped.as_deref_mut(),
+                        ) {
+                            Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                            Err(reason) => break reason,
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 self.cpu.pc = insn.address;
                 if let Err(stop) =
                     self.check_win_access(insn.address, 1, windows_seh::WinAccess::Execute)
                 {
-                    let Some((code, address, arguments)) = fault_info(&stop) else {
-                        break stop;
-                    };
-                    trap_armed = false;
-                    last_insn_addr = None;
-                    checkpoint = None;
-                    self.cpu.pc = address;
-                    let raise = windows_seh::RaiseSite {
-                        function: cur_func_addr,
-                        address,
-                        control_pc: address,
-                        kind: windows_seh::RaiseKind::Hardware { code, arguments },
-                    };
-                    match deliver_exception(
-                        self,
-                        runtime,
-                        raise,
-                        &mut call_stack,
-                        &mut funcs,
-                        escaped.as_deref_mut(),
-                    ) {
-                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
-                        Err(reason) => break reason,
+                    if let Some(runtime) = windows {
+                        let Some((code, address, arguments)) = fault_info(&stop) else {
+                            break stop;
+                        };
+                        trap_armed = false;
+                        last_insn_addr = None;
+                        checkpoint = None;
+                        self.cpu.pc = address;
+                        let raise = windows_seh::RaiseSite {
+                            function: cur_func_addr,
+                            address,
+                            control_pc: address,
+                            kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                        };
+                        match deliver_exception(
+                            self,
+                            runtime,
+                            raise,
+                            &mut call_stack,
+                            &mut funcs,
+                            escaped.as_deref_mut(),
+                        ) {
+                            Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                            Err(reason) => break reason,
+                        }
+                        continue;
+                    } else if let Some(runtime) = posix {
+                        let fault = match stop {
+                            EmuStopReason::UnhandledPosixSignal {
+                                signal,
+                                code,
+                                fault_address,
+                                ..
+                            } => posix_runtime::PosixFault {
+                                signal,
+                                code,
+                                fault_address,
+                            },
+                            other => break other,
+                        };
+                        trap_armed = false;
+                        last_insn_addr = None;
+                        checkpoint = None;
+                        match deliver_posix_fault(
+                            self,
+                            runtime,
+                            cur_func_addr,
+                            fault,
+                            insn.address,
+                            &mut funcs,
+                        ) {
+                            Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                            Err(reason) => break reason,
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 checkpoint = Some(InsnCheckpoint {
                     address: insn.address,
@@ -2456,11 +2867,14 @@ impl ZirEmulator {
                     register_upper_lanes: self.register_upper_lanes.clone(),
                     x86_trap_flag: self.x86_trap_flag,
                     x86_resume_flag: self.x86_resume_flag,
+                    x86_direction_flag: self.x86_direction_flag,
                     pending_dr6_hits: self.pending_dr6_hits,
                 });
-                self.x86_resume_flag = false;
-                if self.x86_trap_flag {
-                    trap_armed = true;
+                if windows.is_some() {
+                    self.x86_resume_flag = false;
+                    if self.x86_trap_flag {
+                        trap_armed = true;
+                    }
                 }
                 last_insn_addr = Some(insn.address);
             }
@@ -2478,43 +2892,87 @@ impl ZirEmulator {
                     Some(v) => match self.try_read_var(v) {
                         Ok(val) => val,
                         Err(reason) => {
-                            let Some((code, fault_insn, arguments)) = fault_info(&reason) else {
-                                break reason;
-                            };
-                            let Some(runtime) = windows else {
-                                break reason;
-                            };
-                            if let Some(cp) = checkpoint.take()
-                                && cp.address == fault_insn
-                            {
-                                self.cpu = cp.cpu;
-                                self.register_high_halves = cp.register_high_halves;
-                                self.register_upper_lanes = cp.register_upper_lanes;
-                                self.x86_trap_flag = cp.x86_trap_flag;
-                                self.x86_resume_flag = cp.x86_resume_flag;
-                                self.pending_dr6_hits = cp.pending_dr6_hits;
+                            if let Some(runtime) = windows {
+                                let Some((code, fault_insn, arguments)) = fault_info(&reason)
+                                else {
+                                    break reason;
+                                };
+                                if let Some(cp) = checkpoint.take()
+                                    && cp.address == fault_insn
+                                {
+                                    self.cpu = cp.cpu;
+                                    self.register_high_halves = cp.register_high_halves;
+                                    self.register_upper_lanes = cp.register_upper_lanes;
+                                    self.x86_trap_flag = cp.x86_trap_flag;
+                                    self.x86_resume_flag = cp.x86_resume_flag;
+                                    self.x86_direction_flag = cp.x86_direction_flag;
+                                    self.pending_dr6_hits = cp.pending_dr6_hits;
+                                }
+                                self.cpu.pc = fault_insn;
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                let raise = windows_seh::RaiseSite {
+                                    function: cur_func_addr,
+                                    address: fault_insn,
+                                    control_pc: fault_insn,
+                                    kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                                };
+                                match deliver_exception(
+                                    self,
+                                    runtime,
+                                    raise,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    escaped.as_deref_mut(),
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            } else if let Some(runtime) = posix {
+                                let (fault, fault_pc) = match reason {
+                                    EmuStopReason::UnhandledPosixSignal {
+                                        signal,
+                                        code,
+                                        fault_address,
+                                        ..
+                                    } => (
+                                        posix_runtime::PosixFault {
+                                            signal,
+                                            code,
+                                            fault_address,
+                                        },
+                                        insn.address,
+                                    ),
+                                    _ => match runtime.fault_to_signal(&reason) {
+                                        Some(pair) => pair,
+                                        None => break reason,
+                                    },
+                                };
+                                if let Some(cp) = checkpoint.take()
+                                    && cp.address == insn.address
+                                {
+                                    self.cpu = cp.cpu;
+                                    self.register_high_halves = cp.register_high_halves;
+                                    self.register_upper_lanes = cp.register_upper_lanes;
+                                }
+                                self.cpu.pc = fault_pc;
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                match deliver_posix_fault(
+                                    self,
+                                    runtime,
+                                    cur_func_addr,
+                                    fault,
+                                    fault_pc,
+                                    &mut funcs,
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
                             }
-                            self.cpu.pc = fault_insn;
-                            trap_armed = false;
-                            last_insn_addr = None;
-                            let raise = windows_seh::RaiseSite {
-                                function: cur_func_addr,
-                                address: fault_insn,
-                                control_pc: fault_insn,
-                                kind: windows_seh::RaiseKind::Hardware { code, arguments },
-                            };
-                            match deliver_exception(
-                                self,
-                                runtime,
-                                raise,
-                                &mut call_stack,
-                                &mut funcs,
-                                escaped.as_deref_mut(),
-                            ) {
-                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
-                                Err(reason) => break reason,
-                            }
-                            continue;
+                            break reason;
                         }
                     },
                     None => 0,
@@ -3008,12 +3466,80 @@ impl ZirEmulator {
                         }
                     }
                 }
-                if let Some(detached) = detached_entry(target) {
+                if let Some(runtime) = posix
+                    && let Some(imp) = runtime.import(target)
+                {
+                    let step = match runtime.run_import(
+                        self,
+                        imp,
+                        insn.address,
+                        cur_func_addr,
+                        &call_stack,
+                        max_call_depth,
+                    ) {
+                        Ok(step) => step,
+                        Err(reason) => break reason,
+                    };
+                    last_insn_addr = None;
+                    checkpoint = None;
+                    match step {
+                        posix_runtime::ImportOutcome::Exit(code) => {
+                            break EmuStopReason::Exited(code);
+                        }
+                        posix_runtime::ImportOutcome::Return(value) => {
+                            self.invalidate_flags();
+                            if let Some(out) = &insn.output {
+                                self.write_var(out, value);
+                            } else {
+                                let ret_reg = self.return_register_name();
+                                self.set_reg(ret_reg, value);
+                            }
+                            insn_idx += 1;
+                        }
+                        posix_runtime::ImportOutcome::Transfer(transfer) => {
+                            match deliver_posix_catch(
+                                self,
+                                runtime,
+                                transfer,
+                                &mut call_stack,
+                                &mut funcs,
+                            ) {
+                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                Err(reason) => break reason,
+                            }
+                        }
+                        posix_runtime::ImportOutcome::RaiseFault(fault) => {
+                            self.invalidate_flags();
+                            if let Some(out) = &insn.output {
+                                self.write_var(out, 0);
+                            } else {
+                                let ret_reg = self.return_register_name();
+                                self.set_reg(ret_reg, 0);
+                            }
+                            let next_addr =
+                                resume_pc.unwrap_or_else(|| insn.address.wrapping_add(4));
+                            match deliver_posix_fault(
+                                self,
+                                runtime,
+                                cur_func_addr,
+                                fault,
+                                next_addr,
+                                &mut funcs,
+                            ) {
+                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                Err(reason) => break reason,
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(detached) = detached_entry(self, target) {
                     if call_stack.len() >= max_call_depth {
                         break EmuStopReason::Halted(format!(
                             "Call-depth limit reached entering 0x{target:X}."
                         ));
                     }
+                    let posix_saved = posix.and_then(|_| posix_runtime::SavedRegs::read(self));
                     cache_function(self, target, &mut funcs, detached).map_err(|error| {
                         format!("Could not lift callee at 0x{target:X}. {error}")
                     })?;
@@ -3033,33 +3559,62 @@ impl ZirEmulator {
                         if let Err(stop) =
                             self.check_win_access(sp, 8, windows_seh::WinAccess::Write)
                         {
-                            let Some(runtime) = windows else {
-                                break stop;
-                            };
-                            let Some((code, fault_insn, arguments)) = fault_info(&stop) else {
-                                break stop;
-                            };
-                            trap_armed = false;
-                            last_insn_addr = None;
-                            checkpoint = None;
-                            let raise = windows_seh::RaiseSite {
-                                function: cur_func_addr,
-                                address: fault_insn,
-                                control_pc: fault_insn,
-                                kind: windows_seh::RaiseKind::Hardware { code, arguments },
-                            };
-                            match deliver_exception(
-                                self,
-                                runtime,
-                                raise,
-                                &mut call_stack,
-                                &mut funcs,
-                                escaped.as_deref_mut(),
-                            ) {
-                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
-                                Err(reason) => break reason,
+                            if let Some(runtime) = windows {
+                                let Some((code, fault_insn, arguments)) = fault_info(&stop) else {
+                                    break stop;
+                                };
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                let raise = windows_seh::RaiseSite {
+                                    function: cur_func_addr,
+                                    address: fault_insn,
+                                    control_pc: fault_insn,
+                                    kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                                };
+                                match deliver_exception(
+                                    self,
+                                    runtime,
+                                    raise,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    escaped.as_deref_mut(),
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            } else if let Some(runtime) = posix {
+                                let EmuStopReason::UnhandledPosixSignal {
+                                    signal,
+                                    code,
+                                    fault_address,
+                                    ..
+                                } = stop
+                                else {
+                                    break stop;
+                                };
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                match deliver_posix_fault(
+                                    self,
+                                    runtime,
+                                    cur_func_addr,
+                                    posix_runtime::PosixFault {
+                                        signal,
+                                        code,
+                                        fault_address,
+                                    },
+                                    insn.address,
+                                    &mut funcs,
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
                             }
-                            continue;
+                            break stop;
                         }
                         self.set_reg("rsp", sp);
                         self.seed_memory(sp, &pc.to_le_bytes());
@@ -3078,6 +3633,7 @@ impl ZirEmulator {
                         resume_pc,
                         caller_sp,
                         windows: before,
+                        posix_saved,
                     });
                     self.entry_sp = Some(self.get_reg(stack_register(self.architecture)));
                     cur_func_addr = target;
@@ -3085,6 +3641,120 @@ impl ZirEmulator {
                     insn_idx = 0;
                     last_insn_addr = None;
                     continue;
+                }
+                if let Some(runtime) = posix
+                    && (target == 0
+                        || !runtime.memory.page_is_executable(
+                            target,
+                            self.stack_base,
+                            self.heap_cursor,
+                        ))
+                {
+                    if runtime.is_external_symbol(target) {
+                        self.invalidate_flags();
+                        if let Some(out) = &insn.output {
+                            self.write_var(out, 0);
+                        } else {
+                            let ret_reg = self.return_register_name();
+                            self.set_reg(ret_reg, 0);
+                        }
+                        insn_idx += 1;
+                        continue;
+                    }
+                    if let Err(fault) = runtime.memory.check_access(
+                        target,
+                        1,
+                        posix_runtime::PosixAccess::Execute,
+                        self.stack_base,
+                        self.heap_cursor,
+                    ) {
+                        if call_stack.len() >= max_call_depth {
+                            break EmuStopReason::Halted(format!(
+                                "Call-depth limit reached entering 0x{target:X}."
+                            ));
+                        }
+                        let posix_saved = posix_runtime::SavedRegs::read(self);
+                        let caller_sp = has_x64_return_slot.then(|| self.get_reg("rsp"));
+                        if let Some(caller_sp) = caller_sp {
+                            let Some(pc) = resume_pc else {
+                                break EmuStopReason::Halted(
+                                    "Missing x86-64 call continuation.".into(),
+                                );
+                            };
+                            let Some(sp) = caller_sp.checked_sub(8) else {
+                                break EmuStopReason::Halted(
+                                    "x86-64 return slot is outside guest memory.".into(),
+                                );
+                            };
+                            if let Err(stop) =
+                                self.check_win_access(sp, 8, windows_seh::WinAccess::Write)
+                            {
+                                let EmuStopReason::UnhandledPosixSignal {
+                                    signal,
+                                    code,
+                                    fault_address,
+                                    ..
+                                } = stop
+                                else {
+                                    break stop;
+                                };
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                match deliver_posix_fault(
+                                    self,
+                                    runtime,
+                                    cur_func_addr,
+                                    posix_runtime::PosixFault {
+                                        signal,
+                                        code,
+                                        fault_address,
+                                    },
+                                    insn.address,
+                                    &mut funcs,
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
+                            self.set_reg("rsp", sp);
+                            self.seed_memory(sp, &pc.to_le_bytes());
+                        }
+                        call_stack.push(CallFrame {
+                            func_addr: cur_func_addr,
+                            return_to: ReturnDestination::Native {
+                                block_id,
+                                insn_idx: insn_idx + 1,
+                                output: insn.output.clone(),
+                            },
+                            saved_temps: std::mem::take(&mut self.temps),
+                            saved_temp_high_halves: std::mem::take(&mut self.temp_high_halves),
+                            saved_temp_upper_lanes: std::mem::take(&mut self.temp_upper_lanes),
+                            entry_sp: self.entry_sp,
+                            resume_pc,
+                            caller_sp,
+                            windows: None,
+                            posix_saved,
+                        });
+                        self.entry_sp = Some(self.get_reg(stack_register(self.architecture)));
+                        trap_armed = false;
+                        last_insn_addr = None;
+                        checkpoint = None;
+                        self.cpu.pc = target;
+                        match deliver_posix_fault(
+                            self,
+                            runtime,
+                            cur_func_addr,
+                            fault,
+                            target,
+                            &mut funcs,
+                        ) {
+                            Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                            Err(reason) => break reason,
+                        }
+                        continue;
+                    }
                 }
                 if let Some(runtime) = windows {
                     if call_stack.len() >= max_call_depth {
@@ -3137,11 +3807,18 @@ impl ZirEmulator {
                             .get(&target)
                             .is_none_or(|loaded| loaded.epoch != epoch)
                         {
+                            let is_exec = |addr| {
+                                runtime.memory.page_is_executable(
+                                    addr,
+                                    self.stack_base,
+                                    self.heap_cursor,
+                                )
+                            };
                             match LoadedFunction::load_from_ram(
                                 self,
-                                runtime,
+                                &is_exec,
                                 target,
-                                has_x64_return_slot,
+                                track_call_sites,
                                 epoch,
                             ) {
                                 Ok(loaded) => {
@@ -3166,6 +3843,7 @@ impl ZirEmulator {
                             resume_pc,
                             caller_sp: Some(caller_sp),
                             windows: Some(before),
+                            posix_saved: None,
                         });
                         self.entry_sp = Some(sp);
                         cur_func_addr = target;
@@ -3190,6 +3868,7 @@ impl ZirEmulator {
                         resume_pc,
                         caller_sp: Some(caller_sp),
                         windows: Some(before),
+                        posix_saved: None,
                     });
                     self.entry_sp = Some(sp);
                     trap_armed = false;
@@ -3253,43 +3932,87 @@ impl ZirEmulator {
                     Some(v) => match self.try_read_var(v) {
                         Ok(val) => val,
                         Err(reason) => {
-                            let Some((code, fault_insn, arguments)) = fault_info(&reason) else {
-                                break reason;
-                            };
-                            let Some(runtime) = windows else {
-                                break reason;
-                            };
-                            if let Some(cp) = checkpoint.take()
-                                && cp.address == fault_insn
-                            {
-                                self.cpu = cp.cpu;
-                                self.register_high_halves = cp.register_high_halves;
-                                self.register_upper_lanes = cp.register_upper_lanes;
-                                self.x86_trap_flag = cp.x86_trap_flag;
-                                self.x86_resume_flag = cp.x86_resume_flag;
-                                self.pending_dr6_hits = cp.pending_dr6_hits;
+                            if let Some(runtime) = windows {
+                                let Some((code, fault_insn, arguments)) = fault_info(&reason)
+                                else {
+                                    break reason;
+                                };
+                                if let Some(cp) = checkpoint.take()
+                                    && cp.address == fault_insn
+                                {
+                                    self.cpu = cp.cpu;
+                                    self.register_high_halves = cp.register_high_halves;
+                                    self.register_upper_lanes = cp.register_upper_lanes;
+                                    self.x86_trap_flag = cp.x86_trap_flag;
+                                    self.x86_resume_flag = cp.x86_resume_flag;
+                                    self.x86_direction_flag = cp.x86_direction_flag;
+                                    self.pending_dr6_hits = cp.pending_dr6_hits;
+                                }
+                                self.cpu.pc = fault_insn;
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                let raise = windows_seh::RaiseSite {
+                                    function: cur_func_addr,
+                                    address: fault_insn,
+                                    control_pc: fault_insn,
+                                    kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                                };
+                                match deliver_exception(
+                                    self,
+                                    runtime,
+                                    raise,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    escaped.as_deref_mut(),
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            } else if let Some(runtime) = posix {
+                                let (fault, fault_pc) = match reason {
+                                    EmuStopReason::UnhandledPosixSignal {
+                                        signal,
+                                        code,
+                                        fault_address,
+                                        ..
+                                    } => (
+                                        posix_runtime::PosixFault {
+                                            signal,
+                                            code,
+                                            fault_address,
+                                        },
+                                        insn.address,
+                                    ),
+                                    _ => match runtime.fault_to_signal(&reason) {
+                                        Some(pair) => pair,
+                                        None => break reason,
+                                    },
+                                };
+                                if let Some(cp) = checkpoint.take()
+                                    && cp.address == insn.address
+                                {
+                                    self.cpu = cp.cpu;
+                                    self.register_high_halves = cp.register_high_halves;
+                                    self.register_upper_lanes = cp.register_upper_lanes;
+                                }
+                                self.cpu.pc = fault_pc;
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                match deliver_posix_fault(
+                                    self,
+                                    runtime,
+                                    cur_func_addr,
+                                    fault,
+                                    fault_pc,
+                                    &mut funcs,
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
                             }
-                            self.cpu.pc = fault_insn;
-                            trap_armed = false;
-                            last_insn_addr = None;
-                            let raise = windows_seh::RaiseSite {
-                                function: cur_func_addr,
-                                address: fault_insn,
-                                control_pc: fault_insn,
-                                kind: windows_seh::RaiseKind::Hardware { code, arguments },
-                            };
-                            match deliver_exception(
-                                self,
-                                runtime,
-                                raise,
-                                &mut call_stack,
-                                &mut funcs,
-                                escaped.as_deref_mut(),
-                            ) {
-                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
-                                Err(reason) => break reason,
-                            }
-                            continue;
+                            break reason;
                         }
                     },
                     None => self.get_reg(self.return_register_name()),
@@ -3329,44 +4052,95 @@ impl ZirEmulator {
                     | EmuStopReason::X86InvalidOpcode { .. }
                     | EmuStopReason::X86Breakpoint { .. }
                     | EmuStopReason::X86AccessViolation { .. }
-                    | EmuStopReason::X86GuardPage { .. }),
+                    | EmuStopReason::X86GuardPage { .. }
+                    | EmuStopReason::UnhandledPosixSignal { .. }),
                 ) => {
-                    let Some(runtime) = windows else {
+                    if let Some(runtime) = windows {
+                        let (code, address, arguments) =
+                            fault_info(&reason).expect("matched fault");
+                        if let Some(cp) = checkpoint.take()
+                            && cp.address == address
+                        {
+                            self.cpu = cp.cpu;
+                            self.register_high_halves = cp.register_high_halves;
+                            self.register_upper_lanes = cp.register_upper_lanes;
+                            self.x86_trap_flag = cp.x86_trap_flag;
+                            self.x86_resume_flag = cp.x86_resume_flag;
+                            self.x86_direction_flag = cp.x86_direction_flag;
+                            self.pending_dr6_hits = cp.pending_dr6_hits;
+                        }
+                        self.cpu.pc = address;
+                        trap_armed = false;
+                        last_insn_addr = None;
+                        let raise = windows_seh::RaiseSite {
+                            function: cur_func_addr,
+                            address,
+                            control_pc: address,
+                            kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                        };
+                        match deliver_exception(
+                            self,
+                            runtime,
+                            raise,
+                            &mut call_stack,
+                            &mut funcs,
+                            escaped.as_deref_mut(),
+                        ) {
+                            Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                            Err(reason) => break reason,
+                        }
+                    } else if let Some(runtime) = posix {
+                        let (fault, fault_pc) = match reason {
+                            EmuStopReason::UnhandledPosixSignal {
+                                signal,
+                                code,
+                                address,
+                                fault_address,
+                            } => (
+                                posix_runtime::PosixFault {
+                                    signal,
+                                    code,
+                                    fault_address,
+                                },
+                                address,
+                            ),
+                            _ => match runtime.fault_to_signal(&reason) {
+                                Some(pair) => pair,
+                                None => break reason,
+                            },
+                        };
+                        if let Some(cp) = checkpoint.take()
+                            && cp.address == insn.address
+                        {
+                            self.cpu = cp.cpu;
+                            self.register_high_halves = cp.register_high_halves;
+                            self.register_upper_lanes = cp.register_upper_lanes;
+                        }
+                        self.cpu.pc = fault_pc;
+                        trap_armed = false;
+                        last_insn_addr = None;
+                        match deliver_posix_fault(
+                            self,
+                            runtime,
+                            cur_func_addr,
+                            fault,
+                            fault_pc,
+                            &mut funcs,
+                        ) {
+                            Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                            Err(reason) => break reason,
+                        }
+                    } else {
                         break reason;
-                    };
-                    let (code, address, arguments) = fault_info(&reason).expect("matched fault");
-                    if let Some(cp) = checkpoint.take()
-                        && cp.address == address
-                    {
-                        self.cpu = cp.cpu;
-                        self.register_high_halves = cp.register_high_halves;
-                        self.register_upper_lanes = cp.register_upper_lanes;
-                        self.x86_trap_flag = cp.x86_trap_flag;
-                        self.x86_resume_flag = cp.x86_resume_flag;
-                        self.pending_dr6_hits = cp.pending_dr6_hits;
-                    }
-                    self.cpu.pc = address;
-                    trap_armed = false;
-                    last_insn_addr = None;
-                    let raise = windows_seh::RaiseSite {
-                        function: cur_func_addr,
-                        address,
-                        control_pc: address,
-                        kind: windows_seh::RaiseKind::Hardware { code, arguments },
-                    };
-                    match deliver_exception(
-                        self,
-                        runtime,
-                        raise,
-                        &mut call_stack,
-                        &mut funcs,
-                        escaped.as_deref_mut(),
-                    ) {
-                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
-                        Err(reason) => break reason,
                     }
                 }
                 StepControl::Stop(EmuStopReason::UnresolvedBranch(target)) => {
+                    if let Some((next_block, next_idx)) = funcs[&cur_func_addr].position(target) {
+                        block_id = next_block;
+                        insn_idx = next_idx;
+                        last_insn_addr = None;
+                        continue;
+                    }
                     let target =
                         windows.map_or(target, |runtime| runtime.import_target(self, target));
                     if let Some(stub) = self.call_stubs.get(&target).cloned() {
@@ -3701,7 +4475,76 @@ impl ZirEmulator {
                             _ => {}
                         }
                     }
-                    let Some(detached) = detached_entry(target) else {
+                    if let Some(runtime) = posix
+                        && let Some(imp) = runtime.import(target)
+                    {
+                        let step = match runtime.run_import(
+                            self,
+                            imp,
+                            insn.address,
+                            cur_func_addr,
+                            &call_stack,
+                            max_call_depth,
+                        ) {
+                            Ok(step) => step,
+                            Err(reason) => break reason,
+                        };
+                        last_insn_addr = None;
+                        checkpoint = None;
+                        match step {
+                            posix_runtime::ImportOutcome::Exit(code) => {
+                                break EmuStopReason::Exited(code);
+                            }
+                            posix_runtime::ImportOutcome::Return(value) => {
+                                self.invalidate_flags();
+                                if let Some(frame) = call_stack.pop() {
+                                    match resume(self, frame, &mut call_stack, &mut funcs, value) {
+                                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                        Err(reason) => break reason,
+                                    }
+                                    continue;
+                                }
+                                let ret_reg = self.return_register_name();
+                                self.set_reg(ret_reg, value);
+                                break EmuStopReason::Returned(value);
+                            }
+                            posix_runtime::ImportOutcome::Transfer(transfer) => {
+                                match deliver_posix_catch(
+                                    self,
+                                    runtime,
+                                    transfer,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
+                            posix_runtime::ImportOutcome::RaiseFault(fault) => {
+                                self.invalidate_flags();
+                                let ret_reg = self.return_register_name();
+                                self.set_reg(ret_reg, 0);
+                                let ret_addr = call_stack
+                                    .last()
+                                    .and_then(|c| c.resume_pc)
+                                    .unwrap_or(self.cpu.pc);
+                                match deliver_posix_fault(
+                                    self,
+                                    runtime,
+                                    cur_func_addr,
+                                    fault,
+                                    ret_addr,
+                                    &mut funcs,
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(detached) = detached_entry(self, target) else {
                         if let Some(runtime) = windows {
                             if runtime.memory.page_is_executable(
                                 target,
@@ -3713,11 +4556,18 @@ impl ZirEmulator {
                                     .get(&target)
                                     .is_none_or(|loaded| loaded.epoch != epoch)
                                 {
+                                    let is_exec = |addr| {
+                                        runtime.memory.page_is_executable(
+                                            addr,
+                                            self.stack_base,
+                                            self.heap_cursor,
+                                        )
+                                    };
                                     match LoadedFunction::load_from_ram(
                                         self,
-                                        runtime,
+                                        &is_exec,
                                         target,
-                                        has_x64_return_slot,
+                                        track_call_sites,
                                         epoch,
                                     ) {
                                         Ok(loaded) => {
@@ -3771,6 +4621,49 @@ impl ZirEmulator {
                                 Err(reason) => break reason,
                             }
                             continue;
+                        }
+                        if let Some(runtime) = posix {
+                            if runtime.is_external_symbol(target) {
+                                let value = 0;
+                                self.invalidate_flags();
+                                if let Some(frame) = call_stack.pop() {
+                                    match resume(self, frame, &mut call_stack, &mut funcs, value) {
+                                        Ok(next) => {
+                                            last_insn_addr = None;
+                                            (cur_func_addr, block_id, insn_idx) = next;
+                                        }
+                                        Err(reason) => break reason,
+                                    }
+                                    continue;
+                                }
+                                let ret_reg = self.return_register_name();
+                                self.set_reg(ret_reg, value);
+                                break EmuStopReason::Returned(value);
+                            }
+                            if let Err(fault) = runtime.memory.check_access(
+                                target,
+                                1,
+                                posix_runtime::PosixAccess::Execute,
+                                self.stack_base,
+                                self.heap_cursor,
+                            ) {
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                self.cpu.pc = target;
+                                match deliver_posix_fault(
+                                    self,
+                                    runtime,
+                                    cur_func_addr,
+                                    fault,
+                                    target,
+                                    &mut funcs,
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
                         }
                         break EmuStopReason::UnresolvedBranch(target);
                     };
@@ -3849,6 +4742,7 @@ impl ZirEmulator {
         let (entry_sp, stack_base) = (self.entry_sp, self.stack_base);
         let x86_trap_flag = std::mem::replace(&mut self.x86_trap_flag, false);
         let x86_resume_flag = std::mem::replace(&mut self.x86_resume_flag, false);
+        let x86_direction_flag = std::mem::replace(&mut self.x86_direction_flag, false);
         let pending_dr6_hits = std::mem::replace(&mut self.pending_dr6_hits, 0);
         let before = self.unlifted_steps;
 
@@ -3879,6 +4773,7 @@ impl ZirEmulator {
         (self.entry_sp, self.stack_base) = (entry_sp, stack_base);
         self.x86_trap_flag = x86_trap_flag;
         self.x86_resume_flag = x86_resume_flag;
+        self.x86_direction_flag = x86_direction_flag;
         self.pending_dr6_hits = pending_dr6_hits;
         match result {
             Ok(_) if escaped.is_some() && before == self.unlifted_steps => Ok((0, escaped)),
@@ -4531,13 +5426,19 @@ mod tests {
         pe[0x420..0x422].copy_from_slice(&[0xcc, 0xc3]);
         // 0x140001030: jmp rcx
         pe[0x430..0x432].copy_from_slice(&[0xff, 0xe1]);
+        // 0x140001040: rep movsb; ret
+        pe[0x440..0x443].copy_from_slice(&[0xf3, 0xa4, 0xc3]);
         // .rdata initial value 10
         pe[0x600..0x608].copy_from_slice(&10u64.to_le_bytes());
 
         let mut layout = zeus_formats::binary::parse(&pe, None, None).unwrap();
-        layout
-            .function_starts
-            .extend([0x140001000, 0x140001010, 0x140001020, 0x140001030]);
+        layout.function_starts.extend([
+            0x140001000,
+            0x140001010,
+            0x140001020,
+            0x140001030,
+            0x140001040,
+        ]);
         let analysis = Analysis::with_layout(Arc::from(pe), layout, &mut |_| {});
 
         // 1. RMW write-fault on .rdata rolls back flags modified by `add` (CF from `clc` stays 0, value unchanged)
@@ -4601,6 +5502,27 @@ mod tests {
             EmuStopReason::UnhandledWindowsException {
                 code: 0xc000_0005,
                 address: 0x140002000,
+            }
+        );
+
+        // 4b. Mid-copy rep movsb straddling .avdata (0x3ffd) into .avnext (0x4000) faults at 0x140001040
+        let straddle_movs = emulate_analysis_function(
+            &analysis,
+            0x140001040,
+            &BTreeMap::from([
+                ("rsi".into(), 0x140003000),
+                ("rdi".into(), 0x140003ffd),
+                ("rcx".into(), 5),
+            ]),
+            &[(0x140003000, b"ABCDE".to_vec())],
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            straddle_movs.stop_reason,
+            EmuStopReason::UnhandledWindowsException {
+                code: 0xc000_0005,
+                address: 0x140001040,
             }
         );
 
@@ -4670,5 +5592,132 @@ mod tests {
             u64::from_le_bytes(ctx[0x70..0x78].try_into().unwrap()),
             0x0030_0005
         );
+    }
+
+    #[test]
+    fn x86_64_string_ops_handle_direction_repeats_flags_and_faults() {
+        let code: &[u8] = &[
+            // 0x401000: rep movsb; ret
+            0xf3, 0xa4, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90,
+            // 0x401008: std; rep stosd; cld; xor eax, eax; ret
+            0xfd, 0xf3, 0xab, 0xfc, 0x31, 0xc0, 0xc3, 0x90,
+            // 0x401010: repne scasb; sete al; movzx eax, al; ret
+            0xf2, 0xae, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, // 0x401020: repe cmpsb; sete al; movzx eax, al; ret
+            0xf3, 0xa6, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3,
+        ];
+        let mut layout = zeus_formats::binary::parse(
+            code,
+            None,
+            Some(RawOptions {
+                architecture: Architecture::X86_64,
+                base: 0x401000,
+            }),
+        )
+        .unwrap();
+        layout
+            .function_starts
+            .extend([0x401000, 0x401008, 0x401010, 0x401020]);
+        let analysis = Analysis::with_layout(Arc::from(code), layout, &mut |_| {});
+
+        // 1. rep movsb
+        let src = 0x50_0000u64;
+        let dst = 0x50_1000u64;
+        let mov = emulate_analysis_function(
+            &analysis,
+            0x401000,
+            &BTreeMap::from([("rsi".into(), src), ("rdi".into(), dst), ("rcx".into(), 5)]),
+            &[(src, b"Zeus!".to_vec())],
+            100,
+        )
+        .unwrap();
+        assert_eq!(mov.stop_reason, EmuStopReason::Returned(0));
+        assert_eq!(mov.final_state.registers["rcx"], 0);
+        assert_eq!(mov.final_state.registers["rsi"], src + 5);
+        assert_eq!(mov.final_state.registers["rdi"], dst + 5);
+        assert_eq!(mov.written_ranges[0].1, b"Zeus!");
+
+        // 2. std; rep stosd; cld
+        let stos = emulate_analysis_function(
+            &analysis,
+            0x401008,
+            &BTreeMap::from([
+                ("rdi".into(), 0x50_2008),
+                ("rax".into(), 0x1122_3344),
+                ("rcx".into(), 3),
+            ]),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(stos.stop_reason, EmuStopReason::Returned(0));
+        assert_eq!(stos.final_state.registers["rdi"], 0x50_1ffc);
+        assert_eq!(stos.final_state.registers["rcx"], 0);
+        assert_eq!(stos.written_ranges.len(), 1);
+        assert_eq!(stos.written_ranges[0].0, 0x50_2000);
+        assert_eq!(stos.written_ranges[0].1.len(), 12);
+
+        // 3. repne scasb (match & no-match)
+        let hit = emulate_analysis_function(
+            &analysis,
+            0x401010,
+            &BTreeMap::from([
+                ("rdi".into(), 0x50_3000),
+                ("rax".into(), u64::from(b'!')),
+                ("rcx".into(), 8),
+            ]),
+            &[(0x50_3000, b"zeus!xyz".to_vec())],
+            100,
+        )
+        .unwrap();
+        assert_eq!(hit.stop_reason, EmuStopReason::Returned(1));
+        assert_eq!(hit.final_state.registers["rcx"], 3);
+        assert_eq!(hit.final_state.registers["rdi"], 0x50_3005);
+
+        let miss = emulate_analysis_function(
+            &analysis,
+            0x401010,
+            &BTreeMap::from([
+                ("rdi".into(), 0x50_3000),
+                ("rax".into(), u64::from(b'?')),
+                ("rcx".into(), 4),
+            ]),
+            &[(0x50_3000, b"abcd".to_vec())],
+            100,
+        )
+        .unwrap();
+        assert_eq!(miss.stop_reason, EmuStopReason::Returned(0));
+        assert_eq!(miss.final_state.registers["rcx"], 0);
+
+        // 4. repe cmpsb (equal & mismatch)
+        let eq = emulate_analysis_function(
+            &analysis,
+            0x401020,
+            &BTreeMap::from([
+                ("rsi".into(), 0x50_4000),
+                ("rdi".into(), 0x50_4100),
+                ("rcx".into(), 4),
+            ]),
+            &[(0x50_4000, b"same".to_vec()), (0x50_4100, b"same".to_vec())],
+            100,
+        )
+        .unwrap();
+        assert_eq!(eq.stop_reason, EmuStopReason::Returned(1));
+        assert_eq!(eq.final_state.registers["rcx"], 0);
+
+        let neq = emulate_analysis_function(
+            &analysis,
+            0x401020,
+            &BTreeMap::from([
+                ("rsi".into(), 0x50_4000),
+                ("rdi".into(), 0x50_4100),
+                ("rcx".into(), 4),
+            ]),
+            &[(0x50_4000, b"saMe".to_vec()), (0x50_4100, b"same".to_vec())],
+            100,
+        )
+        .unwrap();
+        assert_eq!(neq.stop_reason, EmuStopReason::Returned(0));
+        assert_eq!(neq.final_state.registers["rcx"], 1);
     }
 }

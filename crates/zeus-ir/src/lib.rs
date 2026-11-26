@@ -9,7 +9,7 @@ pub mod simd;
 pub mod ssa;
 pub mod x86;
 
-pub use ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
+pub use ir::{Op, Space, VarNode, X86Repeat, X86StringOp, ZirBlock, ZirFunction, ZirInsn};
 pub use lift::{
     attach_call_arguments, attach_call_arguments_with_varargs, infer_entry_arity, lift_blocks,
     lift_blocks_with_frame_transfers,

@@ -1022,6 +1022,7 @@ fn lift_instruction(
 
     match mnem {
         "ud2" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            *last_cmp = None;
             out.push(ZirInsn {
                 address: addr,
                 op: Op::X86InvalidOpcode,
@@ -1031,6 +1032,7 @@ fn lift_instruction(
             });
         }
         "udf" if arch == Architecture::Arm64 => {
+            *last_cmp = None;
             out.push(ZirInsn {
                 address: addr,
                 op: Op::X86InvalidOpcode,
@@ -1040,6 +1042,7 @@ fn lift_instruction(
             });
         }
         "int3" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            *last_cmp = None;
             out.push(ZirInsn {
                 address: addr,
                 op: Op::X86Breakpoint,
@@ -1049,6 +1052,7 @@ fn lift_instruction(
             });
         }
         "brk" if arch == Architecture::Arm64 => {
+            *last_cmp = None;
             out.push(ZirInsn {
                 address: addr,
                 op: Op::X86Breakpoint,
@@ -1061,6 +1065,7 @@ fn lift_instruction(
             if matches!(arch, Architecture::X86 | Architecture::X86_64)
                 && matches!(ops.as_slice(), ["3"] | ["0x3"]) =>
         {
+            *last_cmp = None;
             out.push(ZirInsn {
                 address: addr,
                 op: Op::X86Breakpoint,
@@ -1621,47 +1626,88 @@ fn lift_instruction(
                 note: None,
             });
         }
-        "bfi" if ops.len() >= 4 => {
+        "bfi" | "bfxil" | "bfm" if ops.len() >= 4 => {
             let dst = parse_atom(arch, ops[0]);
             let src = parse_atom(arch, ops[1]);
-            let lsb = immediate(ops[2]).unwrap_or(0);
-            let width = immediate(ops[3]).unwrap_or(1).clamp(1, 64);
+            let arg2 = immediate(ops[2]).unwrap_or(0);
+            let arg3 = immediate(ops[3]).unwrap_or(1);
+            let reg_bits = u64::from(dst.size.max(1)) * 8;
+            let (is_bfi, lsb, width) = if mnem == "bfm" {
+                if arg3 >= arg2 {
+                    (false, arg2, (arg3 + 1 - arg2).clamp(1, 64))
+                } else {
+                    (
+                        true,
+                        (reg_bits - (arg2 % reg_bits)) % reg_bits,
+                        (arg3 + 1).clamp(1, 64),
+                    )
+                }
+            } else {
+                (mnem == "bfi", arg2, arg3.clamp(1, 64))
+            };
             let field_mask = if width >= 64 {
                 u64::MAX
             } else {
                 (1u64 << width) - 1
+            };
+            let clear_mask = if is_bfi {
+                !(field_mask.wrapping_shl(lsb as u32))
+            } else {
+                !field_mask
             };
             let cleared = next_temp(addr, &mut seq, dst.size);
             out.push(ZirInsn {
                 address: addr,
                 op: Op::And,
                 output: Some(cleared.clone()),
-                inputs: vec![
-                    dst.clone(),
-                    VarNode::constant(!(field_mask.wrapping_shl(lsb as u32)), dst.size),
-                ],
+                inputs: vec![dst.clone(), VarNode::constant(clear_mask, dst.size)],
                 note: None,
             });
-            let masked_src = next_temp(addr, &mut seq, dst.size);
-            out.push(ZirInsn {
-                address: addr,
-                op: Op::And,
-                output: Some(masked_src.clone()),
-                inputs: vec![src, VarNode::constant(field_mask, dst.size)],
-                note: None,
-            });
-            let positioned = if lsb > 0 {
+            let positioned = if is_bfi {
+                let masked_src = next_temp(addr, &mut seq, dst.size);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::And,
+                    output: Some(masked_src.clone()),
+                    inputs: vec![src, VarNode::constant(field_mask, dst.size)],
+                    note: None,
+                });
+                if lsb > 0 {
+                    let t = next_temp(addr, &mut seq, dst.size);
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::Shl,
+                        output: Some(t.clone()),
+                        inputs: vec![masked_src, VarNode::constant(lsb, w)],
+                        note: None,
+                    });
+                    t
+                } else {
+                    masked_src
+                }
+            } else {
+                let shifted = if lsb > 0 {
+                    let t = next_temp(addr, &mut seq, dst.size);
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::LShr,
+                        output: Some(t.clone()),
+                        inputs: vec![src, VarNode::constant(lsb, w)],
+                        note: None,
+                    });
+                    t
+                } else {
+                    src
+                };
                 let t = next_temp(addr, &mut seq, dst.size);
                 out.push(ZirInsn {
                     address: addr,
-                    op: Op::Shl,
+                    op: Op::And,
                     output: Some(t.clone()),
-                    inputs: vec![masked_src, VarNode::constant(lsb, w)],
+                    inputs: vec![shifted, VarNode::constant(field_mask, dst.size)],
                     note: None,
                 });
                 t
-            } else {
-                masked_src
             };
             out.push(ZirInsn {
                 address: addr,
@@ -2745,10 +2791,20 @@ mod tests {
         let insns = vec![
             mk_insn(0x1000, "udf", "#0x0", Flow::Linear),
             mk_insn(0x1004, "brk", "#0x1", Flow::Linear),
+            mk_insn(0x1008, "bfm", "w10, w9, #0, #27", Flow::Linear),
         ];
         let zir = lift_blocks("traps", Architecture::Arm64, &[(0x1000, &insns, vec![])]);
         let ops: Vec<_> = zir.blocks[0].insns.iter().map(|i| i.op).collect();
-        assert_eq!(ops, vec![Op::X86InvalidOpcode, Op::X86Breakpoint]);
+        assert_eq!(
+            ops,
+            vec![
+                Op::X86InvalidOpcode,
+                Op::X86Breakpoint,
+                Op::And,
+                Op::And,
+                Op::Or
+            ]
+        );
     }
 
     #[test]

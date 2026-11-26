@@ -135,6 +135,7 @@ pub(super) enum WinMemoryFault {
 struct WinMemoryState {
     overrides: BTreeMap<u64, PageProt>,
     freed_pages: BTreeSet<u64>,
+    code_dirty_pages: BTreeSet<u64>,
     virtual_cursor: u64,
     code_epoch: u64,
 }
@@ -162,6 +163,7 @@ impl WinMemoryMap {
             state: Arc::new(Mutex::new(WinMemoryState {
                 overrides: BTreeMap::new(),
                 freed_pages: BTreeSet::new(),
+                code_dirty_pages: BTreeSet::new(),
                 virtual_cursor: 0x0000_0200_0000_0000,
                 code_epoch: 0,
             })),
@@ -172,9 +174,30 @@ impl WinMemoryMap {
         self.state.lock().expect("win memory lock").code_epoch
     }
 
-    pub(super) fn bump_code_epoch(&self) {
+    pub(super) fn mark_code_written(&self, address: u64, len: usize) {
+        let first = address & !0xfff;
+        let last = address.saturating_add(len.max(1) as u64 - 1) & !0xfff;
         let mut state = self.state.lock().expect("win memory lock");
         state.code_epoch = state.code_epoch.wrapping_add(1);
+        let mut page = first;
+        loop {
+            state.code_dirty_pages.insert(page);
+            if page == last {
+                break;
+            }
+            let Some(next) = page.checked_add(0x1000) else {
+                break;
+            };
+            page = next;
+        }
+    }
+
+    pub(super) fn is_code_dirty(&self, address: u64) -> bool {
+        self.state
+            .lock()
+            .expect("win memory lock")
+            .code_dirty_pages
+            .contains(&(address & !0xfff))
     }
 
     fn lookup_page_in_state(
@@ -230,11 +253,9 @@ impl WinMemoryMap {
     }
 
     pub(super) fn is_overridden(&self, address: u64) -> bool {
-        self.state
-            .lock()
-            .expect("win memory lock")
-            .overrides
-            .contains_key(&(address & !0xfff))
+        let page = address & !0xfff;
+        let state = self.state.lock().expect("win memory lock");
+        state.overrides.contains_key(&page) || state.code_dirty_pages.contains(&page)
     }
 
     pub(super) fn virtual_alloc(
@@ -316,6 +337,7 @@ impl WinMemoryMap {
             let mut page = base;
             while state.overrides.remove(&page).is_some() {
                 state.freed_pages.insert(page);
+                state.code_dirty_pages.remove(&page);
                 count += 1;
                 let Some(next) = page.checked_add(0x1000) else {
                     break;
@@ -329,6 +351,7 @@ impl WinMemoryMap {
             };
             for page in (base..=end).step_by(0x1000) {
                 state.overrides.remove(&page);
+                state.code_dirty_pages.remove(&page);
                 state.freed_pages.insert(page);
             }
             true

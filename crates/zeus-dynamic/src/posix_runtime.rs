@@ -3,7 +3,7 @@
 
 use super::{CallFrame, DEFAULT_HEAP_BASE, EmuStopReason, ZirEmulator};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
@@ -14,7 +14,7 @@ use zeus_analysis::analysis::{Analysis, ExceptionMechanism, ExceptionSite};
 use zeus_core::arch::{Architecture, Layout};
 use zeus_formats::binary::ExceptionCatch;
 use zeus_formats::metadata::{CppAbi, CppBaseLocation, CppClass};
-use zeus_ir::arm64::UNKNOWN_NZCV;
+use zeus_ir::{VarNode, arm64::UNKNOWN_NZCV};
 
 const ARM64_CALLEE_SAVED: [&str; 11] = [
     "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29",
@@ -167,6 +167,7 @@ pub(super) struct PosixFault {
 #[derive(Default)]
 struct PosixMemoryState {
     overrides: BTreeMap<u64, Option<PosixPageProt>>,
+    code_dirty_pages: BTreeSet<u64>,
     mmap_cursor: u64,
 }
 
@@ -226,6 +227,7 @@ impl PosixMemoryMap {
             extra_rw: Arc::new(extra_rw),
             state: Arc::new(Mutex::new(PosixMemoryState {
                 overrides: BTreeMap::new(),
+                code_dirty_pages: BTreeSet::new(),
                 mmap_cursor: DEFAULT_MMAP_BASE,
             })),
             code_epoch: Arc::new(AtomicU64::new(0)),
@@ -245,13 +247,40 @@ impl PosixMemoryMap {
         self.code_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn is_overridden(&self, address: u64) -> bool {
+    pub(super) fn mark_code_written(&self, address: u64, len: usize) {
+        let mask = !(self.page_size - 1);
+        let first = address & mask;
+        let last = address.saturating_add(len.max(1) as u64 - 1) & mask;
+        {
+            let mut state = self.state.lock().expect("posix memory lock");
+            let mut page = first;
+            loop {
+                state.code_dirty_pages.insert(page);
+                if page == last {
+                    break;
+                }
+                let Some(next) = page.checked_add(self.page_size) else {
+                    break;
+                };
+                page = next;
+            }
+        }
+        self.bump_code_epoch();
+    }
+
+    pub(super) fn is_code_dirty(&self, address: u64) -> bool {
         let page = address & !(self.page_size - 1);
         self.state
             .lock()
             .expect("posix memory lock")
-            .overrides
-            .contains_key(&page)
+            .code_dirty_pages
+            .contains(&page)
+    }
+
+    pub(super) fn is_overridden(&self, address: u64) -> bool {
+        let page = address & !(self.page_size - 1);
+        let state = self.state.lock().expect("posix memory lock");
+        state.overrides.contains_key(&page) || state.code_dirty_pages.contains(&page)
     }
 
     pub(super) fn page_prot(
@@ -450,9 +479,9 @@ impl PosixMemoryMap {
         {
             let mut state = self.state.lock().expect("posix memory lock");
             for i in 0..count {
-                state
-                    .overrides
-                    .insert(addr.saturating_add(i * self.page_size), None);
+                let page = addr.saturating_add(i * self.page_size);
+                state.overrides.insert(page, None);
+                state.code_dirty_pages.remove(&page);
             }
         }
         self.bump_code_epoch();
@@ -540,6 +569,8 @@ pub(super) enum PosixImport {
     UnwindRaiseException,
     UnwindResume,
     UnwindDeleteException,
+    SetJmp,
+    LongJmp,
     Exit,
     Abort,
 }
@@ -549,7 +580,25 @@ pub(super) enum ImportOutcome {
     Return(u64),
     Transfer(CatchTransfer),
     RaiseFault(PosixFault),
+    SetJmp { env: u64 },
+    LongJmp { env: u64, value: u64 },
     Exit(u32),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct JmpBufEntry {
+    pub(super) invocation_id: u64,
+    pub(super) func_addr: u64,
+    pub(super) call_depth: usize,
+    pub(super) block_id: usize,
+    pub(super) insn_idx: usize,
+    pub(super) output: Option<VarNode>,
+    pub(super) caller_sp: Option<u64>,
+    pub(super) entry_sp: Option<u64>,
+    pub(super) saved_regs: Option<SavedRegs>,
+    pub(super) saved_temps: BTreeMap<u64, u64>,
+    pub(super) saved_temp_high_halves: BTreeMap<u64, u64>,
+    pub(super) saved_temp_upper_lanes: BTreeMap<u64, [u64; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -584,6 +633,8 @@ pub(super) struct PosixRuntime<'a> {
     handlers: RefCell<BTreeMap<i32, SignalAction>>,
     caught_stack: RefCell<Vec<CxaException>>,
     active_exceptions: RefCell<BTreeMap<u64, CxaException>>,
+    pub(super) jmp_bufs: RefCell<BTreeMap<u64, JmpBufEntry>>,
+    next_invocation: Cell<u64>,
 }
 
 impl<'a> PosixRuntime<'a> {
@@ -679,7 +730,15 @@ impl<'a> PosixRuntime<'a> {
             handlers: RefCell::new(BTreeMap::new()),
             caught_stack: RefCell::new(Vec::new()),
             active_exceptions: RefCell::new(BTreeMap::new()),
+            jmp_bufs: RefCell::new(BTreeMap::new()),
+            next_invocation: Cell::new(1),
         })
+    }
+
+    pub(super) fn next_invocation_id(&self) -> u64 {
+        let id = self.next_invocation.get();
+        self.next_invocation.set(id.saturating_add(1));
+        id
     }
 
     pub(super) fn is_handled_symbol(name: &str, is_darwin: bool) -> bool {
@@ -802,6 +861,15 @@ impl<'a> PosixRuntime<'a> {
             }
             PosixImport::CxaGetExceptionPtr => {
                 ImportOutcome::Return(self.cxa_get_exception_ptr(args[0]))
+            }
+            PosixImport::SetJmp => ImportOutcome::SetJmp { env: args[0] },
+            PosixImport::LongJmp => {
+                let raw = args[1] as i32;
+                let value = if raw == 0 { 1 } else { raw as i64 as u64 };
+                ImportOutcome::LongJmp {
+                    env: args[0],
+                    value,
+                }
             }
         })
     }
@@ -983,6 +1051,7 @@ impl<'a> PosixRuntime<'a> {
         let temp_high_halves = std::mem::take(&mut emu.temp_high_halves);
         let temp_upper_lanes = std::mem::take(&mut emu.temp_upper_lanes);
         let (entry_sp, stack_base) = (emu.entry_sp, emu.stack_base);
+        let x86_direction_flag = std::mem::replace(&mut emu.x86_direction_flag, false);
 
         self.enter_child(emu, sp, &args);
         let result = emu.run_interprocedurally_with_posix(
@@ -1003,6 +1072,7 @@ impl<'a> PosixRuntime<'a> {
         emu.temp_upper_lanes = temp_upper_lanes;
         emu.entry_sp = entry_sp;
         emu.stack_base = stack_base;
+        emu.x86_direction_flag = x86_direction_flag;
 
         match result {
             Ok(EmuStopReason::Returned(_)) => {}
@@ -1045,10 +1115,15 @@ impl<'a> PosixRuntime<'a> {
                 mctx[256..264].copy_from_slice(&emu.get_reg("x30").to_le_bytes());
                 mctx[264..272].copy_from_slice(&emu.get_reg("sp").to_le_bytes());
                 mctx[272..280].copy_from_slice(&pc.to_le_bytes());
-                let nzcv = emu.get_reg("nzcv") as u32;
+                let cur_nzcv = emu.get_reg("nzcv");
+                let nzcv = if cur_nzcv == UNKNOWN_NZCV {
+                    0
+                } else {
+                    ((cur_nzcv & 0xf) as u32) << 28
+                };
                 mctx[280..284].copy_from_slice(&nzcv.to_le_bytes());
                 emu.write_memory(mctx_ptr, &mctx);
-                0
+                nzcv
             }
             PosixOs::DarwinX64 => {
                 let mut uctx = [0u8; 64];
@@ -1087,9 +1162,15 @@ impl<'a> PosixRuntime<'a> {
                 }
                 uctx[440..448].copy_from_slice(&emu.get_reg("sp").to_le_bytes());
                 uctx[448..456].copy_from_slice(&pc.to_le_bytes());
-                uctx[456..464].copy_from_slice(&emu.get_reg("nzcv").to_le_bytes());
+                let cur_nzcv = emu.get_reg("nzcv");
+                let nzcv = if cur_nzcv == UNKNOWN_NZCV {
+                    0
+                } else {
+                    (cur_nzcv & 0xf) << 28
+                };
+                uctx[456..464].copy_from_slice(&nzcv.to_le_bytes());
                 emu.write_memory(uctx_ptr, &uctx);
-                0
+                nzcv as u32
             }
         }
     }
@@ -1113,9 +1194,8 @@ impl<'a> PosixRuntime<'a> {
                 let pc = emu.read_int(mctx_ptr + 272, 8);
                 let cpsr = emu.read_int(mctx_ptr + 280, 4);
                 let masked_nzcv = cpsr & 0xf000_0000;
-                let cur_nzcv = emu.get_reg("nzcv");
-                if cur_nzcv == UNKNOWN_NZCV || (cur_nzcv & 0xf000_0000) != masked_nzcv {
-                    emu.set_reg("nzcv", masked_nzcv);
+                if masked_nzcv != u64::from(prev_x64_status) {
+                    emu.set_reg("nzcv", masked_nzcv >> 28);
                 }
                 Ok(pc)
             }
@@ -1164,8 +1244,8 @@ impl<'a> PosixRuntime<'a> {
                 emu.set_reg("sp", emu.read_int(uctx_ptr + 440, 8));
                 let pc = emu.read_int(uctx_ptr + 448, 8);
                 let pstate = emu.read_int(uctx_ptr + 456, 8) & 0xf000_0000;
-                if (emu.get_reg("nzcv") & 0xf000_0000) != pstate {
-                    emu.set_reg("nzcv", pstate);
+                if pstate != u64::from(prev_x64_status) {
+                    emu.set_reg("nzcv", pstate >> 28);
                 }
                 Ok(pc)
             }
@@ -1728,6 +1808,8 @@ fn classify_posix_import(name: &str, is_darwin: bool) -> Option<PosixImport> {
         "_Unwind_RaiseException" => PosixImport::UnwindRaiseException,
         "_Unwind_Resume" => PosixImport::UnwindResume,
         "_Unwind_DeleteException" => PosixImport::UnwindDeleteException,
+        "setjmp" | "_setjmp" | "sigsetjmp" | "__sigsetjmp" => PosixImport::SetJmp,
+        "longjmp" | "_longjmp" | "siglongjmp" => PosixImport::LongJmp,
         "exit" | "_exit" | "_Exit" => PosixImport::Exit,
         "abort" => PosixImport::Abort,
         _ => return None,
@@ -1777,7 +1859,11 @@ mod tests {
             0
         );
         assert!(darwin_map.code_epoch() >= 1);
+        darwin_map.mark_code_written(page, 16);
+        assert!(darwin_map.is_code_dirty(page));
+        assert!(darwin_map.is_overridden(page));
         assert_eq!(darwin_map.munmap(page, 0x4000), 0);
+        assert!(!darwin_map.is_code_dirty(page));
         assert_eq!(
             darwin_map.check_access(page, 1, PosixAccess::Read, emu.stack_base, emu.heap_cursor),
             Err(PosixFault {

@@ -871,14 +871,17 @@ Following the Win64 PE SEH/EH3/EH4 hardware and software exception work, M10 run
 | Suite | Targets Covered | Observed Checks |
 |---|---|---|
 | `verify_posix_dispatch.py` | Native macOS `arm64` & Rosetta `x86_64`, plus `arm64` Mach-O, `x86_64` Mach-O, `x86_64` ELF (C signal dispatch & C++ Itanium EH) | Native `arm64`/`x86_64` C & C++ PASS; C: `11` direct + `11` indexed per target (`33` direct + `33` indexed); C++: `8` direct + `8` indexed per target (`24` direct + `24` indexed) |
+| `verify_posix_extreme.py` | Native macOS `arm64` & Rosetta `x86_64`, plus compact `arm64` Mach-O, `x86_64` Mach-O, and `x86_64` ELF extreme fixtures (`<80 KB` Mach-O, `<32 KB` ELF) | Native `arm64`/`x86_64` extreme C & C++ PASS; C: `8` direct + `8` indexed per target (`24` direct + `24` indexed, plus cold raw SSA decompilation of runtime-decrypted Stage 2); C++: `4` direct + `4` indexed per target (`12` direct + `12` indexed) |
+| `verify_windows_extreme.py` | Win64 PE `windows-extreme.exe` (`<32 KB`) | `6` direct + `6` indexed PASS (including cold raw SSA decompilation of RWX Stage 2 bytes) |
 | `verify_windows_access.py` | Win64 PE `windows-access.exe`, `windows-dispatch.exe` | `15` + `19` direct, `15` + `19` indexed PASS |
 | `verify_semantics.py` | `semantics-arm64`, `semantics-arm64-table`, `semantics-x86_64`, `abi-arm64`, `abi-x86_64`, `cpp-arm64`, `cpp-arm64-O0` | `26 + 33 + 56 + 27 + 26 + 8 + 3` (`179` direct + `179` indexed) PASS |
 
 Capabilities verified in this M10 closeout:
-- **OS-agnostic POSIX signal dispatch (`posix_runtime.rs`):** Dynamic `sigaction`/`signal`/`ucontext_t`/`siginfo_t` dispatch across Darwin ARM64 (`cpsr`, 16 KiB `arm64` pages, `SIGBUS` permission faults), Darwin x86-64 (`x86_flags`, `rip + 1` on `int3`), and Linux x86-64 (`SIGSEGV` permission faults, ELF unwind/LSDA); `mmap`/`mprotect`/`munmap`/`getpagesize`/`sysconf` memory permissions, epoch-tracked RX JIT and self-modifying code reload without corrupting static caller frames, plus `SIGSEGV`, `SIGBUS`, `SIGILL` (`udf`/`ud2`), and `SIGTRAP` (`brk`/`int3`) fault handlers.
-- **Cross-OS Itanium C++ EH & Mach-O weak RTTI:** `__cxa_allocate_exception`, `__cxa_throw`, `__cxa_begin_catch`, `__cxa_end_catch`, `__cxa_rethrow`, `_Unwind_Resume`, LSDA cleanup/catch-all selection, inheritance matching, and chained-fixup GOT weak RTTI symbol resolution (`macho_got_entries`).
+- **OS-agnostic POSIX signal dispatch (`posix_runtime.rs`):** Dynamic `sigaction`/`signal`/`ucontext_t`/`siginfo_t` dispatch across Darwin ARM64 (`cpsr` `<< 28`/`>> 28`, 16 KiB `arm64` pages, `SIGBUS` permission faults), Darwin x86-64 (`x86_flags`, `rip + 1` on `int3`), and Linux x86-64 (`SIGSEGV` permission faults, ELF unwind/LSDA); `mmap`/`mprotect`/`munmap`/`getpagesize`/`sysconf` memory permissions, dirty-code epoch tracking for in-place RWX self-modifying code and fault-triggered in-place `udf`/`ud2` decryption at `fault_pc`, NanoMite GPR + condition-flag + PC steering across traps (`*last_cmp` invalidated across traps; ARM64 `bfxil`/`bfm` lifted), 3-deep nested signals (`SIGSEGV` -> `SIGTRAP` -> `SIGILL`), and `setjmp`/`_setjmp`/`sigsetjmp`/`__sigsetjmp`/`longjmp`/`_longjmp`/`siglongjmp` non-local unwinding out of nested signal handlers.
+- **Win64 extreme exception & SMC execution:** In-place `rep movsb` RWX self-modifying code without a second `VirtualProtect`, VEH `ud2` decryption in place at `Rip` (`EXCEPTION_CONTINUE_EXECUTION`), and combined `PAGE_GUARD` + `int3` + `TF` + `DR0` + SEH `__finally` chaining (`100%` `unlifted_steps == 0` plus cold raw SSA decompilation of extracted Stage 2 bytes).
+- **Cross-OS Itanium C++ EH & Mach-O weak RTTI:** `__cxa_allocate_exception`, `__cxa_throw`, `__cxa_begin_catch`, `__cxa_end_catch`, `__cxa_rethrow`, `_Unwind_Resume`, LSDA cleanup/catch-all selection, inheritance & multiple-inheritance `this` adjustment + RAII unwind across mixed signal handlers + `try`/`catch`, and chained-fixup GOT weak RTTI symbol resolution (`macho_got_entries`).
 - **Global type constraints & nested layout lookup (Sprint 2A):** Recursive pointer unification and array-to-pointer decay in `TypeFact::join`, plus recursive nested struct, array element, and unambiguous union resolution in `Solver::field_at`.
-- **x86/x86-64 direction flag & string operations (Sprint 2B):** `cld`/`std` and unprefixed/`rep`/`repe`/`repne` `movs`/`stos`/`lods`/`scas`/`cmps` (1/2/4/8-byte widths, SSE2 scalar `movsd` preserved) lifted in `zeus-ir`, formatted cleanly in `zeus-decompiler`, and executed in `zeus-dynamic` with per-element access checks and `ZF`/repeat termination (`cargo fmt --check`, strict workspace `clippy -D warnings`, full workspace tests + loopback `gdb_rsp_` outside sandbox all green).
+- **x86/x86-64 direction flag & string operations (Sprint 2B):** `cld`/`std` and unprefixed/`rep`/`repe`/`repne` `movs`/`stos`/`lods`/`scas`/`cmps` (1/2/4/8-byte widths, SSE2 scalar `movsd` preserved) lifted in `zeus-ir`, formatted cleanly in `zeus-decompiler`, and executed in `zeus-dynamic` with per-element access checks and `ZF`/repeat termination (`cargo fmt --check`, strict workspace `clippy -D warnings`, all workspace unit tests + loopback `gdb_rsp_` 2/2 all green).
 
 ## Future & external comparison scope
 
@@ -888,11 +891,13 @@ Capabilities verified in this M10 closeout:
 
 ## Reproduction
 
-The cross-OS POSIX C/C++ signal and Itanium EH suite builds into a temporary directory and tests both native macOS execution and direct + indexed HoZ:
+The cross-OS POSIX C/C++ signal, extreme obfuscation/SMC, and Win64 extreme suites build into temporary directories and verify both native macOS execution and direct + indexed HoZ:
 
 ```sh
 cargo build --release -p zeus --bin zeus-headless --no-default-features
 python3 -B benchmarks/m10/verify_posix_dispatch.py target/release/zeus-headless
+python3 -B benchmarks/m10/verify_posix_extreme.py target/release/zeus-headless
+python3 -B benchmarks/m10/verify_windows_extreme.py target/release/zeus-headless
 ```
 
 The current Win64 and no-debug fixtures use clang, `llvm-dlltool`,

@@ -15,6 +15,16 @@ for library in idiv-ntdll idiv-kernel32; do
     "$dlltool" -m i386:x86-64 -d "$output/$library.def" -l "$output/$library.lib"
 done
 
+"$compiler" --target=x86_64-pc-windows-msvc -O2 -fms-extensions -fno-stack-protector \
+    -c "$here/windows_access.c" -o "$output/windows-access.obj"
+"$compiler" --target=x86_64-pc-windows-msvc -c "$here/windows_access.s" -o "$output/windows-access-leaves.obj"
+"$linker" /nodefaultlib /entry:m10_av_main /subsystem:console /timestamp:0 /nxcompat \
+    "/map:$output/windows-access.map" "/out:$output/windows-access.exe" \
+    "$output/windows-access.obj" "$output/windows-access-leaves.obj" \
+    "$output/idiv-kernel32.lib" "$output/idiv-ntdll.lib"
+
+"$compiler" --target=x86_64-pc-windows-msvc -c "$here/windows_idiv_leaf.s" -o "$output/idiv-leaf.obj"
+"$compiler" --target=x86_64-pc-windows-msvc -c "$here/windows_split_seh.s" -o "$output/split-seh.obj"
 for level in 0 2; do
     "$compiler" --target=x86_64-pc-windows-msvc -O"$level" -fms-extensions -fno-stack-protector \
         -c "$here/windows_seh_hardware.c" -o "$output/idiv-O$level.obj"

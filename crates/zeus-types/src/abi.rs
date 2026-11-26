@@ -20,6 +20,7 @@ pub enum CallingConvention {
     TriCoreAbi,
     HexagonAbi,
     EbpfAbi,
+    CellSpuAbi,
     Unknown,
 }
 
@@ -39,6 +40,7 @@ pub fn default_convention(arch: Architecture, format: &str) -> CallingConvention
         (Architecture::TriCore, _) => CallingConvention::TriCoreAbi,
         (Architecture::Hexagon, _) => CallingConvention::HexagonAbi,
         (Architecture::Ebpf, _) => CallingConvention::EbpfAbi,
+        (Architecture::CellSpu, _) => CallingConvention::CellSpuAbi,
         _ => CallingConvention::Unknown,
     }
 }
@@ -59,6 +61,7 @@ pub fn param_registers(conv: CallingConvention) -> &'static [&'static str] {
         CallingConvention::TriCoreAbi => &["d4", "d5", "d6", "d7"],
         CallingConvention::HexagonAbi => &["r0", "r1", "r2", "r3", "r4", "r5"],
         CallingConvention::EbpfAbi => &["r1", "r2", "r3", "r4", "r5"],
+        CallingConvention::CellSpuAbi => &["r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"],
         CallingConvention::Cdecl | CallingConvention::Stdcall | CallingConvention::Unknown => &[],
     }
 }
@@ -72,7 +75,7 @@ pub fn return_register(conv: CallingConvention) -> &'static str {
         | CallingConvention::HexagonAbi
         | CallingConvention::EbpfAbi => "r0",
         CallingConvention::RiscVLp64 => "a0",
-        CallingConvention::PowerPcSysV => "r3",
+        CallingConvention::PowerPcSysV | CallingConvention::CellSpuAbi => "r3",
         CallingConvention::SparcAbi => "o0",
         CallingConvention::S390xAbi | CallingConvention::TriCoreAbi => "r2",
         CallingConvention::XtensaAbi => "a2",

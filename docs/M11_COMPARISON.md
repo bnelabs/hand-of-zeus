@@ -1,6 +1,6 @@
 # M11 Declarative SLEIGH Engine, Multi-ISA Expansion & Console/Retro/Embedded Loaders
 
-**Phase M11 milestone verification is complete.** Hand of Zeus now ships a pure-Rust (`#![forbid(unsafe_code)]`) SLEIGH-compatible declarative ISA engine ([zeus-sleigh](../crates/zeus-sleigh)), 27 end-to-end verified processor architectures (10 native fast-path ISAs preserved intact + 17 declarative SLEIGH ISA packs), bi-endian + memory-bank / overlay mapping persisted in `.zeusdb`, bare-metal/retro RAM self-modifying code execution, and 16 console, retro & embedded executable loaders alongside all M10 native PE / Mach-O / ELF regression guarantees.
+**Phase M11 milestone verification is complete.** Hand of Zeus now ships a pure-Rust (`#![forbid(unsafe_code)]`) SLEIGH-compatible declarative ISA engine ([zeus-sleigh](../crates/zeus-sleigh)), 28 end-to-end verified processor architectures (10 native fast-path ISAs with architectural MIPS32/MIPS64 delay slots + 18 declarative SLEIGH ISA packs including PlayStation 3 Cell SPU), bi-endian + memory-bank / overlay mapping persisted in `.zeusdb`, bare-metal/retro RAM self-modifying code execution, and 20+ console, retro & embedded executable loaders (including PlayStation 3/4/5 `SELF`, PS3 `.opd`, PS4/PS5 `PT_SCE_DYNLIBDATA` NIDs, Original Xbox `.xbe`, and Xbox 360 `XEX2`) alongside all M10 native PE / Mach-O / ELF regression guarantees.
 
 ---
 
@@ -16,15 +16,15 @@
 
 ---
 
-## 2. Verified 27-Architecture Matrix
+## 2. Verified 28-Architecture Matrix
 
-All 27 architectures pass [`all_raw_processor_modes_decode_an_instruction`](../crates/zeus-analysis/src/analysis.rs) and [`fuzz_resilience`](../crates/zeus-arch/tests/fuzz_resilience.rs). Native fast paths for all 10 existing architectures remain unchanged.
+All 28 architectures pass [`all_raw_processor_modes_decode_an_instruction`](../crates/zeus-analysis/src/analysis.rs) and [`fuzz_resilience`](../crates/zeus-arch/tests/fuzz_resilience.rs). Native fast paths for all 10 existing architectures remain intact, with native MIPS32/MIPS64 now modeling 1-instruction architectural delay slots natively across CFG recovery, `.zeusdb` index encoding, ZIR lifting, and emulation.
 
 | Group | Architectures (`Architecture` / `--raw`) | Pipeline Engine | Verification Suites |
 |---|---|---|---|
-| **Native Fast-Path (10)** | `Arm64`, `Arm`, `Thumb`, `X86`, `X86_64`, `RiscV32`, `RiscV64`, `Mips32`, `Mips64`, `Avr` | Dedicated Rust decoders/lifters | All M10 + M11 console/ELF/PE/Mach-O suites (`unlifted_steps == 0`) |
-| **Tier-1 Declarative SLEIGH (9)** | `Ebpf`, `Mos6502` (`6502`), `Wdc65816` (`65c816`), `Z80`, `Sm83`, `M68k`, `PowerPc32` (`ppc32` + Paired Singles + `vle=1`), `PowerPc64` (`ppc64`), `SuperH` (`sh` BE/LE + SH-4 FPU + delay slots) | `crates/zeus-arch/specs/*.slaspec` via `zeus-sleigh` | `sleigh_e2e` (4/4), `tier1_isas_e2e` (8/8), `verify_m11_extreme.py` |
-| **Tier-2 Declarative SLEIGH (8)** | `Xtensa`, `TriCore`, `Mcs51` (`8051`), `Sparc32`, `Sparc64`, `S390x`, `Hexagon`, `Wasm` | `crates/zeus-arch/specs/*.slaspec` via `zeus-sleigh` | `tier2_isas_e2e` (8/8), `console_loaders_e2e` (7/7), `verify_m11_extreme.py` |
+| **Native Fast-Path (10)** | `Arm64`, `Arm`, `Thumb`, `X86`, `X86_64`, `RiscV32`, `RiscV64`, `Mips32`, `Mips64`, `Avr` | Dedicated Rust decoders/lifters (incl. native MIPS delay slots) | All M10 + M11 console/ELF/PE/Mach-O suites + `mips_architectural_delay_slot_hazard_e2e` (`unlifted_steps == 0`) |
+| **Tier-1 Declarative SLEIGH (9)** | `Ebpf`, `Mos6502` (`6502`), `Wdc65816` (`65c816`), `Z80`, `Sm83`, `M68k`, `PowerPc32` (`ppc32` + Paired Singles + `vle=1`), `PowerPc64` (`ppc64` / Xenon), `SuperH` (`sh` BE/LE + SH-4 FPU + delay slots) | `crates/zeus-arch/specs/*.slaspec` via `zeus-sleigh` | `sleigh_e2e` (4/4), `tier1_isas_e2e` (8/8), `verify_m11_extreme.py` |
+| **Tier-2 Declarative SLEIGH (9)** | `Xtensa`, `TriCore`, `Mcs51` (`8051`), `Sparc32`, `Sparc64`, `S390x`, `Hexagon`, `Wasm`, `CellSpu` (`cellspu`) | `crates/zeus-arch/specs/*.slaspec` via `zeus-sleigh` | `tier2_isas_e2e` (9/9), `console_loaders_e2e` (10/10), `verify_m11_extreme.py` |
 
 ---
 
@@ -54,8 +54,12 @@ Every loader below auto-opens via `Document::open` (`has_native_header`) without
 | **NES iNES (`NES\x1a`)** | `Mos6502` LE | PRG/CHR parsing, mapper -> `BankController`, switchable 16 KiB banks + fixed high bank + NMI/RESET/IRQ vectors |
 | **SNES (`SMC` / `SFC`)** | `Wdc65816` LE | Optional 512 B copier header detection, LoROM/HiROM checksum+complement validation, ROM banks & reset vector |
 | **Game Boy / GBC (`GB`)** | `Sm83` LE | Nintendo logo + `0x14D` checksum validation, `GbMbc1`/`Mbc3`/`Mbc5` banks (`ROM0`, `ROMX`, `WRAM`, `HRAM`), `gb_main` discovery |
-| **Sony `PSX-EXE`** | `Mips32` LE | `PS-X EXE` header, initial PC, load VA, `.text`/`.bss` |
+| **Sony `PSX-EXE`** | `Mips32` LE | `PS-X EXE` header, initial PC, load VA, `.text`/`.bss`, architectural branch/return delay slots |
 | **PS2 / PSP ELF Overlays (`binary.rs`)** | `Mips32` / `ELF` | `0xFFA0` (`PSP PRX`) / `0xFF80` (`PS2 IRX`) subtypes + overlapping VA sections extracted as switchable `PsxOverlay` `MemoryBank`s |
+| **PS3 `SELF` / PPU & Cell SPU ELF** | `PowerPc64` BE / `CellSpu` BE | `SCE\0` container zlib decompression (`flate2`), `.opd` procedure descriptor entry & function symbol resolution, `EM_SPU = 23` Cell SPU Local Store execution (`lqd`/`stqd`/`bi`), encrypted SELF rejection |
+| **PS4 / PS5 `SELF` & SCE ELF** | `X86_64` LE | Orbis (`\x4F\x15\x3D\x1D`) & Prospero (`\x54\x14\xF5\xEE`) SELF decompression + `0xFE00`/`0xFE10`/`0xFE18` subtypes, `PT_SCE_DYNLIBDATA` / `DT_SCE_SYMTAB` NID symbols & `DT_SCE_NEEDED_MODULE` libraries |
+| **Original Xbox `.xbe`** | `X86` LE | `XBEH` header, Retail/Debug/Chihiro XOR entry & kernel thunk unscrambling, `xboxkrnl.exe` ordinal imports |
+| **Xbox 360 `XEX2`** | `PowerPc64` BE (Xenon) | `XEX2` Basic `(data_size, zero_size)` expansion, PE32 reconstruction, `xboxkrnl.exe`/`xam.xex` library recovery, encrypted XEX2 rejection (Xbox One / Series X\|S handled natively via Win64 PE loader) |
 | **Executable WebAssembly (`.wasm`)** | `Wasm` LE | Distinguishes modules with non-empty `Code` sections (preserving `contents` view for import/export-only `.wasm`), maps per-function bytecode sections (skipping local decl headers), active linear `Data` segments, and export symbols |
 | **Intel HEX (`:LLAAAATT...`)** | `Mcs51` / `Arm` / `--raw` override | Per-record checksum verification, segment coalescing, entry record support, `--raw` CPU override |
 | **Motorola S-Record (`S0..S9`)** | `M68k` BE / `Arm` / `--raw` override | Per-record checksum verification, segment coalescing, `S7`/`S8`/`S9` start address recovery |
@@ -68,7 +72,7 @@ All release checks ran on macOS Apple Silicon against `target/release/zeus-headl
 
 | Suite | Scope | Verified Result |
 |---|---|---|
-| [`benchmarks/m11/verify_m11_extreme.py`](../benchmarks/m11/verify_m11_extreme.py) | 14 dual direct+indexed retro/console/embedded targets (DOL PPC32 + Paired Singles, m68k BE CISC, SH-2 BE delay-slot + literal pool, SH-4 LE FPU, GB MBC1 cross-bank call + MMIO + `zeus_map_bank`, GB RAM SMC, NES iNES UxROM BCD + `(zp),Y`, Switch NSO0 LZ4 + `MOD0`, N64 `v64` swap, PSX-EXE, PS2 ELF overlay, executable `.wasm`, Intel HEX 8051, Motorola S-Record m68k) + `zeus_sleigh_compile` | **77 / 77 checks PASSED** (`unlifted_steps == 0`) |
+| [`benchmarks/m11/verify_m11_extreme.py`](../benchmarks/m11/verify_m11_extreme.py) | 21 dual direct+indexed retro/console/embedded targets (DOL PPC32 + Paired Singles, m68k BE CISC, SH-2 BE delay-slot + literal pool, SH-4 LE FPU, GB MBC1 cross-bank call + MMIO + `zeus_map_bank`, GB RAM SMC, NES iNES UxROM BCD + `(zp),Y`, Switch NSO0 LZ4 + `MOD0`, N64 `v64` swap, PSX-EXE + MIPS32 delay-slot hazard, PS2 ELF overlay, Cell SPU LS loop, PS3 SELF zlib + `.opd`, PS4/PS5 SELF + `PT_SCE_DYNLIBDATA`, Xbox `.xbe` Retail XOR, Xbox 360 `XEX2` Basic, executable `.wasm`, Intel HEX 8051, Motorola S-Record m68k) + `zeus_sleigh_compile` | **105 / 105 checks PASSED in 6.54s** (`unlifted_steps == 0`) |
 | `benchmarks/m10/verify_posix_dispatch.py` | Native macOS arm64/x86_64 C/C++ + Mach-O & Linux ELF C signal dispatch & Itanium C++ EH | **PASSED** (`11x2 x 3` C + `8x2 x 3` C++, `unlifted_steps == 0`) |
 | `benchmarks/m10/verify_posix_extreme.py` | NanoMites, 3-deep nested signals, `siglongjmp`, `SIGILL` decryption, RWX SMC Stage 2 decompile, MI C++ EH | **PASSED** (`8x2 x 3` C + `4x2 x 3` C++, `unlifted_steps == 0`) |
 | `benchmarks/m10/verify_windows_extreme.py` | Win64 PE `rep movsb` RWX SMC, VEH `ud2` decryption, `PAGE_GUARD`+`TF`+`DR0`+SEH `__finally` | **PASSED** (`6 direct + 6 indexed`, `unlifted_steps == 0`) |
@@ -80,6 +84,6 @@ All release checks ran on macOS Apple Silicon against `target/release/zeus-headl
 
 ## 6. Known Scope & Honest Limitations
 
-1. **Declarative ISA Pack Coverage**: The 17 built-in `.slaspec` files prioritize accurate core integer, memory, branch/delay-slot, stack, flag, and signature idioms (such as Gekko Paired Singles, PowerPC VLE, SH-4 FPU, Z80/SM83 prefixes, Hexagon predicates, 6502/65816 modes/BCD, Xtensa narrow/literal pools, TriCore split registers, SPARC register windows, s390x variable-length encodings, and Wasm LEB128/stack arithmetic) rather than all thousands of privileged/multimedia/exotic opcodes in multi-megabyte upstream Ghidra SLEIGH specs. Arbitrary `.slaspec` or `.sla` XML extensions can be supplied and compiled at runtime via `zeus_sleigh_compile`.
-2. **Native MIPS Delay Slots**: The fast-path native MIPS32/MIPS64 decoder (`crates/zeus-arch/src/mips_avr.rs` / `crates/zeus-analysis/src/demand.rs`) does not model architectural branch/jump delay slots (`delay_slots()` returns `0` natively), unlike the declarative SLEIGH engine used for SuperH and SPARC where `delayslot(1)` is modeled explicitly in CFG construction, ZIR lifting, and emulation.
+1. **Declarative ISA Pack Coverage**: The 18 built-in `.slaspec` files prioritize accurate core integer, memory, branch/delay-slot, stack, flag, and signature idioms (such as Gekko Paired Singles, PowerPC VLE, Cell SPU Local Store, SH-4 FPU, Z80/SM83 prefixes, Hexagon predicates, 6502/65816 modes/BCD, Xtensa narrow/literal pools, TriCore split registers, SPARC register windows, s390x variable-length encodings, and Wasm LEB128/stack arithmetic) rather than all thousands of privileged/multimedia/exotic opcodes in multi-megabyte upstream Ghidra SLEIGH specs. Arbitrary `.slaspec` or `.sla` XML extensions can be supplied and compiled at runtime via `zeus_sleigh_compile`.
+2. **Encrypted Console Packages**: Decrypted / FSELF images and uncompressed or Basic-compressed XEX2 binaries are supported directly; hardware-encrypted PS3/PS4/PS5 SELFs or LZX/Delta retail XEX2 containers require external decryption/decompression first and are rejected with explicit error diagnostics.
 3. **Standalone Wasm Indirect / Host Imports**: The standalone `.wasm` loader and SLEIGH spec cover core control flow (`return`/`end`), locals, stack arithmetic/logic, and active linear memory data segments; `call_indirect` table dispatch and host WASI/JS import traps remain outside M11's scope (`zeus_script` runs host-sandboxed `.wat`/`.wasm` plugins via `wasmi`).

@@ -35,11 +35,12 @@ pub enum Architecture {
     Hexagon,
     Ebpf,
     Wasm,
+    CellSpu,
     Other(u32),
 }
 
 impl Architecture {
-    pub const RAW: [Self; 27] = [
+    pub const RAW: [Self; 28] = [
         Self::Arm64,
         Self::Arm,
         Self::Thumb,
@@ -67,6 +68,7 @@ impl Architecture {
         Self::Hexagon,
         Self::Ebpf,
         Self::Wasm,
+        Self::CellSpu,
     ];
 
     pub fn label(self) -> &'static str {
@@ -98,6 +100,7 @@ impl Architecture {
             Self::Hexagon => "Hexagon",
             Self::Ebpf => "eBPF",
             Self::Wasm => "WebAssembly",
+            Self::CellSpu => "Cell SPU",
             Self::Other(_) => "Unknown CPU",
         }
     }
@@ -124,7 +127,8 @@ impl Architecture {
             | Self::PowerPc64
             | Self::Sparc32
             | Self::Sparc64
-            | Self::S390x => Endian::Big,
+            | Self::S390x
+            | Self::CellSpu => Endian::Big,
             _ => Endian::Little,
         }
     }
@@ -159,6 +163,7 @@ impl Architecture {
             "hexagon" | "q6" => Some(Self::Hexagon),
             "ebpf" | "bpf" => Some(Self::Ebpf),
             "wasm" | "webassembly" => Some(Self::Wasm),
+            "spu" | "cellspu" | "cell_spu" | "cell-spu" => Some(Self::CellSpu),
             _ => None,
         }
     }

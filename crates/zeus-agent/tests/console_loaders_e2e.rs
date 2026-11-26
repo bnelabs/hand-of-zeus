@@ -774,3 +774,621 @@ fn standalone_wasm_and_ihex_and_srec_e2e() {
         42,
     );
 }
+
+fn zlib_stored_block(raw: &[u8]) -> Vec<u8> {
+    assert!(raw.len() <= u16::MAX as usize);
+    let len = raw.len() as u16;
+    let nlen = !len;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in raw {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    let adler = (s2 << 16) | s1;
+    let mut out = Vec::with_capacity(raw.len() + 11);
+    out.extend_from_slice(&[0x78, 0x01, 0x01]);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&nlen.to_le_bytes());
+    out.extend_from_slice(raw);
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+#[test]
+fn mips_architectural_delay_slot_hazard_e2e() {
+    // PSX-EXE (MIPS32 LE):
+    //   0x8001_0000: addiu $t0, $zero, 0     ; $t0 = 0
+    //   0x8001_0004: beq   $t0, $zero, +3    ; tests OLD $t0 (0 == 0 -> taken to 0x8001_0014!)
+    //   0x8001_0008: addiu $t0, $t0, 5       ; delay slot ALWAYS updates $t0 = 5
+    //   0x8001_000C: addiu $v0, $zero, 99    ; wrong fallthrough
+    //   0x8001_0010: jr    $ra; nop
+    //   0x8001_0014: jr    $ra               ; returns after slot!
+    //   0x8001_0018: addiu $v0, $t0, 37      ; slot sets $v0 = 5 + 37 = 42 BEFORE return!
+    let words: [u32; 8] = [
+        0x2408_0000,
+        0x1100_0003,
+        0x2508_0005,
+        0x2402_0063,
+        0x03E0_0008,
+        0x0000_0000,
+        0x03E0_0008,
+        0x2502_0025,
+    ];
+    let mut psx = vec![0u8; 0x840];
+    psx[0..8].copy_from_slice(b"PS-X EXE");
+    psx[0x10..0x14].copy_from_slice(&0x8001_0000_u32.to_le_bytes());
+    psx[0x18..0x1C].copy_from_slice(&0x8001_0000_u32.to_le_bytes());
+    psx[0x1C..0x20].copy_from_slice(&0x40_u32.to_le_bytes());
+    for (i, w) in words.iter().enumerate() {
+        psx[0x800 + i * 4..0x804 + i * 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    verify_auto_open_direct_and_indexed(
+        "mips_delay_hazard",
+        "exe",
+        &psx,
+        None,
+        Architecture::Mips32,
+        Endian::Little,
+        None,
+        &BTreeMap::new(),
+        &[],
+        "$v0",
+        42,
+    );
+}
+
+#[test]
+fn ps3_self_opd_cellspu_and_ps4_ps5_self_e2e() {
+    // 1. Cell SPU ELF (`EM_SPU = 23`, BE)
+    let mut spu_elf = vec![0u8; 0x200];
+    spu_elf[0..4].copy_from_slice(b"\x7fELF");
+    spu_elf[4] = 1; // ELF32
+    spu_elf[5] = 2; // Big Endian
+    spu_elf[6] = 1;
+    spu_elf[16..18].copy_from_slice(&2_u16.to_be_bytes());
+    spu_elf[18..20].copy_from_slice(&23_u16.to_be_bytes()); // EM_SPU
+    spu_elf[20..24].copy_from_slice(&1_u32.to_be_bytes());
+    spu_elf[24..28].copy_from_slice(&0x1000_u32.to_be_bytes()); // e_entry
+    spu_elf[28..32].copy_from_slice(&52_u32.to_be_bytes()); // e_phoff
+    spu_elf[42..44].copy_from_slice(&32_u16.to_be_bytes());
+    spu_elf[44..46].copy_from_slice(&1_u16.to_be_bytes());
+    spu_elf[52..56].copy_from_slice(&1_u32.to_be_bytes()); // PT_LOAD
+    spu_elf[56..60].copy_from_slice(&0x100_u32.to_be_bytes());
+    spu_elf[60..64].copy_from_slice(&0x1000_u32.to_be_bytes());
+    spu_elf[64..68].copy_from_slice(&0x1000_u32.to_be_bytes());
+    spu_elf[68..72].copy_from_slice(&0x20_u32.to_be_bytes());
+    spu_elf[72..76].copy_from_slice(&0x20_u32.to_be_bytes());
+    spu_elf[76..80].copy_from_slice(&5_u32.to_be_bytes()); // PF_R | PF_X
+    for (i, w) in [0x4080_0A03_u32, 0x1C05_8183, 0x3500_0000]
+        .iter()
+        .enumerate()
+    {
+        // il r3, 20; ai r3, r3, 22; bi r0
+        spu_elf[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&w.to_be_bytes());
+    }
+    verify_auto_open_direct_and_indexed(
+        "cellspu_elf",
+        "elf",
+        &spu_elf,
+        None,
+        Architecture::CellSpu,
+        Endian::Big,
+        None,
+        &BTreeMap::new(),
+        &[],
+        "r3",
+        42,
+    );
+
+    // 2. PS3 SELF (`SCE\0`, zlib-compressed PPC64 BE ELF + `.opd` descriptor)
+    let mut shstrtab = Vec::new();
+    let put_str = |buf: &mut Vec<u8>, s: &str| -> u32 {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        off
+    };
+    put_str(&mut shstrtab, "");
+    let s_text = put_str(&mut shstrtab, ".text");
+    let s_opd = put_str(&mut shstrtab, ".opd");
+    let s_shstr = put_str(&mut shstrtab, ".shstrtab");
+    let s_symtab = put_str(&mut shstrtab, ".symtab");
+    let s_strtab = put_str(&mut shstrtab, ".strtab");
+
+    let mut strtab = vec![0u8];
+    let sym_name = put_str(&mut strtab, "ps3_opd_main");
+
+    // 1 segment containing code @ 0x10000 (file 0x100), .opd @ 0x10020 (file 0x120)
+    let mut seg = vec![0u8; 0x30];
+    for (i, w) in [0x3860_001E_u32, 0x3863_000C, 0x4E80_0020]
+        .iter()
+        .enumerate()
+    {
+        // li r3, 30; addi r3, r3, 12; blr
+        seg[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    seg[0x20..0x28].copy_from_slice(&0x0001_0000_u64.to_be_bytes()); // .opd func ptr -> 0x10000
+    seg[0x28..0x30].copy_from_slice(&0x0002_0000_u64.to_be_bytes()); // TOC r2
+
+    let sym_off = 0x140usize;
+    let sym_sz = 48usize; // null + ps3_opd_main
+    let str_off = sym_off + sym_sz;
+    let shstr_off = str_off + strtab.len();
+    let shdr_off = (shstr_off + shstrtab.len() + 7) & !7;
+    let elf_hdr_len = 64 + 56;
+    let mut inner_ehdr = vec![0u8; elf_hdr_len];
+    inner_ehdr[0..4].copy_from_slice(b"\x7fELF");
+    inner_ehdr[4] = 2; // ELF64
+    inner_ehdr[5] = 2; // Big Endian
+    inner_ehdr[6] = 1;
+    inner_ehdr[16..18].copy_from_slice(&2_u16.to_be_bytes());
+    inner_ehdr[18..20].copy_from_slice(&21_u16.to_be_bytes()); // EM_PPC64
+    inner_ehdr[20..24].copy_from_slice(&1_u32.to_be_bytes());
+    inner_ehdr[24..32].copy_from_slice(&0x0001_0020_u64.to_be_bytes()); // e_entry -> .opd!
+    inner_ehdr[32..40].copy_from_slice(&64_u64.to_be_bytes());
+    inner_ehdr[40..48].copy_from_slice(&(shdr_off as u64).to_be_bytes());
+    inner_ehdr[52..54].copy_from_slice(&64_u16.to_be_bytes());
+    inner_ehdr[54..56].copy_from_slice(&56_u16.to_be_bytes());
+    inner_ehdr[56..58].copy_from_slice(&1_u16.to_be_bytes());
+    inner_ehdr[58..60].copy_from_slice(&64_u16.to_be_bytes());
+    inner_ehdr[60..62].copy_from_slice(&6_u16.to_be_bytes());
+    inner_ehdr[62..64].copy_from_slice(&3_u16.to_be_bytes()); // e_shstrndx
+    // PHDR
+    inner_ehdr[64..68].copy_from_slice(&1_u32.to_be_bytes()); // PT_LOAD
+    inner_ehdr[68..72].copy_from_slice(&7_u32.to_be_bytes());
+    inner_ehdr[72..80].copy_from_slice(&0x100_u64.to_be_bytes());
+    inner_ehdr[80..88].copy_from_slice(&0x10000_u64.to_be_bytes());
+    inner_ehdr[88..96].copy_from_slice(&0x10000_u64.to_be_bytes());
+    inner_ehdr[96..104].copy_from_slice(&0x30_u64.to_be_bytes());
+    inner_ehdr[104..112].copy_from_slice(&0x30_u64.to_be_bytes());
+
+    let mut shdrs = vec![0u8; 6 * 64];
+    let write_sh = |buf: &mut [u8],
+                    idx: usize,
+                    name: u32,
+                    kind: u32,
+                    flags: u64,
+                    addr: u64,
+                    off: u64,
+                    sz: u64,
+                    link: u32,
+                    esz: u64| {
+        let s = &mut buf[idx * 64..(idx + 1) * 64];
+        s[0..4].copy_from_slice(&name.to_be_bytes());
+        s[4..8].copy_from_slice(&kind.to_be_bytes());
+        s[8..16].copy_from_slice(&flags.to_be_bytes());
+        s[16..24].copy_from_slice(&addr.to_be_bytes());
+        s[24..32].copy_from_slice(&off.to_be_bytes());
+        s[32..40].copy_from_slice(&sz.to_be_bytes());
+        s[40..44].copy_from_slice(&link.to_be_bytes());
+        s[56..64].copy_from_slice(&esz.to_be_bytes());
+    };
+    write_sh(&mut shdrs, 1, s_text, 1, 6, 0x10000, 0x100, 0x20, 0, 0);
+    write_sh(&mut shdrs, 2, s_opd, 1, 3, 0x10020, 0x120, 0x10, 0, 0);
+    write_sh(
+        &mut shdrs,
+        3,
+        s_shstr,
+        3,
+        0,
+        0,
+        shstr_off as u64,
+        shstrtab.len() as u64,
+        0,
+        0,
+    );
+    write_sh(
+        &mut shdrs,
+        4,
+        s_symtab,
+        2,
+        0,
+        0,
+        sym_off as u64,
+        sym_sz as u64,
+        5,
+        24,
+    );
+    write_sh(
+        &mut shdrs,
+        5,
+        s_strtab,
+        3,
+        0,
+        0,
+        str_off as u64,
+        strtab.len() as u64,
+        0,
+        0,
+    );
+
+    // Note: SELF embeds shdrs & compressed PT_LOAD; metadata tables (.symtab/.strtab) sit in PT_LOAD or raw ELF.
+    // Put .symtab/.strtab/.shstrtab inside PT_LOAD for single-segment SELF reconstruction!
+    let mut full_seg = vec![0u8; (shstr_off - 0x100) + shstrtab.len()];
+    full_seg[0..seg.len()].copy_from_slice(&seg);
+    // Symbol 1: STT_FUNC (0x12), st_shndx=2, st_value=0x10020 (.opd!)
+    let sym_base = sym_off - 0x100 + 24;
+    full_seg[sym_base..sym_base + 4].copy_from_slice(&sym_name.to_be_bytes());
+    full_seg[sym_base + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+    full_seg[sym_base + 6..sym_base + 8].copy_from_slice(&2_u16.to_be_bytes());
+    full_seg[sym_base + 8..sym_base + 16].copy_from_slice(&0x10020_u64.to_be_bytes());
+    full_seg[sym_base + 16..sym_base + 24].copy_from_slice(&12_u64.to_be_bytes());
+    full_seg[str_off - 0x100..str_off - 0x100 + strtab.len()].copy_from_slice(&strtab);
+    full_seg[shstr_off - 0x100..shstr_off - 0x100 + shstrtab.len()].copy_from_slice(&shstrtab);
+    let full_seg_len = full_seg.len() as u64;
+    inner_ehdr[96..104].copy_from_slice(&full_seg_len.to_be_bytes());
+    inner_ehdr[104..112].copy_from_slice(&full_seg_len.to_be_bytes());
+
+    let zseg = zlib_stored_block(&full_seg);
+    let self_elf_off = 0x60usize;
+    let self_ph_off = self_elf_off + 64;
+    let self_sec_info_off = self_elf_off + elf_hdr_len;
+    let self_shdr_off = self_sec_info_off + 32;
+    let self_seg_off = self_shdr_off + shdrs.len();
+    let mut ps3_self = vec![0u8; self_seg_off + zseg.len()];
+    ps3_self[0..4].copy_from_slice(b"SCE\0");
+    ps3_self[4..8].copy_from_slice(&2_u32.to_be_bytes());
+    ps3_self[8..12].copy_from_slice(&4_u32.to_be_bytes());
+    ps3_self[0x18..0x20].copy_from_slice(&((shdr_off + shdrs.len()) as u64).to_be_bytes());
+    ps3_self[0x30..0x38].copy_from_slice(&(self_elf_off as u64).to_be_bytes());
+    ps3_self[0x38..0x40].copy_from_slice(&(self_ph_off as u64).to_be_bytes());
+    ps3_self[0x40..0x48].copy_from_slice(&(self_shdr_off as u64).to_be_bytes());
+    ps3_self[0x48..0x50].copy_from_slice(&(self_sec_info_off as u64).to_be_bytes());
+    ps3_self[self_elf_off..self_elf_off + elf_hdr_len].copy_from_slice(&inner_ehdr);
+    ps3_self[self_sec_info_off..self_sec_info_off + 8]
+        .copy_from_slice(&(self_seg_off as u64).to_be_bytes());
+    ps3_self[self_sec_info_off + 8..self_sec_info_off + 16]
+        .copy_from_slice(&(zseg.len() as u64).to_be_bytes());
+    ps3_self[self_sec_info_off + 16..self_sec_info_off + 20].copy_from_slice(&2_u32.to_be_bytes()); // zlib
+    ps3_self[self_shdr_off..self_seg_off].copy_from_slice(&shdrs);
+    ps3_self[self_seg_off..].copy_from_slice(&zseg);
+
+    let ps3_doc = verify_auto_open_direct_and_indexed(
+        "ps3_self_opd",
+        "self",
+        &ps3_self,
+        None,
+        Architecture::PowerPc64,
+        Endian::Big,
+        None,
+        &BTreeMap::new(),
+        &[],
+        "r3",
+        42,
+    );
+    assert_eq!(ps3_doc.analysis.layout.format, "PS3 SELF");
+    assert_eq!(ps3_doc.analysis.layout.entry, Some(0x10000));
+    assert_eq!(ps3_doc.analysis.by_name("ps3_opd_main"), Some(0x10000));
+
+    // Encrypted PS3 SELF must be rejected cleanly
+    let mut enc_ps3 = ps3_self.clone();
+    enc_ps3[self_sec_info_off + 16..self_sec_info_off + 20].copy_from_slice(&1_u32.to_be_bytes());
+    enc_ps3[self_sec_info_off + 28..self_sec_info_off + 32].copy_from_slice(&1_u32.to_be_bytes());
+    assert!(zeus_formats::binary::parse(&enc_ps3, None, None).is_err());
+
+    // 3. PS4 & PS5 SELF (`PT_SCE_DYNLIBDATA` NIDs + `PS4 Orbis` / `PS5 Prospero`)
+    let build_ps45_self = |magic: [u8; 4], tag: &[u8; 4]| -> Vec<u8> {
+        let code = [0xB8u8, 0x13, 0, 0, 0, 0x83, 0xC0, 0x17, 0xC3]; // mov eax, 19; add eax, 23; ret
+        let mut dyn_sec = vec![0u8; 6 * 16];
+        let dyn_pairs = [
+            (0x6100_000F_u64, 1_u64), // DT_SCE_NEEDED_MODULE -> "libSceLibcInternal.prx"
+            (0x6100_0035_u64, 0_u64), // DT_SCE_STRTAB
+            (0x6100_0037_u64, 0x40),  // DT_SCE_STRSZ
+            (0x6100_0039_u64, 0x40),  // DT_SCE_SYMTAB
+            (0x6100_003F_u64, 0x30),  // DT_SCE_SYMTABSZ
+            (0, 0),
+        ];
+        for (i, (k, v)) in dyn_pairs.iter().enumerate() {
+            dyn_sec[i * 16..i * 16 + 8].copy_from_slice(&k.to_le_bytes());
+            dyn_sec[i * 16 + 8..i * 16 + 16].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut dynlib = vec![0u8; 0x70];
+        let s1 = b"\0libSceLibcInternal.prx\0";
+        let s2 = b"1G2C4F6H8J0#A#B\0";
+        dynlib[..s1.len()].copy_from_slice(s1);
+        dynlib[s1.len()..s1.len() + s2.len()].copy_from_slice(s2);
+        // Sym 1 (Import NID)
+        dynlib[0x40 + 24..0x40 + 28].copy_from_slice(&(s1.len() as u32).to_le_bytes());
+        dynlib[0x40 + 28] = 0x12;
+
+        let mut proc_param = vec![0u8; 16];
+        proc_param[0..4].copy_from_slice(&16_u32.to_le_bytes());
+        proc_param[8..12].copy_from_slice(tag);
+
+        let ph_cnt = 4usize;
+        let elf_hdr_len = 64 + ph_cnt * 56;
+        let mut inner = vec![0u8; elf_hdr_len];
+        inner[0..4].copy_from_slice(b"\x7fELF");
+        inner[4] = 2;
+        inner[5] = 1;
+        inner[6] = 1;
+        inner[16..18].copy_from_slice(&0xFE00_u16.to_le_bytes());
+        inner[18..20].copy_from_slice(&62_u16.to_le_bytes()); // x86_64
+        inner[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        inner[24..32].copy_from_slice(&0x40_0000_u64.to_le_bytes());
+        inner[32..40].copy_from_slice(&64_u64.to_be_bytes().map(|b| b));
+        inner[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        inner[52..54].copy_from_slice(&64_u16.to_le_bytes());
+        inner[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        inner[56..58].copy_from_slice(&(ph_cnt as u16).to_le_bytes());
+
+        let write_ph = |buf: &mut [u8],
+                        idx: usize,
+                        ptype: u32,
+                        pflags: u32,
+                        off: u64,
+                        va: u64,
+                        filesz: u64| {
+            let p = &mut buf[64 + idx * 56..64 + (idx + 1) * 56];
+            p[0..4].copy_from_slice(&ptype.to_le_bytes());
+            p[4..8].copy_from_slice(&pflags.to_le_bytes());
+            p[8..16].copy_from_slice(&off.to_le_bytes());
+            p[16..24].copy_from_slice(&va.to_le_bytes());
+            p[24..32].copy_from_slice(&va.to_le_bytes());
+            p[32..40].copy_from_slice(&filesz.to_le_bytes());
+            p[40..48].copy_from_slice(&filesz.to_le_bytes());
+        };
+        write_ph(&mut inner, 0, 1, 5, 0x200, 0x40_0000, code.len() as u64);
+        write_ph(&mut inner, 1, 2, 4, 0x240, 0x40_1000, dyn_sec.len() as u64);
+        write_ph(&mut inner, 2, 0x6100_0000, 4, 0x2A0, 0, dynlib.len() as u64);
+        write_ph(
+            &mut inner,
+            3,
+            0x6100_0001,
+            4,
+            0x310,
+            0,
+            proc_param.len() as u64,
+        );
+
+        let seg0 = zlib_stored_block(&code);
+        let segs: [(usize, Vec<u8>, u64); 4] = [
+            (0, seg0, 0x808), // blocked + compressed
+            (1, dyn_sec, 0x800),
+            (2, dynlib, 0x800),
+            (3, proc_param, 0x800),
+        ];
+        let elf_off = 0x20 + 4 * 32;
+        let mut cursor = elf_off + inner.len();
+        let mut out = vec![0u8; cursor];
+        out[0..4].copy_from_slice(&magic);
+        out[4..8].copy_from_slice(&[0x00, 0x01, 0x01, 0x07]);
+        out[0x0C..0x0E].copy_from_slice(&((elf_off + inner.len()) as u16).to_le_bytes());
+        out[0x18..0x1A].copy_from_slice(&4_u16.to_le_bytes());
+        out[elf_off..elf_off + inner.len()].copy_from_slice(&inner);
+        for (idx, payload, flags) in segs {
+            let props = flags | ((idx as u64) << 20);
+            let e = 0x20 + idx * 32;
+            out[e..e + 8].copy_from_slice(&props.to_le_bytes());
+            out[e + 8..e + 16].copy_from_slice(&(cursor as u64).to_le_bytes());
+            out[e + 16..e + 24].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            out[e + 24..e + 32].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            out.extend_from_slice(&payload);
+            cursor += payload.len();
+        }
+        out
+    };
+
+    let ps4 = build_ps45_self([0x4F, 0x15, 0x3D, 0x1D], b"ORBI");
+    let ps4_doc = verify_auto_open_direct_and_indexed(
+        "ps4_self",
+        "self",
+        &ps4,
+        None,
+        Architecture::X86_64,
+        Endian::Little,
+        None,
+        &BTreeMap::new(),
+        &[],
+        "rax",
+        42,
+    );
+    assert_eq!(ps4_doc.analysis.layout.format, "PS4 SELF");
+    assert_eq!(
+        ps4_doc.analysis.layout.subtype.as_deref(),
+        Some("PS4 Orbis")
+    );
+    assert!(
+        ps4_doc
+            .analysis
+            .layout
+            .libraries
+            .iter()
+            .any(|l| l == "libSceLibcInternal.prx")
+    );
+    assert!(
+        ps4_doc
+            .analysis
+            .layout
+            .symbols
+            .iter()
+            .any(|s| s.name == "1G2C4F6H8J0#A#B")
+    );
+
+    let ps5 = build_ps45_self([0x54, 0x14, 0xF5, 0xEE], b"PROS");
+    let ps5_doc = verify_auto_open_direct_and_indexed(
+        "ps5_self",
+        "self",
+        &ps5,
+        None,
+        Architecture::X86_64,
+        Endian::Little,
+        None,
+        &BTreeMap::new(),
+        &[],
+        "rax",
+        42,
+    );
+    assert_eq!(ps5_doc.analysis.layout.format, "PS5 SELF");
+    assert_eq!(
+        ps5_doc.analysis.layout.subtype.as_deref(),
+        Some("PS5 Prospero")
+    );
+}
+
+#[test]
+fn xbox_xbe_and_xbox360_xex2_e2e() {
+    // 1. Original Xbox `.xbe` (Retail XOR keys)
+    let base = 0x0001_0000_u32;
+    let mut xbe = vec![0u8; 0x600];
+    xbe[0..4].copy_from_slice(b"XBEH");
+    xbe[0x104..0x108].copy_from_slice(&base.to_le_bytes());
+    xbe[0x108..0x10C].copy_from_slice(&0x400_u32.to_le_bytes());
+    xbe[0x10C..0x110].copy_from_slice(&0x3000_u32.to_le_bytes());
+    xbe[0x11C..0x120].copy_from_slice(&2_u32.to_le_bytes());
+    xbe[0x120..0x124].copy_from_slice(&(base + 0x200).to_le_bytes()); // section headers VA
+    xbe[0x128..0x12C].copy_from_slice(&(0x0001_1000_u32 ^ 0xA8FC_57AB).to_le_bytes()); // Retail entry
+    xbe[0x158..0x15C].copy_from_slice(&(0x0001_2000_u32 ^ 0x5B6D_40B6).to_le_bytes()); // Retail thunk
+    xbe[0x300..0x306].copy_from_slice(b".text\0");
+    xbe[0x310..0x317].copy_from_slice(b".rdata\0");
+    // Section 0: .text @ 0x0001_1000 (raw 0x400)
+    xbe[0x200..0x204].copy_from_slice(&0x04_u32.to_le_bytes());
+    xbe[0x204..0x208].copy_from_slice(&0x0001_1000_u32.to_le_bytes());
+    xbe[0x208..0x20C].copy_from_slice(&0x100_u32.to_le_bytes());
+    xbe[0x20C..0x210].copy_from_slice(&0x400_u32.to_le_bytes());
+    xbe[0x210..0x214].copy_from_slice(&0x100_u32.to_le_bytes());
+    xbe[0x214..0x218].copy_from_slice(&(base + 0x300).to_le_bytes());
+    // Section 1: .rdata @ 0x0001_2000 (raw 0x500)
+    let s1 = 0x200 + 56;
+    xbe[s1..s1 + 4].copy_from_slice(&0x01_u32.to_le_bytes());
+    xbe[s1 + 4..s1 + 8].copy_from_slice(&0x0001_2000_u32.to_le_bytes());
+    xbe[s1 + 8..s1 + 12].copy_from_slice(&0x100_u32.to_le_bytes());
+    xbe[s1 + 12..s1 + 16].copy_from_slice(&0x500_u32.to_le_bytes());
+    xbe[s1 + 16..s1 + 20].copy_from_slice(&0x100_u32.to_le_bytes());
+    xbe[s1 + 20..s1 + 24].copy_from_slice(&(base + 0x310).to_le_bytes());
+    // Code & Thunks
+    xbe[0x400..0x409].copy_from_slice(&[0xB8, 0x13, 0, 0, 0, 0x83, 0xC0, 0x17, 0xC3]);
+    xbe[0x500..0x504].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
+    xbe[0x504..0x508].copy_from_slice(&0x8000_0031_u32.to_le_bytes());
+
+    let xbe_doc = verify_auto_open_direct_and_indexed(
+        "xbox_xbe",
+        "xbe",
+        &xbe,
+        None,
+        Architecture::X86,
+        Endian::Little,
+        None,
+        &BTreeMap::new(),
+        &[],
+        "eax",
+        42,
+    );
+    assert_eq!(xbe_doc.analysis.layout.format, "Xbox XBE");
+    assert_eq!(xbe_doc.analysis.layout.subtype.as_deref(), Some("Retail"));
+    assert!(
+        xbe_doc
+            .analysis
+            .layout
+            .libraries
+            .iter()
+            .any(|l| l == "xboxkrnl.exe")
+    );
+    assert!(
+        xbe_doc
+            .analysis
+            .layout
+            .symbols
+            .iter()
+            .any(|s| s.name == "xboxkrnl_49")
+    );
+
+    // 2. Xbox 360 `XEX2` (Basic compression, Xenon PPC64 BE)
+    let mut inner_pe = vec![0u8; 0x20C];
+    inner_pe[0..2].copy_from_slice(b"MZ");
+    inner_pe[0x3C..0x40].copy_from_slice(&0x40_u32.to_le_bytes());
+    inner_pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+    inner_pe[0x44..0x46].copy_from_slice(&0x01F2_u16.to_le_bytes()); // PPC BE / Xbox 360
+    inner_pe[0x46..0x48].copy_from_slice(&1_u16.to_le_bytes());
+    inner_pe[0x54..0x56].copy_from_slice(&0xE0_u16.to_le_bytes()); // opt header size
+    let opt = 0x58usize;
+    inner_pe[opt..opt + 2].copy_from_slice(&0x010B_u16.to_le_bytes()); // PE32
+    inner_pe[opt + 16..opt + 20].copy_from_slice(&0x1000_u32.to_le_bytes());
+    inner_pe[opt + 28..opt + 32].copy_from_slice(&0x8200_0000_u32.to_le_bytes());
+    inner_pe[opt + 56..opt + 60].copy_from_slice(&0x2000_u32.to_le_bytes());
+    let sec = opt + 0xE0; // 0x138
+    inner_pe[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+    inner_pe[sec + 8..sec + 12].copy_from_slice(&0x100_u32.to_le_bytes());
+    inner_pe[sec + 12..sec + 16].copy_from_slice(&0x1000_u32.to_le_bytes());
+    inner_pe[sec + 16..sec + 20].copy_from_slice(&0x100_u32.to_le_bytes());
+    inner_pe[sec + 20..sec + 24].copy_from_slice(&0x200_u32.to_le_bytes());
+    inner_pe[sec + 36..sec + 40].copy_from_slice(&0x6000_0020_u32.to_le_bytes());
+    for (i, w) in [0x3860_0013_u32, 0x3863_0017, 0x4E80_0020]
+        .iter()
+        .enumerate()
+    {
+        inner_pe[0x200 + i * 4..0x204 + i * 4].copy_from_slice(&w.to_be_bytes());
+    }
+
+    // XEX2 header + 4 optional headers + format info (basic compression) + imports + compressed PE
+    let hdr_base = 0x18 + 4 * 8; // 0x38
+    let fmt_off = hdr_base;
+    let imp_off = fmt_off + 16;
+    let lib_names = b"xboxkrnl.exe\0\0\0\0xam.xex\0";
+    let pe_off = (imp_off + 12 + lib_names.len() + 3) & !3;
+    let mut xex = vec![0u8; pe_off + inner_pe.len()];
+    xex[0..4].copy_from_slice(b"XEX2");
+    xex[0x08..0x0C].copy_from_slice(&(pe_off as u32).to_be_bytes());
+    xex[0x14..0x18].copy_from_slice(&4_u32.to_be_bytes());
+    let opts = [
+        (0x0000_03FF_u32, fmt_off as u32),
+        (0x0001_0100_u32, 0x8200_1000_u32),
+        (0x0001_0201_u32, 0x8200_0000_u32),
+        (0x0001_03FF_u32, imp_off as u32),
+    ];
+    for (i, (k, v)) in opts.iter().enumerate() {
+        xex[0x18 + i * 8..0x1C + i * 8].copy_from_slice(&k.to_be_bytes());
+        xex[0x1C + i * 8..0x20 + i * 8].copy_from_slice(&v.to_be_bytes());
+    }
+    xex[fmt_off..fmt_off + 4].copy_from_slice(&16_u32.to_be_bytes());
+    xex[fmt_off + 4..fmt_off + 6].copy_from_slice(&0_u16.to_be_bytes()); // enc = None
+    xex[fmt_off + 6..fmt_off + 8].copy_from_slice(&1_u16.to_be_bytes()); // comp = Basic
+    xex[fmt_off + 8..fmt_off + 12].copy_from_slice(&(inner_pe.len() as u32).to_be_bytes());
+    xex[fmt_off + 12..fmt_off + 16].copy_from_slice(&0xF4_u32.to_be_bytes()); // expand .text tail zeros
+    xex[imp_off + 4..imp_off + 8].copy_from_slice(&(lib_names.len() as u32).to_be_bytes());
+    xex[imp_off + 8..imp_off + 12].copy_from_slice(&2_u32.to_be_bytes());
+    xex[imp_off + 12..imp_off + 12 + lib_names.len()].copy_from_slice(lib_names);
+    xex[pe_off..].copy_from_slice(&inner_pe);
+
+    let xex_doc = verify_auto_open_direct_and_indexed(
+        "xbox360_xex2",
+        "xex",
+        &xex,
+        None,
+        Architecture::PowerPc64,
+        Endian::Big,
+        None,
+        &BTreeMap::new(),
+        &[],
+        "r3",
+        42,
+    );
+    assert_eq!(xex_doc.analysis.layout.format, "Xbox 360 XEX2");
+    assert_eq!(
+        xex_doc.analysis.layout.subtype.as_deref(),
+        Some("Xenon Basic")
+    );
+    assert!(
+        xex_doc
+            .analysis
+            .layout
+            .libraries
+            .iter()
+            .any(|l| l == "xboxkrnl.exe")
+    );
+    assert!(
+        xex_doc
+            .analysis
+            .layout
+            .libraries
+            .iter()
+            .any(|l| l == "xam.xex")
+    );
+
+    // Encrypted XEX2 must be rejected cleanly
+    let mut enc_xex = xex.clone();
+    enc_xex[fmt_off + 4..fmt_off + 6].copy_from_slice(&1_u16.to_be_bytes());
+    assert!(zeus_formats::binary::parse(&enc_xex, None, None).is_err());
+}

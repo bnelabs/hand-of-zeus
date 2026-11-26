@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "m10"))
 from hoz_probe import mcp  # noqa: E402
@@ -475,6 +476,178 @@ define token op16(16) opc=(8,15) imm=(0,7);
         return 3
 
 
+def verify_playstation_and_cellspu(zeus: Path, out: Path) -> int:
+    # 1. Cell SPU raw local-store loop (BE, 48 bytes)
+    spu_words = [
+        0x4080_0003, 0x4080_0204, 0x4081_0005, 0x1C01_C183,
+        0x1CFF_C204, 0x4C00_0206, 0x217F_FE86, 0x2400_0283,
+        0x4080_0003, 0x3400_0287, 0x1C03_8383, 0x3500_0000,
+    ]
+    spu_bin = out / "cellspu_ls.bin"
+    spu_bin.write_bytes(b"".join(struct.pack(">I", w) for w in spu_words))
+
+    # 2. PS3 SELF (`SCE\0`, zlib-compressed PPC64 BE ELF + `.opd`)
+    shstrtab = b"\0.text\0.opd\0.shstrtab\0.symtab\0.strtab\0"
+    strtab = b"\0ps3_main\0"
+    seg = bytearray(0x100)
+    struct.pack_into(">III", seg, 0, 0x3860_001E, 0x3863_000C, 0x4E80_0020)
+    struct.pack_into(">QQ", seg, 0x20, 0x10000, 0x20000)  # .opd -> 0x10000
+    struct.pack_into(">IBBHQQ", seg, 0x40 + 24, 1, 0x12, 0, 2, 0x10020, 12)
+    seg[0x70:0x70 + len(strtab)] = strtab
+    seg[0x80:0x80 + len(shstrtab)] = shstrtab
+    shoff = 0x100 + len(seg)
+    ehdr = bytearray(64 + 56)
+    ehdr[0:7] = b"\x7fELF\x02\x02\x01"
+    struct.pack_into(">HHII", ehdr, 16, 2, 21, 1, 0)
+    struct.pack_into(">QQQ", ehdr, 24, 0x10020, 64, shoff)
+    struct.pack_into(">HHHHHH", ehdr, 52, 64, 56, 1, 64, 6, 3)
+    struct.pack_into(">IIQQQQQ", ehdr, 64, 1, 7, 0x100, 0x10000, 0x10000, len(seg), len(seg))
+    shdrs = bytearray(6 * 64)
+    for idx, vals in enumerate([
+        (1, 1, 6, 0x10000, 0x100, 0x20, 0, 0),
+        (7, 1, 3, 0x10020, 0x120, 0x10, 0, 0),
+        (12, 3, 0, 0, 0x180, len(shstrtab), 0, 0),
+        (22, 2, 0, 0, 0x140, 48, 5, 24),
+        (30, 3, 0, 0, 0x170, len(strtab), 0, 0),
+    ], start=1):
+        struct.pack_into(">IIQQQQI", shdrs, idx * 64, *vals[:7])
+        struct.pack_into(">Q", shdrs, idx * 64 + 56, vals[7])
+    zseg = zlib.compress(bytes(seg))
+    self_elf_off = 0x60
+    sec_info_off = self_elf_off + len(ehdr)
+    self_sh_off = sec_info_off + 32
+    self_seg_off = self_sh_off + len(shdrs)
+    ps3 = bytearray(self_seg_off + len(zseg))
+    ps3[0:4] = b"SCE\0"
+    struct.pack_into(">II", ps3, 4, 2, 4)
+    struct.pack_into(">Q", ps3, 0x18, shoff + len(shdrs))
+    struct.pack_into(">QQQQ", ps3, 0x30, self_elf_off, self_elf_off + 64, self_sh_off, sec_info_off)
+    ps3[self_elf_off:sec_info_off] = ehdr
+    struct.pack_into(">QQII", ps3, sec_info_off, self_seg_off, len(zseg), 2, 0)
+    ps3[self_sh_off:self_seg_off] = shdrs
+    ps3[self_seg_off:] = zseg
+    ps3_path = out / "app_ps3.self"
+    ps3_path.write_bytes(ps3)
+
+    # 3. PS4/PS5 SELF (`PT_SCE_DYNLIBDATA` NIDs)
+    def write_ps45(path: Path, magic: bytes, tag: bytes) -> None:
+        code = bytes([0xB8, 0x13, 0, 0, 0, 0x83, 0xC0, 0x17, 0xC3])
+        dyn = b"".join(
+            struct.pack("<QQ", k, v)
+            for k, v in ((0x6100_000F, 1), (0x6100_0035, 0), (0x6100_0037, 0x40), (0x6100_0039, 0x40), (0x6100_003F, 0x30), (0, 0))
+        )
+        dynlib = bytearray(0x70)
+        s = b"\0libSceKernel.prx\09X8Y7Z6W5V4#A#B\0"
+        dynlib[:len(s)] = s
+        struct.pack_into("<IB", dynlib, 0x40 + 24, 18, 0x12)
+        pp = struct.pack("<II", 16, 0) + tag + b"\0\0\0\0"
+        eh = bytearray(64 + 4 * 56)
+        eh[0:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HHIQQ", eh, 16, 0xFE00, 62, 1, 0x40_0000, 64)
+        struct.pack_into("<HHH", eh, 52, 64, 56, 4)
+        for i, (pt, pf, off, va, sz) in enumerate([
+            (1, 5, 0x200, 0x40_0000, len(code)),
+            (2, 4, 0x240, 0x40_1000, len(dyn)),
+            (0x6100_0000, 4, 0x2A0, 0, len(dynlib)),
+            (0x6100_0001, 4, 0x310, 0, len(pp)),
+        ]):
+            struct.pack_into("<IIQQQQQ", eh, 64 + i * 56, pt, pf, off, va, va, sz, sz)
+        blobs = [(0, zlib.compress(code), 0x808), (1, dyn, 0x800), (2, bytes(dynlib), 0x800), (3, pp, 0x800)]
+        elf_off = 0x20 + 4 * 32
+        buf = bytearray(elf_off + len(eh))
+        buf[0:8] = magic + bytes([0, 1, 1, 7])
+        struct.pack_into("<H", buf, 0x0C, elf_off + len(eh))
+        struct.pack_into("<H", buf, 0x18, 4)
+        buf[elf_off:] = eh
+        for idx, pl, fl in blobs:
+            off = len(buf)
+            struct.pack_into("<QQQQ", buf, 0x20 + idx * 32, fl | (idx << 20), off, len(pl), len(pl))
+            buf.extend(pl)
+        path.write_bytes(buf)
+
+    ps4_path = out / "eboot_ps4.self"
+    ps5_path = out / "eboot_ps5.self"
+    write_ps45(ps4_path, bytes([0x4F, 0x15, 0x3D, 0x1D]), b"ORBI")
+    write_ps45(ps5_path, bytes([0x54, 0x14, 0xF5, 0xEE]), b"PROS")
+
+    # 4. PSX-EXE MIPS32 delay-slot hazard (pre-slot beq condition + slot return value)
+    psx = bytearray(0x840)
+    psx[0:8] = b"PS-X EXE"
+    struct.pack_into("<I", psx, 0x10, 0x8001_0000)
+    struct.pack_into("<I", psx, 0x18, 0x8001_0000)
+    struct.pack_into("<I", psx, 0x1C, 0x40)
+    for i, w in enumerate((0x2408_0000, 0x1100_0003, 0x2508_0005, 0x2402_0063, 0x03E0_0008, 0, 0x03E0_0008, 0x2502_0025)):
+        struct.pack_into("<I", psx, 0x800 + i * 4, w)
+    mips_hazard = out / "psx_delay_hazard.exe"
+    mips_hazard.write_bytes(psx)
+
+    total = 0
+    total += both_m11(zeus, spu_bin, lambda c, _m: (2, [assert_ssa_and_emu(c, "0x1000", "r3", 42)[0]]), raw_spec="cellspu:0x1000", name="cellspu_ls")
+    total += both_m11(zeus, ps3_path, lambda c, _m: (2, [assert_ssa_and_emu(c, "ps3_main", "r3", 42)[0]]))
+    total += both_m11(zeus, ps4_path, lambda c, _m: (2, [assert_ssa_and_emu(c, "0x00400000", "rax", 42)[0]]))
+    total += both_m11(zeus, ps5_path, lambda c, _m: (2, [assert_ssa_and_emu(c, "0x00400000", "rax", 42)[0]]))
+    total += both_m11(zeus, mips_hazard, lambda c, _m: (2, [assert_ssa_and_emu(c, "psx_start", "$v0", 42)[0]]))
+    return total
+
+
+def verify_xbox_xbe_and_xex2(zeus: Path, out: Path) -> int:
+    base = 0x0001_0000
+    xbe = bytearray(0x600)
+    xbe[0:4] = b"XBEH"
+    struct.pack_into("<III", xbe, 0x104, base, 0x400, 0x3000)
+    struct.pack_into("<II", xbe, 0x11C, 2, base + 0x200)
+    struct.pack_into("<I", xbe, 0x128, 0x0001_1000 ^ 0xA8FC_57AB)
+    struct.pack_into("<I", xbe, 0x158, 0x0001_2000 ^ 0x5B6D_40B6)
+    xbe[0x300:0x306] = b".text\0"
+    xbe[0x310:0x317] = b".rdata\0"
+    struct.pack_into("<6I", xbe, 0x200, 0x04, 0x0001_1000, 0x100, 0x400, 0x100, base + 0x300)
+    struct.pack_into("<6I", xbe, 0x238, 0x01, 0x0001_2000, 0x100, 0x500, 0x100, base + 0x310)
+    xbe[0x400:0x409] = bytes([0xB8, 0x13, 0, 0, 0, 0x83, 0xC0, 0x17, 0xC3])
+    struct.pack_into("<II", xbe, 0x500, 0x8000_0001, 0x8000_0031)
+    xbe_path = out / "default.xbe"
+    xbe_path.write_bytes(xbe)
+
+    inner_pe = bytearray(0x20C)
+    inner_pe[0:2] = b"MZ"
+    struct.pack_into("<I", inner_pe, 0x3C, 0x40)
+    inner_pe[0x40:0x44] = b"PE\0\0"
+    struct.pack_into("<HH", inner_pe, 0x44, 0x01F2, 1)
+    struct.pack_into("<H", inner_pe, 0x54, 0xE0)
+    struct.pack_into("<H", inner_pe, 0x58, 0x010B)
+    struct.pack_into("<I", inner_pe, 0x58 + 16, 0x1000)
+    struct.pack_into("<I", inner_pe, 0x58 + 28, 0x8200_0000)
+    struct.pack_into("<I", inner_pe, 0x58 + 56, 0x2000)
+    sec = 0x58 + 0xE0
+    inner_pe[sec:sec + 8] = b".text\0\0\0"
+    struct.pack_into("<IIII", inner_pe, sec + 8, 0x100, 0x1000, 0x100, 0x200)
+    struct.pack_into("<I", inner_pe, sec + 36, 0x6000_0020)
+    struct.pack_into(">III", inner_pe, 0x200, 0x3860_0013, 0x3863_0017, 0x4E80_0020)
+
+    fmt_off = 0x18 + 4 * 8
+    imp_off = fmt_off + 16
+    libs = b"xboxkrnl.exe\0\0\0\0xam.xex\0"
+    pe_off = (imp_off + 12 + len(libs) + 3) & ~3
+    xex = bytearray(pe_off + len(inner_pe))
+    xex[0:4] = b"XEX2"
+    struct.pack_into(">I", xex, 0x08, pe_off)
+    struct.pack_into(">I", xex, 0x14, 4)
+    for i, (k, v) in enumerate((
+        (0x0000_03FF, fmt_off), (0x0001_0100, 0x8200_1000), (0x0001_0201, 0x8200_0000), (0x0001_03FF, imp_off)
+    )):
+        struct.pack_into(">II", xex, 0x18 + i * 8, k, v)
+    struct.pack_into(">IHHII", xex, fmt_off, 16, 0, 1, len(inner_pe), 0xF4)
+    struct.pack_into(">II", xex, imp_off + 4, len(libs), 2)
+    xex[imp_off + 12:imp_off + 12 + len(libs)] = libs
+    xex[pe_off:] = inner_pe
+    xex_path = out / "default.xex"
+    xex_path.write_bytes(xex)
+
+    total = 0
+    total += both_m11(zeus, xbe_path, lambda c, _m: (2, [assert_ssa_and_emu(c, "0x00011000", "eax", 42)[0]]))
+    total += both_m11(zeus, xex_path, lambda c, _m: (2, [assert_ssa_and_emu(c, "0x82001000", "r3", 42)[0]]))
+    return total
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zeus", type=Path)
@@ -493,6 +666,8 @@ def main() -> None:
         total += verify_n64_psx_ps2(zeus, out)
         total += verify_wasm_ihex_srec(zeus, out)
         total += verify_custom_sleigh_mcp(zeus, out)
+        total += verify_playstation_and_cellspu(zeus, out)
+        total += verify_xbox_xbe_and_xex2(zeus, out)
 
     print(f"M11 extreme benchmark suite PASSED: {total} total checks verified (direct + indexed .zeusdb, unlifted_steps == 0)")
 

@@ -410,3 +410,52 @@ fn wasm_e2e_leb128_stack_locals_memory_and_arith() {
         84,
     );
 }
+
+#[test]
+fn cellspu_e2e_local_store_loop_and_bi_return() {
+    // Big-Endian Cell SPU:
+    // 0x1000: il r3, 0        (0x4080_0003)
+    // 0x1004: il r4, 4        (0x4080_0204)
+    // 0x1008: il r5, 0x200    (0x4081_0005)
+    // 0x100C: ai r3, r3, 7    (0x1C01_C183)
+    // 0x1010: ai r4, r4, -1   (0x1CFF_C204)
+    // 0x1014: cgti r6, r4, 0  (0x4C00_0206)
+    // 0x1018: brnz r6, -3     (0x217F_FE86 -> 0x100C)
+    // 0x101C: stqd r3, 0(r5)  (0x2400_0283)
+    // 0x1020: il r3, 0        (0x4080_0003)
+    // 0x1024: lqd r7, 0(r5)   (0x3400_0287)
+    // 0x1028: ai r3, r7, 14   (0x1C03_8383 -> 28 + 14 = 42)
+    // 0x102C: bi r0           (0x3500_0000)
+    let words: [u32; 12] = [
+        0x4080_0003,
+        0x4080_0204,
+        0x4081_0005,
+        0x1C01_C183,
+        0x1CFF_C204,
+        0x4C00_0206,
+        0x217F_FE86,
+        0x2400_0283,
+        0x4080_0003,
+        0x3400_0287,
+        0x1C03_8383,
+        0x3500_0000,
+    ];
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        bytes.extend(w.to_be_bytes());
+    }
+    verify_direct_and_indexed(
+        "cellspu_be",
+        &bytes,
+        RawOptions {
+            architecture: Architecture::CellSpu,
+            base: 0x1000,
+            endian: Some(Endian::Big),
+        },
+        0x1000,
+        &BTreeMap::new(),
+        &[],
+        "r3",
+        42,
+    );
+}

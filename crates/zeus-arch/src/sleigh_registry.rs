@@ -19,6 +19,7 @@ const SPARC64_SLASPEC: &str = include_str!("../specs/sparc64.slaspec");
 const S390X_SLASPEC: &str = include_str!("../specs/s390x.slaspec");
 const HEXAGON_SLASPEC: &str = include_str!("../specs/hexagon.slaspec");
 const WASM_SLASPEC: &str = include_str!("../specs/wasm.slaspec");
+const CELLSPU_SLASPEC: &str = include_str!("../specs/cellspu.slaspec");
 
 fn compile_builtin(name: &str, src: &str) -> SleighEngine {
     SleighEngine::from_slaspec(src)
@@ -43,6 +44,7 @@ pub fn engine_for(arch: Architecture) -> Option<&'static SleighEngine> {
     static S390X: OnceLock<SleighEngine> = OnceLock::new();
     static HEXAGON: OnceLock<SleighEngine> = OnceLock::new();
     static WASM: OnceLock<SleighEngine> = OnceLock::new();
+    static CELLSPU: OnceLock<SleighEngine> = OnceLock::new();
     match arch {
         Architecture::Ebpf => Some(EBPF.get_or_init(|| compile_builtin("eBPF", EBPF_SLASPEC))),
         Architecture::Mos6502 => {
@@ -81,6 +83,9 @@ pub fn engine_for(arch: Architecture) -> Option<&'static SleighEngine> {
             Some(HEXAGON.get_or_init(|| compile_builtin("Hexagon", HEXAGON_SLASPEC)))
         }
         Architecture::Wasm => Some(WASM.get_or_init(|| compile_builtin("Wasm", WASM_SLASPEC))),
+        Architecture::CellSpu => {
+            Some(CELLSPU.get_or_init(|| compile_builtin("CellSpu", CELLSPU_SLASPEC)))
+        }
         _ => None,
     }
 }
@@ -109,6 +114,7 @@ mod tests {
             Architecture::S390x,
             Architecture::Hexagon,
             Architecture::Wasm,
+            Architecture::CellSpu,
         ];
         for arch in archs {
             let eng = engine_for(arch).expect("registered SLEIGH engine");

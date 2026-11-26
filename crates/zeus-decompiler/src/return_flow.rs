@@ -100,6 +100,7 @@ fn banks(convention: CallingConvention) -> &'static [&'static str] {
         CallingConvention::TriCoreAbi => &["d2", "d3", "a2"],
         CallingConvention::HexagonAbi => &["r0", "r1"],
         CallingConvention::EbpfAbi => &["r0"],
+        CallingConvention::CellSpuAbi => &["r3", "r4"],
         CallingConvention::Unknown => &[],
     }
 }

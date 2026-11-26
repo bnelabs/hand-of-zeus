@@ -604,7 +604,7 @@ fn record_unwind_range(layout: &mut Layout, start: u64, end: u64) {
     }
 }
 
-fn elf(data: &[u8]) -> Result<Layout, String> {
+pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
     let wide = match data.get(4) {
         Some(1) => false,
         Some(2) => true,
@@ -628,6 +628,7 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
         20 => Architecture::PowerPc32,
         21 => Architecture::PowerPc64,
         22 => Architecture::S390x,
+        23 => Architecture::CellSpu,
         40 => Architecture::Arm,
         42 => Architecture::SuperH,
         43 => Architecture::Sparc64,
@@ -649,6 +650,12 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
         layout.subtype = Some("PSP PRX".into());
     } else if elf_type == 0xFF80 {
         layout.subtype = Some("PS2 IRX".into());
+    } else if elf_type == 0xFE00 {
+        layout.subtype = Some("Sony SCE Exec".into());
+    } else if elf_type == 0xFE10 {
+        layout.subtype = Some("Sony SCE Reloc".into());
+    } else if elf_type == 0xFE18 {
+        layout.subtype = Some("Sony SCE PRX".into());
     }
     let entry = header.word(24, wide).unwrap();
     layout.entry = (entry != 0).then_some(if architecture == Architecture::Arm {
@@ -936,7 +943,223 @@ fn elf(data: &[u8]) -> Result<Layout, String> {
         &mut layout,
     );
     harvest_eh_frame_and_dwarf(data, &mut layout);
+    resolve_ppc64_opd(data, &mut layout);
+    harvest_sce_dynlib(data, wide, endian, &header, &file, &mut layout);
     Ok(layout)
+}
+
+fn resolve_ppc64_opd(data: &[u8], layout: &mut Layout) {
+    if layout.architecture != Architecture::PowerPc64 || layout.endian != Endian::Big {
+        return;
+    }
+    let Some(opd_sec) = layout
+        .sections
+        .iter()
+        .find(|sec| sec.name == ".opd" && sec.file_size >= 8)
+        .cloned()
+    else {
+        return;
+    };
+    let exec_ranges: Vec<(u64, u64)> = layout
+        .sections
+        .iter()
+        .filter(|s| s.executable)
+        .filter_map(|s| Some((s.address, s.address.checked_add(s.size)?)))
+        .collect();
+    let read_opd_target = |va: u64| -> Option<u64> {
+        if va < opd_sec.address || va.checked_add(8)? > opd_sec.address.checked_add(opd_sec.size)? {
+            return None;
+        }
+        let delta = usize::try_from(va - opd_sec.address).ok()?;
+        let bytes = opd_sec.bytes(data).get(delta..delta.checked_add(8)?)?;
+        let target = u64::from_be_bytes(bytes.try_into().ok()?);
+        (target != 0 && exec_ranges.iter().any(|&(s, e)| target >= s && target < e))
+            .then_some(target)
+    };
+    if let Some(entry) = layout.entry
+        && let Some(resolved) = read_opd_target(entry)
+    {
+        layout.entry = Some(resolved);
+        if !layout.function_starts.contains(&resolved) {
+            layout.function_starts.push(resolved);
+        }
+    }
+    for sym in &mut layout.symbols {
+        if sym.kind == SymbolKind::Function
+            && let Some(va) = sym.address
+            && let Some(resolved) = read_opd_target(va)
+        {
+            sym.address = Some(resolved);
+            if !layout.function_starts.contains(&resolved) {
+                layout.function_starts.push(resolved);
+            }
+        }
+    }
+}
+
+fn harvest_sce_dynlib(
+    data: &[u8],
+    wide: bool,
+    endian: Endian,
+    header: &Reader<'_>,
+    file: &Reader<'_>,
+    layout: &mut Layout,
+) {
+    if !wide {
+        return;
+    }
+    let phoff = usize::try_from(header.word(32, true).unwrap_or(0)).unwrap_or(0);
+    let phentsize = header.u16(54).unwrap_or(0) as usize;
+    let phnum = header.u16(56).unwrap_or(0) as usize;
+    if phnum == 0 || phentsize < 56 {
+        return;
+    }
+    let Some(programs) = phnum
+        .checked_mul(phentsize)
+        .and_then(|total| file.record(phoff, total))
+    else {
+        return;
+    };
+
+    let mut dynlib_range = None;
+    let mut dynamic_range = None;
+    for index in 0..phnum {
+        let Some(p) = programs.record(index * phentsize, phentsize) else {
+            break;
+        };
+        let p_type = p.u32(0).unwrap_or(0);
+        let p_offset = p.word(8, true).unwrap_or(0);
+        let p_filesz = p.word(32, true).unwrap_or(0);
+        match p_type {
+            2 => dynamic_range = range(p_offset, p_filesz, data.len()),
+            0x6100_0000 => dynlib_range = range(p_offset, p_filesz, data.len()),
+            0x6100_0001 | 0x6100_0002 => {
+                if let Some(r) = range(p_offset, p_filesz, data.len())
+                    && data[r.clone()].windows(4).any(|w| w == b"PROS")
+                {
+                    layout.subtype = Some("PS5 Prospero".into());
+                } else if layout
+                    .subtype
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("Sony SCE"))
+                {
+                    layout.subtype = Some("PS4 Orbis".into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (Some(dyn_r), Some(dynlib_r)) = (dynamic_range, dynlib_range) else {
+        return;
+    };
+    let dyn_bytes = &data[dyn_r];
+    let dynlib_bytes = &data[dynlib_r];
+
+    let mut strtab_off: Option<usize> = None;
+    let mut strtab_sz: usize = 0;
+    let mut symtab_off: Option<usize> = None;
+    let mut symtab_sz: usize = 0;
+    let mut needed_offsets: Vec<usize> = Vec::new();
+
+    for entry in dyn_bytes.as_chunks::<16>().0.iter().take(4096) {
+        let rec = Reader {
+            data: entry,
+            endian,
+        };
+        let tag = rec.word(0, true).unwrap_or(0);
+        let val = rec.word(8, true).unwrap_or(0);
+        if tag == 0 {
+            break;
+        }
+        match tag {
+            // DT_STRTAB / DT_SCE_STRTAB
+            5 | 0x6100_0035 => strtab_off = usize::try_from(val).ok(),
+            // DT_STRSZ / DT_SCE_STRSZ
+            10 | 0x6100_0037 => strtab_sz = usize::try_from(val).unwrap_or(0),
+            // DT_SYMTAB / DT_SCE_SYMTAB
+            6 | 0x6100_0039 => symtab_off = usize::try_from(val).ok(),
+            // DT_SCE_SYMTABSZ
+            0x6100_003F => symtab_sz = usize::try_from(val).unwrap_or(0),
+            // DT_NEEDED / DT_SCE_NEEDED_MODULE (low 32 bits hold strtab offset)
+            1 | 0x6100_000F => {
+                needed_offsets.push((val & 0xFFFF_FFFF) as usize);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(str_off) = strtab_off.filter(|&o| o < dynlib_bytes.len()) else {
+        return;
+    };
+    let str_end = if strtab_sz > 0 {
+        str_off.saturating_add(strtab_sz).min(dynlib_bytes.len())
+    } else {
+        dynlib_bytes.len()
+    };
+    let strings = &dynlib_bytes[str_off..str_end];
+
+    for off in needed_offsets {
+        if let Some(slice) = strings.get(off..) {
+            let lib = name(slice);
+            if !lib.is_empty() && !layout.libraries.contains(&lib) {
+                layout.libraries.push(lib);
+            }
+        }
+    }
+
+    if let Some(sym_off) = symtab_off
+        && sym_off < dynlib_bytes.len()
+    {
+        let sym_end = if symtab_sz > 0 {
+            sym_off.saturating_add(symtab_sz).min(dynlib_bytes.len())
+        } else {
+            dynlib_bytes.len()
+        };
+        for entry in dynlib_bytes[sym_off..sym_end]
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .take(100_000)
+        {
+            let rec = Reader {
+                data: entry,
+                endian,
+            };
+            let st_name = rec.u32(0).unwrap_or(0) as usize;
+            let st_info = rec.data[4];
+            let st_shndx = rec.u16(6).unwrap_or(0);
+            let st_value = rec.word(8, true).unwrap_or(0);
+            let st_size = rec.word(16, true).unwrap_or(0);
+            let Some(sym_bytes) = strings.get(st_name..) else {
+                continue;
+            };
+            let label = name(sym_bytes);
+            if label.is_empty() {
+                continue;
+            }
+            let kind = match (st_shndx, st_info & 0xf) {
+                (0, _) => SymbolKind::Import,
+                (_, 2 | 10) => SymbolKind::Function,
+                (_, 1) => SymbolKind::Data,
+                _ if st_value != 0 => SymbolKind::Function,
+                _ => continue,
+            };
+            let address = (kind != SymbolKind::Import && st_value != 0).then_some(st_value);
+            if !layout
+                .symbols
+                .iter()
+                .any(|s| s.name == label && s.address == address)
+            {
+                layout.symbols.push(Symbol {
+                    name: label,
+                    kind,
+                    size: st_size,
+                    address,
+                });
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1067,7 +1290,7 @@ fn harvest_elf_plt_stubs<'a>(
     }
 }
 
-fn pe(data: &[u8]) -> Result<Layout, String> {
+pub(super) fn pe(data: &[u8]) -> Result<Layout, String> {
     let file = Reader {
         data,
         endian: Endian::Little,

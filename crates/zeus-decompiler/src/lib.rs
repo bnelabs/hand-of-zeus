@@ -256,7 +256,7 @@ fn statement(
                 | Architecture::Mcs51 => "a",
                 Architecture::Wdc65816 => "c",
                 Architecture::M68k => "d0",
-                Architecture::PowerPc32 | Architecture::PowerPc64 => "r3",
+                Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => "r3",
                 Architecture::SuperH
                 | Architecture::Hexagon
                 | Architecture::Ebpf

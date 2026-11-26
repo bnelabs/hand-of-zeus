@@ -884,7 +884,8 @@ impl Analysis {
                 | Architecture::PowerPc64
                 | Architecture::Sparc32
                 | Architecture::Sparc64
-                | Architecture::Hexagon => Some(4usize),
+                | Architecture::Hexagon
+                | Architecture::CellSpu => Some(4usize),
                 Architecture::Ebpf => Some(8usize),
                 _ => None,
             };
@@ -974,6 +975,7 @@ impl Analysis {
                                     flow: Flow::Linear,
                                     target: None,
                                     data_target: None,
+                                    delay_slots: 0,
                                     sleigh: None,
                                 });
                                 rel += sz;
@@ -1286,6 +1288,7 @@ impl Analysis {
             flow: Flow::Linear,
             target: None,
             data_target: None,
+            delay_slots: 0,
             sleigh: None,
         });
         self.instructions.sort_by_key(|ins| ins.address);
@@ -1373,6 +1376,7 @@ impl Analysis {
                     flow: Flow::Linear,
                     target: None,
                     data_target: None,
+                    delay_slots: 0,
                     sleigh: None,
                 });
                 emitted += 1;
@@ -1393,6 +1397,7 @@ impl Analysis {
                         flow: Flow::Linear,
                         target: None,
                         data_target: None,
+                        delay_slots: 0,
                         sleigh: None,
                     });
                     emitted += 1;
@@ -1493,6 +1498,7 @@ impl Analysis {
                         flow: Flow::Linear,
                         target: None,
                         data_target: None,
+                        delay_slots: 0,
                         sleigh: None,
                     });
                 }
@@ -1509,6 +1515,7 @@ impl Analysis {
                     flow: Flow::Linear,
                     target: None,
                     data_target: None,
+                    delay_slots: 0,
                     sleigh: None,
                 });
             }
@@ -3361,7 +3368,7 @@ mod tests {
 
     #[test]
     fn all_raw_processor_modes_decode_an_instruction() {
-        let fixtures: [(Architecture, &[u8], &str); 27] = [
+        let fixtures: [(Architecture, &[u8], &str); 28] = [
             (Architecture::Arm64, &[0xc0, 0x03, 0x5f, 0xd6], "ret"),
             (Architecture::Arm, &[0x1e, 0xff, 0x2f, 0xe1], "bx"),
             (Architecture::Thumb, &[0x70, 0x47], "bx"),
@@ -3393,6 +3400,7 @@ mod tests {
                 "exit",
             ),
             (Architecture::Wasm, &[0x01], "nop"),
+            (Architecture::CellSpu, &[0x35, 0x00, 0x00, 0x00], "bi"),
         ];
         assert_eq!(
             fixtures.map(|(architecture, _, _)| architecture),

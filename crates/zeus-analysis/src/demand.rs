@@ -6,10 +6,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use zeus_arch::decode::{Decoder, Flow, Instruction};
-use zeus_core::{
-    arch::{Architecture, Layout},
-    db::CodeIndex,
-};
+use zeus_core::{arch::Layout, db::CodeIndex};
 use zeus_formats::binary::{ExceptionMechanism, pe_c_exception_sites_in_image};
 
 pub(crate) const LARGE_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -59,92 +56,82 @@ pub(crate) fn decode_body(
     };
 
     let mut rows = Vec::new();
-    if matches!(
-        layout.architecture,
-        Architecture::Mips32 | Architecture::Mips64
-    ) {
-        // The current decoder's flow model does not represent MIPS delay slots.
-        coverage.capped = !decoder.section(bytes, function.start, budget, &mut rows);
-    } else {
-        let mut decoded = BTreeMap::<u64, Instruction>::new();
-        let mut pending: Vec<_> =
-            pe_c_exception_sites_in_image(payload, layout, function.start..function.end)
-                .into_iter()
-                .flatten()
-                .filter_map(|site| {
-                    matches!(site.mechanism, ExceptionMechanism::WindowsExcept { .. })
-                        .then_some(site.landing_pad)
-                })
-                .collect();
-        pending.push(function.start);
-        let can_branch_to = |address| (function.start..function.end).contains(&address);
-        'paths: while let Some(mut address) = pending.pop() {
-            while can_branch_to(address) {
-                if decoded
-                    .range(..=address)
-                    .next_back()
-                    .is_some_and(|(_, row)| address - row.address < u64::from(row.size))
-                {
-                    break;
-                }
-                let offset = (address - function.start) as usize;
-                let Some(tail) = bytes.get(offset..) else {
-                    break;
-                };
-                let Some(row) = decoder
-                    .decode_one(tail, address)
-                    .filter(|row| row.size > 0 && usize::from(row.size) <= tail.len())
-                else {
-                    break;
-                };
-                let Some(next) = address.checked_add(u64::from(row.size)) else {
-                    break;
-                };
-                if decoded.range(address..next).next().is_some() {
-                    break;
-                }
-                if decoded.len() == budget {
-                    coverage.capped = true;
-                    break 'paths;
-                }
-                let flow = row.flow;
-                let target = row.target;
-                let delay_slots = row.delay_slots();
-                decoded.insert(address, row);
-                if matches!(flow, Flow::Conditional | Flow::Jump)
-                    && let Some(target) = target.filter(|&target| can_branch_to(target))
-                {
-                    pending.push(target);
-                }
-                if delay_slots == 1 && matches!(flow, Flow::Conditional | Flow::Jump | Flow::Return)
-                {
-                    if let Some(slot_tail) = bytes.get((next - function.start) as usize..)
-                        && let Some(slot) = decoder
-                            .decode_one(slot_tail, next)
-                            .filter(|s| s.size > 0 && usize::from(s.size) <= slot_tail.len())
-                        && let Some(after_slot) = next.checked_add(u64::from(slot.size))
-                        && can_branch_to(next)
-                        && decoded.len() < budget
-                    {
-                        decoded.insert(next, slot);
-                        if flow == Flow::Conditional {
-                            address = after_slot;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                if matches!(flow, Flow::Jump | Flow::Return)
-                    || (flow == Flow::Call
-                        && target.is_some_and(|target| noreturn.contains(&target)))
-                {
-                    break;
-                }
-                address = next;
+    let mut decoded = BTreeMap::<u64, Instruction>::new();
+    let mut pending: Vec<_> =
+        pe_c_exception_sites_in_image(payload, layout, function.start..function.end)
+            .into_iter()
+            .flatten()
+            .filter_map(|site| {
+                matches!(site.mechanism, ExceptionMechanism::WindowsExcept { .. })
+                    .then_some(site.landing_pad)
+            })
+            .collect();
+    pending.push(function.start);
+    let can_branch_to = |address| (function.start..function.end).contains(&address);
+    'paths: while let Some(mut address) = pending.pop() {
+        while can_branch_to(address) {
+            if decoded
+                .range(..=address)
+                .next_back()
+                .is_some_and(|(_, row)| address - row.address < u64::from(row.size))
+            {
+                break;
             }
+            let offset = (address - function.start) as usize;
+            let Some(tail) = bytes.get(offset..) else {
+                break;
+            };
+            let Some(row) = decoder
+                .decode_one(tail, address)
+                .filter(|row| row.size > 0 && usize::from(row.size) <= tail.len())
+            else {
+                break;
+            };
+            let Some(next) = address.checked_add(u64::from(row.size)) else {
+                break;
+            };
+            if decoded.range(address..next).next().is_some() {
+                break;
+            }
+            if decoded.len() == budget {
+                coverage.capped = true;
+                break 'paths;
+            }
+            let flow = row.flow;
+            let target = row.target;
+            let delay_slots = row.delay_slots();
+            decoded.insert(address, row);
+            if matches!(flow, Flow::Conditional | Flow::Jump)
+                && let Some(target) = target.filter(|&target| can_branch_to(target))
+            {
+                pending.push(target);
+            }
+            if delay_slots == 1 && matches!(flow, Flow::Conditional | Flow::Jump | Flow::Return) {
+                if let Some(slot_tail) = bytes.get((next - function.start) as usize..)
+                    && let Some(slot) = decoder
+                        .decode_one(slot_tail, next)
+                        .filter(|s| s.size > 0 && usize::from(s.size) <= slot_tail.len())
+                    && let Some(after_slot) = next.checked_add(u64::from(slot.size))
+                    && can_branch_to(next)
+                    && decoded.len() < budget
+                {
+                    decoded.insert(next, slot);
+                    if flow == Flow::Conditional {
+                        address = after_slot;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if matches!(flow, Flow::Jump | Flow::Return)
+                || (flow == Flow::Call && target.is_some_and(|target| noreturn.contains(&target)))
+            {
+                break;
+            }
+            address = next;
         }
-        rows.extend(decoded.into_values());
     }
+    rows.extend(decoded.into_values());
     if let Some(last) = rows.last() {
         coverage.end = last.address.saturating_add(u64::from(last.size));
     }

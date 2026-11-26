@@ -30,13 +30,21 @@ pub struct Instruction {
     pub flow: Flow,
     pub target: Option<u64>,
     pub data_target: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub delay_slots: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleigh: Option<Box<SleighPayload>>,
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 impl Instruction {
     pub fn delay_slots(&self) -> u8 {
-        self.sleigh.as_ref().map_or(0, |s| s.delay_slots)
+        self.sleigh
+            .as_ref()
+            .map_or(self.delay_slots, |s| s.delay_slots.max(self.delay_slots))
     }
 }
 
@@ -60,7 +68,8 @@ impl Decoder {
             | Architecture::PowerPc64
             | Architecture::Sparc32
             | Architecture::Sparc64
-            | Architecture::Hexagon => 4,
+            | Architecture::Hexagon
+            | Architecture::CellSpu => 4,
             Architecture::Thumb
             | Architecture::RiscV32
             | Architecture::RiscV64
@@ -173,6 +182,7 @@ impl Decoder {
                 },
                 target: decoded.target,
                 data_target: decoded.data_target,
+                delay_slots: decoded.delay_slots,
                 sleigh: Some(Box::new(SleighPayload {
                     endian: self.endian,
                     context: ctx_in,
@@ -233,6 +243,7 @@ impl Decoder {
                     flow: Flow::Linear,
                     target: None,
                     data_target: None,
+                    delay_slots: 0,
                     sleigh: None,
                 });
                 offset += size;

@@ -16,6 +16,7 @@ pub fn decode_one(endian: Endian, bytes: &[u8], address: u64) -> Option<Instruct
             flow: Flow::Linear,
             target: None,
             data_target: None,
+            delay_slots: 0,
             sleigh: None,
         });
     }
@@ -44,6 +45,7 @@ pub fn decode_one(endian: Endian, bytes: &[u8], address: u64) -> Option<Instruct
         flow,
         target,
         data_target,
+        delay_slots: 0,
         sleigh: None,
     })
 }

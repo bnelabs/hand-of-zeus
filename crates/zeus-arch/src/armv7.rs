@@ -58,6 +58,7 @@ pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Inst
         flow,
         target,
         data_target,
+        delay_slots: 0,
         sleigh: None,
     })
 }
@@ -80,6 +81,7 @@ fn decode_pc_relative_addr(arch: Architecture, bytes: &[u8], address: u64) -> Op
                     flow: Flow::Linear,
                     target: None,
                     data_target: Some(target),
+                    delay_slots: 0,
                     sleigh: None,
                 });
             }
@@ -109,6 +111,7 @@ fn decode_pc_relative_addr(arch: Architecture, bytes: &[u8], address: u64) -> Op
                         flow: Flow::Linear,
                         target: None,
                         data_target: Some(target),
+                        delay_slots: 0,
                         sleigh: None,
                     });
                 }
@@ -148,6 +151,7 @@ fn decode_pc_relative_addr(arch: Architecture, bytes: &[u8], address: u64) -> Op
                     flow: Flow::Linear,
                     target: None,
                     data_target: Some(target),
+                    delay_slots: 0,
                     sleigh: None,
                 });
             }

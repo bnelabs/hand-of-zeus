@@ -127,6 +127,21 @@ fn lift_blocks_internal(
                 index += 1;
                 continue;
             }
+            if !x86 && insn.delay_slots() == 1 && index + 1 < insns.len() {
+                let slot = &insns[index + 1];
+                lift_native_with_delay_slot(
+                    architecture,
+                    insn,
+                    slot,
+                    &mut last_cmp,
+                    frame,
+                    &mut lifted,
+                );
+                frame = frame.after(architecture, insn);
+                frame = frame.after(architecture, slot);
+                index += 2;
+                continue;
+            }
             let output = if x86 { &mut native_ops } else { &mut lifted };
             lift_instruction(architecture, insn, &mut last_cmp, frame, output);
             if x86 {
@@ -568,7 +583,9 @@ pub fn return_reg(arch: Architecture) -> VarNode {
         }
         Architecture::Wdc65816 => VarNode::reg("c", 2),
         Architecture::M68k => VarNode::reg("d0", 4),
-        Architecture::PowerPc32 | Architecture::PowerPc64 => VarNode::reg("r3", w),
+        Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => {
+            VarNode::reg("r3", w)
+        }
         Architecture::SuperH => VarNode::reg("r0", 4),
         Architecture::Xtensa => VarNode::reg("a2", 4),
         Architecture::TriCore => VarNode::reg("d2", 4),
@@ -589,7 +606,9 @@ fn sp_reg(arch: Architecture) -> VarNode {
         Architecture::Mips32 | Architecture::Mips64 => VarNode::reg("$sp", w),
         Architecture::Mos6502 | Architecture::Wdc65816 => VarNode::reg("s", w),
         Architecture::M68k => VarNode::reg("a7", 4),
-        Architecture::PowerPc32 | Architecture::PowerPc64 => VarNode::reg("r1", w),
+        Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => {
+            VarNode::reg("r1", w)
+        }
         Architecture::SuperH | Architecture::S390x => VarNode::reg("r15", w),
         Architecture::Xtensa => VarNode::reg("a1", 4),
         Architecture::TriCore => VarNode::reg("a10", 4),
@@ -1074,6 +1093,124 @@ fn mem_slot_with_offset(
                 note: None,
             });
             t
+        }
+    }
+}
+
+fn lift_native_with_delay_slot(
+    arch: Architecture,
+    insn: &Instruction,
+    slot: &Instruction,
+    last_cmp: &mut Option<CmpState>,
+    frame: Frame,
+    out: &mut Vec<ZirInsn>,
+) {
+    let mnem = insn.mnemonic.trim_end_matches(".w");
+    let ops = split_operands(&insn.operands);
+    let addr = insn.address;
+    let w = word_bytes(arch);
+    match insn.flow {
+        Flow::Conditional => {
+            let cond_var = VarNode::temp((addr << 6).wrapping_add(63), 1);
+            let (cmp_op, lhs, rhs, cmp_note) =
+                derive_branch_condition(arch, mnem, &ops, last_cmp.as_ref());
+            out.push(ZirInsn {
+                address: addr,
+                op: cmp_op,
+                output: Some(cond_var.clone()),
+                inputs: vec![lhs, rhs],
+                note: cmp_note,
+            });
+            lift_instruction(arch, slot, last_cmp, frame, out);
+            let target_node = VarNode::constant(insn.target.unwrap_or(addr), w);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CBranch,
+                output: None,
+                inputs: vec![cond_var, target_node],
+                note: None,
+            });
+        }
+        Flow::Call | Flow::Jump => {
+            let mut pre_seq = 60u64;
+            let saved_indirect = if insn.target.is_none() {
+                let raw_target = ops
+                    .first()
+                    .map(|op| {
+                        eval_operand(
+                            arch,
+                            addr,
+                            &mut pre_seq,
+                            op,
+                            insn.data_target,
+                            w,
+                            frame,
+                            out,
+                        )
+                    })
+                    .unwrap_or_else(|| VarNode::reg("target", w));
+                if raw_target.space == Space::Register {
+                    let saved = next_temp(addr, &mut pre_seq, w);
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::Copy,
+                        output: Some(saved.clone()),
+                        inputs: vec![raw_target],
+                        note: Some("delay_slot_target".into()),
+                    });
+                    Some(saved)
+                } else {
+                    Some(raw_target)
+                }
+            } else {
+                None
+            };
+            lift_instruction(arch, slot, last_cmp, frame, out);
+            match (insn.flow, insn.target, saved_indirect) {
+                (Flow::Call, Some(target), _) => out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Call,
+                    output: Some(return_reg(arch)),
+                    inputs: vec![VarNode::constant(target, w)],
+                    note: None,
+                }),
+                (Flow::Call, None, Some(target_var)) => out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CallInd,
+                    output: Some(return_reg(arch)),
+                    inputs: vec![target_var],
+                    note: Some(insn.operands.clone()),
+                }),
+                (Flow::Jump, Some(target), _) => out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Branch,
+                    output: None,
+                    inputs: vec![VarNode::constant(target, w)],
+                    note: None,
+                }),
+                (Flow::Jump, None, Some(target_var)) => out.push(ZirInsn {
+                    address: addr,
+                    op: Op::BranchInd,
+                    output: None,
+                    inputs: vec![target_var],
+                    note: Some(insn.operands.clone()),
+                }),
+                _ => {}
+            }
+        }
+        Flow::Return => {
+            lift_instruction(arch, slot, last_cmp, frame, out);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Return,
+                output: None,
+                inputs: vec![return_reg(arch)],
+                note: None,
+            });
+        }
+        Flow::Linear => {
+            lift_instruction(arch, insn, last_cmp, frame, out);
+            lift_instruction(arch, slot, last_cmp, frame.after(arch, insn), out);
         }
     }
 }
@@ -2793,13 +2930,37 @@ fn derive_branch_condition(
             VarNode::constant(0, w),
             None,
         ),
-        "beq" if ops.len() >= 2 => (
+        "bltz" | "bltzl" if !ops.is_empty() => (
+            Op::SLt,
+            parse_atom(arch, ops[0]),
+            VarNode::constant(0, w),
+            None,
+        ),
+        "bgez" | "bgezl" if !ops.is_empty() => (
+            Op::SLe,
+            VarNode::constant(0, w),
+            parse_atom(arch, ops[0]),
+            None,
+        ),
+        "blez" | "blezl" if !ops.is_empty() => (
+            Op::SLe,
+            parse_atom(arch, ops[0]),
+            VarNode::constant(0, w),
+            None,
+        ),
+        "bgtz" | "bgtzl" if !ops.is_empty() => (
+            Op::SLt,
+            VarNode::constant(0, w),
+            parse_atom(arch, ops[0]),
+            None,
+        ),
+        "beq" | "beql" if ops.len() >= 2 => (
             Op::Eq,
             parse_atom(arch, ops[0]),
             parse_atom(arch, ops[1]),
             None,
         ),
-        "bne" if ops.len() >= 2 => (
+        "bne" | "bnel" if ops.len() >= 2 => (
             Op::Ne,
             parse_atom(arch, ops[0]),
             parse_atom(arch, ops[1]),
@@ -2879,8 +3040,63 @@ mod tests {
             flow,
             target: None,
             data_target: None,
+            delay_slots: 0,
             sleigh: None,
         }
+    }
+
+    #[test]
+    fn mips_delay_slots_preserve_pre_slot_condition_and_slot_before_return() {
+        // beq $t0, $zero, 0x1010 ; addi $t0, $t0, 1  -> condition checks OLD $t0!
+        let branch = Instruction {
+            address: 0x1000,
+            size: 4,
+            mnemonic: "beq".into(),
+            operands: "$t0, $zero, 0x1010".into(),
+            flow: Flow::Conditional,
+            target: Some(0x1010),
+            data_target: None,
+            delay_slots: 1,
+            sleigh: None,
+        };
+        let slot_add = mk_insn(0x1004, "addiu", "$t0, $t0, 1", Flow::Linear);
+        let ret = Instruction {
+            address: 0x1010,
+            size: 4,
+            mnemonic: "jr".into(),
+            operands: "$ra".into(),
+            flow: Flow::Return,
+            target: None,
+            data_target: None,
+            delay_slots: 1,
+            sleigh: None,
+        };
+        let slot_ret = mk_insn(0x1014, "addiu", "$v0, $t0, 5", Flow::Linear);
+        let ir = lift_blocks(
+            "mips_delay",
+            Architecture::Mips32,
+            &[
+                (0x1000, &[branch, slot_add], vec![1]),
+                (0x1010, &[ret, slot_ret], vec![]),
+            ],
+        );
+        let b0 = &ir.blocks[0].insns;
+        let eq_pos = b0.iter().position(|i| i.op == Op::Eq).expect("eq");
+        let add_pos = b0.iter().position(|i| i.op == Op::Add).expect("slot add");
+        let cbr_pos = b0
+            .iter()
+            .position(|i| i.op == Op::CBranch)
+            .expect("cbranch");
+        assert!(eq_pos < add_pos && add_pos < cbr_pos);
+        assert_eq!(b0[cbr_pos].inputs[0], b0[eq_pos].output.clone().unwrap());
+
+        let b1 = &ir.blocks[1].insns;
+        let ret_add = b1
+            .iter()
+            .position(|i| i.op == Op::Add)
+            .expect("slot return value");
+        let ret_pos = b1.iter().position(|i| i.op == Op::Return).expect("return");
+        assert!(ret_add < ret_pos);
     }
 
     #[test]

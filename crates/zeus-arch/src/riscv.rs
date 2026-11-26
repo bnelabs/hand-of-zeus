@@ -50,6 +50,7 @@ pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Inst
         flow,
         target,
         data_target: None,
+        delay_slots: 0,
         sleigh: None,
     })
 }

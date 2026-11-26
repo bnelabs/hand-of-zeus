@@ -390,7 +390,7 @@ fn stack_register(arch: Architecture) -> &'static str {
         Architecture::Mips32 | Architecture::Mips64 => "$sp",
         Architecture::Mos6502 | Architecture::Wdc65816 | Architecture::Mcs51 => "s",
         Architecture::M68k => "a7",
-        Architecture::PowerPc32 | Architecture::PowerPc64 => "r1",
+        Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => "r1",
         Architecture::SuperH | Architecture::S390x => "r15",
         Architecture::Xtensa => "a1",
         Architecture::TriCore => "a10",
@@ -408,6 +408,7 @@ fn default_stack_for_arch(arch: Architecture) -> u64 {
         Architecture::Sm83 => 0xDFFF,
         Architecture::Mcs51 => 0x0030,
         Architecture::Z80 | Architecture::Avr => 0xFF00,
+        Architecture::CellSpu => 0x0003_FFF0,
         _ if arch.bits() <= 32 => 0x7FFF_0000,
         _ => DEFAULT_STACK_BASE,
     }
@@ -547,7 +548,7 @@ impl ZirEmulator {
             | Architecture::Mcs51 => "a",
             Architecture::Wdc65816 => "c",
             Architecture::M68k => "d0",
-            Architecture::PowerPc32 | Architecture::PowerPc64 => "r3",
+            Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => "r3",
             Architecture::Xtensa => "a2",
             Architecture::TriCore => "d2",
             Architecture::Sparc32 | Architecture::Sparc64 => "o0",
@@ -5414,6 +5415,7 @@ fn abi_arg_reg(arch: Architecture, format: &str, idx: usize) -> Option<&'static 
         (Architecture::TriCore, _) => &["d4", "d5", "d6", "d7"],
         (Architecture::Hexagon, _) => &["r0", "r1", "r2", "r3", "r4", "r5"],
         (Architecture::Ebpf, _) => &["r1", "r2", "r3", "r4", "r5"],
+        (Architecture::CellSpu, _) => &["r3", "r4", "r5", "r6"],
         _ => &["eax", "ecx", "edx"],
     };
     regs.get(idx).copied()

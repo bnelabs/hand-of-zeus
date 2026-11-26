@@ -38,6 +38,9 @@ pub(crate) fn is_text_hex_format(data: &[u8]) -> bool {
 pub(crate) fn has_console_header(data: &[u8]) -> bool {
     data.starts_with(b"NSO0")
         || (data.len() >= 0x20 && data.get(0x10..0x14) == Some(b"NRO0"))
+        || is_ps_self(data)
+        || data.starts_with(b"XBEH")
+        || data.starts_with(b"XEX2")
         || is_valid_dol(data)
         || is_valid_rel(data)
         || is_n64_rom(data)
@@ -71,6 +74,15 @@ pub(crate) fn parse_console(
     }
     if data.len() >= 0x20 && data.get(0x10..0x14) == Some(b"NRO0") {
         return Some(parse_nro0(data));
+    }
+    if is_ps_self(data) {
+        return Some(parse_ps_self(data));
+    }
+    if data.starts_with(b"XBEH") {
+        return Some(parse_xbox_xbe(data));
+    }
+    if data.starts_with(b"XEX2") {
+        return Some(parse_xbox360_xex2(data));
     }
     if is_valid_dol(data) {
         return Some(parse_dol(data));
@@ -2134,6 +2146,581 @@ fn parse_srec(data: &[u8], raw_override: Option<RawOptions>) -> Result<Layout, S
         .or(first_addr);
     if let Some(e) = layout.entry {
         layout.function_starts.push(e);
+    }
+    Ok(layout)
+}
+
+// ---------------------------------------------------------------------------
+// PlayStation 3 / 4 / 5 SELF (decrypted / FSELF)
+// ---------------------------------------------------------------------------
+
+fn be64(data: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(data.get(off..off + 8)?.try_into().ok()?))
+}
+
+fn le64(data: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(data.get(off..off + 8)?.try_into().ok()?))
+}
+
+fn is_ps_self(data: &[u8]) -> bool {
+    data.len() >= 0x20
+        && (data.starts_with(b"SCE\0")
+            || data.starts_with(&[0x4F, 0x15, 0x3D, 0x1D])
+            || data.starts_with(&[0x54, 0x14, 0xF5, 0xEE]))
+}
+
+fn inflate_zlib_capped(src: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut decoder = flate2::read::ZlibDecoder::new(src).take(max_out as u64 + 1);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|_| "Failed to zlib-decompress SELF segment.".to_owned())?;
+    if out.len() > max_out {
+        return Err("Decompressed SELF segment exceeds 256 MiB limit.".into());
+    }
+    Ok(out)
+}
+
+fn materialize_sections(layout: &mut Layout, image: &[u8]) {
+    layout.dwarf_sections.clear();
+    for sec in &mut layout.sections {
+        if sec.file_size > 0
+            && let Some(end) = sec.offset.checked_add(sec.file_size)
+            && let Some(slice) = image.get(sec.offset..end)
+        {
+            sec.data = Some(Arc::from(slice));
+            sec.offset = 0;
+        }
+    }
+}
+
+fn parse_ps_self(data: &[u8]) -> Result<Layout, String> {
+    if data.starts_with(b"SCE\0") {
+        parse_ps3_self(data)
+    } else {
+        parse_ps4_ps5_self(data)
+    }
+}
+
+fn parse_ps3_self(data: &[u8]) -> Result<Layout, String> {
+    if data.len() < 0x60 {
+        return Err("Truncated PS3 SELF header.".into());
+    }
+    let category = be32(data, 0x08).unwrap_or(0) & 0xFFFF;
+    let elf_off = usize::try_from(be64(data, 0x30).unwrap_or(0))
+        .map_err(|_| "Invalid PS3 SELF ELF offset.")?;
+    let phdr_off = usize::try_from(be64(data, 0x38).unwrap_or(0)).unwrap_or(0);
+    let shdr_off = usize::try_from(be64(data, 0x40).unwrap_or(0)).unwrap_or(0);
+    let sec_info_off = usize::try_from(be64(data, 0x48).unwrap_or(0)).unwrap_or(0);
+    let declared_elf_sz = usize::try_from(be64(data, 0x18).unwrap_or(0)).unwrap_or(0);
+
+    let ehdr = data
+        .get(elf_off..elf_off.saturating_add(64))
+        .ok_or("Truncated ELF inside PS3 SELF.")?;
+    if !ehdr.starts_with(b"\x7fELF") {
+        return Err("Missing embedded ELF header in PS3 SELF.".into());
+    }
+    let wide = ehdr.get(4) == Some(&2);
+    let be = ehdr.get(5) == Some(&2);
+    let read16 = |b: &[u8], o: usize| -> Option<u16> {
+        let s: [u8; 2] = b.get(o..o + 2)?.try_into().ok()?;
+        Some(if be {
+            u16::from_be_bytes(s)
+        } else {
+            u16::from_le_bytes(s)
+        })
+    };
+    let read_word = |b: &[u8], o: usize| -> Option<u64> {
+        if wide {
+            let s: [u8; 8] = b.get(o..o + 8)?.try_into().ok()?;
+            Some(if be {
+                u64::from_be_bytes(s)
+            } else {
+                u64::from_le_bytes(s)
+            })
+        } else {
+            let s: [u8; 4] = b.get(o..o + 4)?.try_into().ok()?;
+            Some(u64::from(if be {
+                u32::from_be_bytes(s)
+            } else {
+                u32::from_le_bytes(s)
+            }))
+        }
+    };
+
+    let ehdr_size = if wide { 64 } else { 52 };
+    let e_phoff =
+        usize::try_from(read_word(ehdr, if wide { 32 } else { 28 }).unwrap_or(0)).unwrap_or(0);
+    let e_shoff =
+        usize::try_from(read_word(ehdr, if wide { 40 } else { 32 }).unwrap_or(0)).unwrap_or(0);
+    let e_phentsize = usize::from(read16(ehdr, if wide { 54 } else { 42 }).unwrap_or(0));
+    let e_phnum = usize::from(read16(ehdr, if wide { 56 } else { 44 }).unwrap_or(0));
+    let e_shentsize = usize::from(read16(ehdr, if wide { 58 } else { 46 }).unwrap_or(0));
+    let e_shnum = usize::from(read16(ehdr, if wide { 60 } else { 48 }).unwrap_or(0));
+
+    let ph_src = if phdr_off != 0 {
+        phdr_off
+    } else {
+        elf_off + e_phoff
+    };
+    let ph_bytes = e_phnum
+        .checked_mul(e_phentsize)
+        .and_then(|sz| data.get(ph_src..ph_src.checked_add(sz)?))
+        .ok_or("Truncated PS3 SELF program header table.")?;
+
+    let mut seg_payloads: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut total_size = declared_elf_sz
+        .max(e_phoff.saturating_add(ph_bytes.len()))
+        .max(ehdr_size);
+    if shdr_off != 0 && e_shnum > 0 && e_shentsize > 0 {
+        total_size = total_size.max(e_shoff.saturating_add(e_shnum.saturating_mul(e_shentsize)));
+    }
+
+    for idx in 0..e_phnum {
+        let ph = &ph_bytes[idx * e_phentsize..(idx + 1) * e_phentsize];
+        let p_offset = usize::try_from(read_word(ph, if wide { 8 } else { 4 }).unwrap_or(0))
+            .map_err(|_| "Invalid PS3 SELF segment offset.")?;
+        let p_filesz = usize::try_from(read_word(ph, if wide { 32 } else { 16 }).unwrap_or(0))
+            .map_err(|_| "Invalid PS3 SELF segment size.")?;
+        let info_off = sec_info_off.saturating_add(idx * 32);
+        let Some(info) = data.get(info_off..info_off + 32) else {
+            continue;
+        };
+        let s_off = usize::try_from(be64(info, 0).unwrap_or(0)).unwrap_or(0);
+        let s_sz = usize::try_from(be64(info, 8).unwrap_or(0)).unwrap_or(0);
+        let compressed = be32(info, 16).unwrap_or(1);
+        let encrypted = be32(info, 28).unwrap_or(0);
+        if s_off == 0 || s_sz == 0 {
+            continue;
+        }
+        let raw_seg = data
+            .get(
+                s_off
+                    ..s_off
+                        .checked_add(s_sz)
+                        .ok_or("PS3 SELF segment overflow.")?,
+            )
+            .ok_or("Truncated PS3 SELF segment payload.")?;
+        let plain = if compressed == 2 {
+            match inflate_zlib_capped(raw_seg, MAX_DECOMPRESSED_BYTES) {
+                Ok(dec) => dec,
+                Err(_) if encrypted == 1 => {
+                    return Err(
+                        "PS3 SELF segment is encrypted; supply a decrypted SELF or ELF.".into(),
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        } else if encrypted == 1 {
+            return Err("PS3 SELF segment is encrypted; supply a decrypted SELF or ELF.".into());
+        } else {
+            raw_seg.to_vec()
+        };
+        let end = p_offset.saturating_add(plain.len().max(p_filesz));
+        total_size = total_size.max(end);
+        seg_payloads.push((p_offset, plain));
+    }
+
+    if total_size > MAX_DECOMPRESSED_BYTES {
+        return Err("Reconstructed PS3 SELF ELF exceeds 256 MiB limit.".into());
+    }
+    let mut elf_buf = vec![0u8; total_size];
+    elf_buf[..ehdr_size].copy_from_slice(&ehdr[..ehdr_size]);
+    if let Some(dst) = elf_buf.get_mut(e_phoff..e_phoff.saturating_add(ph_bytes.len())) {
+        dst.copy_from_slice(ph_bytes);
+    }
+    if shdr_off != 0
+        && let Some(sh_bytes) = e_shnum
+            .checked_mul(e_shentsize)
+            .and_then(|sz| data.get(shdr_off..shdr_off.checked_add(sz)?))
+        && let Some(dst) = elf_buf.get_mut(e_shoff..e_shoff.saturating_add(sh_bytes.len()))
+    {
+        dst.copy_from_slice(sh_bytes);
+    }
+    for (p_offset, bytes) in seg_payloads {
+        if let Some(dst) = elf_buf.get_mut(p_offset..p_offset.saturating_add(bytes.len())) {
+            dst.copy_from_slice(&bytes);
+        }
+    }
+
+    let mut layout = super::elf(&elf_buf)?;
+    materialize_sections(&mut layout, &elf_buf);
+    layout.format = "PS3 SELF";
+    layout.subtype = Some(match (layout.architecture, category) {
+        (Architecture::CellSpu, _) => "Cell SPU".into(),
+        (_, 8) => "Cell SPU".into(),
+        _ => "Cell PPU".into(),
+    });
+    Ok(layout)
+}
+
+fn parse_ps4_ps5_self(data: &[u8]) -> Result<Layout, String> {
+    if data.len() < 0x20 {
+        return Err("Truncated PS4/PS5 SELF header.".into());
+    }
+    let is_ps5 = data.starts_with(&[0x54, 0x14, 0xF5, 0xEE]);
+    let header_sz = usize::from(le16(data, 0x0C).unwrap_or(0));
+    let num_entries = usize::from(le16(data, 0x18).unwrap_or(0));
+    let entries_end = 0x20usize
+        .checked_add(num_entries.saturating_mul(32))
+        .ok_or("Invalid PS4/PS5 SELF entry count.")?;
+    if data.len() < entries_end {
+        return Err("Truncated PS4/PS5 SELF segment entry table.".into());
+    }
+    let elf_off = (entries_end
+        ..data
+            .len()
+            .saturating_sub(64)
+            .min(entries_end.max(header_sz) + 64))
+        .find(|&o| data.get(o..o + 4) == Some(b"\x7fELF"))
+        .or_else(|| {
+            (data.get(entries_end..entries_end + 4) == Some(b"\x7fELF")).then_some(entries_end)
+        })
+        .ok_or("Missing embedded ELF header in PS4/PS5 SELF.")?;
+    let ehdr = &data[elf_off..elf_off + 64];
+    let e_phoff = usize::try_from(le64(ehdr, 32).unwrap_or(0)).unwrap_or(0);
+    let e_phentsize = usize::from(le16(ehdr, 54).unwrap_or(0));
+    let e_phnum = usize::from(le16(ehdr, 56).unwrap_or(0));
+    let ph_start = elf_off + e_phoff;
+    let ph_bytes = e_phnum
+        .checked_mul(e_phentsize)
+        .and_then(|sz| data.get(ph_start..ph_start.checked_add(sz)?))
+        .ok_or("Truncated PS4/PS5 SELF program headers.")?;
+
+    let mut has_blocked = false;
+    for i in 0..num_entries {
+        let props = le64(data, 0x20 + i * 32).unwrap_or(0);
+        if props & 0x800 != 0 {
+            has_blocked = true;
+            break;
+        }
+    }
+
+    let mut seg_payloads: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut total_size = e_phoff.saturating_add(ph_bytes.len()).max(64);
+    for i in 0..num_entries {
+        let base = 0x20 + i * 32;
+        let props = le64(data, base).unwrap_or(0);
+        if has_blocked && (props & 0x800) == 0 {
+            continue;
+        }
+        let seg_id = usize::try_from((props >> 20) & 0xFFF).unwrap_or(usize::MAX);
+        if seg_id >= e_phnum {
+            continue;
+        }
+        let ph = &ph_bytes[seg_id * e_phentsize..(seg_id + 1) * e_phentsize];
+        let p_offset = usize::try_from(le64(ph, 8).unwrap_or(0)).unwrap_or(0);
+        let s_off = usize::try_from(le64(data, base + 8).unwrap_or(0)).unwrap_or(0);
+        let s_sz = usize::try_from(le64(data, base + 16).unwrap_or(0)).unwrap_or(0);
+        let encrypted = (props & 0x2) != 0;
+        let compressed = (props & 0x8) != 0;
+        let raw_seg = data
+            .get(s_off..s_off.checked_add(s_sz).ok_or("SELF segment overflow.")?)
+            .ok_or("Truncated PS4/PS5 SELF segment payload.")?;
+        let plain = if compressed {
+            match inflate_zlib_capped(raw_seg, MAX_DECOMPRESSED_BYTES) {
+                Ok(dec) => dec,
+                Err(_) if encrypted => {
+                    return Err(
+                        "PS4/PS5 SELF segment is encrypted; supply a decrypted FSELF or ELF."
+                            .into(),
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        } else if encrypted {
+            return Err(
+                "PS4/PS5 SELF segment is encrypted; supply a decrypted FSELF or ELF.".into(),
+            );
+        } else {
+            raw_seg.to_vec()
+        };
+        total_size = total_size.max(p_offset.saturating_add(plain.len()));
+        seg_payloads.push((p_offset, plain));
+    }
+
+    if total_size > MAX_DECOMPRESSED_BYTES {
+        return Err("Reconstructed PS4/PS5 ELF exceeds 256 MiB limit.".into());
+    }
+    let mut elf_buf = vec![0u8; total_size];
+    elf_buf[..64].copy_from_slice(ehdr);
+    if let Some(dst) = elf_buf.get_mut(e_phoff..e_phoff.saturating_add(ph_bytes.len())) {
+        dst.copy_from_slice(ph_bytes);
+    }
+    for (p_offset, bytes) in seg_payloads {
+        if let Some(dst) = elf_buf.get_mut(p_offset..p_offset.saturating_add(bytes.len())) {
+            dst.copy_from_slice(&bytes);
+        }
+    }
+
+    let mut layout = super::elf(&elf_buf)?;
+    materialize_sections(&mut layout, &elf_buf);
+    layout.format = if is_ps5 { "PS5 SELF" } else { "PS4 SELF" };
+    if is_ps5 {
+        layout.subtype = Some("PS5 Prospero".into());
+    } else if layout.subtype.is_none() {
+        layout.subtype = Some("PS4 Orbis".into());
+    }
+    Ok(layout)
+}
+
+// ---------------------------------------------------------------------------
+// Original Xbox XBE (x86-32) & Xbox 360 XEX2 (Xenon PPC64 BE)
+// ---------------------------------------------------------------------------
+
+fn parse_xbox_xbe(data: &[u8]) -> Result<Layout, String> {
+    if data.len() < 0x178 || !data.starts_with(b"XBEH") {
+        return Err("Truncated or invalid Xbox XBE header.".into());
+    }
+    let base_addr = u64::from(le32(data, 0x104).ok_or("Missing XBE base address.")?);
+    let image_size = u64::from(le32(data, 0x10C).unwrap_or(0));
+    let num_sections = usize::try_from(le32(data, 0x11C).unwrap_or(0)).unwrap_or(0);
+    let sec_hdr_va = u64::from(le32(data, 0x120).unwrap_or(0));
+    let raw_entry = le32(data, 0x128).unwrap_or(0);
+    let raw_thunk = le32(data, 0x158).unwrap_or(0);
+
+    if num_sections == 0 || num_sections > 512 {
+        return Err("Invalid Xbox XBE section count.".into());
+    }
+    let sec_tbl_off = usize::try_from(sec_hdr_va.saturating_sub(base_addr))
+        .map_err(|_| "Invalid Xbox XBE section table offset.")?;
+    let sec_tbl_len = num_sections
+        .checked_mul(56)
+        .ok_or("Xbox XBE section table overflow.")?;
+    if sec_tbl_off
+        .checked_add(sec_tbl_len)
+        .is_none_or(|e| e > data.len())
+    {
+        return Err("Truncated Xbox XBE section table.".into());
+    }
+
+    let mut layout = Layout::new("Xbox XBE", Architecture::X86, Endian::Little, 32);
+    layout.image_base = Some(base_addr);
+
+    for i in 0..num_sections {
+        let off = sec_tbl_off + i * 56;
+        let flags = le32(data, off).unwrap_or(0);
+        let va = u64::from(le32(data, off + 4).unwrap_or(0));
+        let vsz = u64::from(le32(data, off + 8).unwrap_or(0));
+        let raw_off = usize::try_from(le32(data, off + 12).unwrap_or(0)).unwrap_or(0);
+        let raw_sz = usize::try_from(le32(data, off + 16).unwrap_or(0)).unwrap_or(0);
+        let name_va = u64::from(le32(data, off + 20).unwrap_or(0));
+        let name_off = usize::try_from(name_va.saturating_sub(base_addr)).unwrap_or(data.len());
+        let sec_name = if name_off < data.len() {
+            cstr(data, name_off)
+        } else {
+            format!("sec_{i}")
+        };
+        let (file_off, file_sz) = if raw_off < data.len() {
+            (raw_off, raw_sz.min(data.len() - raw_off))
+        } else {
+            (0, 0)
+        };
+        layout.sections.push(Section {
+            group: "XBE".into(),
+            name: if sec_name.is_empty() {
+                format!("sec_{i}")
+            } else {
+                sec_name
+            },
+            address: va,
+            size: vsz.max(file_sz as u64),
+            offset: file_off,
+            file_size: file_sz,
+            executable: flags & 0x4 != 0,
+            writable: flags & 0x1 != 0,
+            data: None,
+        });
+    }
+
+    const XBE_KEYS: &[(&str, u32, u32)] = &[
+        ("Retail", 0xA8FC_57AB, 0x5B6D_40B6),
+        ("Debug", 0x9485_9D4B, 0xEFB1_F152),
+        ("Chihiro", 0x40B5_C16E, 0x2290_059D),
+        ("Plain", 0, 0),
+    ];
+    for &(variant, entry_xor, thunk_xor) in XBE_KEYS {
+        let candidate_entry = u64::from(raw_entry ^ entry_xor);
+        if layout
+            .section(candidate_entry)
+            .is_some_and(|s| s.executable)
+        {
+            layout.entry = Some(candidate_entry);
+            layout.subtype = Some(variant.into());
+            layout.function_starts.push(candidate_entry);
+            let thunk_va = u64::from(raw_thunk ^ thunk_xor);
+            if thunk_va >= base_addr
+                && thunk_va < base_addr.saturating_add(image_size.max(0x1000_0000))
+                && let Some(sec) = layout.section(thunk_va).cloned()
+            {
+                let mut cursor = thunk_va;
+                let mut added_lib = false;
+                for _ in 0..4096 {
+                    let Some(delta) = usize::try_from(cursor - sec.address).ok() else {
+                        break;
+                    };
+                    let Some(word_bytes) = sec.bytes(data).get(delta..delta + 4) else {
+                        break;
+                    };
+                    let val = u32::from_le_bytes(word_bytes.try_into().unwrap());
+                    if val == 0 {
+                        break;
+                    }
+                    let ord = val & 0x7FFF_FFFF;
+                    layout.symbols.push(Symbol {
+                        name: format!("xboxkrnl_{ord}"),
+                        kind: SymbolKind::Import,
+                        size: 4,
+                        address: Some(cursor),
+                    });
+                    added_lib = true;
+                    cursor = cursor.saturating_add(4);
+                }
+                if added_lib {
+                    layout.libraries.push("xboxkrnl.exe".into());
+                }
+            }
+            break;
+        }
+    }
+    Ok(layout)
+}
+
+fn parse_xbox360_xex2(data: &[u8]) -> Result<Layout, String> {
+    if data.len() < 0x20 || !data.starts_with(b"XEX2") {
+        return Err("Truncated or invalid Xbox 360 XEX2 header.".into());
+    }
+    let pe_data_off = usize::try_from(be32(data, 0x08).unwrap_or(0))
+        .map_err(|_| "Invalid XEX2 PE data offset.")?;
+    let opt_count = usize::try_from(be32(data, 0x14).unwrap_or(0)).unwrap_or(0);
+    if pe_data_off == 0 || pe_data_off > data.len() {
+        return Err("Invalid or out-of-bounds XEX2 PE payload offset.".into());
+    }
+    let opt_end = 0x18usize
+        .checked_add(opt_count.saturating_mul(8))
+        .ok_or("Invalid XEX2 optional header count.")?;
+    if data.len() < opt_end {
+        return Err("Truncated XEX2 optional header table.".into());
+    }
+
+    let mut format_info_off: Option<usize> = None;
+    let mut entry_override: Option<u64> = None;
+    let mut base_override: Option<u64> = None;
+    let mut imports_off: Option<usize> = None;
+
+    for i in 0..opt_count {
+        let off = 0x18 + i * 8;
+        let key = be32(data, off).unwrap_or(0);
+        let val = be32(data, off + 4).unwrap_or(0);
+        match key {
+            0x0000_03FF => format_info_off = usize::try_from(val).ok(),
+            0x0001_0100 => entry_override = Some(u64::from(val)),
+            0x0001_0201 => base_override = Some(u64::from(val)),
+            0x0001_03FF => imports_off = usize::try_from(val).ok(),
+            _ => {}
+        }
+    }
+
+    let mut compression_type = 0u16;
+    let pe_buf: Vec<u8> = if let Some(info_off) = format_info_off {
+        let info_size = usize::try_from(be32(data, info_off).unwrap_or(0)).unwrap_or(0);
+        if info_size < 8
+            || info_off
+                .checked_add(info_size)
+                .is_none_or(|e| e > data.len())
+        {
+            return Err("Truncated XEX2 file format info header.".into());
+        }
+        let enc_type = u16::from_be_bytes([data[info_off + 4], data[info_off + 5]]);
+        compression_type = u16::from_be_bytes([data[info_off + 6], data[info_off + 7]]);
+        if enc_type != 0 {
+            return Err("Xbox 360 XEX2 image is encrypted; supply a decrypted XEX2.".into());
+        }
+        match compression_type {
+            0 => data[pe_data_off..].to_vec(),
+            1 => {
+                // XEX2 Basic compression: table of (data_size: be32, zero_size: be32) pairs
+                let mut out = Vec::new();
+                let mut src_pos = pe_data_off;
+                let mut blk_off = info_off + 8;
+                let blk_end = info_off + info_size;
+                while blk_off + 8 <= blk_end {
+                    let data_sz = usize::try_from(be32(data, blk_off).unwrap_or(0)).unwrap_or(0);
+                    let zero_sz =
+                        usize::try_from(be32(data, blk_off + 4).unwrap_or(0)).unwrap_or(0);
+                    blk_off += 8;
+                    if data_sz == 0 && zero_sz == 0 {
+                        break;
+                    }
+                    let next_len = out.len().saturating_add(data_sz).saturating_add(zero_sz);
+                    if next_len > MAX_DECOMPRESSED_BYTES {
+                        return Err("Decompressed XEX2 PE exceeds 256 MiB limit.".into());
+                    }
+                    let end_src = src_pos
+                        .checked_add(data_sz)
+                        .filter(|&e| e <= data.len())
+                        .ok_or("Truncated XEX2 basic-compressed PE block.")?;
+                    out.extend_from_slice(&data[src_pos..end_src]);
+                    out.resize(out.len() + zero_sz, 0);
+                    src_pos = end_src;
+                }
+                out
+            }
+            _ => {
+                return Err(
+                    "Xbox 360 XEX2 LZX/Delta compression requires a decrypted/uncompressed XEX2."
+                        .into(),
+                );
+            }
+        }
+    } else {
+        data[pe_data_off..].to_vec()
+    };
+
+    if !pe_buf.starts_with(b"MZ") {
+        return Err("XEX2 payload does not contain a valid PE image.".into());
+    }
+    let mut layout = super::pe(&pe_buf)?;
+    materialize_sections(&mut layout, &pe_buf);
+    layout.format = "Xbox 360 XEX2";
+    layout.architecture = Architecture::PowerPc64;
+    layout.endian = Endian::Big;
+    layout.bits = 64;
+    layout.subtype = Some(match compression_type {
+        0 => "Xenon Uncompressed".into(),
+        1 => "Xenon Basic".into(),
+        _ => "Xenon".into(),
+    });
+    if let Some(base) = base_override {
+        layout.image_base = Some(base);
+    }
+    if let Some(entry) = entry_override {
+        layout.entry = Some(entry);
+        if !layout.function_starts.contains(&entry) {
+            layout.function_starts.push(entry);
+        }
+    }
+
+    if let Some(imp_off) = imports_off
+        && let Some(str_tbl_sz) = be32(data, imp_off + 4).and_then(|v| usize::try_from(v).ok())
+        && let Some(num_libs) = be32(data, imp_off + 8).and_then(|v| usize::try_from(v).ok())
+        && let Some(names_slice) = imp_off
+            .checked_add(12)
+            .and_then(|s| data.get(s..s.checked_add(str_tbl_sz)?))
+    {
+        let mut cursor = 0usize;
+        for _ in 0..num_libs.min(256) {
+            if cursor >= names_slice.len() {
+                break;
+            }
+            let lib = cstr(names_slice, cursor);
+            let step = (lib.len() + 1 + 3) & !3;
+            cursor = cursor.saturating_add(step.max(4));
+            if !lib.is_empty() && !layout.libraries.contains(&lib) {
+                layout.libraries.push(lib);
+            }
+        }
     }
     Ok(layout)
 }

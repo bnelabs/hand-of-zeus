@@ -275,6 +275,7 @@ pub(crate) fn registers(arch: Architecture) -> (&'static str, Option<&'static st
         Architecture::Mips32 | Architecture::Mips64 => ("$sp", Some("$fp")),
         Architecture::M68k => ("a7", Some("a6")),
         Architecture::PowerPc32 | Architecture::PowerPc64 => ("r1", Some("r31")),
+        Architecture::CellSpu => ("r1", None),
         Architecture::SuperH => ("r15", Some("r14")),
         Architecture::Xtensa => ("a1", Some("a15")),
         Architecture::TriCore => ("a10", None),

@@ -18,7 +18,8 @@ pub(super) fn pack_instruction(row: &Instruction) -> Result<Vec<u8>, String> {
     let flags = flow
         | (u8::from(row.target.is_some()) << 3)
         | (u8::from(row.data_target.is_some()) << 4)
-        | (u8::from(row.sleigh.is_some()) << 5);
+        | (u8::from(row.sleigh.is_some()) << 5)
+        | (u8::from(row.delay_slots != 0) << 6);
     let mut data = Vec::with_capacity(28 + row.mnemonic.len() + row.operands.len());
     data.extend([row.size, flags, mnemonic_length]);
     if let Some(target) = row.target {
@@ -60,7 +61,7 @@ pub fn read_instruction(address: u64, data: &[u8]) -> Result<Instruction, String
         4 => Flow::Return,
         _ => return Err(invalid_code()),
     };
-    if size == 0 || flags & 0xc0 != 0 {
+    if size == 0 || flags & 0x80 != 0 {
         return Err(invalid_code());
     }
     let target = (flags & 8 != 0).then(|| take_word(&mut data)).transpose()?;
@@ -105,6 +106,7 @@ pub fn read_instruction(address: u64, data: &[u8]) -> Result<Instruction, String
         flow,
         target,
         data_target,
+        delay_slots: u8::from((flags & 0x40) != 0),
         sleigh,
     })
 }
@@ -169,14 +171,34 @@ mod tests {
             flow: Flow::Linear,
             target: None,
             data_target: None,
+            delay_slots: 0,
             sleigh: None,
         };
         let packed_legacy = pack_instruction(&legacy).expect("pack legacy");
-        assert_eq!(packed_legacy[1] & 0x20, 0);
+        assert_eq!(packed_legacy[1] & 0x60, 0);
         let decoded_legacy = read_instruction(0x1000, &packed_legacy).expect("read legacy");
         assert_eq!(decoded_legacy.mnemonic, "add");
         assert_eq!(decoded_legacy.operands, "x0, x1, #1");
+        assert_eq!(decoded_legacy.delay_slots, 0);
         assert!(decoded_legacy.sleigh.is_none());
+
+        let mips_branch = Instruction {
+            address: 0x1004,
+            size: 4,
+            mnemonic: "beq".into(),
+            operands: "$t0, $zero, 0x1010".into(),
+            flow: Flow::Conditional,
+            target: Some(0x1010),
+            data_target: None,
+            delay_slots: 1,
+            sleigh: None,
+        };
+        let packed_mips = pack_instruction(&mips_branch).expect("pack mips delay slot");
+        assert_ne!(packed_mips[1] & 0x40, 0);
+        let decoded_mips = read_instruction(0x1004, &packed_mips).expect("read mips delay slot");
+        assert_eq!(decoded_mips.delay_slots, 1);
+        assert_eq!(decoded_mips.target, Some(0x1010));
+        assert!(decoded_mips.sleigh.is_none());
 
         let with_sleigh = Instruction {
             address: 0x2000,
@@ -186,6 +208,7 @@ mod tests {
             flow: Flow::Conditional,
             target: Some(0x1ff0),
             data_target: Some(0x3000),
+            delay_slots: 1,
             sleigh: Some(Box::new(SleighPayload {
                 endian: Endian::Big,
                 context: 0xdead_beef,

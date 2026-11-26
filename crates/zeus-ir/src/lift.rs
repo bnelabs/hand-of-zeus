@@ -1030,6 +1030,27 @@ fn lift_instruction(
                 note: None,
             });
         }
+        "int3" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::X86Breakpoint,
+                output: None,
+                inputs: vec![],
+                note: None,
+            });
+        }
+        "int"
+            if matches!(arch, Architecture::X86 | Architecture::X86_64)
+                && matches!(ops.as_slice(), ["3"] | ["0x3"]) =>
+        {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::X86Breakpoint,
+                output: None,
+                inputs: vec![],
+                note: None,
+            });
+        }
         "nop" | "endbr64" | "endbr32" | "bti" | "hint" | "pacibsp" | "paciasp" | "paciza"
         | "pacizb" | "pacda" | "pacdb" | "autibsp" | "autiasp" | "autiza" | "autizb" | "autda"
         | "autdb" | "xpaci" | "xpacd" => {

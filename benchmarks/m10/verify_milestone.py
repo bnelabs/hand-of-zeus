@@ -363,6 +363,10 @@ def main():
         both(zeus, fixtures / f"hardware/split-seh-O{level}.exe", verify_split_unwind)
         both(zeus, fixtures / f"copy/cpp-throwing-copy-O{level}.exe", verify_throwing_copy)
     verify_types(zeus, fixtures)
+    if (fixtures / "hardware/windows-access.exe").exists():
+        from verify_windows_access import verify_access, verify_dispatch
+        both(zeus, fixtures / "hardware/windows-access.exe", verify_access)
+        both(zeus, fixtures / "hardware/windows-dispatch.exe", verify_dispatch)
 
 
 if __name__ == "__main__":

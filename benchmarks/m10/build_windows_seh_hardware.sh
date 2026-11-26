@@ -9,8 +9,8 @@ dlltool=${M10_DLLTOOL:-llvm-dlltool}
 mkdir -p -- "$output"
 output=$(cd -- "$output" && pwd)
 
-printf 'LIBRARY ntdll.dll\nEXPORTS\n__C_specific_handler\n' > "$output/idiv-ntdll.def"
-printf 'LIBRARY kernel32.dll\nEXPORTS\nExitProcess\nSetErrorMode\n' > "$output/idiv-kernel32.def"
+printf 'LIBRARY ntdll.dll\nEXPORTS\n__C_specific_handler\nRtlCaptureContext\nRtlRestoreContext\nRtlRaiseException\nRtlRaiseStatus\nNtContinue\nRtlUnwindEx\n' > "$output/idiv-ntdll.def"
+printf 'LIBRARY kernel32.dll\nEXPORTS\nExitProcess\nSetErrorMode\nSetUnhandledExceptionFilter\nVirtualAlloc\nVirtualProtect\nVirtualFree\nAddVectoredExceptionHandler\nRemoveVectoredExceptionHandler\nAddVectoredContinueHandler\nRemoveVectoredContinueHandler\n' > "$output/idiv-kernel32.def"
 for library in idiv-ntdll idiv-kernel32; do
     "$dlltool" -m i386:x86-64 -d "$output/$library.def" -l "$output/$library.lib"
 done
@@ -21,6 +21,14 @@ done
 "$linker" /nodefaultlib /entry:m10_av_main /subsystem:console /timestamp:0 /nxcompat \
     "/map:$output/windows-access.map" "/out:$output/windows-access.exe" \
     "$output/windows-access.obj" "$output/windows-access-leaves.obj" \
+    "$output/idiv-kernel32.lib" "$output/idiv-ntdll.lib"
+
+"$compiler" --target=x86_64-pc-windows-msvc -O2 -fms-extensions -fasync-exceptions -fno-stack-protector \
+    -c "$here/windows_dispatch.c" -o "$output/windows-dispatch.obj"
+"$compiler" --target=x86_64-pc-windows-msvc -c "$here/windows_dispatch.s" -o "$output/windows-dispatch-leaves.obj"
+"$linker" /nodefaultlib /entry:m10_dispatch_main /subsystem:console /timestamp:0 /nxcompat \
+    "/map:$output/windows-dispatch.map" "/out:$output/windows-dispatch.exe" \
+    "$output/windows-dispatch.obj" "$output/windows-dispatch-leaves.obj" \
     "$output/idiv-kernel32.lib" "$output/idiv-ntdll.lib"
 
 "$compiler" --target=x86_64-pc-windows-msvc -c "$here/windows_idiv_leaf.s" -o "$output/idiv-leaf.obj"

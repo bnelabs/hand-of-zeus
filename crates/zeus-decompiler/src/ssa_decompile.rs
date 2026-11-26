@@ -3630,6 +3630,7 @@ impl<'a> Emitter<'a> {
                 Some((format!("return {formatted};{note}"), LineKind::Control))
             }
             Op::X86InvalidOpcode => Some(("__builtin_trap();".into(), LineKind::Control)),
+            Op::X86Breakpoint => Some(("__debugbreak();".into(), LineKind::Control)),
             Op::Unimplemented => {
                 let note = insn.note.clone().unwrap_or_else(|| "op".into());
                 Some((format!("unlifted({note:?});"), LineKind::Review))

@@ -34,9 +34,33 @@ pub enum EmuStopReason {
     StepLimitReached,
     BreakpointHit(u64),
     UnresolvedBranch(u64),
-    X86DivideFault { address: u64, zero_divisor: bool },
-    X86InvalidOpcode { address: u64 },
-    UnhandledWindowsException { code: u32, address: u64 },
+    X86DivideFault {
+        address: u64,
+        zero_divisor: bool,
+    },
+    X86InvalidOpcode {
+        address: u64,
+    },
+    X86Breakpoint {
+        address: u64,
+    },
+    X86SingleStep {
+        address: u64,
+    },
+    X86AccessViolation {
+        address: u64,
+        fault_address: u64,
+        operation: u64,
+    },
+    X86GuardPage {
+        address: u64,
+        fault_address: u64,
+        operation: u64,
+    },
+    UnhandledWindowsException {
+        code: u32,
+        address: u64,
+    },
     Exited(u32),
     Halted(String),
 }
@@ -100,9 +124,45 @@ struct LoadedFunction {
     code: ZirFunction,
     blocks: BTreeMap<u64, usize>,
     return_pcs: BTreeMap<u64, u64>,
+    epoch: u64,
 }
 
 impl LoadedFunction {
+    fn from_instructions(
+        name: &str,
+        architecture: Architecture,
+        instructions: &[zeus_arch::decode::Instruction],
+        track_call_sites: bool,
+        epoch: u64,
+    ) -> Result<Self, String> {
+        let graph = zeus_analysis::analysis::Graph::from_rows(instructions, &[], 0, 3_000)
+            .map_err(str::to_owned)?;
+        let blocks = graph.native_blocks(instructions);
+        let code = lift_blocks(name, architecture, &blocks);
+        let blocks = code
+            .blocks
+            .iter()
+            .map(|block| (block.start_address, block.id))
+            .collect();
+        let return_pcs = if track_call_sites {
+            instructions
+                .iter()
+                .filter_map(|row| {
+                    (row.flow == Flow::Call)
+                        .then_some((row.address, row.address.saturating_add(u64::from(row.size))))
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self {
+            code,
+            blocks,
+            return_pcs,
+            epoch,
+        })
+    }
+
     fn load(
         analysis: &Analysis,
         address: u64,
@@ -147,7 +207,68 @@ impl LoadedFunction {
             code,
             blocks,
             return_pcs,
+            epoch: 0,
         })
+    }
+
+    fn load_from_ram(
+        emu: &ZirEmulator,
+        runtime: &windows_seh::Runtime<'_>,
+        address: u64,
+        track_call_sites: bool,
+        epoch: u64,
+    ) -> Result<Self, String> {
+        let mut decoder = zeus_arch::decode::Decoder::new(emu.architecture, emu.endian)?;
+        let mut decoded = BTreeMap::<u64, zeus_arch::decode::Instruction>::new();
+        let mut work = vec![address];
+        let max_insns = 256usize;
+        while let Some(start) = work.pop() {
+            if decoded.len() >= max_insns || decoded.contains_key(&start) {
+                continue;
+            }
+            let mut pc = start;
+            for _ in 0..max_insns {
+                if decoded.len() >= max_insns || decoded.contains_key(&pc) {
+                    break;
+                }
+                if !runtime
+                    .memory
+                    .page_is_executable(pc, emu.stack_base, emu.heap_cursor)
+                {
+                    break;
+                }
+                let buf = emu.read_memory(pc, 15);
+                let Some(insn) = decoder.decode_one(&buf, pc) else {
+                    break;
+                };
+                if insn.size == 0 {
+                    break;
+                }
+                let next = pc.saturating_add(u64::from(insn.size));
+                if let Some(target) = insn.target
+                    && matches!(insn.flow, Flow::Jump | Flow::Conditional)
+                {
+                    work.push(target);
+                }
+                let stop_fallthrough = matches!(insn.flow, Flow::Jump | Flow::Return);
+                decoded.insert(pc, insn);
+                if stop_fallthrough {
+                    break;
+                }
+                pc = next;
+            }
+        }
+        let instructions: Vec<_> = decoded.into_values().collect();
+        if instructions.first().map(|insn| insn.address) != Some(address) {
+            return Err(format!("Could not decode dynamic code at 0x{address:X}."));
+        }
+        Self::from_instructions(
+            "dynamic_code",
+            emu.architecture,
+            &instructions,
+            track_call_sites,
+            epoch,
+        )
     }
 
     fn position(&self, address: u64) -> Option<(usize, usize)> {
@@ -225,6 +346,14 @@ pub struct ZirEmulator {
     register_upper_lanes: BTreeMap<String, [u64; 2]>,
     temp_upper_lanes: BTreeMap<u64, [u64; 2]>,
     windows_funclet_depth: usize,
+    x86_trap_flag: bool,
+    x86_resume_flag: bool,
+    x86_dr: [u64; 4],
+    x86_dr6: u64,
+    x86_dr7: u64,
+    pending_dr6_hits: u64,
+    win_memory: Option<windows_seh::WinMemoryMap>,
+    win_extra_rw: Vec<std::ops::Range<u64>>,
     ram_overlay: BTreeMap<u64, u8>,
     backing: Option<AddressSpace>,
     windows_modules: BTreeMap<u64, AddressSpace>,
@@ -272,6 +401,14 @@ impl ZirEmulator {
             register_upper_lanes: BTreeMap::new(),
             temp_upper_lanes: BTreeMap::new(),
             windows_funclet_depth: 0,
+            x86_trap_flag: false,
+            x86_resume_flag: false,
+            x86_dr: [0; 4],
+            x86_dr6: 0,
+            x86_dr7: 0,
+            pending_dr6_hits: 0,
+            win_memory: None,
+            win_extra_rw: Vec::new(),
             ram_overlay: BTreeMap::new(),
             backing: None,
             windows_modules: BTreeMap::new(),
@@ -454,6 +591,206 @@ impl ZirEmulator {
         self.entry_sp = snap
             .entry_sp
             .or_else(|| (snap.step_count != 0).then_some(self.stack_base));
+    }
+
+    fn match_hw_exec_bp(&self, pc: u64) -> u64 {
+        let mut hits = 0u64;
+        for (i, &dr) in self.x86_dr.iter().enumerate() {
+            let enabled = (self.x86_dr7 >> (i * 2)) & 3 != 0;
+            let rw = (self.x86_dr7 >> (16 + i * 4)) & 3;
+            if enabled && rw == 0 && dr == pc {
+                hits |= 1 << i;
+            }
+        }
+        hits
+    }
+
+    fn record_hw_data_bp(&mut self, addr: u64, len: usize, is_write: bool) {
+        if len == 0 || self.x86_dr7 & 0xff == 0 {
+            return;
+        }
+        for (i, &dr) in self.x86_dr.iter().enumerate() {
+            let enabled = (self.x86_dr7 >> (i * 2)) & 3 != 0;
+            if !enabled {
+                continue;
+            }
+            let rw = (self.x86_dr7 >> (16 + i * 4)) & 3;
+            let matched_rw = match rw {
+                1 => is_write,
+                3 => true,
+                _ => false,
+            };
+            if !matched_rw {
+                continue;
+            }
+            let bp_len = match (self.x86_dr7 >> (18 + i * 4)) & 3 {
+                0 => 1u64,
+                1 => 2,
+                2 => 8,
+                _ => 4,
+            };
+            let bp_start = dr & !(bp_len - 1);
+            let Some(bp_end) = bp_start.checked_add(bp_len) else {
+                continue;
+            };
+            if addr < bp_end && addr.saturating_add(len as u64) > bp_start {
+                self.pending_dr6_hits |= 1 << i;
+            }
+        }
+    }
+
+    fn check_win_access(
+        &mut self,
+        address: u64,
+        len: usize,
+        access: windows_seh::WinAccess,
+    ) -> Result<(), EmuStopReason> {
+        let Some(memory) = &self.win_memory else {
+            return Ok(());
+        };
+        memory
+            .check_access(address, len, access, self.stack_base, self.heap_cursor)
+            .map_err(|fault| match fault {
+                windows_seh::WinMemoryFault::AccessViolation {
+                    operation,
+                    fault_address,
+                } => EmuStopReason::X86AccessViolation {
+                    address: self.cpu.pc,
+                    fault_address,
+                    operation,
+                },
+                windows_seh::WinMemoryFault::GuardPage {
+                    operation,
+                    fault_address,
+                } => EmuStopReason::X86GuardPage {
+                    address: self.cpu.pc,
+                    fault_address,
+                    operation,
+                },
+            })?;
+        if access == windows_seh::WinAccess::Write
+            && memory.page_is_executable(address, self.stack_base, self.heap_cursor)
+        {
+            memory.bump_code_epoch();
+        }
+        match access {
+            windows_seh::WinAccess::Read => self.record_hw_data_bp(address, len, false),
+            windows_seh::WinAccess::Write => self.record_hw_data_bp(address, len, true),
+            windows_seh::WinAccess::Execute => {}
+        }
+        Ok(())
+    }
+
+    fn try_read_var(&mut self, node: &VarNode) -> Result<u64, EmuStopReason> {
+        match node.space {
+            Space::Stack => {
+                let addr = self.stack_address(node.offset);
+                self.check_win_access(addr, usize::from(node.size), windows_seh::WinAccess::Read)?;
+            }
+            Space::Ram => {
+                self.check_win_access(
+                    node.offset,
+                    usize::from(node.size),
+                    windows_seh::WinAccess::Read,
+                )?;
+            }
+            _ => {}
+        }
+        Ok(self.read_var(node))
+    }
+
+    fn try_write_var(&mut self, node: &VarNode, value: u64) -> Result<(), EmuStopReason> {
+        match node.space {
+            Space::Stack => {
+                let addr = self.stack_address(node.offset);
+                self.check_win_access(addr, usize::from(node.size), windows_seh::WinAccess::Write)?;
+            }
+            Space::Ram => {
+                self.check_win_access(
+                    node.offset,
+                    usize::from(node.size),
+                    windows_seh::WinAccess::Write,
+                )?;
+            }
+            _ => {}
+        }
+        self.write_var(node, value);
+        Ok(())
+    }
+
+    fn try_read_vector_value(&mut self, node: &VarNode) -> Result<u128, EmuStopReason> {
+        if node.size < 16 {
+            return Ok(u128::from(self.try_read_var(node)?));
+        }
+        match node.space {
+            Space::Stack => {
+                let addr = self.stack_address(node.offset);
+                self.check_win_access(addr, 16, windows_seh::WinAccess::Read)?;
+            }
+            Space::Ram => {
+                self.check_win_access(node.offset, 16, windows_seh::WinAccess::Read)?;
+            }
+            _ => {}
+        }
+        Ok(self.read_vector_value(node))
+    }
+
+    fn try_write_vector_value(&mut self, node: &VarNode, value: u128) -> Result<(), EmuStopReason> {
+        if node.size < 16 {
+            return self.try_write_var(node, value as u64);
+        }
+        match node.space {
+            Space::Stack => {
+                let addr = self.stack_address(node.offset);
+                self.check_win_access(addr, 16, windows_seh::WinAccess::Write)?;
+            }
+            Space::Ram => {
+                self.check_win_access(node.offset, 16, windows_seh::WinAccess::Write)?;
+            }
+            _ => {}
+        }
+        self.write_vector_value(node, value);
+        Ok(())
+    }
+
+    fn try_read_upper_lane(&mut self, node: &VarNode) -> Result<u128, EmuStopReason> {
+        if node.size != 32 {
+            return Ok(0);
+        }
+        match node.space {
+            Space::Stack => {
+                let addr = self.stack_address(node.offset).wrapping_add(16);
+                self.check_win_access(addr, 16, windows_seh::WinAccess::Read)?;
+            }
+            Space::Ram => {
+                self.check_win_access(
+                    node.offset.wrapping_add(16),
+                    16,
+                    windows_seh::WinAccess::Read,
+                )?;
+            }
+            _ => {}
+        }
+        Ok(self.read_upper_lane(node))
+    }
+
+    fn try_write_upper_lane(&mut self, node: &VarNode, value: u128) -> Result<(), EmuStopReason> {
+        match node.space {
+            Space::Stack => {
+                let addr = self.stack_address(node.offset).wrapping_add(16);
+                self.check_win_access(addr, 16, windows_seh::WinAccess::Write)?;
+            }
+            Space::Ram => {
+                self.check_win_access(
+                    node.offset.wrapping_add(16),
+                    16,
+                    windows_seh::WinAccess::Write,
+                )?;
+            }
+            _ => {}
+        }
+        self.write_upper_lane(node, value);
+        Ok(())
     }
 
     fn read_var(&self, node: &VarNode) -> u64 {
@@ -731,8 +1068,6 @@ impl ZirEmulator {
         {
             return None;
         }
-        let input = |slot| self.read_vector_value(&insn.inputs[slot]);
-        let upper = |slot| self.read_upper_lane(&insn.inputs[slot]);
         let aligned = insn.note.as_deref() == Some("aligned_vector");
         let alignment_fault = || {
             StepControl::Stop(EmuStopReason::Halted(format!(
@@ -746,12 +1081,23 @@ impl ZirEmulator {
             if !matches!(size, 16 | 32) {
                 return None;
             }
+            if let Err(stop) =
+                self.check_win_access(address, usize::from(size), windows_seh::WinAccess::Write)
+            {
+                return Some(StepControl::Stop(stop));
+            }
             if aligned && !address.is_multiple_of(u64::from(size)) {
                 return Some(alignment_fault());
             }
-            let low = input(1);
+            let low = match self.try_read_vector_value(&insn.inputs[1]) {
+                Ok(value) => value,
+                Err(stop) => return Some(StepControl::Stop(stop)),
+            };
             if size == 32 {
-                let high = upper(1);
+                let high = match self.try_read_upper_lane(&insn.inputs[1]) {
+                    Ok(value) => value,
+                    Err(stop) => return Some(StepControl::Stop(stop)),
+                };
                 self.write_quad(address.wrapping_add(16), high);
             }
             self.write_quad(address, low);
@@ -760,9 +1106,18 @@ impl ZirEmulator {
             insn.output.as_ref()?
         };
         let wide = output.size == 32;
+        let read_vec = |emu: &mut Self, slot: usize| emu.try_read_vector_value(&insn.inputs[slot]);
+        let read_hi = |emu: &mut Self, slot: usize| emu.try_read_upper_lane(&insn.inputs[slot]);
         let (value, high) = match insn.op {
             Op::Load if matches!(output.size, 16 | 32) => {
                 let address = self.resolve_address(insn.inputs.first()?);
+                if let Err(stop) = self.check_win_access(
+                    address,
+                    usize::from(output.size),
+                    windows_seh::WinAccess::Read,
+                ) {
+                    return Some(StepControl::Stop(stop));
+                }
                 if aligned && !address.is_multiple_of(u64::from(output.size)) {
                     return Some(alignment_fault());
                 }
@@ -775,19 +1130,46 @@ impl ZirEmulator {
                     },
                 )
             }
-            Op::Copy | Op::ZExt | Op::Trunc => (input(0), if wide { upper(0) } else { 0 }),
+            Op::Copy | Op::ZExt | Op::Trunc => (
+                match read_vec(self, 0) {
+                    Ok(v) => v,
+                    Err(stop) => return Some(StepControl::Stop(stop)),
+                },
+                if wide {
+                    match read_hi(self, 0) {
+                        Ok(v) => v,
+                        Err(stop) => return Some(StepControl::Stop(stop)),
+                    }
+                } else {
+                    0
+                },
+            ),
             Op::Vector(operation) => {
-                let rhs = insn
-                    .inputs
-                    .get(1)
-                    .map_or(0, |node| self.read_vector_value(node));
-                let value = operation.evaluate(input(0), rhs, output.size.min(16))?;
+                let lhs = match read_vec(self, 0) {
+                    Ok(v) => v,
+                    Err(stop) => return Some(StepControl::Stop(stop)),
+                };
+                let rhs = match insn.inputs.get(1) {
+                    Some(node) => match self.try_read_vector_value(node) {
+                        Ok(v) => v,
+                        Err(stop) => return Some(StepControl::Stop(stop)),
+                    },
+                    None => 0,
+                };
+                let value = operation.evaluate(lhs, rhs, output.size.min(16))?;
                 let high = if wide {
-                    let rhs = insn
-                        .inputs
-                        .get(1)
-                        .map_or(0, |node| self.read_upper_lane(node));
-                    operation.evaluate(upper(0), rhs, 16)?
+                    let lhs_hi = match read_hi(self, 0) {
+                        Ok(v) => v,
+                        Err(stop) => return Some(StepControl::Stop(stop)),
+                    };
+                    let rhs_hi = match insn.inputs.get(1) {
+                        Some(node) => match self.try_read_upper_lane(node) {
+                            Ok(v) => v,
+                            Err(stop) => return Some(StepControl::Stop(stop)),
+                        },
+                        None => 0,
+                    };
+                    operation.evaluate(lhs_hi, rhs_hi, 16)?
                 } else {
                     0
                 };
@@ -795,9 +1177,11 @@ impl ZirEmulator {
             }
             _ => return None,
         };
-        self.write_vector_value(output, value);
-        if wide {
-            self.write_upper_lane(output, high);
+        if let Err(stop) = self.try_write_vector_value(output, value) {
+            return Some(StepControl::Stop(stop));
+        }
+        if wide && let Err(stop) = self.try_write_upper_lane(output, high) {
+            return Some(StepControl::Stop(stop));
         }
         Some(StepControl::Next)
     }
@@ -828,15 +1212,22 @@ impl ZirEmulator {
                     "Invalid x86 division operation.".into(),
                 ));
             };
-            let value = self.read_var(divisor);
-            if let Some(pair) = zeus_ir::x86::divide(
-                signed,
-                divisor.size,
-                self.read_var(low),
-                self.read_var(high),
-                value,
-            ) {
-                self.write_vector_value(output, pair);
+            let value = match self.try_read_var(divisor) {
+                Ok(v) => v,
+                Err(stop) => return StepControl::Stop(stop),
+            };
+            let lo_val = match self.try_read_var(low) {
+                Ok(v) => v,
+                Err(stop) => return StepControl::Stop(stop),
+            };
+            let hi_val = match self.try_read_var(high) {
+                Ok(v) => v,
+                Err(stop) => return StepControl::Stop(stop),
+            };
+            if let Some(pair) = zeus_ir::x86::divide(signed, divisor.size, lo_val, hi_val, value) {
+                if let Err(stop) = self.try_write_vector_value(output, pair) {
+                    return StepControl::Stop(stop);
+                }
                 return StepControl::Next;
             }
             return StepControl::Stop(EmuStopReason::X86DivideFault {
@@ -860,13 +1251,30 @@ impl ZirEmulator {
             });
         }
 
-        let in0 = || insn.inputs.first().map(|v| self.read_var(v)).unwrap_or(0);
-        let in1 = || insn.inputs.get(1).map(|v| self.read_var(v)).unwrap_or(0);
+        let in0_val = match insn.inputs.first() {
+            Some(v) => match self.try_read_var(v) {
+                Ok(val) => val,
+                Err(stop) => return StepControl::Stop(stop),
+            },
+            None => 0,
+        };
+        let in1_val = match insn.inputs.get(1) {
+            Some(v) => match self.try_read_var(v) {
+                Ok(val) => val,
+                Err(stop) => return StepControl::Stop(stop),
+            },
+            None => 0,
+        };
+        let in0 = || in0_val;
+        let in1 = || in1_val;
         let out_size = insn.output.as_ref().map_or(8, |o| o.size);
 
         match insn.op {
             Op::Nop | Op::Phi => StepControl::Next,
             Op::X86InvalidOpcode => StepControl::Stop(EmuStopReason::X86InvalidOpcode {
+                address: insn.address,
+            }),
+            Op::X86Breakpoint => StepControl::Stop(EmuStopReason::X86Breakpoint {
                 address: insn.address,
             }),
             Op::Clobber => StepControl::Stop(EmuStopReason::Halted(format!(
@@ -893,7 +1301,13 @@ impl ZirEmulator {
             },
             Op::X86Flags(kind) => {
                 let size = insn.inputs.first().map_or(0, |input| input.size);
-                let extra = insn.inputs.get(2).map_or(0, |input| self.read_var(input));
+                let extra = match insn.inputs.get(2) {
+                    Some(input) => match self.try_read_var(input) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
                 self.write_arith(insn, kind.evaluate(in0(), in1(), size, extra))
             }
             Op::X86Condition(condition) => match condition.evaluate(in0()) {
@@ -926,8 +1340,10 @@ impl ZirEmulator {
                 } else {
                     in0()
                 };
-                if let Some(out) = &insn.output {
-                    self.write_var(out, v);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_var(out, v)
+                {
+                    return StepControl::Stop(stop);
                 }
                 StepControl::Next
             }
@@ -937,9 +1353,16 @@ impl ZirEmulator {
                     .first()
                     .map(|n| self.resolve_address(n))
                     .unwrap_or(0);
+                if let Err(stop) =
+                    self.check_win_access(addr, usize::from(out_size), windows_seh::WinAccess::Read)
+                {
+                    return StepControl::Stop(stop);
+                }
                 let val = self.read_int(addr, out_size);
-                if let Some(out) = &insn.output {
-                    self.write_var(out, val);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_var(out, val)
+                {
+                    return StepControl::Stop(stop);
                 }
                 StepControl::Next
             }
@@ -947,7 +1370,14 @@ impl ZirEmulator {
                 if insn.inputs.len() >= 2 {
                     let addr = self.resolve_address(&insn.inputs[0]);
                     let val_node = &insn.inputs[1];
-                    let val = self.read_var(val_node);
+                    let val = in1();
+                    if let Err(stop) = self.check_win_access(
+                        addr,
+                        usize::from(val_node.size),
+                        windows_seh::WinAccess::Write,
+                    ) {
+                        return StepControl::Stop(stop);
+                    }
                     self.write_int(addr, val, val_node.size);
                 }
                 StepControl::Next
@@ -1086,7 +1516,13 @@ impl ZirEmulator {
             Op::Select => {
                 let cond = in0() != 0;
                 let t = in1();
-                let f = insn.inputs.get(2).map(|v| self.read_var(v)).unwrap_or(0);
+                let f = match insn.inputs.get(2) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
                 self.write_arith(insn, if cond { t } else { f })
             }
             Op::Branch => {
@@ -1152,19 +1588,23 @@ impl ZirEmulator {
                 StepControl::Next
             }
             Op::Return => {
-                let ret = insn
-                    .inputs
-                    .first()
-                    .map(|v| self.read_var(v))
-                    .unwrap_or_else(|| self.get_reg(self.return_register_name()));
+                let ret = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => self.get_reg(self.return_register_name()),
+                };
                 StepControl::Stop(EmuStopReason::Returned(ret))
             }
         }
     }
 
     fn write_arith(&mut self, insn: &ZirInsn, value: u64) -> StepControl {
-        if let Some(out) = &insn.output {
-            self.write_var(out, value);
+        if let Some(out) = &insn.output
+            && let Err(stop) = self.try_write_var(out, value)
+        {
+            return StepControl::Stop(stop);
         }
         StepControl::Next
     }
@@ -1409,6 +1849,7 @@ impl ZirEmulator {
             })
             .collect();
         let runtime = windows_seh::Runtime::for_images(analysis, modules, self);
+        self.win_memory = runtime.as_ref().map(|rt| rt.memory.clone());
         if let Some(runtime) = runtime.as_ref() {
             let mut dependencies = windows_image::initialization_order(modules);
             dependencies.retain(|module| module.analysis().layout.pe_is_dll);
@@ -1440,7 +1881,7 @@ impl ZirEmulator {
                     continue;
                 }
                 let parent = windows_seh::Registers::read(self);
-                let arguments = [layout.image_base.unwrap_or_default(), 1, 0];
+                let arguments = [layout.image_base.unwrap_or_default(), 1, 0, 0];
                 for address in callbacks.iter().copied().chain(dll_entry) {
                     match self.run_windows_funclet(
                         runtime,
@@ -1453,13 +1894,17 @@ impl ZirEmulator {
                             if let Some(name) = dll_name
                                 && Some(address) == dll_entry
                             {
+                                self.win_memory = None;
                                 return Ok(self.finish(EmuStopReason::Halted(format!(
                                     "DLL process attach was rejected by {name}."
                                 ))));
                             }
                         }
                         Ok(_) => {}
-                        Err(reason) => return Ok(self.finish(reason)),
+                        Err(reason) => {
+                            self.win_memory = None;
+                            return Ok(self.finish(reason));
+                        }
                     }
                 }
             }
@@ -1471,8 +1916,15 @@ impl ZirEmulator {
             runtime.as_ref(),
             false,
             None,
-        )?;
-        Ok(self.finish(stop))
+        );
+        self.win_memory = None;
+        self.x86_trap_flag = false;
+        self.x86_resume_flag = false;
+        self.pending_dr6_hits = 0;
+        self.x86_dr = [0; 4];
+        self.x86_dr6 = 0;
+        self.x86_dr7 = 0;
+        Ok(self.finish(stop?))
     }
 
     fn initialize_windows_tls<'a>(
@@ -1554,15 +2006,42 @@ impl ZirEmulator {
             });
             if recognized {
                 Some(false)
-            } else if windows.is_some_and(|runtime| runtime.relocated_entry(target)) {
+            } else if windows.is_some_and(|runtime| {
+                runtime.relocated_entry(target) || runtime.executable_entry(target)
+            }) {
                 Some(true)
             } else {
                 None
             }
         };
-        let cache_function =
-            |address, funcs: &mut BTreeMap<_, _>, metadata_entry| -> Result<(), String> {
-                if let std::collections::btree_map::Entry::Vacant(entry) = funcs.entry(address) {
+        let cache_function = |emu: &Self,
+                              address: u64,
+                              funcs: &mut BTreeMap<u64, LoadedFunction>,
+                              metadata_entry: bool|
+         -> Result<(), String> {
+            let epoch = windows.map_or(0, |runtime| runtime.memory.code_epoch());
+            let overridden = windows.is_some_and(|r| r.memory.is_overridden(address));
+            let stale = funcs
+                .get(&address)
+                .is_some_and(|loaded| loaded.epoch != epoch && (loaded.epoch != 0 || overridden));
+            if stale {
+                funcs.remove(&address);
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = funcs.entry(address) {
+                if let Some(runtime) = windows
+                    && (overridden || analysis_at(address).is_none())
+                    && runtime
+                        .memory
+                        .page_is_executable(address, emu.stack_base, emu.heap_cursor)
+                {
+                    entry.insert(LoadedFunction::load_from_ram(
+                        emu,
+                        runtime,
+                        address,
+                        has_x64_return_slot,
+                        epoch,
+                    )?);
+                } else {
                     let analysis = analysis_at(address)
                         .ok_or_else(|| format!("No mapped image for 0x{address:X}."))?;
                     entry.insert(LoadedFunction::load(
@@ -1572,10 +2051,11 @@ impl ZirEmulator {
                         metadata_entry,
                     )?);
                 }
-                Ok(())
-            };
+            }
+            Ok(())
+        };
 
-        cache_function(entry_addr, &mut funcs, funclet)?;
+        cache_function(self, entry_addr, &mut funcs, funclet)?;
         if funcs[&entry_addr].code.blocks.is_empty() {
             return Ok(EmuStopReason::Halted(
                 "Function has no basic blocks.".into(),
@@ -1583,35 +2063,86 @@ impl ZirEmulator {
         }
         self.enter_root_frame();
 
-        let resume_windows_frame = |emu: &mut Self,
-                                    runtime: &windows_seh::Runtime<'_>,
-                                    funcs: &mut BTreeMap<u64, LoadedFunction>,
-                                    function,
-                                    target| {
-            if let Some((block, index)) = funcs[&function].position(target) {
-                return Ok((function, block, index));
-            }
-            if !runtime.shared_runtime_frame(function, target) {
-                return Err(EmuStopReason::UnresolvedBranch(target));
-            }
-            cache_function(target, funcs, true).map_err(|error| {
-                EmuStopReason::Halted(format!(
-                    "Could not lift chained Windows continuation at 0x{target:X}. {error}"
-                ))
-            })?;
-            let (block, index) = funcs[&target]
-                .position(target)
-                .ok_or(EmuStopReason::UnresolvedBranch(target))?;
-            // The detached body uses the restored stack pointer as its frame origin.
-            emu.temps.clear();
-            emu.temp_high_halves.clear();
-            emu.temp_upper_lanes.clear();
-            emu.entry_sp = Some(emu.get_reg("rsp"));
-            Ok((target, block, index))
-        };
+        let resume_windows_frame =
+            |emu: &mut Self,
+             runtime: &windows_seh::Runtime<'_>,
+             callers: &mut Vec<CallFrame>,
+             funcs: &mut BTreeMap<u64, LoadedFunction>,
+             function,
+             target: windows_seh::ResumeTarget| {
+                let rip = target.rip;
+                let overridden = runtime.memory.is_overridden(rip);
+                let dynamic_epoch = runtime.memory.code_epoch();
+                if target.rsp_changed
+                    && let Some(depth) = callers.iter().rposition(|frame| {
+                        frame.caller_sp == Some(target.new_rsp)
+                            && (frame.resume_pc == Some(rip)
+                                || (!overridden
+                                    && funcs
+                                        .get(&frame.func_addr)
+                                        .is_some_and(|func| func.position(rip).is_some())))
+                    })
+                {
+                    callers.truncate(depth + 1);
+                    let mut frame = callers.pop().expect("depth in bounds");
+                    frame.restore_locals(emu);
+                    if frame.resume_pc == Some(rip)
+                        && let ReturnDestination::Native {
+                            block_id, insn_idx, ..
+                        } = frame.return_to
+                    {
+                        return Ok((frame.func_addr, block_id, insn_idx));
+                    }
+                    if let Some((block, index)) = funcs
+                        .get(&frame.func_addr)
+                        .filter(|func| {
+                            func.epoch == dynamic_epoch || (!overridden && func.epoch == 0)
+                        })
+                        .and_then(|func| func.position(rip))
+                    {
+                        return Ok((frame.func_addr, block, index));
+                    }
+                }
+                if !target.rsp_changed
+                    && !target.rbp_changed
+                    && let Some((block, index)) = funcs
+                        .get(&function)
+                        .filter(|func| {
+                            func.epoch == dynamic_epoch || (!overridden && func.epoch == 0)
+                        })
+                        .and_then(|func| func.position(rip))
+                {
+                    return Ok((function, block, index));
+                }
+                if !runtime.executable_entry(rip)
+                    && !runtime.shared_runtime_frame(function, rip)
+                    && !runtime
+                        .memory
+                        .page_is_executable(rip, emu.stack_base, emu.heap_cursor)
+                {
+                    return Err(EmuStopReason::UnhandledWindowsException {
+                        code: 0xc000_0005,
+                        address: rip,
+                    });
+                }
+                cache_function(emu, rip, funcs, true).map_err(|error| {
+                    EmuStopReason::Halted(format!(
+                        "Could not lift Windows continuation at 0x{rip:X}. {error}"
+                    ))
+                })?;
+                let (block, index) = funcs[&rip]
+                    .position(rip)
+                    .ok_or(EmuStopReason::UnresolvedBranch(rip))?;
+                // The detached body uses the restored stack pointer as its frame origin.
+                emu.temps.clear();
+                emu.temp_high_halves.clear();
+                emu.temp_upper_lanes.clear();
+                emu.entry_sp = Some(emu.get_reg("rsp"));
+                Ok((rip, block, index))
+            };
         let resume = |emu: &mut Self,
                       mut caller: CallFrame,
-                      callers: &[CallFrame],
+                      callers: &mut Vec<CallFrame>,
                       funcs: &mut BTreeMap<_, LoadedFunction>,
                       value| {
             caller.restore_locals(emu);
@@ -1635,10 +2166,26 @@ impl ZirEmulator {
                 ReturnDestination::CppCatch(catch) => {
                     let runtime =
                         windows.expect("catch continuations are only created in Win64 runs");
-                    let target = catch.finish(emu, runtime, max_call_depth, callers, value)?;
+                    let rip = catch.finish(emu, runtime, max_call_depth, callers, value)?;
+                    let old_rsp = emu.get_reg("rsp");
+                    let old_rbp = emu.get_reg("rbp");
                     catch.registers.restore(emu);
                     emu.invalidate_flags();
-                    return resume_windows_frame(emu, runtime, funcs, caller.func_addr, target);
+                    let new_rsp = emu.get_reg("rsp");
+                    let new_rbp = emu.get_reg("rbp");
+                    return resume_windows_frame(
+                        emu,
+                        runtime,
+                        callers,
+                        funcs,
+                        caller.func_addr,
+                        windows_seh::ResumeTarget {
+                            rip,
+                            new_rsp,
+                            rsp_changed: new_rsp != old_rsp,
+                            rbp_changed: new_rbp != old_rbp,
+                        },
+                    );
                 }
             };
             Ok((caller.func_addr, block, instruction))
@@ -1650,14 +2197,12 @@ impl ZirEmulator {
                                  funcs: &mut BTreeMap<u64, LoadedFunction>,
                                  escaped: Option<&mut Option<windows_seh::Exception>>|
          -> Result<(u64, usize, usize), EmuStopReason> {
-            if funclet && escaped.is_none() {
-                return Err(EmuStopReason::Halted(
-                    "Windows runtime transfer inside an exception funclet.".into(),
-                ));
-            }
             let mut function = raise.function;
             let address = raise.address;
-            if matches!(raise.kind, windows_seh::RaiseKind::Software) {
+            if matches!(
+                raise.kind,
+                windows_seh::RaiseKind::Software | windows_seh::RaiseKind::RtlRaise
+            ) {
                 emu.invalidate_flags();
             }
             let target = match windows_seh::dispatch(
@@ -1682,11 +2227,44 @@ impl ZirEmulator {
                     registers,
                 } => {
                     CallFrame::unwind_to(emu, callers, depth);
+                    let old_rsp = emu.get_reg("rsp");
+                    let old_rbp = emu.get_reg("rbp");
                     registers.restore(emu);
                     emu.invalidate_flags();
                     emu.set_reg("rax", u64::from(code));
                     function = catcher;
-                    landing
+                    let new_rsp = emu.get_reg("rsp");
+                    let new_rbp = emu.get_reg("rbp");
+                    windows_seh::ResumeTarget {
+                        rip: landing,
+                        new_rsp,
+                        rsp_changed: new_rsp != old_rsp,
+                        rbp_changed: new_rbp != old_rbp,
+                    }
+                }
+                windows_seh::Dispatch::DirectUnwind {
+                    depth,
+                    landing,
+                    return_value,
+                    registers,
+                } => {
+                    CallFrame::unwind_to(emu, callers, depth);
+                    let old_rsp = emu.get_reg("rsp");
+                    let old_rbp = emu.get_reg("rbp");
+                    registers.restore(emu);
+                    emu.invalidate_flags();
+                    emu.set_reg("rax", return_value);
+                    function = callers
+                        .get(depth.saturating_sub(1))
+                        .map_or(function, |frame| frame.func_addr);
+                    let new_rsp = emu.get_reg("rsp");
+                    let new_rbp = emu.get_reg("rbp");
+                    windows_seh::ResumeTarget {
+                        rip: landing,
+                        new_rsp,
+                        rsp_changed: new_rsp != old_rsp,
+                        rbp_changed: new_rbp != old_rbp,
+                    }
                 }
                 windows_seh::Dispatch::CppCatch(catch) => {
                     let address = catch.handler.address;
@@ -1696,13 +2274,17 @@ impl ZirEmulator {
                         )));
                     }
                     let sp = emu.windows_funclet_sp()?;
-                    cache_function(address, funcs, true).map_err(|error| {
+                    cache_function(emu, address, funcs, true).map_err(|error| {
                         EmuStopReason::Halted(format!(
                             "Could not lift C++ catch at 0x{address:X}. {error}"
                         ))
                     })?;
                     CallFrame::unwind_to(emu, callers, catch.depth);
-                    emu.enter_windows_funclet(&catch.registers, sp, [0x100, catch.establisher, 0]);
+                    emu.enter_windows_funclet(
+                        &catch.registers,
+                        sp,
+                        [0x100, catch.establisher, 0, 0],
+                    );
                     callers.push(CallFrame {
                         func_addr: catch.function,
                         windows: Some(catch.registers.clone()),
@@ -1718,8 +2300,46 @@ impl ZirEmulator {
                     return Ok((address, funcs[&address].code.entry, 0));
                 }
             };
-            resume_windows_frame(emu, runtime, funcs, function, target)
+            resume_windows_frame(emu, runtime, callers, funcs, function, target)
         };
+        struct InsnCheckpoint {
+            address: u64,
+            cpu: CpuState,
+            register_high_halves: BTreeMap<String, u64>,
+            register_upper_lanes: BTreeMap<String, [u64; 2]>,
+            x86_trap_flag: bool,
+            x86_resume_flag: bool,
+            pending_dr6_hits: u64,
+        }
+        let fault_info = |reason: &EmuStopReason| -> Option<(u32, u64, Vec<u64>)> {
+            match *reason {
+                EmuStopReason::X86DivideFault {
+                    address,
+                    zero_divisor: true,
+                } => Some((0xc000_0094, address, Vec::new())),
+                EmuStopReason::X86DivideFault { address, .. } => {
+                    Some((0xc000_0095, address, Vec::new()))
+                }
+                EmuStopReason::X86InvalidOpcode { address } => {
+                    Some((0xc000_001d, address, Vec::new()))
+                }
+                EmuStopReason::X86Breakpoint { address } => Some((0x8000_0003, address, vec![0])),
+                EmuStopReason::X86AccessViolation {
+                    address,
+                    fault_address,
+                    operation,
+                } => Some((0xc000_0005, address, vec![operation, fault_address])),
+                EmuStopReason::X86GuardPage {
+                    address,
+                    fault_address,
+                    operation,
+                } => Some((0x8000_0001, address, vec![operation, fault_address])),
+                _ => None,
+            }
+        };
+        let mut last_insn_addr: Option<u64> = None;
+        let mut trap_armed = false;
+        let mut checkpoint: Option<InsnCheckpoint> = None;
         let mut call_stack: Vec<CallFrame> = Vec::new();
         let mut cur_func_addr = entry_addr;
         let mut block_id = funcs[&entry_addr].code.entry;
@@ -1741,8 +2361,11 @@ impl ZirEmulator {
                 }
                 let ret = self.get_reg(self.return_register_name());
                 if let Some(frame) = call_stack.pop() {
-                    match resume(self, frame, &call_stack, &mut funcs, ret) {
-                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                    match resume(self, frame, &mut call_stack, &mut funcs, ret) {
+                        Ok(next) => {
+                            last_insn_addr = None;
+                            (cur_func_addr, block_id, insn_idx) = next;
+                        }
                         Err(reason) => break reason,
                     };
                     continue;
@@ -1755,6 +2378,92 @@ impl ZirEmulator {
                 self.cpu.pc = insn.address;
                 break EmuStopReason::BreakpointHit(insn.address);
             }
+            if let Some(runtime) = windows
+                && last_insn_addr != Some(insn.address)
+            {
+                let exec_hits = if !self.x86_resume_flag {
+                    self.match_hw_exec_bp(insn.address)
+                } else {
+                    0
+                };
+                if trap_armed || self.pending_dr6_hits != 0 || exec_hits != 0 {
+                    let tf_bit = if trap_armed { 0x4000 } else { 0 };
+                    self.x86_dr6 =
+                        (self.x86_dr6 & !0x400f) | self.pending_dr6_hits | exec_hits | tf_bit;
+                    trap_armed = false;
+                    self.x86_trap_flag = false;
+                    self.pending_dr6_hits = 0;
+                    self.x86_resume_flag = false;
+                    last_insn_addr = None;
+                    checkpoint = None;
+                    self.cpu.pc = insn.address;
+                    let raise = windows_seh::RaiseSite {
+                        function: cur_func_addr,
+                        address: insn.address,
+                        control_pc: insn.address,
+                        kind: windows_seh::RaiseKind::Hardware {
+                            code: 0x8000_0004,
+                            arguments: Vec::new(),
+                        },
+                    };
+                    match deliver_exception(
+                        self,
+                        runtime,
+                        raise,
+                        &mut call_stack,
+                        &mut funcs,
+                        escaped.as_deref_mut(),
+                    ) {
+                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                        Err(reason) => break reason,
+                    }
+                    continue;
+                }
+                self.cpu.pc = insn.address;
+                if let Err(stop) =
+                    self.check_win_access(insn.address, 1, windows_seh::WinAccess::Execute)
+                {
+                    let Some((code, address, arguments)) = fault_info(&stop) else {
+                        break stop;
+                    };
+                    trap_armed = false;
+                    last_insn_addr = None;
+                    checkpoint = None;
+                    self.cpu.pc = address;
+                    let raise = windows_seh::RaiseSite {
+                        function: cur_func_addr,
+                        address,
+                        control_pc: address,
+                        kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                    };
+                    match deliver_exception(
+                        self,
+                        runtime,
+                        raise,
+                        &mut call_stack,
+                        &mut funcs,
+                        escaped.as_deref_mut(),
+                    ) {
+                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                        Err(reason) => break reason,
+                    }
+                    continue;
+                }
+                checkpoint = Some(InsnCheckpoint {
+                    address: insn.address,
+                    cpu: self.cpu.clone(),
+                    register_high_halves: self.register_high_halves.clone(),
+                    register_upper_lanes: self.register_upper_lanes.clone(),
+                    x86_trap_flag: self.x86_trap_flag,
+                    x86_resume_flag: self.x86_resume_flag,
+                    pending_dr6_hits: self.pending_dr6_hits,
+                });
+                self.x86_resume_flag = false;
+                if self.x86_trap_flag {
+                    trap_armed = true;
+                }
+                last_insn_addr = Some(insn.address);
+            }
 
             if matches!(insn.op, Op::Call | Op::CallInd) {
                 self.cpu.pc = insn.address;
@@ -1765,7 +2474,51 @@ impl ZirEmulator {
                         address: insn.address,
                     });
                 }
-                let target = insn.inputs.first().map(|v| self.read_var(v)).unwrap_or(0);
+                let target = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(reason) => {
+                            let Some((code, fault_insn, arguments)) = fault_info(&reason) else {
+                                break reason;
+                            };
+                            let Some(runtime) = windows else {
+                                break reason;
+                            };
+                            if let Some(cp) = checkpoint.take()
+                                && cp.address == fault_insn
+                            {
+                                self.cpu = cp.cpu;
+                                self.register_high_halves = cp.register_high_halves;
+                                self.register_upper_lanes = cp.register_upper_lanes;
+                                self.x86_trap_flag = cp.x86_trap_flag;
+                                self.x86_resume_flag = cp.x86_resume_flag;
+                                self.pending_dr6_hits = cp.pending_dr6_hits;
+                            }
+                            self.cpu.pc = fault_insn;
+                            trap_armed = false;
+                            last_insn_addr = None;
+                            let raise = windows_seh::RaiseSite {
+                                function: cur_func_addr,
+                                address: fault_insn,
+                                control_pc: fault_insn,
+                                kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                            };
+                            match deliver_exception(
+                                self,
+                                runtime,
+                                raise,
+                                &mut call_stack,
+                                &mut funcs,
+                                escaped.as_deref_mut(),
+                            ) {
+                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                Err(reason) => break reason,
+                            }
+                            continue;
+                        }
+                    },
+                    None => 0,
+                };
                 if matches!(insn.op, Op::CallInd) {
                     self.indirect_observations.push((insn.address, target));
                 }
@@ -1784,6 +2537,7 @@ impl ZirEmulator {
                         let ret_reg = self.return_register_name();
                         self.set_reg(ret_reg, ret_val);
                     }
+                    last_insn_addr = None;
                     insn_idx += 1;
                     continue;
                 }
@@ -1792,11 +2546,334 @@ impl ZirEmulator {
                 if let Some(runtime) = windows
                     && let Some(import) = runtime.import(target)
                 {
+                    let write_ret = |emu: &mut Self, value| {
+                        if let Some(out) = &insn.output {
+                            emu.write_var(out, value);
+                        } else {
+                            emu.set_reg("rax", value);
+                        }
+                    };
                     match import {
                         windows_seh::Import::ExitProcess => {
                             break EmuStopReason::Exited(self.get_reg("rcx") as u32);
                         }
                         windows_seh::Import::Unmodeled => break runtime.unmodeled_import(target),
+                        windows_seh::Import::External => {
+                            self.invalidate_flags();
+                            write_ret(self, 0);
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::SetErrorMode => {
+                            let prev = runtime.set_error_mode(self.get_reg("rcx") as u32);
+                            self.invalidate_flags();
+                            write_ret(self, u64::from(prev));
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::AddVectoredExceptionHandler => {
+                            let handle = runtime.add_vectored(
+                                false,
+                                self.get_reg("rcx"),
+                                self.get_reg("rdx"),
+                            );
+                            self.invalidate_flags();
+                            write_ret(self, handle);
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::RemoveVectoredExceptionHandler => {
+                            let removed = runtime.remove_vectored(false, self.get_reg("rcx"));
+                            self.invalidate_flags();
+                            write_ret(self, removed);
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::AddVectoredContinueHandler => {
+                            let handle = runtime.add_vectored(
+                                true,
+                                self.get_reg("rcx"),
+                                self.get_reg("rdx"),
+                            );
+                            self.invalidate_flags();
+                            write_ret(self, handle);
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::RemoveVectoredContinueHandler => {
+                            let removed = runtime.remove_vectored(true, self.get_reg("rcx"));
+                            self.invalidate_flags();
+                            write_ret(self, removed);
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::SetUnhandledExceptionFilter => {
+                            let prev = runtime.set_unhandled_exception_filter(self.get_reg("rcx"));
+                            self.invalidate_flags();
+                            write_ret(self, prev);
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::VirtualAlloc => {
+                            let addr = runtime
+                                .memory
+                                .virtual_alloc(
+                                    self.get_reg("rcx"),
+                                    self.get_reg("rdx"),
+                                    self.get_reg("r8") as u32,
+                                    self.get_reg("r9") as u32,
+                                )
+                                .unwrap_or(0);
+                            self.invalidate_flags();
+                            write_ret(self, addr);
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::VirtualProtect => {
+                            let old_ptr = self.get_reg("r9");
+                            if let Err(stop) =
+                                self.check_win_access(old_ptr, 4, windows_seh::WinAccess::Write)
+                            {
+                                let Some((code, fault_insn, arguments)) = fault_info(&stop) else {
+                                    break stop;
+                                };
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                let raise = windows_seh::RaiseSite {
+                                    function: cur_func_addr,
+                                    address: fault_insn,
+                                    control_pc: resume_pc.unwrap_or(fault_insn),
+                                    kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                                };
+                                match deliver_exception(
+                                    self,
+                                    runtime,
+                                    raise,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    escaped.as_deref_mut(),
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
+                            let ok = if let Some(prev) = runtime.memory.virtual_protect(
+                                self.get_reg("rcx"),
+                                self.get_reg("rdx"),
+                                self.get_reg("r8") as u32,
+                                self.stack_base,
+                                self.heap_cursor,
+                            ) {
+                                self.write_memory(old_ptr, &prev.to_le_bytes());
+                                1
+                            } else {
+                                0
+                            };
+                            self.invalidate_flags();
+                            write_ret(self, ok);
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::VirtualFree => {
+                            let ok = u64::from(runtime.memory.virtual_free(
+                                self.get_reg("rcx"),
+                                self.get_reg("rdx"),
+                                self.get_reg("r8") as u32,
+                            ));
+                            self.invalidate_flags();
+                            write_ret(self, ok);
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::RtlCaptureContext => {
+                            let ctx_ptr = self.get_reg("rcx");
+                            if let Err(stop) =
+                                self.check_win_access(ctx_ptr, 0x4d0, windows_seh::WinAccess::Write)
+                            {
+                                let Some((code, fault_insn, arguments)) = fault_info(&stop) else {
+                                    break stop;
+                                };
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                let raise = windows_seh::RaiseSite {
+                                    function: cur_func_addr,
+                                    address: fault_insn,
+                                    control_pc: resume_pc.unwrap_or(fault_insn),
+                                    kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                                };
+                                match deliver_exception(
+                                    self,
+                                    runtime,
+                                    raise,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    escaped.as_deref_mut(),
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
+                            let ctx = windows_seh::capture_context(
+                                self,
+                                resume_pc.unwrap_or(insn.address),
+                            );
+                            self.write_memory(ctx_ptr, &ctx);
+                            self.invalidate_flags();
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                        windows_seh::Import::RtlRestoreContext
+                        | windows_seh::Import::NtContinue => {
+                            let ctx_ptr = self.get_reg("rcx");
+                            if let Err(stop) =
+                                self.check_win_access(ctx_ptr, 0x4d0, windows_seh::WinAccess::Read)
+                            {
+                                let Some((code, fault_insn, arguments)) = fault_info(&stop) else {
+                                    break stop;
+                                };
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                let raise = windows_seh::RaiseSite {
+                                    function: cur_func_addr,
+                                    address: fault_insn,
+                                    control_pc: resume_pc.unwrap_or(fault_insn),
+                                    kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                                };
+                                match deliver_exception(
+                                    self,
+                                    runtime,
+                                    raise,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    escaped.as_deref_mut(),
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
+                            let raw = self.read_memory(ctx_ptr, 0x4d0);
+                            let bytes: [u8; 0x4d0] = raw.try_into().expect("0x4d0 bytes");
+                            let target = match windows_seh::restore_context(self, &bytes) {
+                                Ok(target) => target,
+                                Err(reason) => break reason,
+                            };
+                            trap_armed = false;
+                            last_insn_addr = None;
+                            checkpoint = None;
+                            match resume_windows_frame(
+                                self,
+                                runtime,
+                                &mut call_stack,
+                                &mut funcs,
+                                cur_func_addr,
+                                target,
+                            ) {
+                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                Err(reason) => break reason,
+                            }
+                            continue;
+                        }
+                        windows_seh::Import::RtlUnwindEx => {
+                            let target_frame = self.get_reg("rcx");
+                            let target_ip = self.get_reg("rdx");
+                            let record_ptr = self.get_reg("r8");
+                            let return_value = self.get_reg("r9");
+                            let orig_ctx_ptr =
+                                self.read_int(self.get_reg("rsp").wrapping_add(0x20), 8);
+                            if orig_ctx_ptr != 0
+                                && self
+                                    .check_win_access(
+                                        orig_ctx_ptr,
+                                        0x4d0,
+                                        windows_seh::WinAccess::Write,
+                                    )
+                                    .is_ok()
+                            {
+                                let ctx = windows_seh::capture_context(
+                                    self,
+                                    resume_pc.unwrap_or(insn.address),
+                                );
+                                self.write_memory(orig_ctx_ptr, &ctx);
+                            }
+                            let req = windows_seh::UnwindRequest {
+                                target_frame,
+                                target_ip,
+                                record_ptr,
+                                return_value,
+                            };
+                            if funclet {
+                                runtime.request_unwind(req);
+                                self.set_reg("rax", 0);
+                                break EmuStopReason::Returned(0);
+                            }
+                            trap_armed = false;
+                            last_insn_addr = None;
+                            checkpoint = None;
+                            let dispatch = match windows_seh::unwind_direct(
+                                self,
+                                runtime,
+                                req,
+                                &call_stack,
+                                max_call_depth,
+                            ) {
+                                Ok(dispatch) => dispatch,
+                                Err(reason) => break reason,
+                            };
+                            let windows_seh::Dispatch::DirectUnwind {
+                                depth,
+                                landing,
+                                return_value,
+                                registers,
+                            } = dispatch
+                            else {
+                                unreachable!("unwind_direct only returns DirectUnwind");
+                            };
+                            CallFrame::unwind_to(self, &mut call_stack, depth);
+                            let old_rsp = self.get_reg("rsp");
+                            let old_rbp = self.get_reg("rbp");
+                            registers.restore(self);
+                            self.invalidate_flags();
+                            self.set_reg("rax", return_value);
+                            let frame_func = call_stack
+                                .get(depth.saturating_sub(1))
+                                .map_or(cur_func_addr, |frame| frame.func_addr);
+                            let new_rsp = self.get_reg("rsp");
+                            let new_rbp = self.get_reg("rbp");
+                            match resume_windows_frame(
+                                self,
+                                runtime,
+                                &mut call_stack,
+                                &mut funcs,
+                                frame_func,
+                                windows_seh::ResumeTarget {
+                                    rip: landing,
+                                    new_rsp,
+                                    rsp_changed: new_rsp != old_rsp,
+                                    rbp_changed: new_rbp != old_rbp,
+                                },
+                            ) {
+                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                Err(reason) => break reason,
+                            }
+                            continue;
+                        }
                         windows_seh::Import::ExceptionPtr(op) => {
                             match runtime.exception_ptrs.apply(
                                 op,
@@ -1805,21 +2882,90 @@ impl ZirEmulator {
                                 &call_stack,
                                 max_call_depth,
                             ) {
-                                Ok(Some(value)) => {
-                                    if let Some(out) = &insn.output {
-                                        self.write_var(out, value);
-                                    } else {
-                                        self.set_reg("rax", value);
-                                    }
-                                }
+                                Ok(Some(value)) => write_ret(self, value),
                                 Ok(None) => {}
                                 Err(reason) => break reason,
                             }
                             self.invalidate_flags();
+                            last_insn_addr = None;
                             insn_idx += 1;
                             continue;
                         }
+                        windows_seh::Import::RtlRaiseException => {
+                            let rec_ptr = self.get_reg("rcx");
+                            let fault = self
+                                .check_win_access(rec_ptr, 32, windows_seh::WinAccess::Read)
+                                .and_then(|()| {
+                                    let count =
+                                        usize::try_from(self.read_int(rec_ptr.wrapping_add(24), 4))
+                                            .unwrap_or(16)
+                                            .min(15);
+                                    self.check_win_access(
+                                        rec_ptr,
+                                        32 + count * 8,
+                                        windows_seh::WinAccess::Read,
+                                    )
+                                });
+                            if let Err(EmuStopReason::X86AccessViolation {
+                                fault_address,
+                                operation,
+                                ..
+                            }) = fault
+                            {
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                let raise = windows_seh::RaiseSite {
+                                    function: cur_func_addr,
+                                    address: insn.address,
+                                    control_pc: resume_pc.unwrap_or(insn.address),
+                                    kind: windows_seh::RaiseKind::Hardware {
+                                        code: 0xc000_0005,
+                                        arguments: vec![operation, fault_address],
+                                    },
+                                };
+                                match deliver_exception(
+                                    self,
+                                    runtime,
+                                    raise,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    escaped.as_deref_mut(),
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
+                            let Some(control_pc) = resume_pc else {
+                                break EmuStopReason::Halted(
+                                    "Missing Windows call continuation.".into(),
+                                );
+                            };
+                            trap_armed = false;
+                            last_insn_addr = None;
+                            checkpoint = None;
+                            let raise = windows_seh::RaiseSite {
+                                function: cur_func_addr,
+                                address: insn.address,
+                                control_pc,
+                                kind: windows_seh::RaiseKind::RtlRaise,
+                            };
+                            match deliver_exception(
+                                self,
+                                runtime,
+                                raise,
+                                &mut call_stack,
+                                &mut funcs,
+                                escaped.as_deref_mut(),
+                            ) {
+                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                Err(reason) => break reason,
+                            }
+                            continue;
+                        }
                         windows_seh::Import::RaiseException
+                        | windows_seh::Import::RtlRaiseStatus
                         | windows_seh::Import::CxxThrowException
                         | windows_seh::Import::RethrowExceptionPtr => {
                             let Some(control_pc) = resume_pc else {
@@ -1827,6 +2973,9 @@ impl ZirEmulator {
                                     "Missing Windows call continuation.".into(),
                                 );
                             };
+                            trap_armed = false;
+                            last_insn_addr = None;
+                            checkpoint = None;
                             let raise = windows_seh::RaiseSite {
                                 function: cur_func_addr,
                                 address: insn.address,
@@ -1834,6 +2983,9 @@ impl ZirEmulator {
                                 kind: match import {
                                     windows_seh::Import::RaiseException => {
                                         windows_seh::RaiseKind::Software
+                                    }
+                                    windows_seh::Import::RtlRaiseStatus => {
+                                        windows_seh::RaiseKind::RtlStatus
                                     }
                                     windows_seh::Import::CxxThrowException => {
                                         windows_seh::RaiseKind::Cpp
@@ -1862,7 +3014,7 @@ impl ZirEmulator {
                             "Call-depth limit reached entering 0x{target:X}."
                         ));
                     }
-                    cache_function(target, &mut funcs, detached).map_err(|error| {
+                    cache_function(self, target, &mut funcs, detached).map_err(|error| {
                         format!("Could not lift callee at 0x{target:X}. {error}")
                     })?;
                     let before = windows.map(|_| windows_seh::Registers::read(self));
@@ -1878,6 +3030,37 @@ impl ZirEmulator {
                                 "x86-64 return slot is outside guest memory.".into(),
                             );
                         };
+                        if let Err(stop) =
+                            self.check_win_access(sp, 8, windows_seh::WinAccess::Write)
+                        {
+                            let Some(runtime) = windows else {
+                                break stop;
+                            };
+                            let Some((code, fault_insn, arguments)) = fault_info(&stop) else {
+                                break stop;
+                            };
+                            trap_armed = false;
+                            last_insn_addr = None;
+                            checkpoint = None;
+                            let raise = windows_seh::RaiseSite {
+                                function: cur_func_addr,
+                                address: fault_insn,
+                                control_pc: fault_insn,
+                                kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                            };
+                            match deliver_exception(
+                                self,
+                                runtime,
+                                raise,
+                                &mut call_stack,
+                                &mut funcs,
+                                escaped.as_deref_mut(),
+                            ) {
+                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                Err(reason) => break reason,
+                            }
+                            continue;
+                        }
                         self.set_reg("rsp", sp);
                         self.seed_memory(sp, &pc.to_le_bytes());
                     }
@@ -1900,6 +3083,145 @@ impl ZirEmulator {
                     cur_func_addr = target;
                     block_id = funcs[&target].code.entry;
                     insn_idx = 0;
+                    last_insn_addr = None;
+                    continue;
+                }
+                if let Some(runtime) = windows {
+                    if call_stack.len() >= max_call_depth {
+                        break EmuStopReason::Halted(format!(
+                            "Call-depth limit reached entering 0x{target:X}."
+                        ));
+                    }
+                    let before = windows_seh::Registers::read(self);
+                    let caller_sp = self.get_reg("rsp");
+                    let Some(pc) = resume_pc else {
+                        break EmuStopReason::Halted("Missing x86-64 call continuation.".into());
+                    };
+                    let Some(sp) = caller_sp.checked_sub(8) else {
+                        break EmuStopReason::Halted(
+                            "x86-64 return slot is outside guest memory.".into(),
+                        );
+                    };
+                    if let Err(stop) = self.check_win_access(sp, 8, windows_seh::WinAccess::Write) {
+                        let Some((code, fault_insn, arguments)) = fault_info(&stop) else {
+                            break stop;
+                        };
+                        trap_armed = false;
+                        last_insn_addr = None;
+                        checkpoint = None;
+                        let raise = windows_seh::RaiseSite {
+                            function: cur_func_addr,
+                            address: fault_insn,
+                            control_pc: fault_insn,
+                            kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                        };
+                        match deliver_exception(
+                            self,
+                            runtime,
+                            raise,
+                            &mut call_stack,
+                            &mut funcs,
+                            escaped.as_deref_mut(),
+                        ) {
+                            Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                            Err(reason) => break reason,
+                        }
+                        continue;
+                    }
+                    if runtime
+                        .memory
+                        .page_is_executable(target, self.stack_base, self.heap_cursor)
+                    {
+                        let epoch = runtime.memory.code_epoch();
+                        if funcs
+                            .get(&target)
+                            .is_none_or(|loaded| loaded.epoch != epoch)
+                        {
+                            match LoadedFunction::load_from_ram(
+                                self,
+                                runtime,
+                                target,
+                                has_x64_return_slot,
+                                epoch,
+                            ) {
+                                Ok(loaded) => {
+                                    funcs.insert(target, loaded);
+                                }
+                                Err(err) => break EmuStopReason::Halted(err),
+                            }
+                        }
+                        self.set_reg("rsp", sp);
+                        self.seed_memory(sp, &pc.to_le_bytes());
+                        call_stack.push(CallFrame {
+                            func_addr: cur_func_addr,
+                            return_to: ReturnDestination::Native {
+                                block_id,
+                                insn_idx: insn_idx + 1,
+                                output: insn.output.clone(),
+                            },
+                            saved_temps: std::mem::take(&mut self.temps),
+                            saved_temp_high_halves: std::mem::take(&mut self.temp_high_halves),
+                            saved_temp_upper_lanes: std::mem::take(&mut self.temp_upper_lanes),
+                            entry_sp: self.entry_sp,
+                            resume_pc,
+                            caller_sp: Some(caller_sp),
+                            windows: Some(before),
+                        });
+                        self.entry_sp = Some(sp);
+                        cur_func_addr = target;
+                        block_id = funcs[&target].code.entry;
+                        insn_idx = 0;
+                        last_insn_addr = None;
+                        continue;
+                    }
+                    self.set_reg("rsp", sp);
+                    self.seed_memory(sp, &pc.to_le_bytes());
+                    call_stack.push(CallFrame {
+                        func_addr: cur_func_addr,
+                        return_to: ReturnDestination::Native {
+                            block_id,
+                            insn_idx: insn_idx + 1,
+                            output: insn.output.clone(),
+                        },
+                        saved_temps: std::mem::take(&mut self.temps),
+                        saved_temp_high_halves: std::mem::take(&mut self.temp_high_halves),
+                        saved_temp_upper_lanes: std::mem::take(&mut self.temp_upper_lanes),
+                        entry_sp: self.entry_sp,
+                        resume_pc,
+                        caller_sp: Some(caller_sp),
+                        windows: Some(before),
+                    });
+                    self.entry_sp = Some(sp);
+                    trap_armed = false;
+                    last_insn_addr = None;
+                    checkpoint = None;
+                    let (fault_code, fault_args) =
+                        match self.check_win_access(target, 1, windows_seh::WinAccess::Execute) {
+                            Err(stop) => fault_info(&stop)
+                                .map_or((0xc000_0005, vec![8, target]), |(c, _, a)| (c, a)),
+                            Ok(()) => (0xc000_0005, vec![8, target]),
+                        };
+                    self.cpu.pc = target;
+                    let raise = windows_seh::RaiseSite {
+                        function: target,
+                        address: target,
+                        control_pc: target,
+                        kind: windows_seh::RaiseKind::Hardware {
+                            code: fault_code,
+                            arguments: fault_args,
+                        },
+                    };
+                    match deliver_exception(
+                        self,
+                        runtime,
+                        raise,
+                        &mut call_stack,
+                        &mut funcs,
+                        escaped.as_deref_mut(),
+                    ) {
+                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                        Err(reason) => break reason,
+                    }
                     continue;
                 }
                 if funclet || call_stack.iter().any(|frame| frame.cpp_catch().is_some()) {
@@ -1927,14 +3249,57 @@ impl ZirEmulator {
                         address: insn.address,
                     });
                 }
-                let ret = insn
-                    .inputs
-                    .first()
-                    .map(|v| self.read_var(v))
-                    .unwrap_or_else(|| self.get_reg(self.return_register_name()));
+                let ret = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(reason) => {
+                            let Some((code, fault_insn, arguments)) = fault_info(&reason) else {
+                                break reason;
+                            };
+                            let Some(runtime) = windows else {
+                                break reason;
+                            };
+                            if let Some(cp) = checkpoint.take()
+                                && cp.address == fault_insn
+                            {
+                                self.cpu = cp.cpu;
+                                self.register_high_halves = cp.register_high_halves;
+                                self.register_upper_lanes = cp.register_upper_lanes;
+                                self.x86_trap_flag = cp.x86_trap_flag;
+                                self.x86_resume_flag = cp.x86_resume_flag;
+                                self.pending_dr6_hits = cp.pending_dr6_hits;
+                            }
+                            self.cpu.pc = fault_insn;
+                            trap_armed = false;
+                            last_insn_addr = None;
+                            let raise = windows_seh::RaiseSite {
+                                function: cur_func_addr,
+                                address: fault_insn,
+                                control_pc: fault_insn,
+                                kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                            };
+                            match deliver_exception(
+                                self,
+                                runtime,
+                                raise,
+                                &mut call_stack,
+                                &mut funcs,
+                                escaped.as_deref_mut(),
+                            ) {
+                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                Err(reason) => break reason,
+                            }
+                            continue;
+                        }
+                    },
+                    None => self.get_reg(self.return_register_name()),
+                };
                 let frame = call_stack.pop().expect("checked non-empty");
-                match resume(self, frame, &call_stack, &mut funcs, ret) {
-                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                match resume(self, frame, &mut call_stack, &mut funcs, ret) {
+                    Ok(next) => {
+                        last_insn_addr = None;
+                        (cur_func_addr, block_id, insn_idx) = next;
+                    }
                     Err(reason) => break reason,
                 };
                 continue;
@@ -1953,25 +3318,41 @@ impl ZirEmulator {
                 }
                 StepControl::Next => insn_idx += 1,
                 StepControl::JumpBlock(next) => {
+                    if matches!(insn.op, Op::Branch | Op::CBranch | Op::BranchInd) {
+                        last_insn_addr = None;
+                    }
                     block_id = next;
                     insn_idx = 0;
                 }
-                StepControl::Stop(reason @ EmuStopReason::X86DivideFault { address, .. })
-                | StepControl::Stop(reason @ EmuStopReason::X86InvalidOpcode { address }) => {
+                StepControl::Stop(
+                    reason @ (EmuStopReason::X86DivideFault { .. }
+                    | EmuStopReason::X86InvalidOpcode { .. }
+                    | EmuStopReason::X86Breakpoint { .. }
+                    | EmuStopReason::X86AccessViolation { .. }
+                    | EmuStopReason::X86GuardPage { .. }),
+                ) => {
                     let Some(runtime) = windows else {
                         break reason;
                     };
+                    let (code, address, arguments) = fault_info(&reason).expect("matched fault");
+                    if let Some(cp) = checkpoint.take()
+                        && cp.address == address
+                    {
+                        self.cpu = cp.cpu;
+                        self.register_high_halves = cp.register_high_halves;
+                        self.register_upper_lanes = cp.register_upper_lanes;
+                        self.x86_trap_flag = cp.x86_trap_flag;
+                        self.x86_resume_flag = cp.x86_resume_flag;
+                        self.pending_dr6_hits = cp.pending_dr6_hits;
+                    }
+                    self.cpu.pc = address;
+                    trap_armed = false;
+                    last_insn_addr = None;
                     let raise = windows_seh::RaiseSite {
                         function: cur_func_addr,
                         address,
                         control_pc: address,
-                        kind: windows_seh::RaiseKind::Hardware(match reason {
-                            EmuStopReason::X86DivideFault {
-                                zero_divisor: true, ..
-                            } => 0xc000_0094,
-                            EmuStopReason::X86DivideFault { .. } => 0xc000_0095,
-                            _ => 0xc000_001d,
-                        }),
+                        kind: windows_seh::RaiseKind::Hardware { code, arguments },
                     };
                     match deliver_exception(
                         self,
@@ -1991,8 +3372,11 @@ impl ZirEmulator {
                     if let Some(stub) = self.call_stubs.get(&target).cloned() {
                         let value = stub(self);
                         if let Some(frame) = call_stack.pop() {
-                            match resume(self, frame, &call_stack, &mut funcs, value) {
-                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                            match resume(self, frame, &mut call_stack, &mut funcs, value) {
+                                Ok(next) => {
+                                    last_insn_addr = None;
+                                    (cur_func_addr, block_id, insn_idx) = next;
+                                }
                                 Err(reason) => break reason,
                             };
                             continue;
@@ -2009,6 +3393,125 @@ impl ZirEmulator {
                             Some(windows_seh::Import::Unmodeled) => {
                                 break runtime.unmodeled_import(target);
                             }
+                            Some(windows_seh::Import::External) => {
+                                let value = 0;
+                                self.invalidate_flags();
+                                if let Some(frame) = call_stack.pop() {
+                                    match resume(self, frame, &mut call_stack, &mut funcs, value) {
+                                        Ok(next) => {
+                                            last_insn_addr = None;
+                                            (cur_func_addr, block_id, insn_idx) = next;
+                                        }
+                                        Err(reason) => break reason,
+                                    };
+                                    continue;
+                                }
+                                self.set_reg("rax", value);
+                                break EmuStopReason::Returned(value);
+                            }
+                            Some(
+                                ref imp @ (windows_seh::Import::SetErrorMode
+                                | windows_seh::Import::SetUnhandledExceptionFilter
+                                | windows_seh::Import::VirtualAlloc
+                                | windows_seh::Import::VirtualFree),
+                            ) => {
+                                let value = match imp {
+                                    windows_seh::Import::SetErrorMode => u64::from(
+                                        runtime.set_error_mode(self.get_reg("rcx") as u32),
+                                    ),
+                                    windows_seh::Import::SetUnhandledExceptionFilter => {
+                                        runtime.set_unhandled_exception_filter(self.get_reg("rcx"))
+                                    }
+                                    windows_seh::Import::VirtualAlloc => runtime
+                                        .memory
+                                        .virtual_alloc(
+                                            self.get_reg("rcx"),
+                                            self.get_reg("rdx"),
+                                            self.get_reg("r8") as u32,
+                                            self.get_reg("r9") as u32,
+                                        )
+                                        .unwrap_or(0),
+                                    windows_seh::Import::VirtualFree => {
+                                        u64::from(runtime.memory.virtual_free(
+                                            self.get_reg("rcx"),
+                                            self.get_reg("rdx"),
+                                            self.get_reg("r8") as u32,
+                                        ))
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                self.invalidate_flags();
+                                if let Some(frame) = call_stack.pop() {
+                                    match resume(self, frame, &mut call_stack, &mut funcs, value) {
+                                        Ok(next) => {
+                                            last_insn_addr = None;
+                                            (cur_func_addr, block_id, insn_idx) = next;
+                                        }
+                                        Err(reason) => break reason,
+                                    };
+                                    continue;
+                                }
+                                self.set_reg("rax", value);
+                                break EmuStopReason::Returned(value);
+                            }
+                            Some(
+                                windows_seh::Import::RtlRestoreContext
+                                | windows_seh::Import::NtContinue,
+                            ) => {
+                                let ctx_ptr = self.get_reg("rcx");
+                                if let Err(stop) = self.check_win_access(
+                                    ctx_ptr,
+                                    0x4d0,
+                                    windows_seh::WinAccess::Read,
+                                ) {
+                                    let Some((code, fault_insn, arguments)) = fault_info(&stop)
+                                    else {
+                                        break stop;
+                                    };
+                                    trap_armed = false;
+                                    last_insn_addr = None;
+                                    checkpoint = None;
+                                    let raise = windows_seh::RaiseSite {
+                                        function: cur_func_addr,
+                                        address: fault_insn,
+                                        control_pc: fault_insn,
+                                        kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                                    };
+                                    match deliver_exception(
+                                        self,
+                                        runtime,
+                                        raise,
+                                        &mut call_stack,
+                                        &mut funcs,
+                                        escaped.as_deref_mut(),
+                                    ) {
+                                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                        Err(reason) => break reason,
+                                    }
+                                    continue;
+                                }
+                                let raw = self.read_memory(ctx_ptr, 0x4d0);
+                                let bytes: [u8; 0x4d0] = raw.try_into().expect("0x4d0 bytes");
+                                let restored = match windows_seh::restore_context(self, &bytes) {
+                                    Ok(restored) => restored,
+                                    Err(reason) => break reason,
+                                };
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                match resume_windows_frame(
+                                    self,
+                                    runtime,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    cur_func_addr,
+                                    restored,
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
                             Some(windows_seh::Import::ExceptionPtr(op)) => {
                                 let value = match runtime.exception_ptrs.apply(
                                     op,
@@ -2022,8 +3525,11 @@ impl ZirEmulator {
                                 };
                                 self.invalidate_flags();
                                 if let Some(frame) = call_stack.pop() {
-                                    match resume(self, frame, &call_stack, &mut funcs, value) {
-                                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    match resume(self, frame, &mut call_stack, &mut funcs, value) {
+                                        Ok(next) => {
+                                            last_insn_addr = None;
+                                            (cur_func_addr, block_id, insn_idx) = next;
+                                        }
                                         Err(reason) => break reason,
                                     };
                                     continue;
@@ -2031,13 +3537,244 @@ impl ZirEmulator {
                                 self.set_reg("rax", value);
                                 break EmuStopReason::Returned(value);
                             }
+                            Some(windows_seh::Import::VirtualProtect) => {
+                                let old_ptr = self.get_reg("r9");
+                                if let Err(stop) =
+                                    self.check_win_access(old_ptr, 4, windows_seh::WinAccess::Write)
+                                {
+                                    let Some((code, fault_insn, arguments)) = fault_info(&stop)
+                                    else {
+                                        break stop;
+                                    };
+                                    trap_armed = false;
+                                    last_insn_addr = None;
+                                    checkpoint = None;
+                                    let raise = windows_seh::RaiseSite {
+                                        function: cur_func_addr,
+                                        address: fault_insn,
+                                        control_pc: fault_insn,
+                                        kind: windows_seh::RaiseKind::Hardware { code, arguments },
+                                    };
+                                    match deliver_exception(
+                                        self,
+                                        runtime,
+                                        raise,
+                                        &mut call_stack,
+                                        &mut funcs,
+                                        escaped.as_deref_mut(),
+                                    ) {
+                                        Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                        Err(reason) => break reason,
+                                    }
+                                    continue;
+                                }
+                                let value = if let Some(prev) = runtime.memory.virtual_protect(
+                                    self.get_reg("rcx"),
+                                    self.get_reg("rdx"),
+                                    self.get_reg("r8") as u32,
+                                    self.stack_base,
+                                    self.heap_cursor,
+                                ) {
+                                    self.write_memory(old_ptr, &prev.to_le_bytes());
+                                    1
+                                } else {
+                                    0
+                                };
+                                self.invalidate_flags();
+                                if let Some(frame) = call_stack.pop() {
+                                    match resume(self, frame, &mut call_stack, &mut funcs, value) {
+                                        Ok(next) => {
+                                            last_insn_addr = None;
+                                            (cur_func_addr, block_id, insn_idx) = next;
+                                        }
+                                        Err(reason) => break reason,
+                                    };
+                                    continue;
+                                }
+                                self.set_reg("rax", value);
+                                break EmuStopReason::Returned(value);
+                            }
+                            Some(windows_seh::Import::RtlRaiseStatus) => {
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                let raise = windows_seh::RaiseSite {
+                                    function: cur_func_addr,
+                                    address: insn.address,
+                                    control_pc: insn.address,
+                                    kind: windows_seh::RaiseKind::RtlStatus,
+                                };
+                                match deliver_exception(
+                                    self,
+                                    runtime,
+                                    raise,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    escaped.as_deref_mut(),
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
+                            Some(windows_seh::Import::RtlUnwindEx) => {
+                                let target_frame = self.get_reg("rcx");
+                                let target_ip = self.get_reg("rdx");
+                                let record_ptr = self.get_reg("r8");
+                                let return_value = self.get_reg("r9");
+                                let orig_ctx_ptr =
+                                    self.read_int(self.get_reg("rsp").wrapping_add(0x28), 8);
+                                if orig_ctx_ptr != 0
+                                    && self
+                                        .check_win_access(
+                                            orig_ctx_ptr,
+                                            0x4d0,
+                                            windows_seh::WinAccess::Write,
+                                        )
+                                        .is_ok()
+                                {
+                                    let ctx = windows_seh::capture_context(self, insn.address);
+                                    self.write_memory(orig_ctx_ptr, &ctx);
+                                }
+                                let req = windows_seh::UnwindRequest {
+                                    target_frame,
+                                    target_ip,
+                                    record_ptr,
+                                    return_value,
+                                };
+                                if funclet {
+                                    runtime.request_unwind(req);
+                                    self.set_reg("rax", 0);
+                                    break EmuStopReason::Returned(0);
+                                }
+                                trap_armed = false;
+                                last_insn_addr = None;
+                                checkpoint = None;
+                                let dispatch = match windows_seh::unwind_direct(
+                                    self,
+                                    runtime,
+                                    req,
+                                    &call_stack,
+                                    max_call_depth,
+                                ) {
+                                    Ok(dispatch) => dispatch,
+                                    Err(reason) => break reason,
+                                };
+                                let windows_seh::Dispatch::DirectUnwind {
+                                    depth,
+                                    landing,
+                                    return_value,
+                                    registers,
+                                } = dispatch
+                                else {
+                                    unreachable!("unwind_direct only returns DirectUnwind");
+                                };
+                                CallFrame::unwind_to(self, &mut call_stack, depth);
+                                let old_rsp = self.get_reg("rsp");
+                                let old_rbp = self.get_reg("rbp");
+                                registers.restore(self);
+                                self.invalidate_flags();
+                                self.set_reg("rax", return_value);
+                                let frame_func = call_stack
+                                    .get(depth.saturating_sub(1))
+                                    .map_or(cur_func_addr, |frame| frame.func_addr);
+                                let new_rsp = self.get_reg("rsp");
+                                let new_rbp = self.get_reg("rbp");
+                                match resume_windows_frame(
+                                    self,
+                                    runtime,
+                                    &mut call_stack,
+                                    &mut funcs,
+                                    frame_func,
+                                    windows_seh::ResumeTarget {
+                                        rip: landing,
+                                        new_rsp,
+                                        rsp_changed: new_rsp != old_rsp,
+                                        rbp_changed: new_rbp != old_rbp,
+                                    },
+                                ) {
+                                    Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                    Err(reason) => break reason,
+                                }
+                                continue;
+                            }
                             _ => {}
                         }
                     }
                     let Some(detached) = detached_entry(target) else {
+                        if let Some(runtime) = windows {
+                            if runtime.memory.page_is_executable(
+                                target,
+                                self.stack_base,
+                                self.heap_cursor,
+                            ) {
+                                let epoch = runtime.memory.code_epoch();
+                                if funcs
+                                    .get(&target)
+                                    .is_none_or(|loaded| loaded.epoch != epoch)
+                                {
+                                    match LoadedFunction::load_from_ram(
+                                        self,
+                                        runtime,
+                                        target,
+                                        has_x64_return_slot,
+                                        epoch,
+                                    ) {
+                                        Ok(loaded) => {
+                                            funcs.insert(target, loaded);
+                                        }
+                                        Err(err) => break EmuStopReason::Halted(err),
+                                    }
+                                }
+                                self.temps.clear();
+                                self.temp_high_halves.clear();
+                                self.temp_upper_lanes.clear();
+                                self.entry_sp =
+                                    Some(self.get_reg(stack_register(self.architecture)));
+                                cur_func_addr = target;
+                                block_id = funcs[&target].code.entry;
+                                insn_idx = 0;
+                                last_insn_addr = None;
+                                continue;
+                            }
+                            trap_armed = false;
+                            last_insn_addr = None;
+                            checkpoint = None;
+                            let (fault_code, fault_args) = match self.check_win_access(
+                                target,
+                                1,
+                                windows_seh::WinAccess::Execute,
+                            ) {
+                                Err(stop) => fault_info(&stop)
+                                    .map_or((0xc000_0005, vec![8, target]), |(c, _, a)| (c, a)),
+                                Ok(()) => (0xc000_0005, vec![8, target]),
+                            };
+                            self.cpu.pc = target;
+                            let raise = windows_seh::RaiseSite {
+                                function: target,
+                                address: target,
+                                control_pc: target,
+                                kind: windows_seh::RaiseKind::Hardware {
+                                    code: fault_code,
+                                    arguments: fault_args,
+                                },
+                            };
+                            match deliver_exception(
+                                self,
+                                runtime,
+                                raise,
+                                &mut call_stack,
+                                &mut funcs,
+                                escaped.as_deref_mut(),
+                            ) {
+                                Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                                Err(reason) => break reason,
+                            }
+                            continue;
+                        }
                         break EmuStopReason::UnresolvedBranch(target);
                     };
-                    cache_function(target, &mut funcs, detached).map_err(|error| {
+                    cache_function(self, target, &mut funcs, detached).map_err(|error| {
                         format!("Could not lift tail target at 0x{target:X}. {error}")
                     })?;
                     // A tail transfer continues the current frame's return chain.
@@ -2048,6 +3785,7 @@ impl ZirEmulator {
                     cur_func_addr = target;
                     block_id = funcs[&target].code.entry;
                     insn_idx = 0;
+                    last_insn_addr = None;
                 }
                 StepControl::Stop(reason) => break reason,
             }
@@ -2065,11 +3803,11 @@ impl ZirEmulator {
         &mut self,
         parent: &windows_seh::Registers,
         sp: u64,
-        arguments: [u64; 3],
+        arguments: [u64; 4],
     ) {
         parent.restore(self);
         self.set_reg("rsp", sp);
-        for (register, value) in ["rcx", "rdx", "r8"].into_iter().zip(arguments) {
+        for (register, value) in ["rcx", "rdx", "r8", "r9"].into_iter().zip(arguments) {
             self.set_reg(register, value);
         }
         self.invalidate_flags();
@@ -2081,7 +3819,7 @@ impl ZirEmulator {
         max_call_depth: usize,
         parent: &windows_seh::Registers,
         address: u64,
-        arguments: [u64; 3],
+        arguments: [u64; 4],
     ) -> Result<u64, EmuStopReason> {
         self.run_windows_child(runtime, max_call_depth, parent, address, arguments, false)
             .map(|(value, _)| value)
@@ -2093,7 +3831,7 @@ impl ZirEmulator {
         max_call_depth: usize,
         parent: &windows_seh::Registers,
         address: u64,
-        arguments: [u64; 3],
+        arguments: [u64; 4],
         capture_escape: bool,
     ) -> Result<(u64, Option<windows_seh::Exception>), EmuStopReason> {
         if self.windows_funclet_depth >= max_call_depth.clamp(1, 32) {
@@ -2109,6 +3847,9 @@ impl ZirEmulator {
         let temp_high_halves = std::mem::take(&mut self.temp_high_halves);
         let temp_upper_lanes = std::mem::take(&mut self.temp_upper_lanes);
         let (entry_sp, stack_base) = (self.entry_sp, self.stack_base);
+        let x86_trap_flag = std::mem::replace(&mut self.x86_trap_flag, false);
+        let x86_resume_flag = std::mem::replace(&mut self.x86_resume_flag, false);
+        let pending_dr6_hits = std::mem::replace(&mut self.pending_dr6_hits, 0);
         let before = self.unlifted_steps;
 
         self.enter_windows_funclet(parent, sp, arguments);
@@ -2136,6 +3877,9 @@ impl ZirEmulator {
         self.temp_high_halves = temp_high_halves;
         self.temp_upper_lanes = temp_upper_lanes;
         (self.entry_sp, self.stack_base) = (entry_sp, stack_base);
+        self.x86_trap_flag = x86_trap_flag;
+        self.x86_resume_flag = x86_resume_flag;
+        self.pending_dr6_hits = pending_dr6_hits;
         match result {
             Ok(_) if escaped.is_some() && before == self.unlifted_steps => Ok((0, escaped)),
             Ok(EmuStopReason::Returned(value)) if before == self.unlifted_steps => {
@@ -2299,6 +4043,23 @@ fn emulate_with_images(
     }
     for (addr, data) in initial_mem {
         emu.seed_memory(*addr, data);
+        if !data.is_empty() {
+            let start = *addr & !0xfff;
+            let end = addr
+                .saturating_add(data.len() as u64)
+                .next_multiple_of(0x1000)
+                .max(start.saturating_add(0x1000));
+            emu.win_extra_rw.push(start..end);
+        }
+    }
+    let gs_base = emu.get_reg("gs_base");
+    if gs_base != 0 {
+        let start = gs_base & !0xfff;
+        let end = gs_base
+            .saturating_add(0x100)
+            .next_multiple_of(0x1000)
+            .max(start.saturating_add(0x1000));
+        emu.win_extra_rw.push(start..end);
     }
     emu.run_with_images(analysis, modules, address, 16, initialize_executable)
 }
@@ -2706,5 +4467,208 @@ mod tests {
         .unwrap();
         let res = emulate_analysis_function(&raw_an, 0x1000, &BTreeMap::new(), &[], 500).unwrap();
         assert_eq!(res.stop_reason, EmuStopReason::Returned(19));
+    }
+
+    #[test]
+    fn win64_fault_rolls_back_rmw_flags_and_handles_int3_tf_and_nx() {
+        // Minimal Win64 PE with .text (RX), .rdata (RO), .avdata (RW, 1 page), .avnext (RO, 1 page)
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&4_u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0_u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
+        pe[0xb0..0xb8].copy_from_slice(&0x140000000_u64.to_le_bytes());
+        pe[0xd0..0xd4].copy_from_slice(&0x5000_u32.to_le_bytes()); // SizeOfImage
+        pe[0xd4..0xd8].copy_from_slice(&0x200_u32.to_le_bytes()); // SizeOfHeaders
+
+        let write_sec = |buf: &mut [u8],
+                         idx: usize,
+                         name: &[u8; 8],
+                         vsize: u32,
+                         rva: u32,
+                         raw_sz: u32,
+                         raw_off: u32,
+                         flags: u32| {
+            let off = 0x188 + idx * 40;
+            buf[off..off + 8].copy_from_slice(name);
+            buf[off + 8..off + 12].copy_from_slice(&vsize.to_le_bytes());
+            buf[off + 12..off + 16].copy_from_slice(&rva.to_le_bytes());
+            buf[off + 16..off + 20].copy_from_slice(&raw_sz.to_le_bytes());
+            buf[off + 20..off + 24].copy_from_slice(&raw_off.to_le_bytes());
+            buf[off + 36..off + 40].copy_from_slice(&flags.to_le_bytes());
+        };
+        write_sec(
+            &mut pe,
+            0,
+            b".text\0\0\0",
+            0x100,
+            0x1000,
+            0x200,
+            0x400,
+            0x6000_0020,
+        );
+        write_sec(
+            &mut pe,
+            1,
+            b".rdata\0\0",
+            0x100,
+            0x2000,
+            0x200,
+            0x600,
+            0x4000_0040,
+        );
+        write_sec(&mut pe, 2, b".avdata\0", 0x1000, 0x3000, 0, 0, 0xC000_0080);
+        write_sec(&mut pe, 3, b".avnext\0", 0x10, 0x4000, 0, 0, 0x4000_0040);
+
+        // 0x140001000: clc; add qword ptr [rcx], 5; ret
+        pe[0x400..0x406].copy_from_slice(&[0xf8, 0x48, 0x83, 0x01, 0x05, 0xc3]);
+        // 0x140001010: movdqu [rcx], xmm0; ret
+        pe[0x410..0x415].copy_from_slice(&[0xf3, 0x0f, 0x7f, 0x01, 0xc3]);
+        // 0x140001020: int3; ret
+        pe[0x420..0x422].copy_from_slice(&[0xcc, 0xc3]);
+        // 0x140001030: jmp rcx
+        pe[0x430..0x432].copy_from_slice(&[0xff, 0xe1]);
+        // .rdata initial value 10
+        pe[0x600..0x608].copy_from_slice(&10u64.to_le_bytes());
+
+        let mut layout = zeus_formats::binary::parse(&pe, None, None).unwrap();
+        layout
+            .function_starts
+            .extend([0x140001000, 0x140001010, 0x140001020, 0x140001030]);
+        let analysis = Analysis::with_layout(Arc::from(pe), layout, &mut |_| {});
+
+        // 1. RMW write-fault on .rdata rolls back flags modified by `add` (CF from `clc` stays 0, value unchanged)
+        let rmw = emulate_analysis_function(
+            &analysis,
+            0x140001000,
+            &BTreeMap::from([("rcx".into(), 0x140002000)]),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            rmw.stop_reason,
+            EmuStopReason::UnhandledWindowsException {
+                code: 0xc000_0005,
+                address: 0x140001001,
+            }
+        );
+        assert_eq!(rmw.exception_events.len(), 1);
+
+        // 2. Page-straddling movdqu across .avdata (0x3ff8) into .avnext (0x4000) writes ZERO bytes
+        let straddle = emulate_analysis_function(
+            &analysis,
+            0x140001010,
+            &BTreeMap::from([("rcx".into(), 0x140003ff8)]),
+            &[(0x140003ff8, 67u64.to_le_bytes().to_vec())],
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            straddle.stop_reason,
+            EmuStopReason::UnhandledWindowsException {
+                code: 0xc000_0005,
+                address: 0x140001010,
+            }
+        );
+        assert!(straddle.written_ranges.is_empty());
+
+        // 3. int3 surfaces as 0x80000003
+        let bp =
+            emulate_analysis_function(&analysis, 0x140001020, &BTreeMap::new(), &[], 100).unwrap();
+        assert_eq!(
+            bp.stop_reason,
+            EmuStopReason::UnhandledWindowsException {
+                code: 0x8000_0003,
+                address: 0x140001020,
+            }
+        );
+
+        // 4. Tail jump to .rdata surfaces as NX Execute AV at 0x140002000
+        let nx = emulate_analysis_function(
+            &analysis,
+            0x140001030,
+            &BTreeMap::from([("rcx".into(), 0x140002000)]),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            nx.stop_reason,
+            EmuStopReason::UnhandledWindowsException {
+                code: 0xc000_0005,
+                address: 0x140002000,
+            }
+        );
+
+        // 5. PageProt & WinMemoryMap guard one-shot clearing and virtual_alloc/protect/free
+        let mem = windows_seh::WinMemoryMap::from_images(std::iter::empty(), &[]);
+        let page = mem.virtual_alloc(0, 0x1000, 0x3000, 0x04).unwrap();
+        assert!(
+            mem.check_access(page, 4, windows_seh::WinAccess::Write, 0x7fff_0000_0000, 0)
+                .is_ok()
+        );
+        assert!(
+            mem.check_access(
+                page,
+                1,
+                windows_seh::WinAccess::Execute,
+                0x7fff_0000_0000,
+                0
+            )
+            .is_err()
+        );
+        let old = mem
+            .virtual_protect(page, 0x1000, 0x120, 0x7fff_0000_0000, 0)
+            .unwrap();
+        assert_eq!(old, 0x04);
+        assert_eq!(
+            mem.check_access(
+                page,
+                1,
+                windows_seh::WinAccess::Execute,
+                0x7fff_0000_0000,
+                0
+            ),
+            Err(windows_seh::WinMemoryFault::GuardPage {
+                operation: 8,
+                fault_address: page,
+            })
+        );
+        assert!(
+            mem.check_access(
+                page,
+                1,
+                windows_seh::WinAccess::Execute,
+                0x7fff_0000_0000,
+                0
+            )
+            .is_ok()
+        );
+        assert!(mem.virtual_free(page, 0, 0x8000));
+        assert!(
+            mem.check_access(page, 1, windows_seh::WinAccess::Read, 0x7fff_0000_0000, 0)
+                .is_err()
+        );
+
+        // 6. Hardware DR0 / DR1 / RF context round-trip
+        let mut emu = ZirEmulator::new(Architecture::X86_64, Endian::Little);
+        emu.x86_dr = [0x140001050, 0x7fff_0000_0010, 0, 0];
+        emu.x86_dr7 = 0x0030_0005;
+        assert_eq!(emu.match_hw_exec_bp(0x140001050), 1);
+        emu.record_hw_data_bp(0x7fff_0000_0010, 4, true);
+        assert_eq!(emu.pending_dr6_hits, 2);
+        let ctx = windows_seh::capture_context(&emu, 0x140001050);
+        assert_eq!(
+            u64::from_le_bytes(ctx[0x48..0x50].try_into().unwrap()),
+            0x140001050
+        );
+        assert_eq!(
+            u64::from_le_bytes(ctx[0x70..0x78].try_into().unwrap()),
+            0x0030_0005
+        );
     }
 }

@@ -1,19 +1,22 @@
 //! Windows x64 exception dispatch over frames recorded by the emulator.
 
 use super::windows_image::forward_library;
-use super::{CallFrame, EmuStopReason, WindowsModule, ZirEmulator};
+use super::{CallFrame, DEFAULT_HEAP_BASE, EmuStopReason, WindowsModule, ZirEmulator};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    ops::Range,
+    sync::{Arc, Mutex},
 };
 use zeus_analysis::analysis::{
     Analysis, ExceptionMechanism, ExceptionSite, WindowsCppCatchableType, WindowsCppFrame,
     WindowsCppHandler,
 };
 use zeus_core::arch::{Architecture, PeExportTarget, PeSymbol, SymbolKind};
-use zeus_formats::binary::{self, pe64_relocated_code_targets};
+use zeus_formats::binary::{
+    self, PePageRegion, pe_custom_handler, pe64_page_regions, pe64_relocated_code_targets,
+};
 
 #[path = "windows_cpp.rs"]
 mod cpp;
@@ -41,9 +44,11 @@ const CONTEXT_XMM_END: usize = CONTEXT_XMM_START + CONTEXT_XMM.len() * 16;
 pub enum WindowsExceptionPhase {
     Raise,
     Rethrow,
+    Vectored,
     Filter,
     Cleanup,
     Catch,
+    ContinueHandler,
     Continue,
     Resume,
 }
@@ -60,13 +65,385 @@ pub struct WindowsExceptionEvent {
     pub thrown_type: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WinAccess {
+    Read = 0,
+    Write = 1,
+    Execute = 8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PageProt {
+    pub(super) read: bool,
+    pub(super) write: bool,
+    pub(super) execute: bool,
+    pub(super) guard: bool,
+    pub(super) raw_protect: u32,
+}
+
+impl PageProt {
+    fn from_flags(read: bool, write: bool, execute: bool) -> Self {
+        let raw_protect = match (read, write, execute) {
+            (false, false, false) => 0x01,
+            (true, false, false) => 0x02,
+            (true, true, false) | (false, true, false) => 0x04,
+            (false, false, true) => 0x10,
+            (true, false, true) => 0x20,
+            (true, true, true) | (false, true, true) => 0x40,
+        };
+        Self {
+            read,
+            write,
+            execute,
+            guard: false,
+            raw_protect,
+        }
+    }
+
+    pub(super) fn from_win(protect: u32) -> Option<Self> {
+        if protect & !0x7ff != 0 {
+            return None;
+        }
+        let guard = protect & 0x100 != 0;
+        let base = protect & 0xff;
+        let (read, write, execute) = match base {
+            0x01 if !guard => (false, false, false),
+            0x02 => (true, false, false),
+            0x04 | 0x08 => (true, true, false),
+            0x10 => (false, false, true),
+            0x20 => (true, false, true),
+            0x40 | 0x80 => (true, true, true),
+            _ => return None,
+        };
+        Some(Self {
+            read,
+            write,
+            execute,
+            guard,
+            raw_protect: base | if guard { 0x100 } else { 0 },
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WinMemoryFault {
+    AccessViolation { operation: u64, fault_address: u64 },
+    GuardPage { operation: u64, fault_address: u64 },
+}
+
+#[derive(Clone)]
+struct WinMemoryState {
+    overrides: BTreeMap<u64, PageProt>,
+    freed_pages: BTreeSet<u64>,
+    virtual_cursor: u64,
+    code_epoch: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct WinMemoryMap {
+    pe_regions: Vec<PePageRegion>,
+    extra_rw: Vec<Range<u64>>,
+    state: Arc<Mutex<WinMemoryState>>,
+}
+
+impl WinMemoryMap {
+    pub(super) fn from_images<'a>(
+        images: impl Iterator<Item = &'a Analysis>,
+        extra_rw: &[Range<u64>],
+    ) -> Self {
+        let mut pe_regions = Vec::new();
+        for image in images {
+            pe_regions.extend(pe64_page_regions(&image.bytes, &image.layout));
+        }
+        pe_regions.sort_by_key(|region| region.range.start);
+        Self {
+            pe_regions,
+            extra_rw: extra_rw.to_vec(),
+            state: Arc::new(Mutex::new(WinMemoryState {
+                overrides: BTreeMap::new(),
+                freed_pages: BTreeSet::new(),
+                virtual_cursor: 0x0000_0200_0000_0000,
+                code_epoch: 0,
+            })),
+        }
+    }
+
+    pub(super) fn code_epoch(&self) -> u64 {
+        self.state.lock().expect("win memory lock").code_epoch
+    }
+
+    pub(super) fn bump_code_epoch(&self) {
+        let mut state = self.state.lock().expect("win memory lock");
+        state.code_epoch = state.code_epoch.wrapping_add(1);
+    }
+
+    fn lookup_page_in_state(
+        &self,
+        state: &WinMemoryState,
+        page: u64,
+        stack_base: u64,
+        heap_cursor: u64,
+    ) -> Option<PageProt> {
+        if let Some(&prot) = state.overrides.get(&page) {
+            return Some(prot);
+        }
+        if state.freed_pages.contains(&page) {
+            return None;
+        }
+        if let Some(region) = self
+            .pe_regions
+            .iter()
+            .rfind(|region| region.range.contains(&page))
+        {
+            return Some(PageProt::from_flags(
+                region.read,
+                region.write,
+                region.execute,
+            ));
+        }
+        let stack_low = stack_base.saturating_sub(0x10_0000) & !0xfff;
+        let stack_high = stack_base.saturating_add(0x1000).next_multiple_of(0x1000);
+        if (stack_low..stack_high).contains(&page) {
+            return Some(PageProt::from_flags(true, true, false));
+        }
+        let heap_high = heap_cursor
+            .max(DEFAULT_HEAP_BASE + 0x10_0000)
+            .next_multiple_of(0x1000);
+        if (DEFAULT_HEAP_BASE..heap_high).contains(&page) {
+            return Some(PageProt::from_flags(true, true, false));
+        }
+        self.extra_rw
+            .iter()
+            .any(|range| range.contains(&page))
+            .then(|| PageProt::from_flags(true, true, false))
+    }
+
+    pub(super) fn page_is_executable(
+        &self,
+        address: u64,
+        stack_base: u64,
+        heap_cursor: u64,
+    ) -> bool {
+        let state = self.state.lock().expect("win memory lock");
+        self.lookup_page_in_state(&state, address & !0xfff, stack_base, heap_cursor)
+            .is_some_and(|prot| prot.execute)
+    }
+
+    pub(super) fn is_overridden(&self, address: u64) -> bool {
+        self.state
+            .lock()
+            .expect("win memory lock")
+            .overrides
+            .contains_key(&(address & !0xfff))
+    }
+
+    pub(super) fn virtual_alloc(
+        &self,
+        req: u64,
+        size: u64,
+        alloc_type: u32,
+        protect: u32,
+    ) -> Option<u64> {
+        if size == 0 || (alloc_type & 0x3000) == 0 || (alloc_type & !0x10_3000) != 0 {
+            return None;
+        }
+        let prot = PageProt::from_win(protect)?;
+        let mut state = self.state.lock().expect("win memory lock");
+        let (base, span) = if req == 0 {
+            let span = size.checked_add(0xfff)? & !0xfff;
+            let base = state.virtual_cursor;
+            state.virtual_cursor = base.checked_add(span)?.checked_add(0x1000)?;
+            (base, span)
+        } else {
+            let base = req & !0xfff;
+            let end = req.checked_add(size - 1)? & !0xfff;
+            (base, end - base + 0x1000)
+        };
+        if span > 16 * 1024 * 1024 {
+            return None;
+        }
+        for page in (base..base + span).step_by(0x1000) {
+            state.overrides.insert(page, prot);
+            state.freed_pages.remove(&page);
+        }
+        if prot.execute {
+            state.code_epoch = state.code_epoch.wrapping_add(1);
+        }
+        Some(base)
+    }
+
+    pub(super) fn virtual_protect(
+        &self,
+        address: u64,
+        size: u64,
+        new_protect: u32,
+        stack_base: u64,
+        heap_cursor: u64,
+    ) -> Option<u32> {
+        if size == 0 {
+            return None;
+        }
+        let next = PageProt::from_win(new_protect)?;
+        let start = address & !0xfff;
+        let end = address.checked_add(size - 1)? & !0xfff;
+        let pages = ((end - start) / 0x1000) + 1;
+        if pages > 4096 {
+            return None;
+        }
+        let mut state = self.state.lock().expect("win memory lock");
+        let mut first_old = None;
+        for page in (start..=end).step_by(0x1000) {
+            let old = self.lookup_page_in_state(&state, page, stack_base, heap_cursor)?;
+            if first_old.is_none() {
+                first_old = Some(old.raw_protect);
+            }
+        }
+        for page in (start..=end).step_by(0x1000) {
+            state.overrides.insert(page, next);
+            state.freed_pages.remove(&page);
+        }
+        state.code_epoch = state.code_epoch.wrapping_add(1);
+        first_old
+    }
+
+    pub(super) fn virtual_free(&self, address: u64, size: u64, free_type: u32) -> bool {
+        const MEM_DECOMMIT: u32 = 0x4000;
+        const MEM_RELEASE: u32 = 0x8000;
+        let base = address & !0xfff;
+        let mut state = self.state.lock().expect("win memory lock");
+        let removed = if free_type == MEM_RELEASE && size == 0 {
+            let mut count = 0u64;
+            let mut page = base;
+            while state.overrides.remove(&page).is_some() {
+                state.freed_pages.insert(page);
+                count += 1;
+                let Some(next) = page.checked_add(0x1000) else {
+                    break;
+                };
+                page = next;
+            }
+            count > 0
+        } else if free_type == MEM_DECOMMIT && size > 0 {
+            let Some(end) = address.checked_add(size - 1).map(|a| a & !0xfff) else {
+                return false;
+            };
+            for page in (base..=end).step_by(0x1000) {
+                state.overrides.remove(&page);
+                state.freed_pages.insert(page);
+            }
+            true
+        } else {
+            false
+        };
+        if removed {
+            state.code_epoch = state.code_epoch.wrapping_add(1);
+        }
+        removed
+    }
+
+    pub(super) fn check_access(
+        &self,
+        address: u64,
+        len: usize,
+        access: WinAccess,
+        stack_base: u64,
+        heap_cursor: u64,
+    ) -> Result<(), WinMemoryFault> {
+        if len == 0 {
+            return Ok(());
+        }
+        let is_non_canonical =
+            |addr: u64| (0x0000_8000_0000_0000..0xFFFF_8000_0000_0000).contains(&addr);
+        if is_non_canonical(address) {
+            return Err(WinMemoryFault::AccessViolation {
+                operation: 0,
+                fault_address: u64::MAX,
+            });
+        }
+        let Some(end_inclusive) = address.checked_add((len - 1) as u64) else {
+            return Err(WinMemoryFault::AccessViolation {
+                operation: 0,
+                fault_address: u64::MAX,
+            });
+        };
+        let mut state = self.state.lock().expect("win memory lock");
+        let mut probe = address;
+        loop {
+            if is_non_canonical(probe) {
+                return Err(WinMemoryFault::AccessViolation {
+                    operation: 0,
+                    fault_address: u64::MAX,
+                });
+            }
+            let page = probe & !0xfff;
+            let Some(mut prot) = self.lookup_page_in_state(&state, page, stack_base, heap_cursor)
+            else {
+                return Err(WinMemoryFault::AccessViolation {
+                    operation: access as u64,
+                    fault_address: probe,
+                });
+            };
+            if prot.raw_protect & 0xff == 0x01 {
+                return Err(WinMemoryFault::AccessViolation {
+                    operation: access as u64,
+                    fault_address: probe,
+                });
+            }
+            if prot.guard {
+                prot.guard = false;
+                prot.raw_protect &= !0x100;
+                state.overrides.insert(page, prot);
+                return Err(WinMemoryFault::GuardPage {
+                    operation: access as u64,
+                    fault_address: probe,
+                });
+            }
+            let allowed = match access {
+                WinAccess::Read => prot.read,
+                WinAccess::Write => prot.write,
+                WinAccess::Execute => prot.execute,
+            };
+            if !allowed {
+                return Err(WinMemoryFault::AccessViolation {
+                    operation: access as u64,
+                    fault_address: probe,
+                });
+            }
+            let Some(next_page) = page.checked_add(0x1000) else {
+                break;
+            };
+            if next_page > end_inclusive {
+                break;
+            }
+            probe = next_page;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Import {
     RaiseException,
+    RtlRaiseException,
+    RtlRaiseStatus,
+    RtlCaptureContext,
+    RtlRestoreContext,
+    NtContinue,
+    RtlUnwindEx,
+    AddVectoredExceptionHandler,
+    RemoveVectoredExceptionHandler,
+    AddVectoredContinueHandler,
+    RemoveVectoredContinueHandler,
+    SetUnhandledExceptionFilter,
+    VirtualAlloc,
+    VirtualProtect,
+    VirtualFree,
+    SetErrorMode,
     CxxThrowException,
     RethrowExceptionPtr,
     ExceptionPtr(PointerOp),
     ExitProcess,
+    External,
     Unmodeled,
 }
 
@@ -115,8 +492,38 @@ fn bind_import<'a>(
                     return None;
                 };
                 let kernel = matches!(library.as_str(), "kernel32.dll" | "kernelbase.dll");
+                let ntdll = library == "ntdll.dll";
                 let model = match name {
                     "RaiseException" if kernel => Import::RaiseException,
+                    "RtlRaiseException" if ntdll => Import::RtlRaiseException,
+                    "RtlRaiseStatus" if ntdll => Import::RtlRaiseStatus,
+                    "RtlCaptureContext" if ntdll => Import::RtlCaptureContext,
+                    "RtlRestoreContext" if ntdll => Import::RtlRestoreContext,
+                    "NtContinue" | "ZwContinue" if ntdll => Import::NtContinue,
+                    "RtlUnwindEx" if ntdll => Import::RtlUnwindEx,
+                    "AddVectoredExceptionHandler" if kernel => Import::AddVectoredExceptionHandler,
+                    "RtlAddVectoredExceptionHandler" if ntdll => {
+                        Import::AddVectoredExceptionHandler
+                    }
+                    "RemoveVectoredExceptionHandler" if kernel => {
+                        Import::RemoveVectoredExceptionHandler
+                    }
+                    "RtlRemoveVectoredExceptionHandler" if ntdll => {
+                        Import::RemoveVectoredExceptionHandler
+                    }
+                    "AddVectoredContinueHandler" if kernel => Import::AddVectoredContinueHandler,
+                    "RtlAddVectoredContinueHandler" if ntdll => Import::AddVectoredContinueHandler,
+                    "RemoveVectoredContinueHandler" if kernel => {
+                        Import::RemoveVectoredContinueHandler
+                    }
+                    "RtlRemoveVectoredContinueHandler" if ntdll => {
+                        Import::RemoveVectoredContinueHandler
+                    }
+                    "SetUnhandledExceptionFilter" if kernel => Import::SetUnhandledExceptionFilter,
+                    "VirtualAlloc" if kernel => Import::VirtualAlloc,
+                    "VirtualProtect" if kernel => Import::VirtualProtect,
+                    "VirtualFree" if kernel => Import::VirtualFree,
+                    "SetErrorMode" if kernel => Import::SetErrorMode,
                     "ExitProcess" if kernel => Import::ExitProcess,
                     "_CxxThrowException"
                         if library.starts_with("vcruntime") || library.starts_with("msvcr") =>
@@ -133,6 +540,14 @@ fn bind_import<'a>(
     None
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct UnwindRequest {
+    pub(super) target_frame: u64,
+    pub(super) target_ip: u64,
+    pub(super) record_ptr: u64,
+    pub(super) return_value: u64,
+}
+
 pub(super) struct Runtime<'image> {
     pub(super) root: &'image Analysis,
     modules: &'image [WindowsModule],
@@ -140,6 +555,13 @@ pub(super) struct Runtime<'image> {
     linked_slots: BTreeSet<u64>,
     relocated_entries: OnceCell<BTreeSet<u64>>,
     pub(super) exception_ptrs: exception_ptr::ExceptionPtrs,
+    pub(super) memory: WinMemoryMap,
+    veh: RefCell<Vec<(u64, u64)>>,
+    vch: RefCell<Vec<(u64, u64)>>,
+    top_level_filter: Cell<u64>,
+    pending_unwind: RefCell<Option<UnwindRequest>>,
+    next_handle: Cell<u64>,
+    error_mode: Cell<u32>,
 }
 
 impl<'image> Runtime<'image> {
@@ -192,12 +614,16 @@ impl<'image> Runtime<'image> {
                     }
                     Some(Binding::Model(import)) => import,
                     None if !modules.is_empty() => Import::Unmodeled,
-                    None => continue,
+                    None => Import::External,
                 };
                 imports.insert(slot, import);
                 seed_import(emu, slot, slot);
             }
         }
+        let memory = WinMemoryMap::from_images(
+            std::iter::once(analysis).chain(modules.iter().map(WindowsModule::analysis)),
+            &emu.win_extra_rw,
+        );
         Some(Self {
             root: analysis,
             modules,
@@ -205,6 +631,71 @@ impl<'image> Runtime<'image> {
             linked_slots,
             relocated_entries: OnceCell::new(),
             exception_ptrs: exception_ptr::ExceptionPtrs::default(),
+            memory,
+            veh: RefCell::new(Vec::new()),
+            vch: RefCell::new(Vec::new()),
+            top_level_filter: Cell::new(0),
+            pending_unwind: RefCell::new(None),
+            next_handle: Cell::new(1),
+            error_mode: Cell::new(0),
+        })
+    }
+
+    pub(super) fn set_unhandled_exception_filter(&self, filter: u64) -> u64 {
+        self.top_level_filter.replace(filter)
+    }
+
+    pub(super) fn request_unwind(&self, request: UnwindRequest) {
+        *self.pending_unwind.borrow_mut() = Some(request);
+    }
+
+    pub(super) fn take_unwind(&self) -> Option<UnwindRequest> {
+        self.pending_unwind.borrow_mut().take()
+    }
+
+    pub(super) fn add_vectored(&self, continue_handler: bool, first: u64, handler: u64) -> u64 {
+        if handler == 0 {
+            return 0;
+        }
+        let handle = self.next_handle.get();
+        self.next_handle.set(handle.wrapping_add(1).max(1));
+        let list = if continue_handler {
+            &self.vch
+        } else {
+            &self.veh
+        };
+        let mut guard = list.borrow_mut();
+        if first != 0 {
+            guard.insert(0, (handle, handler));
+        } else {
+            guard.push((handle, handler));
+        }
+        handle
+    }
+
+    pub(super) fn remove_vectored(&self, continue_handler: bool, handle: u64) -> u64 {
+        let list = if continue_handler {
+            &self.vch
+        } else {
+            &self.veh
+        };
+        let mut guard = list.borrow_mut();
+        let before = guard.len();
+        guard.retain(|(id, _)| *id != handle);
+        u64::from(guard.len() < before)
+    }
+
+    pub(super) fn set_error_mode(&self, mode: u32) -> u32 {
+        self.error_mode.replace(mode)
+    }
+
+    pub(super) fn executable_entry(&self, address: u64) -> bool {
+        self.analysis(address).is_some_and(|image| {
+            image.layout.section(address).is_some_and(|section| {
+                section.executable
+                    && section.contains_file_address(address)
+                    && !section.name.contains("stubs")
+            })
         })
     }
 
@@ -376,6 +867,7 @@ struct ActiveFrame<'a> {
 enum Language {
     C(Vec<ExceptionSite>),
     Cpp { frame: WindowsCppFrame, flags: u8 },
+    Custom(zeus_formats::binary::PeCustomHandler),
 }
 
 fn active_frame<'a>(
@@ -407,6 +899,8 @@ fn active_frame<'a>(
         let frame = frame
             .map_err(|error| EmuStopReason::Halted(format!("{error} at 0x{control_pc:X}.")))?;
         Language::Cpp { frame, flags }
+    } else if let Some(custom) = pe_custom_handler(&analysis.bytes, &analysis.layout, segment) {
+        Language::Custom(custom)
     } else {
         let sites = binary::pe_c_dispatch_sites(&analysis.bytes, &analysis.layout, segment)
             .ok_or_else(unsupported)?;
@@ -452,18 +946,32 @@ fn active_frame<'a>(
     }))
 }
 
+#[derive(Clone, Copy)]
 struct FrameSite {
     function: u64,
     control_pc: u64,
 }
 
+pub(super) struct ResumeTarget {
+    pub(super) rip: u64,
+    pub(super) new_rsp: u64,
+    pub(super) rsp_changed: bool,
+    pub(super) rbp_changed: bool,
+}
+
 pub(super) enum Dispatch {
-    Continue(u64),
+    Continue(ResumeTarget),
     Catch {
         function: u64,
         landing: u64,
         depth: usize,
         code: u32,
+        registers: Box<Registers>,
+    },
+    DirectUnwind {
+        depth: usize,
+        landing: u64,
+        return_value: u64,
         registers: Box<Registers>,
     },
     CppCatch(Box<CppCatch>),
@@ -479,9 +987,11 @@ pub(super) struct RaiseSite {
 
 pub(super) enum RaiseKind {
     Software,
+    RtlRaise,
+    RtlStatus,
     Cpp,
     Saved,
-    Hardware(u32),
+    Hardware { code: u32, arguments: Vec<u64> },
 }
 
 #[derive(Clone)]
@@ -506,12 +1016,54 @@ impl Exception {
         max_call_depth: usize,
     ) -> Result<(Self, WindowsExceptionPhase), EmuStopReason> {
         let address = site.address;
-        if let RaiseKind::Hardware(code) = site.kind {
+        if let RaiseKind::Hardware { code, arguments } = &site.kind {
+            return Ok((
+                Self {
+                    code: *code,
+                    flags: 0,
+                    address,
+                    arguments: arguments.clone(),
+                    cpp: None,
+                },
+                WindowsExceptionPhase::Raise,
+            ));
+        }
+        if matches!(site.kind, RaiseKind::RtlRaise) {
+            let record_ptr = emu.get_reg("rcx");
+            let code = emu.read_int(record_ptr, 4) as u32;
+            let flags = emu.read_int(record_ptr.wrapping_add(4), 4) as u32;
+            let rec_addr = emu.read_int(record_ptr.wrapping_add(16), 8);
+            let count = usize::try_from(emu.read_int(record_ptr.wrapping_add(24), 4))
+                .expect("u32 fits usize");
+            if count > 15 {
+                return Err(EmuStopReason::Halted(
+                    "Unsupported RtlRaiseException argument count.".into(),
+                ));
+            }
+            let arguments = (0..count)
+                .map(|i| emu.read_int(record_ptr.wrapping_add(32 + (i * 8) as u64), 8))
+                .collect();
             return Ok((
                 Self {
                     code,
-                    flags: 0,
-                    address,
+                    flags,
+                    address: if rec_addr != 0 {
+                        rec_addr
+                    } else {
+                        site.control_pc
+                    },
+                    arguments,
+                    cpp: None,
+                },
+                WindowsExceptionPhase::Raise,
+            ));
+        }
+        if matches!(site.kind, RaiseKind::RtlStatus) {
+            return Ok((
+                Self {
+                    code: emu.get_reg("rcx") as u32,
+                    flags: 1,
+                    address: site.control_pc,
                     arguments: Vec::new(),
                     cpp: None,
                 },
@@ -696,7 +1248,7 @@ impl Exception {
                 max_call_depth,
                 registers,
                 destroy,
-                [object.address, 0, 0],
+                [object.address, 0, 0, 0],
             )?;
         }
         Ok(())
@@ -727,8 +1279,122 @@ pub(super) enum ExceptionCopy<T> {
 
 struct ExceptionPointers {
     address: u64,
+    record_address: u64,
     context_address: u64,
     context: [u8; 0x4d0],
+}
+
+pub(super) fn capture_context(emu: &ZirEmulator, rip: u64) -> [u8; 0x4d0] {
+    // AMD64 CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS.
+    // The scalar floating-point model uses the reset MXCSR.
+    let mut context = [0u8; 0x4d0];
+    context[0x30..0x34].copy_from_slice(&0x0010_001bu32.to_le_bytes());
+    context[0x34..0x38].copy_from_slice(&0x1f80u32.to_le_bytes());
+    context[0x100..0x102].copy_from_slice(&0x037fu16.to_le_bytes());
+    context[0x118..0x11c].copy_from_slice(&0x1f80u32.to_le_bytes());
+    let mut status = zeus_ir::x86::architectural_status(emu.get_reg("x86_flags"));
+    if emu.x86_trap_flag {
+        status |= 0x100;
+    }
+    if emu.x86_resume_flag {
+        status |= 0x1_0000;
+    }
+    context[0x44..0x48].copy_from_slice(&status.to_le_bytes());
+    for (i, dr) in emu.x86_dr.into_iter().enumerate() {
+        let off = 0x48 + i * 8;
+        context[off..off + 8].copy_from_slice(&dr.to_le_bytes());
+    }
+    context[0x68..0x70].copy_from_slice(&emu.x86_dr6.to_le_bytes());
+    context[0x70..0x78].copy_from_slice(&emu.x86_dr7.to_le_bytes());
+    for (slot, name) in context[0x78..0xf8]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(CONTEXT_GP)
+    {
+        *slot = emu.get_reg(name).to_le_bytes();
+    }
+    context[0xf8..0x100].copy_from_slice(&rip.to_le_bytes());
+    for (slot, name) in context[CONTEXT_XMM_START..CONTEXT_XMM_END]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(CONTEXT_XMM)
+    {
+        *slot = emu
+            .read_vector_value(&zeus_ir::VarNode::reg(name, 16))
+            .to_le_bytes();
+    }
+    context
+}
+
+fn apply_context(
+    emu: &mut ZirEmulator,
+    prev_status: u32,
+    bytes: &[u8; 0x4d0],
+    baseline: Option<&[u8; 0x4d0]>,
+) -> Result<ResumeTarget, EmuStopReason> {
+    let old_rsp = emu.get_reg("rsp");
+    let old_rbp = emu.get_reg("rbp");
+    let next_status = u32::from_le_bytes(bytes[0x44..0x48].try_into().expect("EFLAGS field"));
+    let flags = zeus_ir::x86::edit_architectural_status(
+        emu.get_reg("x86_flags"),
+        prev_status & !0x1_0100,
+        next_status & !0x1_0100,
+    )
+    .ok_or_else(|| {
+        EmuStopReason::Halted("The Windows context edit modified unmodeled EFLAGS bits.".into())
+    })?;
+    emu.set_reg("x86_flags", flags);
+    emu.x86_trap_flag = (next_status & 0x100) != 0;
+    emu.x86_resume_flag = (next_status & 0x1_0000) != 0;
+    if baseline.is_none_or(|orig| bytes[0x48..0x78] != orig[0x48..0x78]) {
+        for i in 0..4 {
+            let off = 0x48 + i * 8;
+            emu.x86_dr[i] = u64::from_le_bytes(bytes[off..off + 8].try_into().expect("DR field"));
+        }
+        emu.x86_dr6 = u64::from_le_bytes(bytes[0x68..0x70].try_into().expect("DR6 field"));
+        emu.x86_dr7 = u64::from_le_bytes(bytes[0x70..0x78].try_into().expect("DR7 field"));
+    }
+    for (idx, (name, raw)) in CONTEXT_GP
+        .into_iter()
+        .zip(bytes[0x78..0xf8].as_chunks::<8>().0)
+        .enumerate()
+    {
+        if baseline.is_none_or(|orig| raw != &orig[0x78 + idx * 8..0x80 + idx * 8]) {
+            emu.set_reg(name, u64::from_le_bytes(*raw));
+        }
+    }
+    for (idx, (name, raw)) in CONTEXT_XMM
+        .into_iter()
+        .zip(
+            bytes[CONTEXT_XMM_START..CONTEXT_XMM_END]
+                .as_chunks::<16>()
+                .0,
+        )
+        .enumerate()
+    {
+        let start = CONTEXT_XMM_START + idx * 16;
+        if baseline.is_none_or(|orig| raw != &orig[start..start + 16]) {
+            emu.write_vector_value(&zeus_ir::VarNode::reg(name, 16), u128::from_le_bytes(*raw));
+        }
+    }
+    let new_rsp = emu.get_reg("rsp");
+    let new_rbp = emu.get_reg("rbp");
+    Ok(ResumeTarget {
+        rip: u64::from_le_bytes(bytes[0xf8..0x100].try_into().expect("RIP field")),
+        new_rsp,
+        rsp_changed: new_rsp != old_rsp,
+        rbp_changed: new_rbp != old_rbp,
+    })
+}
+
+pub(super) fn restore_context(
+    emu: &mut ZirEmulator,
+    bytes: &[u8; 0x4d0],
+) -> Result<ResumeTarget, EmuStopReason> {
+    let prev_status = zeus_ir::x86::architectural_status(emu.get_reg("x86_flags"));
+    apply_context(emu, prev_status, bytes, None)
 }
 
 impl ExceptionPointers {
@@ -737,34 +1403,7 @@ impl ExceptionPointers {
         let record_address = emu.alloc_heap(record.len() as u64);
         emu.seed_memory(record_address, &record);
 
-        // AMD64 CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT.
-        // The scalar floating-point model uses the reset MXCSR.
-        let mut context = [0u8; 0x4d0];
-        context[0x30..0x34].copy_from_slice(&0x0010_000bu32.to_le_bytes());
-        context[0x34..0x38].copy_from_slice(&0x1f80u32.to_le_bytes());
-        context[0x100..0x102].copy_from_slice(&0x037fu16.to_le_bytes());
-        context[0x118..0x11c].copy_from_slice(&0x1f80u32.to_le_bytes());
-        let status = zeus_ir::x86::architectural_status(emu.get_reg("x86_flags"));
-        context[0x44..0x48].copy_from_slice(&status.to_le_bytes());
-        for (slot, name) in context[0x78..0xf8]
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip(CONTEXT_GP)
-        {
-            *slot = emu.get_reg(name).to_le_bytes();
-        }
-        context[0xf8..0x100].copy_from_slice(&control_pc.to_le_bytes());
-        for (slot, name) in context[CONTEXT_XMM_START..CONTEXT_XMM_END]
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .zip(CONTEXT_XMM)
-        {
-            *slot = emu
-                .read_vector_value(&zeus_ir::VarNode::reg(name, 16))
-                .to_le_bytes();
-        }
+        let context = capture_context(emu, control_pc);
         let context_address = emu.alloc_heap(context.len() as u64);
         emu.seed_memory(context_address, &context);
         let address = emu.alloc_heap(16);
@@ -772,17 +1411,21 @@ impl ExceptionPointers {
         emu.seed_memory(address + 8, &context_address.to_le_bytes());
         Self {
             address,
+            record_address,
             context_address,
             context,
         }
     }
 
-    fn resume(&self, emu: &mut ZirEmulator) -> Result<u64, EmuStopReason> {
+    fn sync_exception(&self, emu: &ZirEmulator, exception: &mut Exception) {
+        exception.code = emu.read_int(self.record_address, 4) as u32;
+        exception.flags = emu.read_int(self.record_address + 4, 4) as u32;
+    }
+
+    fn resume(&self, emu: &mut ZirEmulator) -> Result<ResumeTarget, EmuStopReason> {
         let changed = emu.read_memory(self.context_address, self.context.len());
-        // Changing frame anchors would invalidate the lifted stack slots.
-        if changed[..0x44] != self.context[..0x44]
-            || changed[0x48..0x78] != self.context[0x48..0x78]
-            || changed[0x98..0xa8] != self.context[0x98..0xa8]
+        if changed[..0x30] != self.context[..0x30]
+            || changed[0x34..0x44] != self.context[0x34..0x44]
             || changed[0x100..CONTEXT_XMM_START] != self.context[0x100..CONTEXT_XMM_START]
             || changed[CONTEXT_XMM_END..] != self.context[CONTEXT_XMM_END..]
         {
@@ -791,50 +1434,33 @@ impl ExceptionPointers {
                     .into(),
             ));
         }
-        let read_status =
-            |bytes: &[u8]| u32::from_le_bytes(bytes[0x44..0x48].try_into().expect("EFLAGS field"));
-        let flags = zeus_ir::x86::edit_architectural_status(
-            emu.get_reg("x86_flags"),
-            read_status(&self.context),
-            read_status(&changed),
-        )
-        .ok_or_else(|| {
-            EmuStopReason::Halted("The Windows filter edited unmodeled EFLAGS bits.".into())
-        })?;
-        emu.set_reg("x86_flags", flags);
-        for ((name, bytes), original) in CONTEXT_GP
-            .into_iter()
-            .zip(changed[0x78..0xf8].as_chunks::<8>().0)
-            .zip(self.context[0x78..0xf8].as_chunks::<8>().0)
-        {
-            if bytes != original {
-                emu.set_reg(name, u64::from_le_bytes(*bytes));
-            }
-        }
-        for ((name, bytes), original) in CONTEXT_XMM
-            .into_iter()
-            .zip(
-                changed[CONTEXT_XMM_START..CONTEXT_XMM_END]
-                    .as_chunks::<16>()
-                    .0,
-            )
-            .zip(
-                self.context[CONTEXT_XMM_START..CONTEXT_XMM_END]
-                    .as_chunks::<16>()
-                    .0,
-            )
-        {
-            if bytes != original {
-                emu.write_vector_value(
-                    &zeus_ir::VarNode::reg(name, 16),
-                    u128::from_le_bytes(*bytes),
-                );
-            }
-        }
-        Ok(u64::from_le_bytes(
-            changed[0xf8..0x100].try_into().expect("RIP field"),
-        ))
+        let changed: &[u8; 0x4d0] = changed.as_slice().try_into().expect("CONTEXT length");
+        let prev_status =
+            u32::from_le_bytes(self.context[0x44..0x48].try_into().expect("EFLAGS field"));
+        apply_context(emu, prev_status, changed, Some(&self.context))
     }
+}
+
+fn alloc_dispatcher_context(
+    emu: &mut ZirEmulator,
+    custom: &zeus_formats::binary::PeCustomHandler,
+    control_pc: u64,
+    establisher: u64,
+    target_ip: u64,
+    context_address: u64,
+) -> u64 {
+    let mut dispatcher = [0u8; 80];
+    dispatcher[0..8].copy_from_slice(&control_pc.to_le_bytes());
+    dispatcher[8..16].copy_from_slice(&custom.image_base.to_le_bytes());
+    dispatcher[16..24].copy_from_slice(&custom.function_entry.unwrap_or(0).to_le_bytes());
+    dispatcher[24..32].copy_from_slice(&establisher.to_le_bytes());
+    dispatcher[32..40].copy_from_slice(&target_ip.to_le_bytes());
+    dispatcher[40..48].copy_from_slice(&context_address.to_le_bytes());
+    dispatcher[48..56].copy_from_slice(&custom.personality.to_le_bytes());
+    dispatcher[56..64].copy_from_slice(&custom.handler_data.to_le_bytes());
+    let address = emu.alloc_heap(dispatcher.len() as u64);
+    emu.seed_memory(address, &dispatcher);
+    address
 }
 
 pub(super) fn dispatch(
@@ -845,11 +1471,137 @@ pub(super) fn dispatch(
     max_call_depth: usize,
     capture_escape: bool,
 ) -> Result<Dispatch, EmuStopReason> {
-    let (exception, phase) = Exception::read(emu, runtime, &raise, callers, max_call_depth)?;
+    let (mut exception, phase) = Exception::read(emu, runtime, &raise, callers, max_call_depth)?;
     exception.event(emu, phase, raise.address, callers.len(), None, None);
     let current = Registers::read(emu);
     let mut active = Vec::new();
     let mut pointers = None;
+    let mut pending_unwind: Option<UnwindRequest> = None;
+    let finish_direct_unwind = |emu: &mut ZirEmulator,
+                                exception: &Exception,
+                                active: &[ActiveFrame<'_>],
+                                target: &ActiveFrame<'_>,
+                                req: UnwindRequest|
+     -> Result<Dispatch, EmuStopReason> {
+        unwind_frames(
+            emu,
+            runtime,
+            max_call_depth,
+            exception,
+            active,
+            Some((target.depth, req.target_ip, None)),
+        )?;
+        exception.event(
+            emu,
+            WindowsExceptionPhase::Catch,
+            target.control_pc,
+            target.depth,
+            Some(req.target_ip),
+            None,
+        );
+        Ok(Dispatch::DirectUnwind {
+            depth: target.depth,
+            landing: req.target_ip,
+            return_value: req.return_value,
+            registers: Box::new(target.registers.clone()),
+        })
+    };
+    let continue_execution = |emu: &mut ZirEmulator,
+                              exception: &mut Exception,
+                              pointers: &mut Option<ExceptionPointers>|
+     -> Result<Dispatch, EmuStopReason> {
+        if let Some(ptrs) = pointers.as_ref() {
+            ptrs.sync_exception(emu, exception);
+        }
+        if exception.flags & 1 != 0 {
+            return Err(EmuStopReason::UnhandledWindowsException {
+                code: 0xc000_0025,
+                address: raise.address,
+            });
+        }
+        let vchs: Vec<u64> = runtime
+            .vch
+            .borrow()
+            .iter()
+            .map(|&(_, handler)| handler)
+            .collect();
+        if !vchs.is_empty() {
+            let ptrs = pointers
+                .get_or_insert_with(|| ExceptionPointers::new(emu, exception, raise.control_pc));
+            for handler in vchs {
+                let disposition = emu.run_windows_funclet(
+                    runtime,
+                    max_call_depth,
+                    &current,
+                    handler,
+                    [ptrs.address, 0, 0, 0],
+                )? as i32;
+                exception.event(
+                    emu,
+                    WindowsExceptionPhase::ContinueHandler,
+                    raise.control_pc,
+                    callers.len(),
+                    Some(handler),
+                    Some(disposition),
+                );
+                if disposition < 0 {
+                    break;
+                }
+            }
+        }
+        let target = match pointers {
+            Some(ptrs) => ptrs.resume(emu)?,
+            None => ResumeTarget {
+                rip: raise.control_pc,
+                new_rsp: current.sp,
+                rsp_changed: false,
+                rbp_changed: false,
+            },
+        };
+        exception.event(
+            emu,
+            WindowsExceptionPhase::Continue,
+            raise.control_pc,
+            callers.len(),
+            (target.rip != raise.control_pc).then_some(target.rip),
+            None,
+        );
+        Ok(Dispatch::Continue(target))
+    };
+
+    let vehs: Vec<u64> = runtime
+        .veh
+        .borrow()
+        .iter()
+        .map(|&(_, handler)| handler)
+        .collect();
+    if !vehs.is_empty() {
+        let ptrs = pointers
+            .get_or_insert_with(|| ExceptionPointers::new(emu, &exception, raise.control_pc));
+        let ptr_addr = ptrs.address;
+        for handler in vehs {
+            let disposition = emu.run_windows_funclet(
+                runtime,
+                max_call_depth,
+                &current,
+                handler,
+                [ptr_addr, 0, 0, 0],
+            )? as i32;
+            exception.event(
+                emu,
+                WindowsExceptionPhase::Vectored,
+                raise.control_pc,
+                callers.len(),
+                Some(handler),
+                Some(disposition),
+            );
+            if disposition < 0 {
+                return continue_execution(emu, &mut exception, &mut pointers);
+            }
+        }
+        ptrs.sync_exception(emu, &mut exception);
+    }
+
     let frames = std::iter::once((
         callers.len(),
         FrameSite {
@@ -876,14 +1628,99 @@ pub(super) fn dispatch(
     );
     for (depth, site, registers) in frames {
         let control_pc = site.control_pc;
-        let analysis = runtime.analysis(site.function).ok_or_else(|| {
-            EmuStopReason::Halted(format!("No mapped Win64 frame for 0x{control_pc:X}."))
-        })?;
+        let analysis = match runtime.analysis(site.function) {
+            Some(analysis) => analysis,
+            None if depth == callers.len() => continue,
+            None => {
+                return Err(EmuStopReason::Halted(format!(
+                    "No mapped Win64 frame for 0x{control_pc:X}."
+                )));
+            }
+        };
         let Some(frame) = active_frame(analysis, site, depth, registers.clone(), callers)? else {
+            if let Some(req) = pending_unwind
+                && registers.sp == req.target_frame
+            {
+                let placeholder = ActiveFrame {
+                    function: site.function,
+                    control_pc,
+                    depth,
+                    registers: registers.clone(),
+                    language: Language::C(Vec::new()),
+                    establisher: req.target_frame,
+                    active_catch: None,
+                    suspended_catch: None,
+                    catch_object_retained: false,
+                };
+                return finish_direct_unwind(emu, &exception, &active, &placeholder, req);
+            }
             continue;
         };
+        if let Some(req) = pending_unwind {
+            if frame.establisher == req.target_frame {
+                return finish_direct_unwind(emu, &exception, &active, &frame, req);
+            }
+            active.push(frame);
+            continue;
+        }
         let sites = match &frame.language {
             Language::C(sites) => sites.as_slice(),
+            Language::Custom(custom) => {
+                if custom.flags & 1 != 0 {
+                    let ptrs = pointers.get_or_insert_with(|| {
+                        ExceptionPointers::new(emu, &exception, raise.control_pc)
+                    });
+                    let dispatcher = alloc_dispatcher_context(
+                        emu,
+                        custom,
+                        control_pc,
+                        frame.establisher,
+                        0,
+                        ptrs.context_address,
+                    );
+                    let disposition = emu.run_windows_funclet(
+                        runtime,
+                        max_call_depth,
+                        &frame.registers,
+                        custom.personality,
+                        [
+                            ptrs.record_address,
+                            frame.establisher,
+                            ptrs.context_address,
+                            dispatcher,
+                        ],
+                    )? as i32;
+                    if let Some(req) = runtime.take_unwind() {
+                        exception.event(
+                            emu,
+                            WindowsExceptionPhase::Filter,
+                            control_pc,
+                            depth,
+                            Some(custom.personality),
+                            None,
+                        );
+                        if frame.establisher == req.target_frame {
+                            return finish_direct_unwind(emu, &exception, &active, &frame, req);
+                        }
+                        pending_unwind = Some(req);
+                        active.push(frame);
+                        continue;
+                    }
+                    exception.event(
+                        emu,
+                        WindowsExceptionPhase::Filter,
+                        control_pc,
+                        depth,
+                        Some(custom.personality),
+                        Some(disposition),
+                    );
+                    if disposition == 0 {
+                        return continue_execution(emu, &mut exception, &mut pointers);
+                    }
+                }
+                active.push(frame);
+                continue;
+            }
             Language::Cpp { frame: data, flags } => {
                 let selected = if flags & 1 != 0 {
                     select_cpp(runtime, analysis, &exception, data, frame.suspended_catch)
@@ -909,7 +1746,7 @@ pub(super) fn dispatch(
                 continue;
             };
             let disposition = if let Some(filter) = filter {
-                let pointers = pointers.get_or_insert_with(|| {
+                let ptrs = pointers.get_or_insert_with(|| {
                     ExceptionPointers::new(emu, &exception, raise.control_pc)
                 });
                 let value = emu.run_windows_funclet(
@@ -917,7 +1754,7 @@ pub(super) fn dispatch(
                     max_call_depth,
                     &frame.registers,
                     filter,
-                    [pointers.address, frame.establisher, 0],
+                    [ptrs.address, frame.establisher, 0, 0],
                 )? as i32;
                 exception.event(
                     emu,
@@ -932,25 +1769,7 @@ pub(super) fn dispatch(
                 1
             };
             if disposition < 0 {
-                if exception.flags != 0 {
-                    return Err(EmuStopReason::UnhandledWindowsException {
-                        code: 0xc000_0025,
-                        address: raise.address,
-                    });
-                }
-                let target = match &pointers {
-                    Some(pointers) => pointers.resume(emu)?,
-                    None => raise.control_pc,
-                };
-                exception.event(
-                    emu,
-                    WindowsExceptionPhase::Continue,
-                    raise.control_pc,
-                    callers.len(),
-                    (target != raise.control_pc).then_some(target),
-                    None,
-                );
-                return Ok(Dispatch::Continue(target));
+                return continue_execution(emu, &mut exception, &mut pointers);
             }
             if disposition > 0 {
                 catcher = Some(site.landing_pad);
@@ -969,14 +1788,121 @@ pub(super) fn dispatch(
             );
         }
     }
+    if let Some(req) = pending_unwind {
+        return Err(EmuStopReason::Halted(format!(
+            "RtlUnwindEx target frame 0x{:X} not found on stack.",
+            req.target_frame
+        )));
+    }
     if capture_escape && exception.cpp.is_some() {
         unwind_frames(emu, runtime, max_call_depth, &exception, &active, None)?;
         return Ok(Dispatch::Escaped(exception.retain_copy_escape(emu)?));
+    }
+    let top_level = runtime.top_level_filter.get();
+    if top_level != 0 && !capture_escape {
+        let ptrs = pointers
+            .get_or_insert_with(|| ExceptionPointers::new(emu, &exception, raise.control_pc));
+        let disposition = emu.run_windows_funclet(
+            runtime,
+            max_call_depth,
+            &current,
+            top_level,
+            [ptrs.address, 0, 0, 0],
+        )? as i32;
+        exception.event(
+            emu,
+            WindowsExceptionPhase::Filter,
+            raise.control_pc,
+            callers.len(),
+            Some(top_level),
+            Some(disposition),
+        );
+        if disposition < 0 {
+            return continue_execution(emu, &mut exception, &mut pointers);
+        }
+        if disposition > 0 {
+            return Err(EmuStopReason::Exited(exception.code));
+        }
     }
     Err(EmuStopReason::UnhandledWindowsException {
         code: exception.code,
         address: exception.address,
     })
+}
+
+pub(super) fn unwind_direct(
+    emu: &mut ZirEmulator,
+    runtime: &Runtime<'_>,
+    req: UnwindRequest,
+    callers: &[CallFrame],
+    max_call_depth: usize,
+) -> Result<Dispatch, EmuStopReason> {
+    let code = if req.record_ptr != 0 {
+        emu.read_int(req.record_ptr, 4) as u32
+    } else {
+        0xc000_0027
+    };
+    let exception = Exception {
+        code,
+        flags: 2,
+        address: req.target_ip,
+        arguments: Vec::new(),
+        cpp: None,
+    };
+    let mut active = Vec::new();
+    for (depth, frame_rec) in callers.iter().enumerate().rev() {
+        let (Some(control_pc), Some(registers)) = (frame_rec.resume_pc, frame_rec.windows.clone())
+        else {
+            continue;
+        };
+        let Some(analysis) = runtime.analysis(frame_rec.func_addr) else {
+            continue;
+        };
+        let active_opt = active_frame(
+            analysis,
+            FrameSite {
+                function: frame_rec.func_addr,
+                control_pc,
+            },
+            depth,
+            registers.clone(),
+            callers,
+        )?;
+        let establisher = active_opt
+            .as_ref()
+            .map_or(registers.sp, |frame| frame.establisher);
+        if establisher == req.target_frame {
+            unwind_frames(
+                emu,
+                runtime,
+                max_call_depth,
+                &exception,
+                &active,
+                Some((depth, req.target_ip, None)),
+            )?;
+            exception.event(
+                emu,
+                WindowsExceptionPhase::Catch,
+                control_pc,
+                depth,
+                Some(req.target_ip),
+                None,
+            );
+            return Ok(Dispatch::DirectUnwind {
+                depth,
+                landing: req.target_ip,
+                return_value: req.return_value,
+                registers: Box::new(active_opt.map_or(registers, |frame| frame.registers)),
+            });
+        }
+        if let Some(frame) = active_opt {
+            active.push(frame);
+        }
+    }
+    Err(EmuStopReason::Halted(format!(
+        "RtlUnwindEx target frame 0x{:X} not found on stack.",
+        req.target_frame
+    )))
 }
 
 enum Selected<'a> {
@@ -1097,7 +2023,13 @@ fn unwind(
             if let (Some(object), Some(ty)) = (&exception.cpp, matched)
                 && let Some((copy, args)) = object.bind(emu, catcher.establisher, handler, ty)?
             {
-                emu.run_windows_funclet(runtime, max_call_depth, &catcher.registers, copy, args)?;
+                emu.run_windows_funclet(
+                    runtime,
+                    max_call_depth,
+                    &catcher.registers,
+                    copy,
+                    [args[0], args[1], args[2], 0],
+                )?;
             }
             handler.address
         }
@@ -1175,7 +2107,34 @@ fn unwind_frames(
                     }) {
                         break;
                     }
-                    cleanup(emu, site.landing_pad, [1, frame.establisher, 0])?;
+                    cleanup(emu, site.landing_pad, [1, frame.establisher, 0, 0])?;
+                }
+            }
+            Language::Custom(custom) => {
+                if custom.flags & 2 != 0 && !catch.is_some_and(|(depth, _, _)| frame.depth == depth)
+                {
+                    let mut record = exception.record();
+                    let flags = exception.flags | 2;
+                    record[4..8].copy_from_slice(&flags.to_le_bytes());
+                    let record_addr = emu.alloc_heap(record.len() as u64);
+                    emu.seed_memory(record_addr, &record);
+                    let ctx = capture_context(emu, frame.control_pc);
+                    let ctx_addr = emu.alloc_heap(ctx.len() as u64);
+                    emu.seed_memory(ctx_addr, &ctx);
+                    let target_ip = catch.map_or(0, |(_, landing, _)| landing);
+                    let dispatcher = alloc_dispatcher_context(
+                        emu,
+                        custom,
+                        frame.control_pc,
+                        frame.establisher,
+                        target_ip,
+                        ctx_addr,
+                    );
+                    cleanup(
+                        emu,
+                        custom.personality,
+                        [record_addr, frame.establisher, ctx_addr, dispatcher],
+                    )?;
                 }
             }
             Language::Cpp { frame: data, flags } => {
@@ -1223,7 +2182,7 @@ fn unwind_frames(
                         // EH3 and EH4 frame funclets obtain their locals through RDX.
                         0x100
                     };
-                    cleanup(emu, action.address, [object, frame.establisher, 0])?;
+                    cleanup(emu, action.address, [object, frame.establisher, 0, 0])?;
                 }
             }
         }

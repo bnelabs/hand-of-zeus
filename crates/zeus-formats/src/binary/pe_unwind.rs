@@ -7,6 +7,16 @@ use zeus_core::arch::{Architecture, Endian, Layout, SymbolKind};
 const MAX_SCOPES: usize = 4096;
 const MAX_CHAIN_LENGTH: usize = 16;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeCustomHandler {
+    pub personality: u64,
+    pub handler_data: u64,
+    pub function_entry: Option<u64>,
+    pub image_base: u64,
+    pub flags: u8,
+    pub frame: u8,
+}
+
 struct UnwindRecord<'a> {
     info: Reader<'a>,
     unwind: u64,
@@ -49,6 +59,105 @@ pub fn dispatch_header(file: &[u8], layout: &Layout, function: u64) -> Option<(u
     let image = file.get(layout.slice.clone())?;
     let record = unwind_record(image, layout, layout.image_base?, function)?;
     Some((record.flags, record.frame))
+}
+
+/// Resolve a non-CRT custom language exception handler from a Win64 `.pdata`/`.xdata` entry.
+pub fn custom_handler(file: &[u8], layout: &Layout, segment: u64) -> Option<PeCustomHandler> {
+    let image = file.get(layout.slice.clone())?;
+    custom_handler_in_image(image, layout, segment)
+}
+
+fn custom_handler_in_image(image: &[u8], layout: &Layout, segment: u64) -> Option<PeCustomHandler> {
+    if layout.format != "PE" || layout.architecture != Architecture::X86_64 {
+        return None;
+    }
+    let base = layout.image_base?;
+    let UnwindRecord {
+        info,
+        unwind,
+        payload,
+        frame,
+        flags: flags @ 1..=3,
+        ..
+    } = unwind_record(image, layout, base, segment)?
+    else {
+        return None;
+    };
+    let personality = base.checked_add(u64::from(info.u32(payload)?))?;
+    if !executable(layout, personality)
+        || personality_language(image, layout, personality).is_some()
+    {
+        return None;
+    }
+    let handler_data = unwind.checked_add((payload + 4) as u64)?;
+    let function_entry = runtime_function_address(image, layout, base, segment);
+    Some(PeCustomHandler {
+        personality,
+        handler_data,
+        function_entry,
+        image_base: base,
+        flags,
+        frame,
+    })
+}
+
+/// Custom `.xdata` language personality handlers may have no `.pdata` entry or direct call.
+pub(super) fn custom_exception_handlers(image: &[u8], layout: &Layout) -> Vec<u64> {
+    if layout.architecture != Architecture::X86_64 {
+        return Vec::new();
+    }
+    layout
+        .pe_unwind_info
+        .keys()
+        .filter_map(|&segment| custom_handler_in_image(image, layout, segment))
+        .map(|handler| handler.personality)
+        .collect()
+}
+
+fn runtime_function_address(image: &[u8], layout: &Layout, base: u64, segment: u64) -> Option<u64> {
+    let target_rva = u32::try_from(segment.checked_sub(base)?).ok()?;
+    let file = Reader {
+        data: image,
+        endian: Endian::Little,
+    };
+    let pe_offset = file.u32(0x3c)? as usize;
+    if file.bytes(pe_offset, 4) != Some(b"PE\0\0") {
+        return None;
+    }
+    let coff = file.record(pe_offset + 4, 20)?;
+    let opt_size = coff.u16(16)? as usize;
+    let optional = file.record(pe_offset + 24, opt_size)?;
+    if optional.u16(0) != Some(0x20b) {
+        return None;
+    }
+    let dir_count = optional.u32(108).unwrap_or(0);
+    let (dir_va, dir_bytes, dir_len) = if dir_count > 3
+        && let Some(pdata_rva) = optional.u32(112 + 24).filter(|&rva| rva != 0)
+        && let Some(pdata_size) = optional.u32(112 + 28).filter(|&sz| sz >= 12)
+        && let Some(dir_va) = base.checked_add(u64::from(pdata_rva))
+        && let Some(reader) = record(image, layout, dir_va)
+    {
+        (dir_va, reader, (pdata_size as usize).min(reader.data.len()))
+    } else {
+        let pdata = layout.sections.iter().find(|s| s.name == ".pdata")?;
+        let dir_bytes = Reader {
+            data: pdata.bytes(image),
+            endian: Endian::Little,
+        };
+        (
+            pdata.address,
+            dir_bytes,
+            pdata.file_size.min(dir_bytes.data.len()),
+        )
+    };
+    let count = (dir_len / 12).min(500_000);
+    for idx in 0..count {
+        let entry = dir_bytes.record(idx * 12, 12)?;
+        if entry.u32(0) == Some(target_rva) {
+            return dir_va.checked_add((idx * 12) as u64);
+        }
+    }
+    None
 }
 
 pub fn exception_sites(
@@ -457,5 +566,60 @@ mod tests {
         bytes[0x28..0x2c].copy_from_slice(&0x1300u32.to_le_bytes());
         bytes[0x2c..0x30].copy_from_slice(&0x3020u32.to_le_bytes());
         assert!(unwind_record(&bytes, &layout, base, base + 0x1200).is_none());
+    }
+
+    #[test]
+    fn resolves_custom_personality_handler_and_handler_data() {
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&2_u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xf0_u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
+        pe[0xb0..0xb8].copy_from_slice(&0x140000000_u64.to_le_bytes());
+        pe[0x104..0x108].copy_from_slice(&4_u32.to_le_bytes());
+        pe[0x120..0x124].copy_from_slice(&0x2000_u32.to_le_bytes());
+        pe[0x124..0x128].copy_from_slice(&12_u32.to_le_bytes());
+
+        // .text at RVA 0x1000
+        pe[0x188..0x190].copy_from_slice(b".text\0\0\0");
+        pe[0x190..0x194].copy_from_slice(&0x200_u32.to_le_bytes());
+        pe[0x194..0x198].copy_from_slice(&0x1000_u32.to_le_bytes());
+        pe[0x198..0x19c].copy_from_slice(&0x200_u32.to_le_bytes());
+        pe[0x19c..0x1a0].copy_from_slice(&0x200_u32.to_le_bytes());
+        pe[0x1ac..0x1b0].copy_from_slice(&0x6000_0020_u32.to_le_bytes());
+
+        // .pdata at RVA 0x2000 (holds RUNTIME_FUNCTION + UNWIND_INFO)
+        let s1 = 0x188 + 40;
+        pe[s1..s1 + 8].copy_from_slice(b".pdata\0\0");
+        pe[s1 + 8..s1 + 12].copy_from_slice(&0x100_u32.to_le_bytes());
+        pe[s1 + 12..s1 + 16].copy_from_slice(&0x2000_u32.to_le_bytes());
+        pe[s1 + 16..s1 + 20].copy_from_slice(&0x200_u32.to_le_bytes());
+        pe[s1 + 20..s1 + 24].copy_from_slice(&0x400_u32.to_le_bytes());
+        pe[s1 + 36..s1 + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+
+        pe[0x200..0x202].copy_from_slice(&[0x0f, 0x0b]); // ud2
+        pe[0x240..0x242].copy_from_slice(&[0x31, 0xc0]); // personality: xor eax, eax; ret
+        pe[0x242] = 0xc3;
+
+        // RUNTIME_FUNCTION at RVA 0x2000 -> UNWIND_INFO at RVA 0x2020
+        pe[0x400..0x404].copy_from_slice(&0x1000_u32.to_le_bytes());
+        pe[0x404..0x408].copy_from_slice(&0x1010_u32.to_le_bytes());
+        pe[0x408..0x40c].copy_from_slice(&0x2020_u32.to_le_bytes());
+
+        // UNWIND_INFO at 0x420: version 1 | EHANDLER | UHANDLER (flags=3 -> 0x19)
+        pe[0x420] = 0x19;
+        pe[0x424..0x428].copy_from_slice(&0x1040_u32.to_le_bytes()); // personality RVA
+        pe[0x428..0x42c].copy_from_slice(&0x1357_2468_u32.to_le_bytes()); // handler data
+
+        let layout = crate::binary::parse(&pe, None, None).unwrap();
+        let handler = custom_handler(&pe, &layout, 0x140001000).unwrap();
+        assert_eq!(handler.personality, 0x140001040);
+        assert_eq!(handler.handler_data, 0x140002028);
+        assert_eq!(handler.function_entry, Some(0x140002000));
+        assert_eq!(handler.flags, 3);
+        assert!(layout.function_starts.contains(&0x140001040));
     }
 }

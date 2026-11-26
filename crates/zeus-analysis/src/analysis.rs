@@ -2801,7 +2801,7 @@ impl Graph {
         )
     }
 
-    pub(crate) fn from_rows(
+    pub fn from_rows(
         instructions: &[Instruction],
         references: &[Reference],
         base_index: usize,

@@ -16,13 +16,15 @@ pub use pe_cpp::{
     WindowsCppCatchableType, WindowsCppCleanup, WindowsCppFrame, WindowsCppHandler,
     WindowsCppThrowInfo, throw_info as pe_cpp_throw_info,
 };
-pub use pe_load::{pe64_mapped_range, pe64_relocated_code_targets, rebase_pe64};
+pub use pe_load::{
+    PePageRegion, pe64_mapped_range, pe64_page_regions, pe64_relocated_code_targets, rebase_pe64,
+};
 pub use pe_unwind::{
-    c_dispatch_sites as pe_c_dispatch_sites,
+    PeCustomHandler, c_dispatch_sites as pe_c_dispatch_sites,
     c_exception_sites_in_image as pe_c_exception_sites_in_image, cpp_frame as pe_cpp_frame,
-    dispatch_header as pe_dispatch_header, exception_sites as pe_exception_sites,
-    exception_sites_in_image as pe_exception_sites_in_image, runtime_segment as pe_runtime_segment,
-    shared_runtime_frame as pe_shared_runtime_frame,
+    custom_handler as pe_custom_handler, dispatch_header as pe_dispatch_header,
+    exception_sites as pe_exception_sites, exception_sites_in_image as pe_exception_sites_in_image,
+    runtime_segment as pe_runtime_segment, shared_runtime_frame as pe_shared_runtime_frame,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1328,6 +1330,9 @@ fn pe(data: &[u8]) -> Result<Layout, String> {
         }
     }
     layout.pe_seh_funclets = pe_unwind::c_exception_funclets(data, &layout);
+    layout
+        .pe_seh_funclets
+        .extend(pe_unwind::custom_exception_handlers(data, &layout));
     layout.pe_seh_funclets.sort_unstable();
     layout.pe_seh_funclets.dedup();
     layout.function_starts.extend(&layout.pe_seh_funclets);

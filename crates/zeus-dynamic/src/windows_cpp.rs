@@ -70,6 +70,7 @@ impl ThrownObject {
                     destination,
                     source,
                     u64::from(ty.attributes & HAS_VIRTUAL_BASE != 0),
+                    0,
                 ],
                 true,
             )?;

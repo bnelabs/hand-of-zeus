@@ -5,6 +5,108 @@ use std::{
 };
 use zeus_core::arch::{PeExport, PeExportTarget, PeSymbol};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PePageRegion {
+    pub range: Range<u64>,
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+}
+
+/// Return page-aligned virtual memory protection regions for a PE32+ x86-64 image.
+pub fn pe64_page_regions(data: &[u8], layout: &Layout) -> Vec<PePageRegion> {
+    if layout.format != "PE" || layout.bits != 64 || layout.architecture != Architecture::X86_64 {
+        return Vec::new();
+    }
+    let Some(base) = layout.image_base else {
+        return Vec::new();
+    };
+    let Some(image) = data.get(layout.slice.clone()) else {
+        return Vec::new();
+    };
+    let file = Reader {
+        data: image,
+        endian: Endian::Little,
+    };
+    let Some(pe_offset) = file.u32(0x3c).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    if file.bytes(pe_offset, 4) != Some(b"PE\0\0") {
+        return Vec::new();
+    }
+    let Some(coff) = file.record(pe_offset + 4, 20) else {
+        return Vec::new();
+    };
+    let section_count = coff.u16(2).unwrap_or(0) as usize;
+    let opt_size = coff.u16(16).unwrap_or(0) as usize;
+    let Some(optional) = file.record(pe_offset + 24, opt_size) else {
+        return Vec::new();
+    };
+    if optional.u16(0) != Some(0x20b) {
+        return Vec::new();
+    }
+    let size_of_headers = u64::from(optional.u32(60).unwrap_or(0x400));
+    let Some(table) = file.record(pe_offset + 24 + opt_size, section_count * 40) else {
+        return Vec::new();
+    };
+    let mut regions = Vec::with_capacity(section_count + 1);
+    let mut first_section = None::<u64>;
+    for index in 0..section_count {
+        let Some(section) = table.record(index * 40, 40) else {
+            break;
+        };
+        let virtual_size = u64::from(section.u32(8).unwrap_or(0));
+        let rva = u64::from(section.u32(12).unwrap_or(0));
+        let raw_size = u64::from(section.u32(16).unwrap_or(0));
+        let flags = section.u32(36).unwrap_or(0);
+        let mapped_size = (if virtual_size != 0 {
+            virtual_size
+        } else {
+            raw_size
+        })
+        .next_multiple_of(0x1000);
+        if mapped_size == 0 {
+            continue;
+        }
+        let Some(start) = base.checked_add(rva) else {
+            continue;
+        };
+        let Some(end) = start.checked_add(mapped_size) else {
+            continue;
+        };
+        if rva != 0 {
+            first_section = Some(first_section.map_or(start, |cur| cur.min(start)));
+        }
+        let write = flags & 0x8000_0000 != 0;
+        let execute = flags & 0x2000_0000 != 0;
+        let read = flags & (0x4000_0000 | 0x8000_0000 | 0x2000_0000) != 0;
+        regions.push(PePageRegion {
+            range: start..end,
+            read,
+            write,
+            execute,
+        });
+    }
+    let header_size = size_of_headers.max(1).next_multiple_of(0x1000);
+    if let Some(mut header_end) = base.checked_add(header_size) {
+        if let Some(first) = first_section
+            && first > base
+        {
+            header_end = header_end.min(first);
+        }
+        if header_end > base {
+            regions.push(PePageRegion {
+                range: base..header_end,
+                read: true,
+                write: false,
+                execute: false,
+            });
+        }
+    }
+    regions.sort_by_key(|region| region.range.start);
+    regions
+}
+
 pub(super) fn exports(image: &[u8], layout: &Layout, directory: u32, size: u32) -> Vec<PeExport> {
     let Some(base) = layout.image_base else {
         return Vec::new();

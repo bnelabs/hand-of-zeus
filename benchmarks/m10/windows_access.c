@@ -65,7 +65,8 @@ static __declspec(noinline) int repair(struct exception_pointers *p, unsigned mo
             c->rip = (u64)m10_av_read_after;
         }
     } else if (mode == 3 || mode == 4) {
-        if (!matches(p, mode == 3 ? m10_av_write_ip : m10_av_rmw_ip, 1, c->rcx) ||
+        u64 operation = (mode == 3 || c->rcx == (u64)&read_only) ? 1 : 0;
+        if (!matches(p, mode == 3 ? m10_av_write_ip : m10_av_rmw_ip, operation, c->rcx) ||
             (mode == 4 && (c->eflags & 1) == 0))
             return 0;
         c->rcx = (u64)&cell;

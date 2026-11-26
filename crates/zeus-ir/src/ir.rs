@@ -166,6 +166,7 @@ pub enum Op {
         signed: bool,
     },
     X86InvalidOpcode,
+    X86Breakpoint,
     UAddCarry,
     /// Insert a fixed-width slice at a bit offset into the old output value.
     InsertBits,
@@ -190,6 +191,7 @@ impl Op {
                     | Self::Return
                     | Self::X86Divide { .. }
                     | Self::X86InvalidOpcode
+                    | Self::X86Breakpoint
             )
     }
 }

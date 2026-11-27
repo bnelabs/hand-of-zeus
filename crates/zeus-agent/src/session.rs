@@ -423,6 +423,31 @@ impl Session {
                 }
                 Ok(result)
             }
+            "zeus_deobf" => {
+                stage("adversarial_deobfuscation");
+                let args: suite_tools::DeobfArgs = inputs(arguments)?;
+                let resolved_addr = args
+                    .location
+                    .as_deref()
+                    .map(|loc| case.resolve(loc))
+                    .transpose()?;
+                if let Some(addr) = resolved_addr {
+                    case.prepare_function(addr);
+                }
+                let mutates_ws = args.action == "unpack" && args.mount.unwrap_or(false);
+                let result = suite_tools::run_deobf(
+                    &mut case.workspace,
+                    &mut case.document,
+                    &case.types,
+                    resolved_addr,
+                    args,
+                )?;
+                if mutates_ws {
+                    case.cached_code = None;
+                    case.cached_ssa.clear();
+                }
+                Ok(result)
+            }
             "zeus_banks" => {
                 inputs::<Empty>(arguments)?;
                 stage("list_memory_banks");
@@ -793,13 +818,40 @@ impl Case {
                 owner,
             );
             let types = merged.as_ref().unwrap_or(&self.types);
-            let result = suite_tools::compute_decompile_ssa(
+            let result = suite_tools::compute_decompile_ssa_with_options(
                 &img.analysis,
                 types,
                 address,
                 args.type_pack.as_deref(),
+                args.deobfuscate.unwrap_or(false),
+                args.smt_solver.as_deref(),
             )?;
             return suite_tools::render_decompile_ssa(&img.analysis, address, args, &result);
+        }
+        let use_deobf = args.deobfuscate.unwrap_or(false) || args.smt_solver.is_some();
+        if use_deobf {
+            self.prepare_function(address);
+            let merged = suite_tools::effective_workspace_types(
+                &self.workspace,
+                &self.types,
+                &self.document.analysis,
+                self.workspace.primary_id(),
+            );
+            let types = merged.as_ref().unwrap_or(&self.types);
+            let result = suite_tools::compute_decompile_ssa_with_options(
+                &self.document.analysis,
+                types,
+                address,
+                args.type_pack.as_deref(),
+                args.deobfuscate.unwrap_or(false),
+                args.smt_solver.as_deref(),
+            )?;
+            return suite_tools::render_decompile_ssa(
+                &self.document.analysis,
+                address,
+                args,
+                &result,
+            );
         }
         let cacheable = args.type_pack.is_none();
         let entry = self.take_decompilation(address, args.type_pack.as_deref())?;

@@ -24,6 +24,7 @@ pub struct CallGraphCoverage {
     pub contextual_virtual_calls: usize,
 }
 
+#[derive(Default)]
 pub(crate) struct CallGraph<'a> {
     pub signatures: BTreeMap<u64, &'a FunctionSignature>,
     pub layouts: BTreeMap<u64, ScalarAbi>,

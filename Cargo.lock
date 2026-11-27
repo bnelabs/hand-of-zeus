@@ -6809,6 +6809,7 @@ dependencies = [
  "nix",
  "roxmltree",
  "serde",
+ "serde_json",
  "zeus-analysis",
  "zeus-arch",
  "zeus-core",

@@ -8,6 +8,7 @@ description = "Pure-Rust ZIR emulator, taint/symbolic analysis, GDB RSP client, 
 [dependencies]
 roxmltree.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 zeus-analysis.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true

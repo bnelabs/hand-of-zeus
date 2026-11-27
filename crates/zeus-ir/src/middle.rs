@@ -113,7 +113,7 @@ pub enum MemoryLocation {
 }
 
 impl MemorySsa {
-    fn build(function: &ZirFunction) -> Self {
+    pub fn build(function: &ZirFunction) -> Self {
         if function.blocks.is_empty() {
             return Self::default();
         }

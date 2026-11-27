@@ -62,6 +62,7 @@ pub struct SsaDecompileResult {
     pub exception_sites: Option<Vec<ExceptionSite>>,
     pub hir: HirFunction,
     pub local_vars: Vec<LocalVarInfo>,
+    pub deobf_report: Option<zeus_ir::deobf::DeobfReport>,
 }
 
 #[derive(Clone)]
@@ -105,6 +106,17 @@ pub fn decompile_ssa_with_overrides(
     address: u64,
     types: Option<&TypeLibrary>,
     local_overrides: Option<&BTreeMap<String, LocalVarOverride>>,
+) -> Result<SsaDecompileResult, String> {
+    decompile_ssa_with_deobf(analysis, address, types, local_overrides, None)
+}
+
+/// Decompile a recognized function with optional overrides and M14 adversarial deobfuscation passes.
+pub fn decompile_ssa_with_deobf(
+    analysis: &Analysis,
+    address: u64,
+    types: Option<&TypeLibrary>,
+    local_overrides: Option<&BTreeMap<String, LocalVarOverride>>,
+    deobf: Option<&zeus_ir::deobf::DeobfConfig>,
 ) -> Result<SsaDecompileResult, String> {
     let function = analysis
         .function(address)
@@ -242,6 +254,27 @@ pub fn decompile_ssa_with_overrides(
                 | ReturnEvidence::CallerDiscard { .. }
         );
     let stats = optimize(&mut zir);
+    let mut deobf_report = None;
+    if let Some(cfg) = deobf {
+        let read_ro = |va: u64, len: usize| -> Option<Vec<u8>> {
+            let section = analysis.layout.section(va)?;
+            let end_va = va.checked_add(u64::try_from(len).ok()?.saturating_sub(1))?;
+            if section.writable || !section.contains_file_address(end_va) {
+                return None;
+            }
+            let bytes = analysis.bytes_at(va, len);
+            (bytes.len() == len).then(|| bytes.to_vec())
+        };
+        let report = zeus_ir::deobf::deobfuscate_function(&mut zir, cfg, Some(&read_ro));
+        if report.mba_rewrites > 0
+            || report.opaque_branches_pruned > 0
+            || report.cff_dispatchers_removed > 0
+            || report.indirect_targets_resolved > 0
+        {
+            optimize(&mut zir);
+        }
+        deobf_report = Some(report);
+    }
     let mut switches = switches::recover(analysis, &zir);
     if !switches.is_empty() {
         for jump in zir
@@ -582,6 +615,216 @@ pub fn decompile_ssa_with_overrides(
         exception_sites,
         hir,
         local_vars: active_locals,
+        deobf_report,
+    })
+}
+
+/// Decompile a synthetic or devirtualized `ZirFunction` directly into structured C pseudocode.
+pub fn decompile_zir_function(
+    analysis: &Analysis,
+    zir_in: &ZirFunction,
+    types: Option<&TypeLibrary>,
+) -> Result<SsaDecompileResult, String> {
+    let arch = zir_in.architecture;
+    let conv = default_convention(arch, analysis.layout.format);
+    let ptr_bytes = u64::from(arch.bits() / 8).max(2);
+    let abi_regs = param_registers(conv);
+    let default_types = TypeLibrary::default();
+    let library = types.unwrap_or(&default_types);
+
+    let before = zir_in.instruction_count();
+    let mut zir = zir_in.clone();
+    let memory = MemorySsa::build(&zir);
+    if !zir.is_ssa {
+        to_ssa(&mut zir);
+    }
+    let stats = optimize(&mut zir);
+
+    let calls = call_graph::CallGraph::default();
+    let fn_addr = zir
+        .blocks
+        .get(zir.entry)
+        .map_or(0, |block| block.start_address);
+    let inferred_types = native_types::infer(fn_addr, &zir, conv, None, &calls, library);
+    let return_evidence = native_abi::return_evidence(&zir);
+    let floating = floating_registers(conv);
+    let parameter_order = if conv != CallingConvention::Win64
+        && inferred_types
+            .parameters
+            .iter()
+            .filter_map(|p| p.register.as_deref())
+            .any(|r| abi_regs.contains(&r))
+        && inferred_types
+            .parameters
+            .iter()
+            .filter_map(|p| p.register.as_deref())
+            .any(|r| floating.contains(&r))
+    {
+        ParameterOrder::UnresolvedBetweenBanks
+    } else {
+        ParameterOrder::RegisterOrder
+    };
+
+    let native_block_count = zir.blocks.len();
+    eliminate_phis(&mut zir);
+    let after = zir.instruction_count();
+    let dom = DomTree::compute(&zir);
+
+    let mut param_map: BTreeMap<String, String> = BTreeMap::new();
+    for (i, &reg) in abi_regs.iter().enumerate() {
+        param_map.insert(reg.to_owned(), format!("arg{i}"));
+    }
+    for param in &inferred_types.parameters {
+        if let Some(register) = &param.register {
+            param_map.insert(register.clone(), param.name.clone());
+        }
+    }
+    let signature = Pseudocode::signature(&zir.name);
+
+    let use_counts = count_ssa_uses(&zir);
+    let sp_fp_regs_used = collect_non_frame_uses(&zir);
+    let stack_addrs = collect_stack_addrs(&zir);
+    let (ssa_names, local_structs, raw_local_vars) = build_var_coalesce_map(
+        &zir,
+        &use_counts,
+        &sp_fp_regs_used,
+        &stack_addrs,
+        None,
+        types,
+        ptr_bytes,
+        &inferred_types,
+    );
+    let loops = find_natural_loops(&zir, &dom);
+    let protected_calls = BTreeMap::new();
+    let catch_scopes = Vec::new();
+    let switches = BTreeMap::new();
+    let unresolved_call_orders = BTreeSet::new();
+
+    let mut ctx = Emitter {
+        analysis,
+        zir: &zir,
+        dom: &dom,
+        native_block_count,
+        protected_calls: &protected_calls,
+        catch_scopes: &catch_scopes,
+        inlined_exception_scopes: BTreeSet::new(),
+        switches: &switches,
+        param_map,
+        struct_fields: local_structs,
+        ssa_names,
+        use_counts,
+        sp_fp_regs_used,
+        stack_addrs,
+        loops,
+        active_loops: BTreeSet::new(),
+        loop_exit_stack: Vec::new(),
+        switch_loop_depth: None,
+        emitted: BTreeSet::new(),
+        stack_renames: build_stack_renames(&raw_local_vars),
+        word_writes: zero_extended_word_writes(&zir),
+        events: Vec::new(),
+        expressions: RefCell::new(Vec::new()),
+        inferred_types: &inferred_types,
+        type_library: library,
+        call_signatures: &calls.signatures,
+        unresolved_call_orders: &unresolved_call_orders,
+        unresolved_return: matches!(return_evidence, ReturnEvidence::Unresolved { .. }),
+        discarded_return: matches!(return_evidence, ReturnEvidence::CallerDiscard { .. }),
+    };
+    ctx.emit_region(zir.entry, None, None, 1);
+    let reachable: BTreeSet<_> = dom
+        .idom
+        .iter()
+        .enumerate()
+        .filter_map(|(id, r)| r.map(|_| id))
+        .collect();
+    for id in reachable {
+        if !ctx.emitted.contains(&id) {
+            ctx.emit_region(id, None, None, 1);
+        }
+    }
+    cleanup_control_flow(&mut ctx.events, |address, test| {
+        invert_predicate(&ctx.expressions, address, test)
+    });
+
+    let mut hir = HirFunction::from_events(
+        zir.name.clone(),
+        fn_addr,
+        ctx.events,
+        ctx.expressions.into_inner(),
+    )?;
+    hir.parameters = inferred_types.parameters;
+    hir.return_type = inferred_types.return_type;
+    hir.declared_signature = false;
+    hir.parameter_order = parameter_order;
+    hir.return_evidence = return_evidence;
+    hir.aggregate_layouts = inferred_types.aggregates;
+    let mut lines = hir.render();
+
+    let mut active_locals = Vec::new();
+    let mut declarations = Vec::new();
+    let mut declaration_lines = Vec::new();
+    let mut seen_decl = BTreeSet::new();
+    for info in raw_local_vars {
+        let appeared = lines
+            .iter()
+            .any(|l| line_uses_ident(&l.text, &info.display_name));
+        if appeared {
+            if seen_decl.insert(info.display_name.clone()) && !info.key.starts_with("local_") {
+                let text = format_c_decl(&info.c_type, &info.display_name);
+                declaration_lines.push(crate::Line {
+                    address: fn_addr,
+                    indent: 1,
+                    kind: LineKind::Statement,
+                    text: text.clone(),
+                });
+                declarations.push(hir.statements.len());
+                hir.statements.push(crate::hir::HirStatement {
+                    address: fn_addr,
+                    indent: 1,
+                    kind: StatementKind::Declaration {
+                        name: info.display_name.clone(),
+                        c_type: info.c_type.clone(),
+                        text,
+                    },
+                });
+            }
+            active_locals.push(info);
+        }
+    }
+    if !declarations.is_empty() {
+        declarations.append(&mut hir.body);
+        hir.body = declarations;
+        declaration_lines.append(&mut lines);
+        lines = declaration_lines;
+    }
+    let review = lines
+        .iter()
+        .filter(|line| line.kind == LineKind::Review)
+        .count();
+
+    Ok(SsaDecompileResult {
+        signature: signature.clone(),
+        pseudocode: Pseudocode {
+            lines,
+            instructions: after,
+            blocks: zir.blocks.len(),
+            review,
+            signature: Some(signature),
+        },
+        zir_instructions_before: before,
+        zir_instructions_after: after,
+        ssa_folded: stats.folded,
+        ssa_eliminated: stats.eliminated,
+        memory,
+        value_flow: None,
+        virtual_calls: Vec::new(),
+        call_graph: calls.coverage,
+        matched_prototype: None,
+        exception_sites: None,
+        hir,
+        local_vars: active_locals,
+        deobf_report: None,
     })
 }
 

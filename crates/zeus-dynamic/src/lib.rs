@@ -1,17 +1,24 @@
 //! Dynamic analysis, emulation, taint/interval reasoning, and pure-Rust live debugging.
 
+pub mod devirt;
 pub mod emu;
 pub mod gdb_rsp;
 pub mod jni_probe;
 pub mod native;
 pub mod taint;
+pub mod trace;
+pub mod unpack;
 
+pub use devirt::{
+    DevirtResult, EquivalenceCheck, VmStructureReport, devirtualize_from_traces,
+    devirtualize_from_traces_verified, explore_and_devirtualize,
+};
 pub use emu::{
     EmuResult, EmuSnapshot, EmuStopReason, MAX_WINDOWS_MODULES, WindowsModule, ZirEmulator,
     emulate_analysis_function, emulate_analysis_function_with_loader,
-    emulate_analysis_function_with_modules, emulate_workspace_function,
-    emulate_workspace_function_with_setup, lift_analysis_function, load_windows_dependencies,
-    load_windows_dependencies_with_search, load_windows_modules,
+    emulate_analysis_function_with_modules, emulate_analysis_with_hooks,
+    emulate_workspace_function, emulate_workspace_function_with_setup, lift_analysis_function,
+    load_windows_dependencies, load_windows_dependencies_with_search, load_windows_modules,
 };
 pub use gdb_rsp::{
     GdbRspClient, RegisterDesc, StackFrame, StopReply, decode_g_packet, eval_watch_expr,
@@ -25,6 +32,13 @@ pub use native::{
 pub use taint::{
     Interval, IntervalReport, OpaquePredicate, TaintReport, TaintSinkHit, TaintSinkKind,
     TaintSource, analyze_intervals, analyze_taint, analyze_taint_on_analysis,
+};
+pub use trace::{
+    ExecutionTrace, PersistedTraceOverlay, TraceEvent, TraceHotspotSummary, TraceSourceKind,
+    analyze_trace_hotspots, import_jsonl_trace, import_pc_list_trace, record_function_trace,
+};
+pub use unpack::{
+    MemoryTimelineSnapshot, UnpackConfig, UnpackResult, WxTransition, unpack_binary_via_emu,
 };
 
 use serde::{Deserialize, Serialize};

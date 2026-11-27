@@ -878,11 +878,32 @@ fn mem_expr_ir(
             return (address, pre_update);
         }
 
-        // Check ARM/ARM64 comma form `[x8, #0x8]` or `[x8, x9]`
+        // Check ARM/ARM64 comma form `[x8, #0x8]`, `[x8, x9, lsl #3]`, or `[x11, w12, sxtw #3]`
         if let [base_s, index, rest @ ..] = parts.as_slice() {
             let base_var = parse_atom(arch, base_s);
             let idx_var = parse_atom(arch, index);
-            let shifted_idx = if let Some(shift) = parse_lsl_shift(rest)
+            let shifted_idx = if arch == Architecture::Arm64 && !rest.is_empty() {
+                let modifier = rest.join(" ").to_ascii_lowercase();
+                if let Some(modified) =
+                    arm64_flags::modified(idx_var.clone(), w, Some(&modifier), addr, seq, out)
+                {
+                    modified
+                } else if let Some(shift) = parse_lsl_shift(rest)
+                    && shift > 0
+                {
+                    let t = next_temp(addr, seq, w);
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::Shl,
+                        output: Some(t.clone()),
+                        inputs: vec![idx_var, VarNode::constant(u64::from(shift), w)],
+                        note: None,
+                    });
+                    t
+                } else {
+                    idx_var
+                }
+            } else if let Some(shift) = parse_lsl_shift(rest)
                 && shift > 0
             {
                 let t = next_temp(addr, seq, w);
@@ -1428,10 +1449,11 @@ fn lift_instruction(
                 note: None,
             });
         }
-        "nop" | "endbr64" | "endbr32" | "bti" | "hint" | "pacibsp" | "paciasp" | "paciza"
-        | "pacizb" | "paciaz" | "pacibz" | "pacia" | "pacib" | "pacia1716" | "pacib1716"
-        | "pacda" | "pacdb" | "autibsp" | "autiasp" | "autiza" | "autizb" | "autiaz" | "autibz"
-        | "autia" | "autib" | "autia1716" | "autib1716" | "autda" | "autdb" | "xpaci" | "xpacd" => {
+        "nop" | "nopw" | "nopl" | "nopq" | "endbr64" | "endbr32" | "bti" | "hint" | "pacibsp"
+        | "paciasp" | "paciza" | "pacizb" | "paciaz" | "pacibz" | "pacia" | "pacib"
+        | "pacia1716" | "pacib1716" | "pacda" | "pacdb" | "autibsp" | "autiasp" | "autiza"
+        | "autizb" | "autiaz" | "autibz" | "autia" | "autib" | "autia1716" | "autib1716"
+        | "autda" | "autdb" | "xpaci" | "xpacd" => {
             out.push(ZirInsn {
                 address: addr,
                 op: Op::Nop,
@@ -3587,5 +3609,24 @@ mod tests {
                 Op::ZExt,
             ]
         );
+    }
+
+    #[test]
+    fn arm64_extended_memory_index_applies_sxtw_and_shift() {
+        let insns = [
+            mk_insn(0x1000, "str", "x1, [x11, w12, sxtw #3]", Flow::Linear),
+            mk_insn(0x1004, "ldr", "x0, [x11, w12, uxtw #3]", Flow::Linear),
+        ];
+        let zir = lift_blocks(
+            "arm64_ext",
+            Architecture::Arm64,
+            &[(0x1000, &insns, vec![])],
+        );
+        let ops: Vec<_> = zir.blocks[0].insns.iter().map(|i| i.op).collect();
+        assert!(ops.contains(&Op::SExt), "{ops:?}");
+        assert!(ops.contains(&Op::ZExt), "{ops:?}");
+        assert!(ops.contains(&Op::Shl), "{ops:?}");
+        assert!(ops.contains(&Op::Store), "{ops:?}");
+        assert!(ops.contains(&Op::Load), "{ops:?}");
     }
 }

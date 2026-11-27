@@ -31,6 +31,8 @@ pub const WORKSPACE_XREFS_KEY: &str = "workspace_cross_xrefs_v1";
 pub const WORKSPACE_BINDINGS_KEY: &str = "workspace_slot_bindings_v1";
 pub const WORKSPACE_STUBS_KEY: &str = "workspace_stub_redirects_v1";
 pub const WORKSPACE_BRIDGES_KEY: &str = "workspace_managed_bridges_v1";
+pub const WORKSPACE_TRACES_KEY: &str = "workspace_m14_traces_v1";
+pub const WORKSPACE_DEOBF_KEY: &str = "workspace_m14_deobf_v1";
 
 const DEFAULT_REBASE_START: u64 = 0x2_0000_0000;
 const REBASE_ALIGN: u64 = 0x1_0000;
@@ -79,6 +81,8 @@ pub struct Workspace {
     pub apk_path: Option<PathBuf>,
     pub apk_abi: Option<String>,
     pub search_dirs: Vec<PathBuf>,
+    pub m14_traces: Vec<serde_json::Value>,
+    pub m14_deobf_overlays: BTreeMap<u64, serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,6 +149,8 @@ impl Workspace {
             apk_path: None,
             apk_abi: None,
             search_dirs: Vec::new(),
+            m14_traces: Vec::new(),
+            m14_deobf_overlays: BTreeMap::new(),
         };
         ws.auto_register_managed_from_image(1, &name, &origin);
         ws.link_managed_native_bridges(&[]);
@@ -1924,6 +1930,15 @@ impl Workspace {
         db.set_kv(WORKSPACE_BINDINGS_KEY, Some(&bindings_json))?;
         db.set_kv(WORKSPACE_STUBS_KEY, Some(&stubs_json))?;
         db.set_kv(WORKSPACE_BRIDGES_KEY, Some(&bridges_json))?;
+        if !self.m14_traces.is_empty() {
+            let traces_json = serde_json::to_string(&self.m14_traces).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_TRACES_KEY, Some(&traces_json))?;
+        }
+        if !self.m14_deobf_overlays.is_empty() {
+            let deobf_json =
+                serde_json::to_string(&self.m14_deobf_overlays).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_DEOBF_KEY, Some(&deobf_json))?;
+        }
         Ok(())
     }
 
@@ -2101,6 +2116,16 @@ impl Workspace {
             }
         }
         self.link_managed_native_bridges(&[]);
+        if let Some(raw_traces) = db.get_kv(WORKSPACE_TRACES_KEY)? {
+            let traces: Vec<serde_json::Value> = serde_json::from_str(&raw_traces)
+                .map_err(|e| format!("Corrupt workspace M14 traces in .zeusdb: {e}"))?;
+            self.m14_traces = traces;
+        }
+        if let Some(raw_deobf) = db.get_kv(WORKSPACE_DEOBF_KEY)? {
+            let overlays: BTreeMap<u64, serde_json::Value> = serde_json::from_str(&raw_deobf)
+                .map_err(|e| format!("Corrupt workspace M14 deobf overlays in .zeusdb: {e}"))?;
+            self.m14_deobf_overlays = overlays;
+        }
         Ok(Some(manifest))
     }
 }

@@ -1,0 +1,1715 @@
+#![forbid(unsafe_code)]
+//! Trace-Guided VM Devirtualization Pipeline (VMProtect / Themida / Denuvo-style VMs).
+//!
+//! Pipeline:
+//! 1. Automatic VM structure detection (dispatcher PCs, handler jump targets, `vPC` & `vSP`)
+//! 2. Concrete+symbolic shadow unrolling over `ZirFunction` guided by execution traces:
+//!    - Input-register taint seeding (`x0..x7` / `rdi,rsi,rdx,rcx,r8,r9`)
+//!    - Concrete-address VM stack store-to-load forwarding
+//!    - Immutable bytecode/rodata constant folding (eliminates fetch/decode/rolling-key noise)
+//!    - Backward dependency slicing from return value & tainted branch points
+//! 3. Multi-trace CFG reconstruction along diverging tainted branches
+//! 4. SSA + `opt::optimize` + `deobf::deobfuscate_function` (collapsing MBA handlers & dead ops)
+//! 5. Behavioral equivalence verification via `ZirEmulator` (`devirt_ret == orig_ret`, `unlifted_steps == 0`)
+
+use crate::emu::{EmuStopReason, ZirEmulator, canonical_reg, lift_analysis_function};
+use crate::trace::{ExecutionTrace, analyze_trace_hotspots, record_function_trace};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use zeus_analysis::analysis::Analysis;
+use zeus_core::arch::Architecture;
+use zeus_core::memory::AddressSpace;
+use zeus_ir::arm64::{Condition as Arm64Cond, FlagOperation as Arm64FlagOp};
+use zeus_ir::deobf::{DeobfConfig, DeobfReport, deobfuscate_function};
+use zeus_ir::smt::{BvExpr, BvPred, find_model};
+use zeus_ir::x86::{Condition as X86Cond, FlagOperation as X86FlagOp};
+use zeus_ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn, optimize, to_ssa};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VmStructureReport {
+    pub dispatcher_pcs: Vec<u64>,
+    pub vpc_register: Option<String>,
+    pub vsp_register: Option<String>,
+    pub handler_count: usize,
+    pub unique_handlers: Vec<u64>,
+    pub total_trace_steps: usize,
+    pub surviving_slice_insns: usize,
+    pub noise_reduction_ratio: f64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EquivalenceCheck {
+    pub trace_id: String,
+    pub input_regs: BTreeMap<String, u64>,
+    pub original_return: u64,
+    pub devirt_return: u64,
+    pub matched: bool,
+    pub unlifted_steps: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DevirtResult {
+    pub vm_structure: VmStructureReport,
+    pub devirt_zir: ZirFunction,
+    pub deobf_report: DeobfReport,
+    pub equivalence_checks: Vec<EquivalenceCheck>,
+    pub all_equivalent: bool,
+}
+
+#[derive(Clone, Debug)]
+struct BranchPoint {
+    pc: u64,
+    cond: VarNode,
+    taken: bool,
+    emitted_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SlicedTrace {
+    trace_id: String,
+    input_regs: BTreeMap<String, u64>,
+    original_return: u64,
+    insns: Vec<ZirInsn>,
+    branches: Vec<BranchPoint>,
+    ret_var: VarNode,
+    raw_steps: usize,
+}
+
+/// Detect VM dispatcher PCs, handler targets, and `vPC`/`vSP` registers from traces.
+pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmStructureReport {
+    let mut dispatcher_set = BTreeSet::new();
+    let mut handler_set = BTreeSet::new();
+    let mut total_steps = 0usize;
+    let mut reg_deltas: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut mem_read_bases: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut handler_hits = 0usize;
+
+    let sp_name = match arch {
+        Architecture::X86_64 => "rsp",
+        Architecture::X86 => "esp",
+        _ => "sp",
+    };
+
+    for trace in traces {
+        total_steps += trace.events.len();
+        let hotspots = analyze_trace_hotspots(trace);
+        for (pc, targets) in &hotspots.hot_indirect_branches {
+            if targets.len() >= 2 {
+                dispatcher_set.insert(*pc);
+                for &t in targets {
+                    handler_set.insert(t);
+                }
+            }
+        }
+        // Fallback: if a dispatcher used a switch/if-else chain instead of indirect jump,
+        // detect high-frequency loop headers from hot_pcs.
+        if dispatcher_set.is_empty() {
+            for &(pc, count) in hotspots.hot_pcs.iter().take(4) {
+                if count >= 3 {
+                    dispatcher_set.insert(pc);
+                }
+            }
+        }
+
+        let mut prev_snap: Option<&BTreeMap<String, u64>> = None;
+        for ev in &trace.events {
+            if dispatcher_set.contains(&ev.pc) {
+                handler_hits += 1;
+            }
+            if let Some(maddr) = ev.mem_addr
+                && !ev.is_mem_write
+            {
+                mem_read_bases.entry(ev.pc).or_default().insert(maddr);
+            }
+            if !ev.regs_snapshot.is_empty() {
+                if let Some(prev) = prev_snap {
+                    for (r, &v) in &ev.regs_snapshot {
+                        if r == sp_name || r == "nzcv" || r == "x86_flags" {
+                            continue;
+                        }
+                        if let Some(&pv) = prev.get(r)
+                            && v != pv
+                        {
+                            let diff = (v as i128 - pv as i128).clamp(-4096, 4096) as i64;
+                            reg_deltas.entry(r.clone()).or_default().push(diff);
+                        }
+                    }
+                }
+                prev_snap = Some(&ev.regs_snapshot);
+            }
+        }
+    }
+
+    // Score vPC candidate: small positive strides (1..=16) most frequently
+    let vpc_register = reg_deltas
+        .iter()
+        .filter_map(|(r, diffs)| {
+            let pos_small = diffs.iter().filter(|&&d| (1..=16).contains(&d)).count();
+            (pos_small >= 2).then_some((pos_small, r.clone()))
+        })
+        .max_by_key(|(c, _)| *c)
+        .map(|(_, r)| r);
+
+    // Score vSP candidate: symmetric small +/- strides (e.g. +4/-4 or +8/-8 or +1/-1)
+    let vsp_register = reg_deltas
+        .iter()
+        .filter(|(r, _)| Some((*r).as_str()) != vpc_register.as_deref())
+        .filter_map(|(r, diffs)| {
+            let inc = diffs.iter().filter(|&&d| matches!(d, 1 | 4 | 8)).count();
+            let dec = diffs.iter().filter(|&&d| matches!(d, -1 | -4 | -8)).count();
+            (inc >= 1 && dec >= 1).then_some((inc + dec, r.clone()))
+        })
+        .max_by_key(|(c, _)| *c)
+        .map(|(_, r)| r);
+
+    VmStructureReport {
+        dispatcher_pcs: dispatcher_set.into_iter().collect(),
+        vpc_register,
+        vsp_register,
+        handler_count: handler_hits,
+        unique_handlers: handler_set.into_iter().collect(),
+        total_trace_steps: total_steps,
+        surviving_slice_insns: 0,
+        noise_reduction_ratio: 0.0,
+    }
+}
+
+/// Devirtualize a VM-obfuscated function using one or more recorded/imported execution traces.
+pub fn devirtualize_from_traces(
+    analysis: &Analysis,
+    function_addr: u64,
+    traces: &[ExecutionTrace],
+    input_reg_names: Option<&[String]>,
+    deobf_cfg: &DeobfConfig,
+) -> Result<DevirtResult, String> {
+    devirtualize_from_traces_verified(
+        analysis,
+        function_addr,
+        traces,
+        &[],
+        input_reg_names,
+        deobf_cfg,
+    )
+}
+
+/// Devirtualize a VM-obfuscated function from traces and verify behavioral equivalence on both
+/// those traces and any additional held-out `extra_verify_inputs`.
+pub fn devirtualize_from_traces_verified(
+    analysis: &Analysis,
+    function_addr: u64,
+    traces: &[ExecutionTrace],
+    extra_verify_inputs: &[BTreeMap<String, u64>],
+    input_reg_names: Option<&[String]>,
+    deobf_cfg: &DeobfConfig,
+) -> Result<DevirtResult, String> {
+    if traces.is_empty() {
+        return Err("Provide at least one execution trace for devirtualization.".into());
+    }
+
+    let arch = analysis.layout.architecture;
+    let vm_structure = detect_vm_structure(traces, arch);
+    let default_inputs = default_abi_input_regs(arch, analysis.layout.format);
+    let tainted_regs: Vec<String> = match input_reg_names {
+        Some(list) if !list.is_empty() => list.iter().map(|r| canonical_reg(arch, r)).collect(),
+        _ => default_inputs.iter().map(|&r| r.to_owned()).collect(),
+    };
+
+    let func = lift_analysis_function(analysis, function_addr)?;
+    let mut sliced_traces = Vec::with_capacity(traces.len());
+    for trace in traces {
+        sliced_traces.push(shadow_slice_trace(analysis, &func, trace, &tainted_regs)?);
+    }
+
+    devirtualize_from_slices(
+        analysis,
+        &func,
+        &sliced_traces,
+        extra_verify_inputs,
+        deobf_cfg,
+        vm_structure,
+    )
+}
+
+fn devirtualize_from_slices(
+    analysis: &Analysis,
+    func: &ZirFunction,
+    sliced_traces: &[SlicedTrace],
+    extra_verify_inputs: &[BTreeMap<String, u64>],
+    deobf_cfg: &DeobfConfig,
+    mut vm_structure: VmStructureReport,
+) -> Result<DevirtResult, String> {
+    let arch = analysis.layout.architecture;
+    let raw_total: usize = sliced_traces.iter().map(|s| s.raw_steps).sum();
+    let mut devirt_zir = merge_sliced_traces(&func.name, arch, sliced_traces);
+    to_ssa(&mut devirt_zir);
+    optimize(&mut devirt_zir);
+
+    let reader = |addr: u64, len: usize| -> Option<Vec<u8>> {
+        let sec = analysis.layout.section(addr)?;
+        if sec.writable {
+            return None;
+        }
+        let off = analysis.layout.file_offset(addr)?;
+        analysis
+            .bytes
+            .get(off..off.saturating_add(len))
+            .map(|s| s.to_vec())
+    };
+    let deobf_report = deobfuscate_function(&mut devirt_zir, deobf_cfg, Some(&reader));
+    optimize(&mut devirt_zir);
+
+    let surviving = devirt_zir.instruction_count();
+    vm_structure.surviving_slice_insns = surviving;
+    if raw_total > 0 {
+        vm_structure.noise_reduction_ratio = 1.0
+            - (surviving as f64 / (raw_total as f64 / sliced_traces.len().max(1) as f64)).min(1.0);
+    }
+
+    let (equivalence_checks, all_equivalent) = verify_devirt_equivalence(
+        analysis,
+        func,
+        &devirt_zir,
+        sliced_traces,
+        extra_verify_inputs,
+    );
+
+    Ok(DevirtResult {
+        vm_structure,
+        devirt_zir,
+        deobf_report,
+        equivalence_checks,
+        all_equivalent,
+    })
+}
+
+fn verify_devirt_equivalence(
+    analysis: &Analysis,
+    orig_func: &ZirFunction,
+    devirt_zir: &ZirFunction,
+    sliced_traces: &[SlicedTrace],
+    extra_verify_inputs: &[BTreeMap<String, u64>],
+) -> (Vec<EquivalenceCheck>, bool) {
+    let arch = analysis.layout.architecture;
+    let endian = analysis.layout.endian;
+    let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
+    let mut checks = Vec::with_capacity(sliced_traces.len() + extra_verify_inputs.len());
+    let mut all_equivalent = true;
+
+    for st in sliced_traces {
+        let mut emu = ZirEmulator::new(arch, endian)
+            .with_address_space(space.clone())
+            .with_max_steps(50_000);
+        for (r, &v) in &st.input_regs {
+            emu.set_reg(r, v);
+        }
+        let res = emu.run_function(devirt_zir);
+        let matched = matches!(res.stop_reason, EmuStopReason::Returned(_))
+            && res.return_value == st.original_return
+            && res.unlifted_steps == 0;
+        if !matched {
+            all_equivalent = false;
+        }
+        checks.push(EquivalenceCheck {
+            trace_id: st.trace_id.clone(),
+            input_regs: st.input_regs.clone(),
+            original_return: st.original_return,
+            devirt_return: res.return_value,
+            matched,
+            unlifted_steps: res.unlifted_steps,
+        });
+    }
+
+    for (idx, raw_regs) in extra_verify_inputs.iter().enumerate() {
+        let mut canon_regs = BTreeMap::new();
+        for (r, &v) in raw_regs {
+            canon_regs.insert(canonical_reg(arch, r), v);
+        }
+
+        let mut emu_orig = ZirEmulator::new(arch, endian)
+            .with_address_space(space.clone())
+            .with_max_steps(100_000);
+        for (r, &v) in &canon_regs {
+            emu_orig.set_reg(r, v);
+        }
+        let orig_res = emu_orig.run_function(orig_func);
+
+        let mut emu_dev = ZirEmulator::new(arch, endian)
+            .with_address_space(space.clone())
+            .with_max_steps(50_000);
+        for (r, &v) in &canon_regs {
+            emu_dev.set_reg(r, v);
+        }
+        let dev_res = emu_dev.run_function(devirt_zir);
+
+        let unlifted = orig_res
+            .unlifted_steps
+            .saturating_add(dev_res.unlifted_steps);
+        let matched = matches!(orig_res.stop_reason, EmuStopReason::Returned(_))
+            && matches!(dev_res.stop_reason, EmuStopReason::Returned(_))
+            && orig_res.return_value == dev_res.return_value
+            && unlifted == 0;
+        if !matched {
+            all_equivalent = false;
+        }
+        checks.push(EquivalenceCheck {
+            trace_id: format!("verify_unseen_{}", idx + 1),
+            input_regs: canon_regs,
+            original_return: orig_res.return_value,
+            devirt_return: dev_res.return_value,
+            matched,
+            unlifted_steps: unlifted,
+        });
+    }
+
+    (checks, all_equivalent)
+}
+
+/// Automatically explore multi-path VM control flow using SMT-guided concolic branch flipping
+/// starting from `seed_inputs`, then devirtualize and verify equivalence on discovered + held-out inputs.
+pub fn explore_and_devirtualize(
+    analysis: &Analysis,
+    function_addr: u64,
+    seed_inputs: &[BTreeMap<String, u64>],
+    extra_verify_inputs: &[BTreeMap<String, u64>],
+    input_reg_names: Option<&[String]>,
+    deobf_cfg: &DeobfConfig,
+    max_paths: usize,
+) -> Result<(DevirtResult, Vec<ExecutionTrace>), String> {
+    let cap = max_paths.clamp(1, 32);
+    let arch = analysis.layout.architecture;
+    let default_inputs = default_abi_input_regs(arch, analysis.layout.format);
+    let tainted_regs: Vec<String> = match input_reg_names {
+        Some(list) if !list.is_empty() => list.iter().map(|r| canonical_reg(arch, r)).collect(),
+        _ => default_inputs.iter().map(|&r| r.to_owned()).collect(),
+    };
+    let func = lift_analysis_function(analysis, function_addr)?;
+
+    let mut worklist: VecDeque<BTreeMap<String, u64>> = VecDeque::new();
+    let mut tried_inputs: BTreeSet<Vec<(String, u64)>> = BTreeSet::new();
+    let canonicalize_map = |m: &BTreeMap<String, u64>| -> BTreeMap<String, u64> {
+        let mut out = BTreeMap::new();
+        for (k, &v) in m {
+            out.insert(canonical_reg(arch, k), v);
+        }
+        out
+    };
+    if seed_inputs.is_empty() {
+        let mut init = BTreeMap::new();
+        if let Some(&first_reg) = default_inputs.first() {
+            init.insert(first_reg.to_owned(), 1);
+        }
+        worklist.push_back(init);
+    } else {
+        for s in seed_inputs {
+            worklist.push_back(canonicalize_map(s));
+        }
+    }
+
+    let mut seen_sigs: BTreeSet<Vec<(u64, bool)>> = BTreeSet::new();
+    let mut traces: Vec<ExecutionTrace> = Vec::new();
+    let mut sliced_traces: Vec<SlicedTrace> = Vec::new();
+    let mut eval_count = 0usize;
+    let max_evals = cap.saturating_mul(6).max(16);
+
+    while let Some(regs) = worklist.pop_front() {
+        if traces.len() >= cap || eval_count >= max_evals {
+            break;
+        }
+        let key: Vec<(String, u64)> = regs.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        if !tried_inputs.insert(key) {
+            continue;
+        }
+        eval_count += 1;
+
+        let tid = format!("concolic_0x{function_addr:X}_{eval_count}");
+        let (trace, _) = record_function_trace(analysis, function_addr, &tid, &regs, &[], 50_000)?;
+        let sliced = shadow_slice_trace(analysis, &func, &trace, &tainted_regs)?;
+        let sig: Vec<(u64, bool)> = sliced.branches.iter().map(|b| (b.pc, b.taken)).collect();
+        if !seen_sigs.insert(sig) {
+            continue;
+        }
+
+        // Lift path branch conditions to SMT and synthesize inputs to flip each branch
+        let mut lifter = SliceSmtLifter::new(&sliced.insns, arch);
+        let mut prefix: Vec<BvPred> = Vec::new();
+        for bp in &sliced.branches {
+            let Some(cond_pred) = lifter.lift_pred(&bp.cond, 0) else {
+                continue;
+            };
+            let flip_pred = if bp.taken {
+                BvPred::Not(Box::new(cond_pred.clone()))
+            } else {
+                cond_pred.clone()
+            };
+            if let Some(model) = find_model(&flip_pred, &prefix, &deobf_cfg.solver) {
+                let mut next_regs = sliced.input_regs.clone();
+                for (id, val) in model {
+                    if let Some(reg_name) = lifter.id_to_reg.get(&id) {
+                        next_regs.insert(reg_name.clone(), val);
+                    }
+                }
+                worklist.push_back(canonicalize_map(&next_regs));
+            }
+            let taken_pred = if bp.taken {
+                cond_pred
+            } else {
+                BvPred::Not(Box::new(cond_pred))
+            };
+            prefix.push(taken_pred);
+        }
+
+        traces.push(trace);
+        sliced_traces.push(sliced);
+    }
+
+    if traces.is_empty() {
+        return Err("Concolic exploration produced zero execution traces.".into());
+    }
+    let vm_structure = detect_vm_structure(&traces, arch);
+    let res = devirtualize_from_slices(
+        analysis,
+        &func,
+        &sliced_traces,
+        extra_verify_inputs,
+        deobf_cfg,
+        vm_structure,
+    )?;
+    Ok((res, traces))
+}
+
+fn default_abi_input_regs(arch: Architecture, format: &str) -> &'static [&'static str] {
+    match (arch, format) {
+        (Architecture::X86_64, "PE") => &["rcx", "rdx", "r8", "r9"],
+        (Architecture::X86_64, _) => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        (Architecture::Arm64, _) => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+        (Architecture::Arm | Architecture::Thumb, _) => &["r0", "r1", "r2", "r3"],
+        (Architecture::RiscV32 | Architecture::RiscV64, _) => &["a0", "a1", "a2", "a3"],
+        _ => &["eax", "ecx", "edx"],
+    }
+}
+
+fn ret_reg_for_arch(arch: Architecture) -> &'static str {
+    match arch {
+        Architecture::Arm64 => "x0",
+        Architecture::X86_64 => "rax",
+        Architecture::X86 => "eax",
+        Architecture::RiscV32 | Architecture::RiscV64 => "a0",
+        _ => "r0",
+    }
+}
+
+/// Shadow-execute `func` along concrete `trace`, performing forward taint,
+/// VM stack store-to-load forwarding, immutable bytecode constant folding, and backward slicing.
+fn shadow_slice_trace(
+    analysis: &Analysis,
+    func: &ZirFunction,
+    trace: &ExecutionTrace,
+    tainted_regs: &[String],
+) -> Result<SlicedTrace, String> {
+    let arch = analysis.layout.architecture;
+    let endian = analysis.layout.endian;
+    let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
+
+    let mut emu = ZirEmulator::new(arch, endian)
+        .with_address_space(space.clone())
+        .with_max_steps(100_000);
+    for (r, &v) in &trace.input_regs {
+        emu.set_reg(r, v);
+    }
+
+    // Concrete execution to establish exact baseline return value if trace was imported without one
+    let mut emu_probe = ZirEmulator::new(arch, endian)
+        .with_address_space(space)
+        .with_max_steps(100_000);
+    for (r, &v) in &trace.input_regs {
+        emu_probe.set_reg(r, v);
+    }
+    let concrete_res = emu_probe.run_function(func);
+    let orig_ret = if trace.return_value != 0
+        || matches!(concrete_res.stop_reason, EmuStopReason::Halted(_))
+    {
+        if trace.source == crate::trace::TraceSourceKind::ZirEmulator {
+            trace.return_value
+        } else {
+            concrete_res.return_value
+        }
+    } else {
+        concrete_res.return_value
+    };
+
+    // Symbolic state
+    let mut sym_regs: BTreeMap<String, (VarNode, bool)> = BTreeMap::new();
+    for r in tainted_regs {
+        let canon = canonical_reg(arch, r);
+        sym_regs.insert(canon.clone(), (VarNode::reg(canon, 8), true));
+    }
+    let mut sym_temps: BTreeMap<u64, (VarNode, bool)> = BTreeMap::new();
+    // Keyed by concrete byte address -> (SSA VarNode, size_bytes, tainted)
+    let mut sym_mem: BTreeMap<u64, (VarNode, u16, bool)> = BTreeMap::new();
+    let mut next_temp_id = 0x1000_u64;
+    let mut emitted: Vec<ZirInsn> = Vec::new();
+    let mut branches: Vec<BranchPoint> = Vec::new();
+
+    // Map blocks by start_address and initialize emulator root frame
+    let addr_to_block: BTreeMap<u64, usize> = func
+        .blocks
+        .iter()
+        .map(|b| (b.start_address, b.id))
+        .collect();
+    let mut block_id = func.entry;
+    let mut insn_idx = 0usize;
+    let mut steps = 0usize;
+
+    // Seed initial SP in emu
+    let sp_name = match arch {
+        Architecture::X86_64 => "rsp",
+        Architecture::X86 => "esp",
+        _ => "sp",
+    };
+    let entry_sp = emu.get_reg(sp_name);
+    let mut temp_shadow: BTreeMap<u64, u64> = BTreeMap::new();
+
+    // Execute using `ZirEmulator::run_function`? Wait: `ZirEmulator::exec_insn` is crate-private (`pub(crate)`),
+    // so let's evaluate concrete + symbolic side by side using `emu` helpers OR step via `EmulatedDebugSession`!
+    // Using `EmulatedDebugSession` gives exact concrete CPU/RAM state after every single ZIR step!
+    let mut dbg_sess = crate::native::EmulatedDebugSession::new(func.clone(), emu);
+
+    // Build quick lookup from trace PC -> branch target hint for externally imported traces
+    let mut trace_pos = 0usize;
+
+    while steps < 100_000 {
+        let Some(block) = func.blocks.get(block_id) else {
+            break;
+        };
+        if insn_idx >= block.insns.len() {
+            if let Some(&next) = block.successors.first() {
+                block_id = next;
+                insn_idx = 0;
+                continue;
+            }
+            break;
+        }
+        let insn = block.insns[insn_idx].clone();
+        steps += 1;
+
+        // Advance external trace hint cursor if matching PC
+        while trace_pos < trace.events.len() && trace.events[trace_pos].pc != insn.address {
+            // Do not advance past if this is just another ZIR micro-op at same PC
+            if trace_pos > 0 && trace.events[trace_pos - 1].pc == insn.address {
+                break;
+            }
+            if trace
+                .events
+                .iter()
+                .skip(trace_pos)
+                .take(8)
+                .any(|e| e.pc == insn.address)
+            {
+                trace_pos += 1;
+            } else {
+                break;
+            }
+        }
+
+        let pre_cpu = dbg_sess.cpu_state().clone();
+        let pre_mem_addr = match insn.op {
+            Op::Load => Some(resolve_concrete_addr(
+                dbg_sess.emulator(),
+                entry_sp,
+                &insn.inputs[0],
+                &temp_shadow,
+            )),
+            Op::Store if insn.inputs.len() >= 2 => Some(resolve_concrete_addr(
+                dbg_sess.emulator(),
+                entry_sp,
+                &insn.inputs[0],
+                &temp_shadow,
+            )),
+            _ => None,
+        };
+
+        // Resolve symbolic inputs BEFORE stepping concrete emulator
+        let mut sym_inputs = Vec::with_capacity(insn.inputs.len());
+        let mut any_tainted = false;
+        for inp in &insn.inputs {
+            let (sv, t) = resolve_sym_var(
+                arch,
+                dbg_sess.emulator(),
+                &temp_shadow,
+                &sym_regs,
+                &sym_temps,
+                inp,
+            );
+            if t {
+                any_tainted = true;
+            }
+            sym_inputs.push((sv, t));
+        }
+
+        // Step concrete emulator one instruction
+        let stop_opt = dbg_sess.step();
+        let post_cpu = dbg_sess.cpu_state();
+
+        // Update concrete temp shadow from dst if Temp
+        if let Some(out) = &insn.output
+            && out.space == Space::Temp
+        {
+            // Infer concrete temp value by evaluating or reading from post state
+            if let Some(val) = eval_concrete_temp(
+                &insn,
+                &pre_cpu,
+                dbg_sess.emulator(),
+                &temp_shadow,
+                pre_mem_addr,
+            ) {
+                temp_shadow.insert(out.offset, val);
+            }
+        }
+
+        // Apply symbolic shadow semantics
+        match insn.op {
+            Op::Nop | Op::Phi => {}
+            Op::Store if insn.inputs.len() >= 2 => {
+                if let Some(c_addr) = pre_mem_addr {
+                    let sz = insn.inputs[1].size;
+                    let (mut val_node, val_tainted) = sym_inputs[1].clone();
+                    let addr_tainted = sym_inputs[0].1;
+                    // Invalidate overlapping entries in [c_addr .. c_addr + sz)
+                    let end = c_addr.saturating_add(u64::from(sz));
+                    sym_mem.retain(|&k, (_, ksz, _)| {
+                        let kend = k.saturating_add(u64::from(*ksz));
+                        kend <= c_addr || k >= end
+                    });
+                    if !val_tainted {
+                        let cval = dbg_sess.emulator().read_int_for_shadow(c_addr, sz);
+                        val_node = VarNode::constant(cval, sz);
+                    }
+                    sym_mem.insert(c_addr, (val_node.clone(), sz, val_tainted));
+                    if addr_tainted {
+                        emitted.push(ZirInsn {
+                            address: insn.address,
+                            op: Op::Store,
+                            output: None,
+                            inputs: vec![sym_inputs[0].0.clone(), val_node],
+                            note: None,
+                        });
+                    }
+                }
+            }
+            Op::Load => {
+                if let (Some(c_addr), Some(out)) = (pre_mem_addr, &insn.output) {
+                    let addr_tainted = sym_inputs.first().is_some_and(|x| x.1);
+                    if let Some((stored_var, stored_sz, true)) = sym_mem.get(&c_addr).cloned() {
+                        let adapted = if stored_sz == out.size {
+                            stored_var
+                        } else {
+                            next_temp_id += 1;
+                            let t = VarNode::temp(next_temp_id, out.size);
+                            emitted.push(ZirInsn {
+                                address: insn.address,
+                                op: if out.size < stored_sz {
+                                    Op::Trunc
+                                } else {
+                                    Op::ZExt
+                                },
+                                output: Some(t.clone()),
+                                inputs: vec![stored_var],
+                                note: None,
+                            });
+                            t
+                        };
+                        bind_sym_out(arch, &mut sym_regs, &mut sym_temps, out, (adapted, true));
+                    } else if addr_tainted {
+                        next_temp_id += 1;
+                        let dst = VarNode::temp(next_temp_id, out.size);
+                        emitted.push(ZirInsn {
+                            address: insn.address,
+                            op: Op::Load,
+                            output: Some(dst.clone()),
+                            inputs: vec![sym_inputs[0].0.clone()],
+                            note: None,
+                        });
+                        bind_sym_out(arch, &mut sym_regs, &mut sym_temps, out, (dst, true));
+                    } else {
+                        let cval = dbg_sess.emulator().read_int_for_shadow(c_addr, out.size);
+                        bind_sym_out(
+                            arch,
+                            &mut sym_regs,
+                            &mut sym_temps,
+                            out,
+                            (VarNode::constant(cval, out.size), false),
+                        );
+                    }
+                }
+            }
+            Op::Branch => {
+                let target = insn.inputs[0].offset;
+                if let Some(&next) = addr_to_block.get(&target) {
+                    block_id = next;
+                    insn_idx = 0;
+                    continue;
+                }
+                break;
+            }
+            Op::CBranch => {
+                let (cond_var, cond_tainted) = sym_inputs
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| (VarNode::constant(0, 1), false));
+                let target_addr = insn.inputs.get(1).map_or(0, |v| v.offset);
+                let taken_block = addr_to_block.get(&target_addr).copied();
+                let fall_block = block
+                    .successors
+                    .iter()
+                    .copied()
+                    .find(|&s| Some(s) != taken_block);
+                let cond_concrete =
+                    resolve_concrete_cond(&insn.inputs[0], &pre_cpu, &temp_shadow, arch);
+                let taken = cond_concrete != 0;
+                if cond_tainted {
+                    branches.push(BranchPoint {
+                        pc: insn.address,
+                        cond: cond_var,
+                        taken,
+                        emitted_idx: emitted.len(),
+                    });
+                }
+                let next_blk = if taken { taken_block } else { fall_block };
+                if let Some(next) = next_blk {
+                    block_id = next;
+                    insn_idx = 0;
+                    continue;
+                }
+                break;
+            }
+            Op::BranchInd => {
+                // Concrete jump target comes from concrete emulator register/temp state
+                let target = resolve_concrete_val(&insn.inputs[0], &pre_cpu, &temp_shadow, arch);
+                if let Some(&next) = addr_to_block.get(&target) {
+                    block_id = next;
+                    insn_idx = 0;
+                    continue;
+                }
+                break;
+            }
+            Op::Return => {
+                break;
+            }
+            Op::Select
+                if sym_inputs.len() >= 3
+                    && sym_inputs[0].1
+                    && !sym_inputs[1].1
+                    && !sym_inputs[2].1 =>
+            {
+                let cond_concrete =
+                    resolve_concrete_cond(&insn.inputs[0], &pre_cpu, &temp_shadow, arch);
+                let taken = cond_concrete != 0;
+                branches.push(BranchPoint {
+                    pc: insn.address,
+                    cond: sym_inputs[0].0.clone(),
+                    taken,
+                    emitted_idx: emitted.len(),
+                });
+                if let Some(out) = &insn.output {
+                    let chosen = if taken {
+                        sym_inputs[1].0.offset
+                    } else {
+                        sym_inputs[2].0.offset
+                    };
+                    bind_sym_out(
+                        arch,
+                        &mut sym_regs,
+                        &mut sym_temps,
+                        out,
+                        (VarNode::constant(chosen, out.size), false),
+                    );
+                }
+            }
+            Op::Call | Op::CallInd => {
+                // Keep concrete side effects from emulator stub / call
+                if let Some(out) = &insn.output {
+                    let cval = if out.space == Space::Register {
+                        post_cpu
+                            .registers
+                            .get(&canonical_reg(arch, out.name.as_deref().unwrap_or("")))
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    bind_sym_out(
+                        arch,
+                        &mut sym_regs,
+                        &mut sym_temps,
+                        out,
+                        (VarNode::constant(cval, out.size), false),
+                    );
+                }
+            }
+            _ => {
+                if let Some(out) = &insn.output {
+                    // Self-canceling algebraic shortcut even on tainted inputs: x ^ x = 0, x - x = 0
+                    let self_zero = matches!(insn.op, Op::Xor | Op::Sub)
+                        && sym_inputs.len() == 2
+                        && sym_inputs[0].0 == sym_inputs[1].0;
+                    if self_zero {
+                        bind_sym_out(
+                            arch,
+                            &mut sym_regs,
+                            &mut sym_temps,
+                            out,
+                            (VarNode::constant(0, out.size), false),
+                        );
+                    } else if insn.op == Op::Copy && insn.note.as_deref() != Some("addr_of") {
+                        let (src_v, src_t) = sym_inputs[0].clone();
+                        let adapted = adapt_width(
+                            src_v,
+                            out.size,
+                            insn.address,
+                            &mut next_temp_id,
+                            &mut emitted,
+                            src_t,
+                        );
+                        bind_sym_out(arch, &mut sym_regs, &mut sym_temps, out, (adapted, src_t));
+                    } else if any_tainted {
+                        next_temp_id += 1;
+                        let dst = VarNode::temp(next_temp_id, out.size);
+                        let inputs: Vec<VarNode> = sym_inputs.into_iter().map(|(v, _)| v).collect();
+                        emitted.push(ZirInsn {
+                            address: insn.address,
+                            op: insn.op,
+                            output: Some(dst.clone()),
+                            inputs,
+                            note: insn.note.clone(),
+                        });
+                        bind_sym_out(arch, &mut sym_regs, &mut sym_temps, out, (dst, true));
+                    } else {
+                        let cval = if out.space == Space::Register {
+                            post_cpu
+                                .registers
+                                .get(&canonical_reg(arch, out.name.as_deref().unwrap_or("")))
+                                .copied()
+                                .unwrap_or(0)
+                        } else {
+                            temp_shadow.get(&out.offset).copied().unwrap_or(0)
+                        };
+                        bind_sym_out(
+                            arch,
+                            &mut sym_regs,
+                            &mut sym_temps,
+                            out,
+                            (VarNode::constant(cval, out.size), false),
+                        );
+                    }
+                }
+            }
+        }
+
+        if stop_opt.is_some() {
+            break;
+        }
+        insn_idx += 1;
+    }
+
+    // Extract return variable
+    let rreg = ret_reg_for_arch(arch);
+    let ret_var = sym_regs
+        .get(rreg)
+        .map(|(v, _)| v.clone())
+        .unwrap_or_else(|| VarNode::constant(orig_ret, 8));
+
+    // Backward dependency slice from `ret_var`, `branches`, and emitted tainted `Store`s
+    let mut live_keys: BTreeSet<(Space, u64)> = BTreeSet::new();
+    if ret_var.space != Space::Constant {
+        live_keys.insert(ret_var.base_key());
+    }
+    for bp in &branches {
+        if bp.cond.space != Space::Constant {
+            live_keys.insert(bp.cond.base_key());
+        }
+    }
+    for insn in &emitted {
+        if insn.op == Op::Store {
+            for inp in &insn.inputs {
+                if inp.space != Space::Constant {
+                    live_keys.insert(inp.base_key());
+                }
+            }
+        }
+    }
+
+    let mut keep = vec![false; emitted.len()];
+    for (idx, insn) in emitted.iter().enumerate().rev() {
+        let needed = insn.op == Op::Store
+            || insn
+                .output
+                .as_ref()
+                .is_some_and(|o| live_keys.contains(&o.base_key()));
+        if needed {
+            keep[idx] = true;
+            for inp in &insn.inputs {
+                if inp.space != Space::Constant {
+                    live_keys.insert(inp.base_key());
+                }
+            }
+        }
+    }
+
+    // Remap branch `emitted_idx` across filtered instructions
+    let mut prefix_map = vec![0usize; emitted.len() + 1];
+    let mut kept_insns = Vec::new();
+    for (i, (insn, &k)) in emitted.into_iter().zip(&keep).enumerate() {
+        prefix_map[i] = kept_insns.len();
+        if k {
+            kept_insns.push(insn);
+        }
+    }
+    prefix_map[keep.len()] = kept_insns.len();
+    for bp in &mut branches {
+        bp.emitted_idx = prefix_map[bp.emitted_idx.min(keep.len())];
+    }
+
+    Ok(SlicedTrace {
+        trace_id: trace.trace_id.clone(),
+        input_regs: trace.input_regs.clone(),
+        original_return: orig_ret,
+        insns: kept_insns,
+        branches,
+        ret_var,
+        raw_steps: steps,
+    })
+}
+
+fn adapt_width(
+    v: VarNode,
+    target_bytes: u16,
+    addr: u64,
+    next_id: &mut u64,
+    emitted: &mut Vec<ZirInsn>,
+    tainted: bool,
+) -> VarNode {
+    if v.size == target_bytes || v.space == Space::Constant {
+        let mut out = v;
+        out.size = target_bytes;
+        return out;
+    }
+    if !tainted {
+        return v;
+    }
+    *next_id += 1;
+    let dst = VarNode::temp(*next_id, target_bytes);
+    emitted.push(ZirInsn {
+        address: addr,
+        op: if target_bytes < v.size {
+            Op::Trunc
+        } else {
+            Op::ZExt
+        },
+        output: Some(dst.clone()),
+        inputs: vec![v],
+        note: None,
+    });
+    dst
+}
+
+fn bind_sym_out(
+    arch: Architecture,
+    sym_regs: &mut BTreeMap<String, (VarNode, bool)>,
+    sym_temps: &mut BTreeMap<u64, (VarNode, bool)>,
+    out: &VarNode,
+    val: (VarNode, bool),
+) {
+    match out.space {
+        Space::Register => {
+            if let Some(name) = &out.name {
+                sym_regs.insert(canonical_reg(arch, name), val);
+            }
+        }
+        Space::Temp => {
+            sym_temps.insert(out.offset, val);
+        }
+        _ => {}
+    }
+}
+
+fn resolve_sym_var(
+    arch: Architecture,
+    emu: &ZirEmulator,
+    temp_shadow: &BTreeMap<u64, u64>,
+    sym_regs: &BTreeMap<String, (VarNode, bool)>,
+    sym_temps: &BTreeMap<u64, (VarNode, bool)>,
+    node: &VarNode,
+) -> (VarNode, bool) {
+    match node.space {
+        Space::Constant => (node.clone(), false),
+        Space::Register => {
+            let name = node.name.as_deref().unwrap_or("");
+            let canon = canonical_reg(arch, name);
+            if let Some((sv, tainted)) = sym_regs.get(&canon)
+                && *tainted
+            {
+                return (sv.clone(), true);
+            }
+            let mask = if node.size >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (node.size * 8)) - 1
+            };
+            (
+                VarNode::constant(emu.get_reg(name) & mask, node.size),
+                false,
+            )
+        }
+        Space::Temp => {
+            if let Some((sv, tainted)) = sym_temps.get(&node.offset) {
+                return (sv.clone(), *tainted);
+            }
+            let mask = if node.size >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (node.size * 8)) - 1
+            };
+            let cv = temp_shadow.get(&node.offset).copied().unwrap_or(0) & mask;
+            (VarNode::constant(cv, node.size), false)
+        }
+        _ => (node.clone(), false),
+    }
+}
+
+fn resolve_concrete_val(
+    node: &VarNode,
+    cpu: &crate::CpuState,
+    temp_shadow: &BTreeMap<u64, u64>,
+    arch: Architecture,
+) -> u64 {
+    let mask = if node.size >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (node.size * 8)) - 1
+    };
+    let raw = match node.space {
+        Space::Constant => node.offset,
+        Space::Register => {
+            let canon = canonical_reg(arch, node.name.as_deref().unwrap_or(""));
+            cpu.registers.get(&canon).copied().unwrap_or(0)
+        }
+        Space::Temp => temp_shadow.get(&node.offset).copied().unwrap_or(0),
+        _ => node.offset,
+    };
+    raw & mask
+}
+
+fn resolve_concrete_cond(
+    node: &VarNode,
+    cpu: &crate::CpuState,
+    temp_shadow: &BTreeMap<u64, u64>,
+    arch: Architecture,
+) -> u64 {
+    resolve_concrete_val(node, cpu, temp_shadow, arch)
+}
+
+fn resolve_concrete_addr(
+    emu: &ZirEmulator,
+    entry_sp: u64,
+    node: &VarNode,
+    temp_shadow: &BTreeMap<u64, u64>,
+) -> u64 {
+    match node.space {
+        Space::Constant | Space::Ram => node.offset,
+        Space::Stack => entry_sp.wrapping_add_signed(node.offset as i64),
+        Space::Temp => temp_shadow.get(&node.offset).copied().unwrap_or(0),
+        Space::Register => {
+            let name = node.name.as_deref().unwrap_or("");
+            if name.contains(['+', '-', '*', ',']) {
+                // Evaluate simple register offset expression like "x29 - 16" or "rsp + 8"
+                let parts: Vec<&str> = name.split_whitespace().collect();
+                if parts.len() == 3 {
+                    let base = emu.get_reg(parts[0]);
+                    let off = if let Some(h) = parts[2]
+                        .strip_prefix("0x")
+                        .or_else(|| parts[2].strip_prefix("0X"))
+                    {
+                        u64::from_str_radix(h, 16).unwrap_or(0)
+                    } else {
+                        parts[2].parse::<u64>().unwrap_or(0)
+                    };
+                    return match parts[1] {
+                        "+" => base.wrapping_add(off),
+                        "-" => base.wrapping_sub(off),
+                        _ => base,
+                    };
+                }
+            }
+            emu.get_reg(name)
+        }
+    }
+}
+
+fn eval_concrete_temp(
+    insn: &ZirInsn,
+    cpu: &crate::CpuState,
+    post_emu: &ZirEmulator,
+    temp_shadow: &BTreeMap<u64, u64>,
+    pre_mem_addr: Option<u64>,
+) -> Option<u64> {
+    let arch = post_emu.architecture;
+    let in_at = |i: usize| {
+        insn.inputs
+            .get(i)
+            .map(|n| resolve_concrete_val(n, cpu, temp_shadow, arch))
+    };
+    let sz = insn.output.as_ref().map_or(8, |o| o.size).clamp(1, 8);
+    let mask = if sz == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (sz * 8)) - 1
+    };
+    let val = match insn.op {
+        Op::Copy => in_at(0)?,
+        Op::Load => post_emu.read_int_for_shadow(pre_mem_addr?, sz),
+        Op::Add => in_at(0)?.wrapping_add(in_at(1)?),
+        Op::Sub => in_at(0)?.wrapping_sub(in_at(1)?),
+        Op::Mul => in_at(0)?.wrapping_mul(in_at(1)?),
+        Op::UDiv => in_at(0)?.checked_div(in_at(1)?).unwrap_or(0),
+        Op::URem => in_at(0)?.checked_rem(in_at(1)?).unwrap_or(0),
+        Op::And => in_at(0)? & in_at(1)?,
+        Op::Or => in_at(0)? | in_at(1)?,
+        Op::Xor => in_at(0)? ^ in_at(1)?,
+        Op::Not => !in_at(0)?,
+        Op::Neg => in_at(0)?.wrapping_neg(),
+        Op::Shl => in_at(0)?.wrapping_shl((in_at(1)? & 63) as u32),
+        Op::LShr => in_at(0)?.wrapping_shr((in_at(1)? & 63) as u32),
+        Op::ZExt | Op::Trunc => in_at(0)?,
+        Op::SExt => {
+            let src_sz = insn.inputs.first()?.size.clamp(1, 8);
+            zeus_ir::smt::sign_extend_u64(in_at(0)?, (src_sz * 8) as u8)
+        }
+        Op::Eq => u64::from(in_at(0)? == in_at(1)?),
+        Op::Ne => u64::from(in_at(0)? != in_at(1)?),
+        Op::ULt => u64::from(in_at(0)? < in_at(1)?),
+        Op::ULe => u64::from(in_at(0)? <= in_at(1)?),
+        Op::SLt => {
+            let src_sz = insn.inputs.first()?.size.clamp(1, 8);
+            let a = zeus_ir::smt::sign_extend_u64(in_at(0)?, (src_sz * 8) as u8) as i64;
+            let b = zeus_ir::smt::sign_extend_u64(in_at(1)?, (src_sz * 8) as u8) as i64;
+            u64::from(a < b)
+        }
+        Op::SLe => {
+            let src_sz = insn.inputs.first()?.size.clamp(1, 8);
+            let a = zeus_ir::smt::sign_extend_u64(in_at(0)?, (src_sz * 8) as u8) as i64;
+            let b = zeus_ir::smt::sign_extend_u64(in_at(1)?, (src_sz * 8) as u8) as i64;
+            u64::from(a <= b)
+        }
+        Op::Select => {
+            if in_at(0)? != 0 {
+                in_at(1)?
+            } else {
+                in_at(2)?
+            }
+        }
+        Op::Arm64Flags(kind) => kind.evaluate(in_at(0)?, in_at(1)?, insn.inputs.first()?.size)?,
+        Op::Arm64Condition(cond) => u64::from(cond.evaluate(in_at(0)?)?),
+        Op::X86Flags(kind) => {
+            let extra = in_at(2).unwrap_or(0);
+            kind.evaluate(in_at(0)?, in_at(1)?, insn.inputs.first()?.size, extra)
+        }
+        Op::X86Condition(cond) => u64::from(cond.evaluate(in_at(0)?)?),
+        _ => return None,
+    };
+    Some(val & mask)
+}
+
+/// Merge multiple sliced traces into a structured multi-path `ZirFunction` CFG.
+fn merge_sliced_traces(name: &str, arch: Architecture, traces: &[SlicedTrace]) -> ZirFunction {
+    let mut blocks: Vec<ZirBlock> = Vec::new();
+    let refs: Vec<(&SlicedTrace, usize)> = traces.iter().map(|t| (t, 0)).collect();
+    build_cfg_node(&refs, &mut blocks, arch, 0x10_0000);
+
+    // Populate predecessors from successors
+    let edges: Vec<(usize, usize)> = blocks
+        .iter()
+        .flat_map(|b| b.successors.iter().map(move |&s| (b.id, s)))
+        .collect();
+    for (u, v) in edges {
+        if let Some(target) = blocks.get_mut(v)
+            && !target.predecessors.contains(&u)
+        {
+            target.predecessors.push(u);
+        }
+    }
+
+    ZirFunction {
+        name: format!("{name}_devirt"),
+        architecture: arch,
+        entry: 0,
+        blocks,
+        is_ssa: false,
+    }
+}
+
+fn build_cfg_node(
+    items: &[(&SlicedTrace, usize)],
+    blocks: &mut Vec<ZirBlock>,
+    arch: Architecture,
+    synth_base: u64,
+) -> usize {
+    let bid = blocks.len();
+    let start_address = synth_base + (bid as u64) * 0x100;
+    blocks.push(ZirBlock {
+        id: bid,
+        start_address,
+        insns: Vec::new(),
+        predecessors: Vec::new(),
+        successors: Vec::new(),
+    });
+
+    // Find first branch index where traces diverge (some took true, some took false).
+    // Use the item with the most remaining branches as representative so shorter early-exit
+    // paths cannot mask later branch points in 3+ path VMs.
+    let rep = items
+        .iter()
+        .max_by_key(|(t, cur)| t.branches.len().saturating_sub(*cur))
+        .copied()
+        .unwrap_or(items[0]);
+    let mut div_branch: Option<(usize, VarNode, u64)> = None;
+    for b_idx in rep.1..rep.0.branches.len() {
+        let bp = &rep.0.branches[b_idx];
+        let any_true = items
+            .iter()
+            .any(|(t, _)| t.branches.get(b_idx).is_some_and(|b| b.taken));
+        let any_false = items
+            .iter()
+            .any(|(t, _)| t.branches.get(b_idx).is_some_and(|b| !b.taken));
+        if any_true && any_false {
+            div_branch = Some((b_idx, bp.cond.clone(), bp.pc));
+            break;
+        }
+    }
+
+    let insn_start = if rep.1 == 0 {
+        0
+    } else {
+        rep.0.branches[rep.1 - 1].emitted_idx
+    };
+
+    if let Some((b_idx, cond, pc)) = div_branch {
+        let insn_end = rep.0.branches[b_idx].emitted_idx;
+        let mut prefix: Vec<ZirInsn> = rep.0.insns[insn_start..insn_end].to_vec();
+
+        let then_items: Vec<(&SlicedTrace, usize)> = items
+            .iter()
+            .filter(|(t, _)| t.branches.get(b_idx).is_some_and(|b| b.taken))
+            .map(|(t, _)| (*t, b_idx + 1))
+            .collect();
+        let else_items: Vec<(&SlicedTrace, usize)> = items
+            .iter()
+            .filter(|(t, _)| t.branches.get(b_idx).is_some_and(|b| !b.taken))
+            .map(|(t, _)| (*t, b_idx + 1))
+            .collect();
+
+        let else_id = build_cfg_node(&else_items, blocks, arch, synth_base);
+        let then_id = build_cfg_node(&then_items, blocks, arch, synth_base);
+        let then_addr = blocks[then_id].start_address;
+        prefix.push(ZirInsn {
+            address: pc,
+            op: Op::CBranch,
+            output: None,
+            inputs: vec![cond, VarNode::constant(then_addr, 8)],
+            note: Some("devirt_branch".into()),
+        });
+        blocks[bid].insns = prefix;
+        blocks[bid].successors = vec![else_id, then_id];
+    } else {
+        let mut body: Vec<ZirInsn> = rep.0.insns[insn_start..].to_vec();
+        let ret_reg = VarNode::reg(ret_reg_for_arch(arch), rep.0.ret_var.size);
+        let ret_addr = body.last().map_or(start_address, |i| i.address);
+        if rep.0.ret_var != ret_reg {
+            body.push(ZirInsn {
+                address: ret_addr,
+                op: Op::Copy,
+                output: Some(ret_reg.clone()),
+                inputs: vec![rep.0.ret_var.clone()],
+                note: None,
+            });
+        }
+        body.push(ZirInsn {
+            address: ret_addr,
+            op: Op::Return,
+            output: None,
+            inputs: vec![ret_reg],
+            note: None,
+        });
+        blocks[bid].insns = body;
+    }
+
+    bid
+}
+
+struct SliceSmtLifter<'a> {
+    arch: Architecture,
+    defs: BTreeMap<u64, &'a ZirInsn>,
+    reg_to_id: BTreeMap<String, usize>,
+    id_to_reg: BTreeMap<usize, String>,
+    misc_to_id: BTreeMap<(Space, u64, String), usize>,
+    next_id: usize,
+}
+
+impl<'a> SliceSmtLifter<'a> {
+    fn new(insns: &'a [ZirInsn], arch: Architecture) -> Self {
+        let mut defs = BTreeMap::new();
+        for insn in insns {
+            if let Some(out) = &insn.output
+                && out.space == Space::Temp
+            {
+                defs.insert(out.offset, insn);
+            }
+        }
+        Self {
+            arch,
+            defs,
+            reg_to_id: BTreeMap::new(),
+            id_to_reg: BTreeMap::new(),
+            misc_to_id: BTreeMap::new(),
+            next_id: 0,
+        }
+    }
+
+    fn var_for(&mut self, node: &VarNode, w: u8) -> BvExpr {
+        if node.space == Space::Register {
+            let name = canonical_reg(self.arch, node.name.as_deref().unwrap_or("reg"));
+            let id = if let Some(&id) = self.reg_to_id.get(&name) {
+                id
+            } else {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.reg_to_id.insert(name.clone(), id);
+                self.id_to_reg.insert(id, name);
+                id
+            };
+            let base = BvExpr::Var { id, width: 64 };
+            return if w < 64 {
+                BvExpr::Trunc {
+                    expr: Box::new(base),
+                    to_width: w,
+                }
+            } else {
+                base
+            };
+        }
+        let key = (
+            node.space,
+            node.offset,
+            node.name.clone().unwrap_or_default(),
+        );
+        let id = if let Some(&id) = self.misc_to_id.get(&key) {
+            id
+        } else {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.misc_to_id.insert(key, id);
+            id
+        };
+        BvExpr::Var {
+            id,
+            width: w.clamp(1, 64),
+        }
+    }
+
+    fn lift_expr(&mut self, node: &VarNode, width_hint: u8, depth: usize) -> BvExpr {
+        let w = (node.size.clamp(1, 8) as u8) * 8;
+        if node.space == Space::Constant {
+            return BvExpr::c(node.offset, w);
+        }
+        if depth >= 32 || node.space != Space::Temp {
+            return self.var_for(node, w.min(64));
+        }
+        let Some(&insn) = self.defs.get(&node.offset) else {
+            return self.var_for(node, w.max(width_hint.min(64)));
+        };
+        match (insn.op, insn.inputs.as_slice()) {
+            (Op::Copy, [a]) => self.lift_expr(a, w, depth + 1),
+            (Op::ZExt, [a]) => {
+                let inner = self.lift_expr(a, w, depth + 1);
+                if inner.width() >= w {
+                    inner
+                } else {
+                    BvExpr::ZExt {
+                        expr: Box::new(inner),
+                        to_width: w,
+                    }
+                }
+            }
+            (Op::SExt, [a]) => {
+                let inner = self.lift_expr(a, w, depth + 1);
+                if inner.width() >= w {
+                    inner
+                } else {
+                    BvExpr::SExt {
+                        expr: Box::new(inner),
+                        to_width: w,
+                    }
+                }
+            }
+            (Op::Trunc, [a]) => {
+                let inner = self.lift_expr(a, w, depth + 1);
+                if inner.width() <= w {
+                    inner
+                } else {
+                    BvExpr::Trunc {
+                        expr: Box::new(inner),
+                        to_width: w,
+                    }
+                }
+            }
+            (Op::Neg, [a]) => BvExpr::Neg(Box::new(self.lift_expr(a, w, depth + 1))),
+            (Op::Not, [a]) => BvExpr::Not(Box::new(self.lift_expr(a, w, depth + 1))),
+            (
+                op @ (Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::UDiv
+                | Op::URem
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::Shl
+                | Op::LShr
+                | Op::AShr),
+                [a, b],
+            ) => {
+                let (la, lb) = self.lift_bin_aligned(a, b, w, depth + 1);
+                match op {
+                    Op::Add => BvExpr::Add(Box::new(la), Box::new(lb)),
+                    Op::Sub => BvExpr::Sub(Box::new(la), Box::new(lb)),
+                    Op::Mul => BvExpr::Mul(Box::new(la), Box::new(lb)),
+                    Op::UDiv => BvExpr::UDiv(Box::new(la), Box::new(lb)),
+                    Op::URem => BvExpr::URem(Box::new(la), Box::new(lb)),
+                    Op::And => BvExpr::And(Box::new(la), Box::new(lb)),
+                    Op::Or => BvExpr::Or(Box::new(la), Box::new(lb)),
+                    Op::Xor => BvExpr::Xor(Box::new(la), Box::new(lb)),
+                    Op::Shl => BvExpr::Shl(Box::new(la), Box::new(lb)),
+                    Op::LShr => BvExpr::LShr(Box::new(la), Box::new(lb)),
+                    Op::AShr => BvExpr::AShr(Box::new(la), Box::new(lb)),
+                    _ => unreachable!(),
+                }
+            }
+            (Op::Select, [c, t, e]) => {
+                if let Some(cond) = self.lift_pred(c, depth + 1) {
+                    let (lt, le) = self.lift_bin_aligned(t, e, w, depth + 1);
+                    BvExpr::Ite {
+                        cond: Box::new(cond),
+                        then_e: Box::new(lt),
+                        else_e: Box::new(le),
+                    }
+                } else {
+                    self.var_for(node, w)
+                }
+            }
+            _ => self.var_for(node, w),
+        }
+    }
+
+    fn lift_bin_aligned(
+        &mut self,
+        a: &VarNode,
+        b: &VarNode,
+        target_w: u8,
+        depth: usize,
+    ) -> (BvExpr, BvExpr) {
+        let la = if a.space == Space::Constant {
+            BvExpr::c(a.offset, target_w)
+        } else {
+            self.lift_expr(a, target_w, depth)
+        };
+        let lb = if b.space == Space::Constant {
+            BvExpr::c(b.offset, target_w)
+        } else {
+            self.lift_expr(b, target_w, depth)
+        };
+        align_widths(la, lb, target_w)
+    }
+
+    fn lift_pred(&mut self, cond: &VarNode, depth: usize) -> Option<BvPred> {
+        if depth >= 32 {
+            return None;
+        }
+        if cond.space == Space::Constant {
+            return Some(BvPred::Bool(cond.offset != 0));
+        }
+        if cond.space != Space::Temp {
+            let expr = self.var_for(cond, (cond.size.clamp(1, 8) as u8) * 8);
+            let w = expr.width();
+            return Some(BvPred::Ne(expr, BvExpr::c(0, w)));
+        }
+        let insn = self.defs.get(&cond.offset).copied()?;
+        match (insn.op, insn.inputs.as_slice()) {
+            (Op::Copy, [a]) => self.lift_pred(a, depth + 1),
+            (Op::Not, [a]) => Some(BvPred::Not(Box::new(self.lift_pred(a, depth + 1)?))),
+            (Op::Xor, [a, b])
+                if b.space == Space::Constant && (b.offset & 1) == 1 && a.size == 1 =>
+            {
+                Some(BvPred::Not(Box::new(self.lift_pred(a, depth + 1)?)))
+            }
+            (Op::Eq, [a, b]) if b.space == Space::Constant && b.offset == 0 && a.size == 1 => {
+                if let Some(inner) = self.lift_pred(a, depth + 1) {
+                    return Some(BvPred::Not(Box::new(inner)));
+                }
+                let w = ((a.size.clamp(1, 8)) as u8) * 8;
+                let (la, lb) = self.lift_bin_aligned(a, b, w, depth + 1);
+                Some(BvPred::Eq(la, lb))
+            }
+            (Op::Ne, [a, b]) if b.space == Space::Constant && b.offset == 0 && a.size == 1 => {
+                if let Some(inner) = self.lift_pred(a, depth + 1) {
+                    return Some(inner);
+                }
+                let w = ((a.size.clamp(1, 8)) as u8) * 8;
+                let (la, lb) = self.lift_bin_aligned(a, b, w, depth + 1);
+                Some(BvPred::Ne(la, lb))
+            }
+            (op @ (Op::Eq | Op::Ne | Op::ULt | Op::ULe | Op::SLt | Op::SLe), [a, b]) => {
+                let w = (a.size.max(b.size).clamp(1, 8) as u8) * 8;
+                let (la, lb) = self.lift_bin_aligned(a, b, w, depth + 1);
+                Some(match op {
+                    Op::Eq => BvPred::Eq(la, lb),
+                    Op::Ne => BvPred::Ne(la, lb),
+                    Op::ULt => BvPred::ULt(la, lb),
+                    Op::ULe => BvPred::ULe(la, lb),
+                    Op::SLt => BvPred::SLt(la, lb),
+                    Op::SLe => BvPred::SLe(la, lb),
+                    _ => unreachable!(),
+                })
+            }
+            (Op::Arm64Condition(c), [flags]) => self.lift_arm64_cond(c, flags, depth + 1),
+            (Op::X86Condition(c), [flags]) => self.lift_x86_cond(c, flags, depth + 1),
+            _ => {
+                let expr = self.lift_expr(cond, 64, depth);
+                let w = expr.width();
+                Some(BvPred::Ne(expr, BvExpr::c(0, w)))
+            }
+        }
+    }
+
+    fn lift_arm64_cond(
+        &mut self,
+        cond: Arm64Cond,
+        flags: &VarNode,
+        depth: usize,
+    ) -> Option<BvPred> {
+        if cond == Arm64Cond::Always {
+            return Some(BvPred::Bool(true));
+        }
+        let writer = self.defs.get(&flags.offset).copied()?;
+        let Op::Arm64Flags(kind) = writer.op else {
+            return None;
+        };
+        let [lhs, rhs] = writer.inputs.as_slice() else {
+            return None;
+        };
+        let w = (lhs.size.clamp(1, 8) as u8) * 8;
+        let (la, lb) = self.lift_bin_aligned(lhs, rhs, w, depth + 1);
+        match (kind, cond) {
+            (Arm64FlagOp::And, Arm64Cond::Eq) => Some(BvPred::Eq(
+                BvExpr::And(Box::new(la), Box::new(lb)),
+                BvExpr::c(0, w),
+            )),
+            (Arm64FlagOp::And, Arm64Cond::Ne) => Some(BvPred::Ne(
+                BvExpr::And(Box::new(la), Box::new(lb)),
+                BvExpr::c(0, w),
+            )),
+            (Arm64FlagOp::Subtract, Arm64Cond::Eq) => Some(BvPred::Eq(la, lb)),
+            (Arm64FlagOp::Subtract, Arm64Cond::Ne) => Some(BvPred::Ne(la, lb)),
+            (Arm64FlagOp::Subtract, Arm64Cond::Lo) => Some(BvPred::ULt(la, lb)),
+            (Arm64FlagOp::Subtract, Arm64Cond::Hs) => Some(BvPred::ULe(lb, la)),
+            (Arm64FlagOp::Subtract, Arm64Cond::Ls) => Some(BvPred::ULe(la, lb)),
+            (Arm64FlagOp::Subtract, Arm64Cond::Hi) => Some(BvPred::ULt(lb, la)),
+            (Arm64FlagOp::Subtract, Arm64Cond::Lt) => Some(BvPred::SLt(la, lb)),
+            (Arm64FlagOp::Subtract, Arm64Cond::Ge) => Some(BvPred::SLe(lb, la)),
+            (Arm64FlagOp::Subtract, Arm64Cond::Le) => Some(BvPred::SLe(la, lb)),
+            (Arm64FlagOp::Subtract, Arm64Cond::Gt) => Some(BvPred::SLt(lb, la)),
+            _ => None,
+        }
+    }
+
+    fn lift_x86_cond(&mut self, cond: X86Cond, flags: &VarNode, depth: usize) -> Option<BvPred> {
+        let writer = self.defs.get(&flags.offset).copied()?;
+        let Op::X86Flags(kind) = writer.op else {
+            return None;
+        };
+        let [lhs, rhs, ..] = writer.inputs.as_slice() else {
+            return None;
+        };
+        let w = (lhs.size.clamp(1, 8) as u8) * 8;
+        let (la, lb) = self.lift_bin_aligned(lhs, rhs, w, depth + 1);
+        match (kind, cond) {
+            (X86FlagOp::And, X86Cond::Equal) => Some(BvPred::Eq(
+                BvExpr::And(Box::new(la), Box::new(lb)),
+                BvExpr::c(0, w),
+            )),
+            (X86FlagOp::And, X86Cond::NotEqual) => Some(BvPred::Ne(
+                BvExpr::And(Box::new(la), Box::new(lb)),
+                BvExpr::c(0, w),
+            )),
+            (X86FlagOp::Subtract, c) => {
+                let (op, swap) = c.subtraction_comparison()?;
+                let (a, b) = if swap { (lb, la) } else { (la, lb) };
+                match op {
+                    Op::Eq => Some(BvPred::Eq(a, b)),
+                    Op::Ne => Some(BvPred::Ne(a, b)),
+                    Op::ULt => Some(BvPred::ULt(a, b)),
+                    Op::ULe => Some(BvPred::ULe(a, b)),
+                    Op::SLt => Some(BvPred::SLt(a, b)),
+                    Op::SLe => Some(BvPred::SLe(a, b)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn align_widths(a: BvExpr, b: BvExpr, target_w: u8) -> (BvExpr, BvExpr) {
+    let w = a.width().max(b.width()).max(target_w);
+    let fit = |e: BvExpr| {
+        if e.width() == w {
+            e
+        } else if e.width() < w {
+            if let BvExpr::Const { value, .. } = e {
+                BvExpr::c(value, w)
+            } else {
+                BvExpr::ZExt {
+                    expr: Box::new(e),
+                    to_width: w,
+                }
+            }
+        } else {
+            BvExpr::Trunc {
+                expr: Box::new(e),
+                to_width: w,
+            }
+        }
+    };
+    (fit(a), fit(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::import_jsonl_trace;
+
+    #[test]
+    fn detect_vm_structure_identifies_dispatcher_and_handlers() {
+        let jsonl = r#"
+{"step":1,"pc":"0x401000","op":"branch_ind","branch_target":"0x401100","regs":{"x0":"1","sp":"0x7fff0000"}}
+{"step":2,"pc":"0x401100","op":"exec","regs":{"x0":"1","sp":"0x7fff0000"}}
+{"step":3,"pc":"0x401000","op":"branch_ind","branch_target":"0x401200","regs":{"x0":"2","sp":"0x7fff0000"}}
+{"step":4,"pc":"0x401200","op":"exec","regs":{"x0":"2","sp":"0x7fff0000"}}
+{"step":5,"pc":"0x401000","op":"branch_ind","branch_target":"0x401100","regs":{"x0":"3","sp":"0x7fff0000"}}
+"#;
+        let tr = import_jsonl_trace(jsonl, Architecture::Arm64, "vm1", 0x401000).expect("jsonl");
+        let report = detect_vm_structure(&[tr], Architecture::Arm64);
+        assert_eq!(report.dispatcher_pcs, vec![0x401000]);
+        assert_eq!(report.unique_handlers, vec![0x401100, 0x401200]);
+        assert_eq!(report.handler_count, 3);
+        assert_eq!(report.total_trace_steps, 5);
+    }
+}

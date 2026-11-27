@@ -20,23 +20,37 @@ use zeus_android::jni::jni_function_signature;
 use zeus_arch::encode::{assemble_line, nop_sled};
 use zeus_core::{
     arch::{Architecture, Layout},
+    memory::AddressSpace,
     patch::PatchLayer,
     workspace::{CrossImageXref, CrossXrefKind},
 };
-use zeus_decompiler::{SsaDecompileResult, add_prototype_fingerprints, decompile_ssa};
+use zeus_decompiler::{
+    SsaDecompileResult, add_prototype_fingerprints, decompile_ssa, decompile_ssa_with_deobf,
+    decompile_zir_function,
+};
 use zeus_dynamic::{
-    GdbRspClient, Interval, RecoveredJniMethod, TaintSource, analyze_intervals,
-    analyze_taint_on_analysis, decode_g_packet, emulate_analysis_function_with_loader,
-    emulate_analysis_function_with_modules, emulate_workspace_function, lift_analysis_function,
+    ExecutionTrace, GdbRspClient, Interval, PersistedTraceOverlay, RecoveredJniMethod, TaintSource,
+    UnpackConfig, ZirEmulator, analyze_intervals, analyze_taint_on_analysis,
+    analyze_trace_hotspots, decode_g_packet, devirtualize_from_traces_verified,
+    emulate_analysis_function_with_loader, emulate_analysis_function_with_modules,
+    emulate_analysis_with_hooks, emulate_workspace_function, explore_and_devirtualize,
+    import_jsonl_trace, import_pc_list_trace, lift_analysis_function,
     load_windows_dependencies_with_search, load_windows_modules, native_platform_info,
-    parse_target_xml_registers, recover_jni_register_natives, resolve_elf_ifunc_via_emu,
+    parse_target_xml_registers, record_function_trace, recover_jni_register_natives,
+    resolve_elf_ifunc_via_emu, unpack_binary_via_emu,
 };
 use zeus_firmware::{chi_square, decompile_dtb_to_dts, extract_recursive, triage_bytes};
 use zeus_formats::{
     patch_export::preview_patched_source,
+    rebuild::rebuild_unpacked_binary,
     swift_demangle::{SwiftParamType, parse_swift_symbol},
 };
-use zeus_ir::infer_entry_arity;
+use zeus_ir::deobf::{DeobfConfig, deobfuscate_function};
+use zeus_ir::mba::{
+    MbaConfig, format_mba_expr, parse_mba_expr, simplify_mba_expr, simplify_mba_in_function,
+};
+use zeus_ir::smt::{SolverConfig, parse_bv_predicates_shared, prove_predicate};
+use zeus_ir::{eliminate_phis, infer_entry_arity, optimize, to_ssa};
 use zeus_script::{DEFAULT_FUEL, WasmPlugin, ZeusScript};
 use zeus_types::pack::{self, PackTarget};
 use zeus_types::{
@@ -247,6 +261,10 @@ pub(crate) struct DecompileSsaArgs {
     pub range_page: Option<evidence::Page>,
     pub virtual_page: Option<evidence::Page>,
     pub type_pack: Option<String>,
+    #[serde(default)]
+    pub deobfuscate: Option<bool>,
+    #[serde(default)]
+    pub smt_solver: Option<String>,
 }
 
 fn swift_param_to_type_kind(ty: &SwiftParamType) -> TypeKind {
@@ -710,6 +728,17 @@ pub(crate) fn compute_decompile_ssa(
     address: u64,
     type_pack: Option<&str>,
 ) -> Result<SsaDecompileResult, String> {
+    compute_decompile_ssa_with_options(analysis, types, address, type_pack, false, None)
+}
+
+pub(crate) fn compute_decompile_ssa_with_options(
+    analysis: &Analysis,
+    types: &TypeLibrary,
+    address: u64,
+    type_pack: Option<&str>,
+    deobfuscate: bool,
+    smt_solver: Option<&str>,
+) -> Result<SsaDecompileResult, String> {
     let func = analysis
         .function(address)
         .ok_or_else(|| format!("No recognized function at 0x{address:X}."))?;
@@ -723,13 +752,28 @@ pub(crate) fn compute_decompile_ssa(
     } else {
         types
     };
-    decompile_ssa(analysis, func.start, Some(types))
+    if deobfuscate || smt_solver.is_some() {
+        let solver = build_solver_config(smt_solver, None);
+        let cfg = DeobfConfig {
+            mba: MbaConfig {
+                solver: solver.clone(),
+                ..MbaConfig::default()
+            },
+            solver,
+            ..DeobfConfig::default()
+        };
+        decompile_ssa_with_deobf(analysis, func.start, Some(types), None, Some(&cfg))
+    } else {
+        decompile_ssa(analysis, func.start, Some(types))
+    }
 }
 
 #[derive(Serialize)]
 pub(crate) struct DecompileSummary<'a> {
     address: String,
     call_graph: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deobf_report: Option<Value>,
     function: &'a str,
     lines: DecompileLines<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -796,6 +840,7 @@ pub(crate) fn decompile_summary<'a>(
     Ok(DecompileSummary {
         address: format!("0x{:X}", func.start),
         call_graph: json!(res.call_graph),
+        deobf_report: res.deobf_report.as_ref().map(|r| json!(r)),
         function: &func.name,
         lines: DecompileLines {
             lines: &res.pseudocode.lines,
@@ -3445,5 +3490,783 @@ pub(crate) fn run_managed(
             Err(format!("Managed method '{loc}' not found in workspace."))
         }
         other => Err(format!("Unknown zeus_managed action '{other}'.")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApiStubArg {
+    pub address: String,
+    pub library: String,
+    pub symbol: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeobfArgs {
+    pub action: String,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub expr: Option<String>,
+    #[serde(default)]
+    pub width_bits: Option<u8>,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub smt_solver: Option<String>,
+    #[serde(default)]
+    pub max_steps: Option<u64>,
+    #[serde(default)]
+    pub max_blocks: Option<usize>,
+    #[serde(default)]
+    pub enable_mba: Option<bool>,
+    #[serde(default)]
+    pub enable_bcf: Option<bool>,
+    #[serde(default)]
+    pub enable_cff: Option<bool>,
+    #[serde(default)]
+    pub enable_indirect: Option<bool>,
+    #[serde(default)]
+    pub emulate_strings: Option<bool>,
+    #[serde(default)]
+    pub test_inputs: Vec<BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub trace_ids: Vec<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub regs: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub memory: Vec<MemorySeed>,
+    #[serde(default)]
+    pub input_sets: Vec<BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub input_regs: Vec<String>,
+    #[serde(default)]
+    pub stop_address: Option<String>,
+    #[serde(default)]
+    pub api_stubs: Vec<ApiStubArg>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub mount: Option<bool>,
+    #[serde(default)]
+    pub max_stages: Option<usize>,
+    #[serde(default)]
+    pub verify_equivalence: Option<bool>,
+    #[serde(default)]
+    pub auto_explore: Option<bool>,
+    #[serde(default)]
+    pub max_paths: Option<usize>,
+    #[serde(default)]
+    pub verify_inputs: Vec<BTreeMap<String, Value>>,
+}
+
+fn build_solver_config(smt_solver: Option<&str>, max_steps: Option<u64>) -> SolverConfig {
+    let mut cfg = SolverConfig::default();
+    if let Some(steps) = max_steps {
+        cfg.max_steps = usize::try_from(steps)
+            .unwrap_or(1_000_000)
+            .clamp(64, 1_000_000);
+    }
+    if let Some(bin) = smt_solver.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.smtlib2_binary = Some(PathBuf::from(bin));
+    }
+    cfg
+}
+
+fn parse_reg_map(raw: &BTreeMap<String, Value>) -> Result<BTreeMap<String, u64>, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        out.insert(k.clone(), parse_u64_val(v)?);
+    }
+    Ok(out)
+}
+
+fn parse_mem_seeds(raw: &[MemorySeed]) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for seed in raw {
+        out.push((
+            evidence::address(&seed.address)?,
+            decode_hex_bytes(&seed.hex)?,
+        ));
+    }
+    Ok(out)
+}
+
+fn upsert_trace_overlay(ws: &mut Workspace, overlay: &PersistedTraceOverlay) -> Result<(), String> {
+    let val = serde_json::to_value(overlay).map_err(|e| e.to_string())?;
+    ws.m14_traces
+        .retain(|item| item.get("trace_id").and_then(|v| v.as_str()) != Some(&overlay.trace_id));
+    ws.m14_traces.push(val);
+    Ok(())
+}
+
+fn analysis_for_addr<'a>(ws: &'a Workspace, document: &'a Document, addr: u64) -> &'a Analysis {
+    if let Some(img) = ws.image_at(addr)
+        && img.meta.id != ws.primary_id()
+    {
+        return &img.analysis;
+    }
+    &document.analysis
+}
+
+pub(crate) fn run_deobf(
+    ws: &mut Workspace,
+    document: &mut Arc<Document>,
+    types: &TypeLibrary,
+    resolved_addr: Option<u64>,
+    args: DeobfArgs,
+) -> ToolResult {
+    match args.action.as_str() {
+        "mba_simplify" => {
+            let solver = build_solver_config(args.smt_solver.as_deref(), args.max_steps);
+            let mba_cfg = MbaConfig {
+                solver,
+                ..MbaConfig::default()
+            };
+            if let Some(expr_text) = args.expr.as_deref() {
+                let width = args.width_bits.unwrap_or(64).clamp(1, 64);
+                let (expr, vars) = parse_mba_expr(expr_text, width)?;
+                let cost_before = expr.cost();
+                let res = simplify_mba_expr(&expr, width, &mba_cfg);
+                let simplified_str = format_mba_expr(&res.simplified, &vars, width);
+                return Ok(json!({
+                    "action": "mba_simplify",
+                    "mode": "expression",
+                    "width_bits": width,
+                    "original": expr_text,
+                    "simplified": simplified_str,
+                    "changed": res.changed,
+                    "verified_by": res.verified_by,
+                    "cost_before": cost_before,
+                    "cost_after": res.simplified_cost,
+                    "vars": vars,
+                }));
+            }
+            let addr = resolved_addr
+                .ok_or("Supply `expr` or `location` for zeus_deobf action='mba_simplify'.")?;
+            let analysis = analysis_for_addr(ws, document, addr);
+            let func = analysis
+                .function(addr)
+                .ok_or_else(|| format!("No recognized function at 0x{addr:X}."))?;
+            let mut zir = lift_analysis_function(analysis, func.start)?;
+            to_ssa(&mut zir);
+            optimize(&mut zir);
+            let stats = simplify_mba_in_function(&mut zir, &mba_cfg);
+            Ok(json!({
+                "action": "mba_simplify",
+                "mode": "function",
+                "address": format!("0x{:X}", func.start),
+                "function": func.name,
+                "stats": stats,
+            }))
+        }
+        "prove" => {
+            let expr_text = args
+                .expr
+                .as_deref()
+                .ok_or("Supply `expr` predicate for zeus_deobf action='prove'.")?;
+            let width = args.width_bits.unwrap_or(64).clamp(1, 64);
+            let (pred, assumptions, vars) =
+                parse_bv_predicates_shared(expr_text, &args.assumptions, width)?;
+            let solver = build_solver_config(args.smt_solver.as_deref(), args.max_steps);
+            let start = std::time::Instant::now();
+            let outcome = prove_predicate(&pred, &assumptions, &solver);
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            Ok(json!({
+                "action": "prove",
+                "predicate": expr_text,
+                "assumptions": args.assumptions,
+                "width_bits": width,
+                "vars": vars,
+                "result": outcome.result,
+                "engine": outcome.engine,
+                "steps": outcome.steps,
+                "detail": outcome.detail,
+                "elapsed_ms": elapsed_ms,
+            }))
+        }
+        "deobfuscate" => {
+            let addr =
+                resolved_addr.ok_or("Supply `location` for zeus_deobf action='deobfuscate'.")?;
+            let analysis = analysis_for_addr(ws, document, addr);
+            let func = analysis
+                .function(addr)
+                .ok_or_else(|| format!("No recognized function at 0x{addr:X}."))?
+                .clone();
+
+            let solver = build_solver_config(args.smt_solver.as_deref(), args.max_steps);
+            let cfg = DeobfConfig {
+                enable_mba: args.enable_mba.unwrap_or(true),
+                enable_opaque: args.enable_bcf.unwrap_or(true),
+                enable_unflatten: args.enable_cff.unwrap_or(true)
+                    && args.max_blocks.is_none_or(|cap| cap >= 2),
+                enable_indirect: args.enable_indirect.unwrap_or(true),
+                mba: MbaConfig {
+                    solver: solver.clone(),
+                    ..MbaConfig::default()
+                },
+                solver,
+                ..DeobfConfig::default()
+            };
+
+            let res =
+                decompile_ssa_with_deobf(analysis, func.start, Some(types), None, Some(&cfg))?;
+            let lines = serde_json::to_value(DecompileLines {
+                lines: &res.pseudocode.lines,
+                layout: &analysis.layout,
+            })
+            .map_err(|e| e.to_string())?;
+
+            let mut recovered_strings: Vec<Value> = Vec::new();
+            let mut indirect_targets: Vec<Value> = Vec::new();
+            let mut unlifted_steps = 0u64;
+            if args.emulate_strings.unwrap_or(true) {
+                let first_regs = if let Some(first) = args.test_inputs.first() {
+                    parse_reg_map(first)?
+                } else if !args.regs.is_empty() {
+                    parse_reg_map(&args.regs)?
+                } else {
+                    BTreeMap::new()
+                };
+                let mem_seeds = parse_mem_seeds(&args.memory)?;
+                let emu_budget = args.max_steps.unwrap_or(50_000).clamp(1, 200_000);
+                if let Ok((emu_res, ind_obs)) = emulate_analysis_with_hooks(
+                    analysis,
+                    func.start,
+                    &first_regs,
+                    &mem_seeds,
+                    emu_budget,
+                    false,
+                    |emu| {
+                        emu.include_stack_strings = true;
+                    },
+                    |emu| std::mem::take(&mut emu.indirect_observations),
+                ) {
+                    unlifted_steps = emu_res.unlifted_steps;
+                    for (sa, st) in emu_res.recovered_strings {
+                        recovered_strings.push(json!({
+                            "address": format!("0x{sa:X}"),
+                            "text": st,
+                        }));
+                    }
+                    for (site, tgt) in ind_obs {
+                        indirect_targets.push(json!({
+                            "site": format!("0x{site:X}"),
+                            "target": format!("0x{tgt:X}"),
+                        }));
+                    }
+                }
+            }
+
+            let mut equivalence_checks = Vec::new();
+            let mut all_equivalent = true;
+            if !args.test_inputs.is_empty() {
+                let orig_zir = lift_analysis_function(analysis, func.start)?;
+                let mut deobf_zir = orig_zir.clone();
+                to_ssa(&mut deobf_zir);
+                optimize(&mut deobf_zir);
+                let read_ro = |va: u64, len: usize| -> Option<Vec<u8>> {
+                    let section = analysis.layout.section(va)?;
+                    let end_va = va.checked_add(u64::try_from(len).ok()?.saturating_sub(1))?;
+                    if section.writable || !section.contains_file_address(end_va) {
+                        return None;
+                    }
+                    let bytes = analysis.bytes_at(va, len);
+                    (bytes.len() == len).then(|| bytes.to_vec())
+                };
+                deobfuscate_function(&mut deobf_zir, &cfg, Some(&read_ro));
+                optimize(&mut deobf_zir);
+                eliminate_phis(&mut deobf_zir);
+
+                let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
+                let emu_budget = args.max_steps.unwrap_or(50_000).clamp(1, 200_000);
+                for inp in &args.test_inputs {
+                    let reg_map = parse_reg_map(inp)?;
+                    let mut orig_emu =
+                        ZirEmulator::new(analysis.layout.architecture, analysis.layout.endian)
+                            .with_address_space(space.clone())
+                            .with_max_steps(emu_budget);
+                    let mut deobf_emu =
+                        ZirEmulator::new(analysis.layout.architecture, analysis.layout.endian)
+                            .with_address_space(space.clone())
+                            .with_max_steps(emu_budget);
+                    for (r, &v) in &reg_map {
+                        orig_emu.set_reg(r, v);
+                        deobf_emu.set_reg(r, v);
+                    }
+                    let ores = orig_emu.run_function(&orig_zir);
+                    let dres = deobf_emu.run_function(&deobf_zir);
+                    unlifted_steps = unlifted_steps
+                        .max(ores.unlifted_steps)
+                        .max(dres.unlifted_steps);
+                    let matched = ores.return_value == dres.return_value
+                        && ores.unlifted_steps == 0
+                        && dres.unlifted_steps == 0;
+                    if !matched {
+                        all_equivalent = false;
+                    }
+                    equivalence_checks.push(json!({
+                        "input_regs": reg_map,
+                        "original_return": ores.return_value,
+                        "deobf_return": dres.return_value,
+                        "original_unlifted": ores.unlifted_steps,
+                        "deobf_unlifted": dres.unlifted_steps,
+                        "matched": matched,
+                    }));
+                }
+            }
+
+            let response = json!({
+                "action": "deobfuscate",
+                "address": format!("0x{:X}", func.start),
+                "function": func.name,
+                "signature": res.signature,
+                "lines": lines,
+                "deobf_report": res.deobf_report,
+                "zir_instructions_before": res.zir_instructions_before,
+                "zir_instructions_after": res.zir_instructions_after,
+                "recovered_strings": recovered_strings,
+                "indirect_targets": indirect_targets,
+                "equivalence_checks": equivalence_checks,
+                "all_equivalent": all_equivalent,
+                "unlifted_steps": unlifted_steps,
+            });
+            ws.m14_deobf_overlays.insert(func.start, response.clone());
+            Ok(response)
+        }
+        "trace_record" => {
+            let addr =
+                resolved_addr.ok_or("Supply `location` for zeus_deobf action='trace_record'.")?;
+            let analysis = analysis_for_addr(ws, document, addr);
+            let trace_id = args
+                .trace_id
+                .clone()
+                .unwrap_or_else(|| format!("trace_0x{addr:X}_{}", ws.m14_traces.len() + 1));
+            let reg_map = parse_reg_map(&args.regs)?;
+            let mem_seeds = parse_mem_seeds(&args.memory)?;
+            let budget = args.max_steps.unwrap_or(50_000).clamp(1, 200_000);
+            let (trace, emu_res) =
+                record_function_trace(analysis, addr, &trace_id, &reg_map, &mem_seeds, budget)?;
+            let hotspots = analyze_trace_hotspots(&trace);
+            let overlay = PersistedTraceOverlay {
+                trace_id: trace.trace_id.clone(),
+                input_sha256: analysis.hash.clone(),
+                mapping_revision: 0,
+                hotspots: hotspots.clone(),
+                trace: trace.clone(),
+            };
+            upsert_trace_overlay(ws, &overlay)?;
+            Ok(json!({
+                "action": "trace_record",
+                "trace_id": trace.trace_id,
+                "function_addr": format!("0x{:X}", trace.function_addr),
+                "source": trace.source,
+                "total_steps": trace.total_steps,
+                "unlifted_steps": trace.unlifted_steps,
+                "return_value": trace.return_value,
+                "return_value_hex": format!("0x{:X}", trace.return_value),
+                "stop_reason": emu_res.stop_reason,
+                "indirect_targets_count": trace.indirect_targets.len(),
+                "recovered_strings": trace.recovered_strings,
+                "hotspots": hotspots,
+            }))
+        }
+        "trace_import" => {
+            let raw_text = if let Some(path) = args.path.as_deref() {
+                std::fs::read_to_string(path)
+                    .map_err(|e| format!("Could not read trace file '{path}': {e}"))?
+            } else if let Some(data) = args.data.as_deref() {
+                data.to_owned()
+            } else {
+                return Err("Supply `path` or `data` for zeus_deobf action='trace_import'.".into());
+            };
+            let fn_addr = resolved_addr.unwrap_or(0);
+            let trace_id = args
+                .trace_id
+                .clone()
+                .unwrap_or_else(|| format!("imported_{}", ws.m14_traces.len() + 1));
+            let arch = document.analysis.layout.architecture;
+            let trace = match args.format.as_deref().unwrap_or("jsonl") {
+                "jsonl" => import_jsonl_trace(&raw_text, arch, &trace_id, fn_addr)?,
+                "pc_list" => import_pc_list_trace(&raw_text, arch, &trace_id, fn_addr)?,
+                other => {
+                    return Err(format!(
+                        "Unsupported trace format '{other}'. Use 'jsonl' or 'pc_list'."
+                    ));
+                }
+            };
+            let hotspots = analyze_trace_hotspots(&trace);
+            let overlay = PersistedTraceOverlay {
+                trace_id: trace.trace_id.clone(),
+                input_sha256: document.analysis.hash.clone(),
+                mapping_revision: 0,
+                hotspots: hotspots.clone(),
+                trace: trace.clone(),
+            };
+            upsert_trace_overlay(ws, &overlay)?;
+            Ok(json!({
+                "action": "trace_import",
+                "trace_id": trace.trace_id,
+                "function_addr": format!("0x{:X}", trace.function_addr),
+                "source": trace.source,
+                "total_steps": trace.total_steps,
+                "indirect_targets_count": trace.indirect_targets.len(),
+                "hotspots": hotspots,
+            }))
+        }
+        "trace_list" => {
+            let mut trace_summaries = Vec::with_capacity(ws.m14_traces.len());
+            for item in &ws.m14_traces {
+                if let Ok(ov) = serde_json::from_value::<PersistedTraceOverlay>(item.clone()) {
+                    trace_summaries.push(json!({
+                        "trace_id": ov.trace_id,
+                        "function_addr": format!("0x{:X}", ov.trace.function_addr),
+                        "source": ov.trace.source,
+                        "total_steps": ov.trace.total_steps,
+                        "unlifted_steps": ov.trace.unlifted_steps,
+                        "return_value": ov.trace.return_value,
+                        "unique_pcs": ov.hotspots.unique_pcs,
+                        "hot_indirect_branches": ov.hotspots.hot_indirect_branches.len(),
+                    }));
+                }
+            }
+            let overlay_summaries: Vec<Value> = ws
+                .m14_deobf_overlays
+                .iter()
+                .map(|(addr, val)| {
+                    json!({
+                        "address": format!("0x{addr:X}"),
+                        "action": val.get("action").and_then(|v| v.as_str()),
+                        "function": val.get("function").and_then(|v| v.as_str()),
+                        "all_equivalent": val.get("all_equivalent"),
+                        "oep": val.get("oep"),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "action": "trace_list",
+                "traces_count": trace_summaries.len(),
+                "traces": trace_summaries,
+                "deobf_overlays_count": overlay_summaries.len(),
+                "deobf_overlays": overlay_summaries,
+            }))
+        }
+        "devirt" => {
+            let addr = resolved_addr.ok_or("Supply `location` for zeus_deobf action='devirt'.")?;
+            let extra_verify: Vec<BTreeMap<String, u64>> = args
+                .verify_inputs
+                .iter()
+                .map(parse_reg_map)
+                .collect::<Result<Vec<_>, _>>()?;
+            let solver = build_solver_config(args.smt_solver.as_deref(), args.max_steps);
+            let cfg = DeobfConfig {
+                enable_mba: args.enable_mba.unwrap_or(true),
+                enable_opaque: args.enable_bcf.unwrap_or(true),
+                enable_unflatten: args.enable_cff.unwrap_or(true)
+                    && args.max_blocks.is_none_or(|cap| cap >= 2),
+                enable_indirect: args.enable_indirect.unwrap_or(true),
+                mba: MbaConfig {
+                    solver: solver.clone(),
+                    ..MbaConfig::default()
+                },
+                solver,
+                ..DeobfConfig::default()
+            };
+            let input_reg_filter =
+                (!args.input_regs.is_empty()).then_some(args.input_regs.as_slice());
+
+            let (mut devirt_res, traces, total_trace_unlifted, explored_paths) = if args
+                .auto_explore
+                .unwrap_or(false)
+            {
+                let mut seed_inputs: Vec<BTreeMap<String, u64>> = Vec::new();
+                if !args.input_sets.is_empty() {
+                    for reg_json in &args.input_sets {
+                        seed_inputs.push(parse_reg_map(reg_json)?);
+                    }
+                } else if !args.regs.is_empty() {
+                    seed_inputs.push(parse_reg_map(&args.regs)?);
+                } else if !args.trace_ids.is_empty() {
+                    for tid in &args.trace_ids {
+                        let found = ws
+                            .m14_traces
+                            .iter()
+                            .filter_map(|v| {
+                                serde_json::from_value::<PersistedTraceOverlay>(v.clone()).ok()
+                            })
+                            .find(|ov| ov.trace_id == *tid)
+                            .ok_or_else(|| format!("Trace ID '{tid}' not found in workspace."))?;
+                        seed_inputs.push(found.trace.input_regs);
+                    }
+                }
+                let analysis = analysis_for_addr(ws, document, addr);
+                let sha = analysis.hash.clone();
+                let max_paths = args.max_paths.unwrap_or(8).clamp(1, 32);
+                let (res, explored_traces) = explore_and_devirtualize(
+                    analysis,
+                    addr,
+                    &seed_inputs,
+                    &extra_verify,
+                    input_reg_filter,
+                    &cfg,
+                    max_paths,
+                )?;
+                let mut total_unlifted = 0u64;
+                for tr in &explored_traces {
+                    total_unlifted += tr.unlifted_steps;
+                    let ov = PersistedTraceOverlay {
+                        trace_id: tr.trace_id.clone(),
+                        input_sha256: sha.clone(),
+                        mapping_revision: 0,
+                        hotspots: analyze_trace_hotspots(tr),
+                        trace: tr.clone(),
+                    };
+                    upsert_trace_overlay(ws, &ov)?;
+                }
+                let n = explored_traces.len();
+                (res, explored_traces, total_unlifted, Some(n))
+            } else {
+                let mut traces: Vec<ExecutionTrace> = Vec::new();
+                let mut total_trace_unlifted = 0u64;
+
+                if !args.trace_ids.is_empty() {
+                    for tid in &args.trace_ids {
+                        let found = ws
+                            .m14_traces
+                            .iter()
+                            .filter_map(|v| {
+                                serde_json::from_value::<PersistedTraceOverlay>(v.clone()).ok()
+                            })
+                            .find(|ov| ov.trace_id == *tid)
+                            .ok_or_else(|| format!("Trace ID '{tid}' not found in workspace."))?;
+                        total_trace_unlifted += found.trace.unlifted_steps;
+                        traces.push(found.trace);
+                    }
+                } else if !args.input_sets.is_empty() {
+                    let analysis = analysis_for_addr(ws, document, addr);
+                    let budget = args.max_steps.unwrap_or(50_000).clamp(1, 200_000);
+                    let mem_seeds = parse_mem_seeds(&args.memory)?;
+                    let sha = analysis.hash.clone();
+                    let mut recorded_overlays = Vec::new();
+                    for (idx, reg_json) in args.input_sets.iter().enumerate() {
+                        let reg_map = parse_reg_map(reg_json)?;
+                        let tid = format!("devirt_0x{addr:X}_{}", idx + 1);
+                        let (tr, _) = record_function_trace(
+                            analysis, addr, &tid, &reg_map, &mem_seeds, budget,
+                        )?;
+                        total_trace_unlifted += tr.unlifted_steps;
+                        let hs = analyze_trace_hotspots(&tr);
+                        recorded_overlays.push(PersistedTraceOverlay {
+                            trace_id: tid,
+                            input_sha256: sha.clone(),
+                            mapping_revision: 0,
+                            hotspots: hs,
+                            trace: tr.clone(),
+                        });
+                        traces.push(tr);
+                    }
+                    for ov in &recorded_overlays {
+                        upsert_trace_overlay(ws, ov)?;
+                    }
+                } else {
+                    for item in &ws.m14_traces {
+                        if let Ok(ov) =
+                            serde_json::from_value::<PersistedTraceOverlay>(item.clone())
+                            && ov.trace.function_addr == addr
+                        {
+                            total_trace_unlifted += ov.trace.unlifted_steps;
+                            traces.push(ov.trace);
+                        }
+                    }
+                    if traces.is_empty() {
+                        let analysis = analysis_for_addr(ws, document, addr);
+                        let budget = args.max_steps.unwrap_or(50_000).clamp(1, 200_000);
+                        let tid = format!("devirt_0x{addr:X}_default");
+                        let reg_map = parse_reg_map(&args.regs)?;
+                        let mem_seeds = parse_mem_seeds(&args.memory)?;
+                        let sha = analysis.hash.clone();
+                        let (tr, _) = record_function_trace(
+                            analysis, addr, &tid, &reg_map, &mem_seeds, budget,
+                        )?;
+                        total_trace_unlifted += tr.unlifted_steps;
+                        let hs = analyze_trace_hotspots(&tr);
+                        let ov = PersistedTraceOverlay {
+                            trace_id: tid,
+                            input_sha256: sha,
+                            mapping_revision: 0,
+                            hotspots: hs,
+                            trace: tr.clone(),
+                        };
+                        upsert_trace_overlay(ws, &ov)?;
+                        traces.push(tr);
+                    }
+                }
+                let analysis = analysis_for_addr(ws, document, addr);
+                let res = devirtualize_from_traces_verified(
+                    analysis,
+                    addr,
+                    &traces,
+                    &extra_verify,
+                    input_reg_filter,
+                    &cfg,
+                )?;
+                (res, traces, total_trace_unlifted, None)
+            };
+
+            let analysis = analysis_for_addr(ws, document, addr);
+            let func_name = analysis
+                .function(addr)
+                .map_or_else(|| format!("sub_{addr:x}"), |f| f.name.clone());
+            if args.verify_equivalence == Some(false) {
+                devirt_res.equivalence_checks.clear();
+                devirt_res.all_equivalent = true;
+            }
+            let decomp = decompile_zir_function(analysis, &devirt_res.devirt_zir, Some(types))?;
+            let lines = serde_json::to_value(DecompileLines {
+                lines: &decomp.pseudocode.lines,
+                layout: &analysis.layout,
+            })
+            .map_err(|e| e.to_string())?;
+            let equiv_unlifted: u64 = devirt_res
+                .equivalence_checks
+                .iter()
+                .map(|c| c.unlifted_steps)
+                .sum();
+            let total_unlifted = total_trace_unlifted.max(equiv_unlifted);
+
+            let response = json!({
+                "action": "devirt",
+                "address": format!("0x{addr:X}"),
+                "function": func_name,
+                "traces_used": traces.iter().map(|t| t.trace_id.as_str()).collect::<Vec<_>>(),
+                "explored_paths": explored_paths,
+                "vm_structure": devirt_res.vm_structure,
+                "deobf_report": devirt_res.deobf_report,
+                "signature": decomp.signature,
+                "lines": lines,
+                "equivalence_checks": devirt_res.equivalence_checks,
+                "all_equivalent": devirt_res.all_equivalent,
+                "unlifted_steps": total_unlifted,
+            });
+            ws.m14_deobf_overlays.insert(addr, response.clone());
+            Ok(response)
+        }
+        "unpack" => {
+            let analysis = &document.analysis;
+            let stop_address = args
+                .stop_address
+                .as_deref()
+                .map(evidence::address)
+                .transpose()?;
+            let mut api_stubs = BTreeMap::new();
+            for st in &args.api_stubs {
+                let va = evidence::address(&st.address)?;
+                api_stubs.insert(va, (st.library.clone(), st.symbol.clone()));
+            }
+            let cfg = UnpackConfig {
+                start_address: resolved_addr,
+                stop_address,
+                max_steps: args.max_steps.unwrap_or(150_000).clamp(1, 500_000),
+                registers: parse_reg_map(&args.regs)?,
+                api_stubs,
+                resolver_va: None,
+            };
+            let unpack_res = unpack_binary_via_emu(analysis, &cfg)?;
+            let max_stages = args.max_stages.unwrap_or(16).clamp(1, 64);
+            let stages = unpack_res.wx_transitions.len().min(max_stages);
+
+            let mut rebuild_report = None;
+            let mut mounted_image_id = None;
+            let mut mounted_name = None;
+            let mut mounted_oep = None;
+            let mut oep_function = None;
+            let mut output_written = None;
+
+            if let Some(out_str) = args.output.as_deref() {
+                let (rebuilt_bytes, report) = rebuild_unpacked_binary(
+                    &analysis.bytes,
+                    &analysis.layout,
+                    &unpack_res.memory_overlay,
+                    unpack_res.oep,
+                    &unpack_res.recovered_imports,
+                )?;
+                let out_path = Path::new(out_str);
+                if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed creating output directory: {e}"))?;
+                }
+                std::fs::write(out_path, &rebuilt_bytes).map_err(|e| {
+                    format!(
+                        "Failed writing rebuilt binary '{}': {e}",
+                        out_path.display()
+                    )
+                })?;
+                rebuild_report = Some(report);
+                output_written = Some(out_str.to_owned());
+
+                if args.mount.unwrap_or(false) {
+                    let img_id = ws.mount_file(out_path, None)?;
+                    mounted_image_id = Some(img_id);
+                    if let Some(img) = ws.image_mut(img_id) {
+                        mounted_name = Some(img.meta.name.clone());
+                        let rebased_oep = img.analysis.layout.entry.unwrap_or(unpack_res.oep);
+                        mounted_oep = Some(format!("0x{rebased_oep:X}"));
+                        if img.analysis.function(rebased_oep).is_none() {
+                            let _ = img.analysis.define_code(
+                                rebased_oep,
+                                512,
+                                Some(format!("oep_0x{:x}", unpack_res.oep)),
+                            );
+                        }
+                        img.analysis.ensure_function_decoded(rebased_oep);
+                        oep_function = img.analysis.function(rebased_oep).map(|f| f.name.clone());
+                    }
+                }
+            }
+
+            let response = json!({
+                "action": "unpack",
+                "start_address": resolved_addr.or(analysis.layout.entry).map(|a| format!("0x{a:X}")),
+                "oep": format!("0x{:X}", unpack_res.oep),
+                "oep_dec": unpack_res.oep,
+                "mounted_oep": mounted_oep,
+                "stages": stages,
+                "wx_transitions": unpack_res.wx_transitions,
+                "memory_snapshots": unpack_res.snapshots,
+                "recovered_imports": unpack_res.recovered_imports,
+                "recovered_strings": unpack_res.recovered_strings.iter().map(|(a, s)| json!({
+                    "address": format!("0x{a:X}"),
+                    "text": s,
+                })).collect::<Vec<_>>(),
+                "pre_unpack_entropy": unpack_res.pre_unpack_entropy,
+                "post_unpack_entropy": unpack_res.post_unpack_entropy,
+                "written_ranges_count": unpack_res.written_ranges.len(),
+                "modified_bytes_count": unpack_res.memory_overlay.len(),
+                "steps_executed": unpack_res.steps_executed,
+                "unlifted_steps": unpack_res.unlifted_steps,
+                "stop_reason": unpack_res.stop_reason,
+                "return_value": unpack_res.return_value,
+                "rebuild_report": rebuild_report,
+                "output": output_written,
+                "mounted_image_id": mounted_image_id,
+                "mounted_name": mounted_name,
+                "oep_function": oep_function,
+            });
+            ws.m14_deobf_overlays
+                .insert(unpack_res.oep, response.clone());
+            Ok(response)
+        }
+        other => Err(format!(
+            "Unknown zeus_deobf action '{other}'. Use 'mba_simplify', 'prove', 'deobfuscate', 'trace_record', 'trace_import', 'trace_list', 'devirt', or 'unpack'."
+        )),
     }
 }

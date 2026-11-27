@@ -529,6 +529,7 @@ const TOOLS: &[&str] = &[
     "zeus_workspace",
     "zeus_dsc",
     "zeus_managed",
+    "zeus_deobf",
 ];
 
 fn tools_list(can_save: bool) -> Vec<Value> {
@@ -737,6 +738,8 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "range_page": page,
                 "virtual_page": page,
                 "type_pack": {"type": "string", "description": "Local, target-compatible type pack to use for this decompilation."},
+                "deobfuscate": {"type": "boolean", "default": false, "description": "Enable Phase M14 MBA, opaque-predicate, CFF unflattening, and indirect-branch passes."},
+                "smt_solver": {"type": "string", "description": "Optional external SMT-LIB2 solver binary path (e.g. /opt/homebrew/bin/z3)."},
             }),
             &["location"],
             true,
@@ -998,6 +1001,69 @@ fn tools_list(can_save: bool) -> Vec<Value> {
             &["action"],
             false,
         ),
+        tool(
+            "zeus_deobf",
+            "Adversarial deobfuscation, MBA simplification, bitvector SMT theorem proving, trace recording/import, VM devirtualization, and W^X self-modifying binary unpacking/rebuilding (all traces and overlays persist to .zeusdb).",
+            json!({
+                "action": {"enum": ["mba_simplify", "prove", "deobfuscate", "trace_record", "trace_import", "trace_list", "devirt", "unpack"]},
+                "location": location,
+                "expr": {"type": "string"},
+                "width_bits": {"type": "integer", "minimum": 1, "maximum": 64},
+                "assumptions": {"type": "array", "items": {"type": "string"}},
+                "smt_solver": {"type": "string"},
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": 500000},
+                "max_blocks": {"type": "integer", "minimum": 1, "maximum": 10000},
+                "enable_mba": {"type": "boolean"},
+                "enable_bcf": {"type": "boolean"},
+                "enable_cff": {"type": "boolean"},
+                "enable_indirect": {"type": "boolean"},
+                "emulate_strings": {"type": "boolean"},
+                "test_inputs": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                "trace_id": {"type": "string"},
+                "trace_ids": {"type": "array", "items": {"type": "string"}},
+                "format": {"enum": ["jsonl", "pc_list"]},
+                "path": {"type": "string"},
+                "data": {"type": "string"},
+                "regs": {"type": "object", "additionalProperties": true},
+                "memory": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "address": {"type": "string"},
+                            "hex": {"type": "string"}
+                        },
+                        "required": ["address", "hex"],
+                        "additionalProperties": false
+                    }
+                },
+                "input_sets": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                "input_regs": {"type": "array", "items": {"type": "string"}},
+                "stop_address": {"type": "string"},
+                "api_stubs": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "address": {"type": "string"},
+                            "library": {"type": "string"},
+                            "symbol": {"type": "string"}
+                        },
+                        "required": ["address", "library", "symbol"],
+                        "additionalProperties": false
+                    }
+                },
+                "output": {"type": "string"},
+                "mount": {"type": "boolean", "default": false},
+                "max_stages": {"type": "integer", "minimum": 1, "maximum": 16},
+                "verify_equivalence": {"type": "boolean", "default": true},
+                "auto_explore": {"type": "boolean", "default": false},
+                "max_paths": {"type": "integer", "minimum": 1, "maximum": 32},
+                "verify_inputs": {"type": "array", "items": {"type": "object", "additionalProperties": true}}
+            }),
+            &["action"],
+            false,
+        ),
     ];
     if can_save {
         tools.push(tool("zeus_save_findings", "Save a new project in the configured findings folder. The project holds this mapping and its draft notes.", json!({}), &[], false));
@@ -1229,6 +1295,97 @@ define token op(8) opc=(0,7);
             .expect("json");
         assert_eq!(relist["images_count"], 1);
         assert_eq!(relist["images"][0]["sha256"], doc.analysis.hash);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deobf_tool_is_registered_and_persists_traces_to_zeusdb() {
+        let listed = tools_list(false);
+        assert!(listed.iter().any(|t| t["name"] == "zeus_deobf"));
+        assert!(TOOLS.contains(&"zeus_deobf"));
+
+        let dir =
+            std::env::temp_dir().join(format!("zeus_deobf_agent_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let trace_path = dir.join("trace.jsonl");
+        let db_path = dir.join("deobf_agent.zeusdb");
+        std::fs::write(
+            &trace_path,
+            concat!(
+                "{\"step\":1,\"pc\":\"0x1000\",\"op\":\"branch_ind\",\"branch_target\":\"0x1100\"}\n",
+                "{\"step\":2,\"pc\":\"0x1000\",\"op\":\"branch_ind\",\"branch_target\":\"0x1200\"}\n",
+            ),
+        )
+        .expect("write trace jsonl");
+
+        let mut session = session::Session::new(Launch {
+            input: None,
+            output_dir: None,
+            raw: None,
+            kind: InputKind::Auto,
+        });
+
+        let mba = session
+            .call(
+                "zeus_deobf",
+                json!({"action": "mba_simplify", "expr": "(x ^ y) + 2 * (x & y)", "width_bits": 32}),
+                &mut |_| {},
+            )
+            .expect("mba_simplify")
+            .into_value()
+            .expect("json");
+        assert_eq!(mba["changed"], true);
+
+        let proved = session
+            .call(
+                "zeus_deobf",
+                json!({"action": "prove", "expr": "7 * y * y - 1 != x * x", "width_bits": 64}),
+                &mut |_| {},
+            )
+            .expect("prove")
+            .into_value()
+            .expect("json");
+        assert_eq!(proved["result"], "ProvenTrue");
+
+        let imp = session
+            .call(
+                "zeus_deobf",
+                json!({
+                    "action": "trace_import",
+                    "path": trace_path.to_string_lossy(),
+                    "format": "jsonl",
+                    "trace_id": "imported_vm_1"
+                }),
+                &mut |_| {},
+            )
+            .expect("trace_import")
+            .into_value()
+            .expect("json");
+        assert_eq!(imp["total_steps"], 2);
+
+        session
+            .call(
+                "zeus_workspace",
+                json!({"action": "save_project", "output": db_path.to_string_lossy()}),
+                &mut |_| {},
+            )
+            .expect("save_project");
+
+        let mut reopened = session::Session::new(Launch {
+            input: Some(db_path),
+            output_dir: None,
+            raw: None,
+            kind: InputKind::Project,
+        });
+        let list_res = reopened
+            .call("zeus_deobf", json!({"action": "trace_list"}), &mut |_| {})
+            .expect("trace_list")
+            .into_value()
+            .expect("json");
+        assert_eq!(list_res["traces_count"], 1);
+        assert_eq!(list_res["traces"][0]["trace_id"], "imported_vm_1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

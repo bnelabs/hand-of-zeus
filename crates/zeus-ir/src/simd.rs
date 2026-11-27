@@ -8,6 +8,9 @@ pub enum VectorOp {
     Equal(u8),
     SignedGreater(u8),
     Shuffle32(u8),
+    ShuffleLow16(u8),
+    ShuffleHigh16(u8),
+    UnpackLow(u8),
     And,
     Or,
     Xor,
@@ -25,6 +28,9 @@ impl VectorOp {
             Self::Equal(bytes) => format!("vector_cmpeq_u{}", bytes * 8),
             Self::SignedGreater(bytes) => format!("vector_cmpgt_i{}", bytes * 8),
             Self::Shuffle32(selectors) => format!("vector_shuffle_u32_{selectors:02x}"),
+            Self::ShuffleLow16(selectors) => format!("vector_shuffle_low_u16_{selectors:02x}"),
+            Self::ShuffleHigh16(selectors) => format!("vector_shuffle_high_u16_{selectors:02x}"),
+            Self::UnpackLow(bytes) => format!("vector_unpack_low_u{}", bytes * 8),
             Self::And => "vector_and".into(),
             Self::Or => "vector_or".into(),
             Self::Xor => "vector_xor".into(),
@@ -53,6 +59,44 @@ impl VectorOp {
                     let source = (selectors >> (2 * lane)) & 3;
                     packed |=
                         ((a >> (32 * u32::from(source))) & u128::from(u32::MAX)) << (32 * lane);
+                }
+                packed
+            }
+            Self::ShuffleLow16(selectors) => {
+                if size != 16 {
+                    return None;
+                }
+                let mut packed = a & !u128::from(u64::MAX);
+                for lane in 0..4u32 {
+                    let source = u32::from((selectors >> (2 * lane)) & 3);
+                    packed |= ((a >> (16 * source)) & 0xFFFF) << (16 * lane);
+                }
+                packed
+            }
+            Self::ShuffleHigh16(selectors) => {
+                if size != 16 {
+                    return None;
+                }
+                let mut packed = a & u128::from(u64::MAX);
+                for lane in 0..4u32 {
+                    let source = 4 + u32::from((selectors >> (2 * lane)) & 3);
+                    packed |= ((a >> (16 * source)) & 0xFFFF) << (16 * (4 + lane));
+                }
+                packed
+            }
+            Self::UnpackLow(bytes) => {
+                if !matches!(bytes, 1 | 2 | 4 | 8) || !size.is_multiple_of(u16::from(bytes) * 2) {
+                    return None;
+                }
+                let bits = u32::from(bytes) * 8;
+                let lane_mask = mask(bits);
+                let half_lanes = width / (bits * 2);
+                let mut packed = 0u128;
+                for i in 0..half_lanes {
+                    let la = (a >> (i * bits)) & lane_mask;
+                    let lb = (b >> (i * bits)) & lane_mask;
+                    packed |= la << ((2 * i) * bits);
+                    packed |= lb << ((2 * i + 1) * bits);
                 }
                 packed
             }
@@ -118,5 +162,21 @@ impl VectorOp {
             }
         };
         Some(packed & mask(width))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse2_byte_splat_sequence_broadcasts_lane_zero() {
+        let mut v = 0x5Au128;
+        v = VectorOp::UnpackLow(1).evaluate(v, v, 16).unwrap();
+        assert_eq!(v & 0xFFFF, 0x5A5A);
+        v = VectorOp::ShuffleLow16(0).evaluate(v, 0, 16).unwrap();
+        assert_eq!(v & 0xFFFF_FFFF_FFFF_FFFF, 0x5A5A_5A5A_5A5A_5A5A);
+        v = VectorOp::Shuffle32(0x44).evaluate(v, 0, 16).unwrap();
+        assert_eq!(v, 0x5A5A_5A5A_5A5A_5A5A_5A5A_5A5A_5A5A_5A5A);
     }
 }

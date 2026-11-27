@@ -1,12 +1,15 @@
 pub mod arm64;
+pub mod deobf;
 pub mod frame;
 pub mod ir;
 pub mod lift;
+pub mod mba;
 pub mod middle;
 pub mod opt;
 pub mod range;
 pub mod simd;
 pub mod sleigh;
+pub mod smt;
 pub mod ssa;
 pub mod structured;
 pub mod x86;

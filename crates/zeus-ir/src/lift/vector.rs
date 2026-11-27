@@ -184,22 +184,10 @@ pub(super) fn x86(
         name,
         "movdqa" | "movdqu" | "movaps" | "movups" | "movapd" | "movupd"
     );
-    let (destination, lhs, rhs, shuffle) = match operands {
-        [destination, source, selectors] if name == "pshufd" => {
-            let Some(selectors) = immediate(selectors).and_then(|value| u8::try_from(value).ok())
-            else {
-                return false;
-            };
-            (
-                *destination,
-                None,
-                *source,
-                Some(VectorOp::Shuffle32(selectors)),
-            )
-        }
-        [destination, source] if !vex || moves => (*destination, Some(*destination), *source, None),
-        [destination, lhs, rhs] if vex && !moves => (*destination, Some(*lhs), *rhs, None),
-        _ => return false,
+    let scalar_move_bytes = match name {
+        "movd" => Some(4u16),
+        "movq" => Some(8u16),
+        _ => None,
     };
     let register = |operand: &str| {
         let (bytes, index) = operand
@@ -210,6 +198,117 @@ pub(super) fn x86(
         (index.parse::<u8>().ok()? < limit)
             .then(|| parse_atom(arch, operand))
             .filter(|node| node.size == bytes)
+    };
+    if let (Some(elem_bytes), [dst_op, src_op]) = (scalar_move_bytes, operands)
+        && (register(dst_op).is_some() || register(src_op).is_some())
+    {
+        if dst_op.contains('[') {
+            let Some(src_vec) = register(src_op) else {
+                return false;
+            };
+            let (pointer, _) = mem_expr_ir(
+                arch,
+                address,
+                seq,
+                dst_op,
+                instruction.data_target,
+                frame,
+                out,
+            );
+            let trunc = next_temp(address, seq, elem_bytes);
+            out.push(ZirInsn {
+                address,
+                op: Op::Trunc,
+                output: Some(trunc.clone()),
+                inputs: vec![src_vec],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address,
+                op: Op::Store,
+                output: None,
+                inputs: vec![pointer, trunc],
+                note: None,
+            });
+            return true;
+        }
+        if let Some(mut dst_vec) = register(dst_op) {
+            let right = if src_op.contains('[') {
+                let (pointer, _) = mem_expr_ir(
+                    arch,
+                    address,
+                    seq,
+                    src_op,
+                    instruction.data_target,
+                    frame,
+                    out,
+                );
+                let loaded = next_temp(address, seq, elem_bytes);
+                out.push(ZirInsn {
+                    address,
+                    op: Op::Load,
+                    output: Some(loaded.clone()),
+                    inputs: vec![pointer],
+                    note: None,
+                });
+                loaded
+            } else if let Some(src_vec) = register(src_op) {
+                let trunc = next_temp(address, seq, elem_bytes);
+                out.push(ZirInsn {
+                    address,
+                    op: Op::Trunc,
+                    output: Some(trunc.clone()),
+                    inputs: vec![src_vec],
+                    note: None,
+                });
+                trunc
+            } else {
+                let mut gpr = parse_atom(arch, src_op);
+                gpr.size = elem_bytes;
+                gpr
+            };
+            if vex {
+                dst_vec.size = 32;
+            }
+            out.push(ZirInsn {
+                address,
+                op: Op::ZExt,
+                output: Some(dst_vec),
+                inputs: vec![right],
+                note: None,
+            });
+            return true;
+        }
+        if let Some(src_vec) = register(src_op) {
+            let mut gpr = parse_atom(arch, dst_op);
+            gpr.size = elem_bytes;
+            out.push(ZirInsn {
+                address,
+                op: Op::Trunc,
+                output: Some(gpr),
+                inputs: vec![src_vec],
+                note: None,
+            });
+            return true;
+        }
+    }
+    let (destination, lhs, rhs, shuffle) = match operands {
+        [destination, source, selectors] if matches!(name, "pshufd" | "pshuflw" | "pshufhw") => {
+            let Some(selectors) = immediate(selectors).and_then(|value| u8::try_from(value).ok())
+            else {
+                return false;
+            };
+            let op = match name {
+                "pshufd" => VectorOp::Shuffle32(selectors),
+                "pshuflw" => VectorOp::ShuffleLow16(selectors),
+                "pshufhw" => VectorOp::ShuffleHigh16(selectors),
+                _ => unreachable!(),
+            };
+            (*destination, None, *source, Some(op))
+        }
+        [destination, source] if !vex || moves => (*destination, Some(*destination), *source, None),
+        [destination, lhs, rhs] if vex && !moves => (*destination, Some(*lhs), *rhs, None),
+        _ => return false,
     };
     let Some(width) = register(destination)
         .or_else(|| register(rhs))
@@ -264,6 +363,10 @@ pub(super) fn x86(
             "pcmpgtw" => VectorOp::SignedGreater(2),
             "pcmpgtd" => VectorOp::SignedGreater(4),
             "pcmpgtq" => VectorOp::SignedGreater(8),
+            "punpcklbw" => VectorOp::UnpackLow(1),
+            "punpcklwd" => VectorOp::UnpackLow(2),
+            "punpckldq" => VectorOp::UnpackLow(4),
+            "punpcklqdq" => VectorOp::UnpackLow(8),
             "pand" | "andps" | "andpd" => VectorOp::And,
             "por" | "orps" | "orpd" => VectorOp::Or,
             "pxor" | "xorps" | "xorpd" => VectorOp::Xor,

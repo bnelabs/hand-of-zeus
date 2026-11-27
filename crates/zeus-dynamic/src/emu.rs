@@ -382,6 +382,14 @@ pub struct ZirEmulator {
     heap_cursor: u64,
     unlifted_steps: u64,
     step_count: u64,
+    pub record_detailed_trace: bool,
+    pub detailed_events: Vec<crate::trace::TraceEvent>,
+    pub track_wx_unpack: bool,
+    pub wx_transitions: Vec<crate::unpack::WxTransition>,
+    pub memory_snapshots: Vec<crate::unpack::MemoryTimelineSnapshot>,
+    pub recorded_unpack_imports: Vec<zeus_formats::rebuild::RecoveredImport>,
+    pub include_stack_strings: bool,
+    wx_executed_written: BTreeSet<u64>,
 }
 
 fn stack_register(arch: Architecture) -> &'static str {
@@ -464,6 +472,14 @@ impl ZirEmulator {
             heap_cursor: DEFAULT_HEAP_BASE,
             unlifted_steps: 0,
             step_count: 0,
+            record_detailed_trace: false,
+            detailed_events: Vec::new(),
+            track_wx_unpack: false,
+            wx_transitions: Vec::new(),
+            memory_snapshots: Vec::new(),
+            recorded_unpack_imports: Vec::new(),
+            include_stack_strings: false,
+            wx_executed_written: BTreeSet::new(),
         }
     }
 
@@ -578,6 +594,9 @@ impl ZirEmulator {
             }
             self.ram_overlay.insert(addr, b);
             self.written_addrs.insert(addr);
+            if self.track_wx_unpack {
+                self.wx_executed_written.remove(&addr);
+            }
             wrote_ram = true;
         }
         if wrote_ram {
@@ -2409,9 +2428,8 @@ impl ZirEmulator {
                 runtime
                     .memory
                     .page_is_executable(target, emu.stack_base, emu.heap_cursor)
-            }) || (windows.is_none()
-                && posix.is_none()
-                && emu.written_addrs.contains(&target))
+            }) || (emu.track_wx_unpack && emu.written_addrs.contains(&target))
+                || (windows.is_none() && posix.is_none() && emu.written_addrs.contains(&target))
             {
                 Some(true)
             } else {
@@ -2432,7 +2450,8 @@ impl ZirEmulator {
                 .as_ref()
                 .is_some_and(|space| space.active_bank_at(address).is_some());
             let raw_smc =
-                windows.is_none() && posix.is_none() && emu.written_addrs.contains(&address);
+                (windows.is_none() && posix.is_none() && emu.written_addrs.contains(&address))
+                    || (emu.track_wx_unpack && emu.written_addrs.contains(&address));
             let overridden = windows.is_some_and(|r| r.memory.is_overridden(address))
                 || posix.is_some_and(|r| r.memory.is_overridden(address));
             let stale = funcs.get(&address).is_some_and(|loaded| {
@@ -2996,8 +3015,12 @@ impl ZirEmulator {
                         }
                     }
                     self.cpu.pc = insn.address;
-                    if let Err(stop) =
-                        self.check_win_access(insn.address, 1, windows_seh::WinAccess::Execute)
+                    if self.track_wx_unpack {
+                        self.maybe_record_wx(last_insn_addr.unwrap_or(cur_func_addr), insn.address);
+                    }
+                    if !(self.track_wx_unpack && self.written_addrs.contains(&insn.address))
+                        && let Err(stop) =
+                            self.check_win_access(insn.address, 1, windows_seh::WinAccess::Execute)
                     {
                         if let Some(runtime) = windows {
                             let Some((code, address, arguments)) = fault_info(&stop) else {
@@ -4380,6 +4403,27 @@ impl ZirEmulator {
                     continue;
                 }
 
+                if self.track_wx_unpack {
+                    self.maybe_record_wx(last_insn_addr.unwrap_or(cur_func_addr), insn.address);
+                }
+                let trace_mem = if self.record_detailed_trace {
+                    match insn.op {
+                        Op::Load => Some((
+                            insn.inputs
+                                .first()
+                                .map(|n| self.resolve_address(n))
+                                .unwrap_or(0),
+                            false,
+                        )),
+                        Op::Store if insn.inputs.len() >= 2 => {
+                            Some((self.resolve_address(&insn.inputs[0]), true))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
                 let cur_func = &funcs[&cur_func_addr];
                 match self.exec_insn(&cur_func.code, block_id, &insn, &cur_func.blocks) {
                     StepControl::Next
@@ -4391,8 +4435,26 @@ impl ZirEmulator {
                             insn.address
                         ));
                     }
-                    StepControl::Next => insn_idx += 1,
+                    StepControl::Next => {
+                        if self.record_detailed_trace {
+                            self.push_detailed_trace_event(&insn, trace_mem, None, None);
+                        }
+                        insn_idx += 1;
+                    }
                     StepControl::JumpBlock(next) => {
+                        let bt = funcs[&cur_func_addr]
+                            .code
+                            .blocks
+                            .get(next)
+                            .map(|b| b.start_address);
+                        let taken = if insn.op == Op::CBranch {
+                            Some(insn.inputs.get(1).is_some_and(|t| bt == Some(t.offset)))
+                        } else {
+                            None
+                        };
+                        if self.record_detailed_trace {
+                            self.push_detailed_trace_event(&insn, trace_mem, bt, taken);
+                        }
                         if matches!(insn.op, Op::Branch | Op::CBranch | Op::BranchInd) {
                             last_insn_addr = None;
                         }
@@ -5316,7 +5378,27 @@ impl ZirEmulator {
             _ => self.get_reg(self.return_register_name()),
         };
         let written_ranges = self.extract_written_ranges();
-        let recovered_strings = recover_strings_from_ranges(&written_ranges);
+        let mut recovered_strings = recover_strings_from_ranges(&written_ranges);
+        if self.include_stack_strings {
+            let mut stack_ranges: Vec<(u64, Vec<u8>)> = Vec::new();
+            let lo = self.stack_base.saturating_sub(0x10_000);
+            let hi = self.stack_base.saturating_add(0x10_000);
+            for &addr in self.written_addrs.range(lo..=hi) {
+                let byte = self.ram_overlay.get(&addr).copied().unwrap_or(0);
+                if let Some((start, buf)) = stack_ranges.last_mut()
+                    && start.wrapping_add(buf.len() as u64) == addr
+                {
+                    buf.push(byte);
+                } else {
+                    stack_ranges.push((addr, vec![byte]));
+                }
+            }
+            for (addr, s) in recover_strings_from_ranges(&stack_ranges) {
+                if s.len() >= 6 && !recovered_strings.iter().any(|(_, existing)| existing == &s) {
+                    recovered_strings.push((addr, s));
+                }
+            }
+        }
         EmuResult {
             stop_reason,
             final_state: self.cpu.clone(),
@@ -5350,6 +5432,105 @@ impl ZirEmulator {
             ranges.push((addr, vec![byte]));
         }
         ranges
+    }
+
+    pub fn ram_overlay_snapshot(&self) -> BTreeMap<u64, u8> {
+        self.ram_overlay.clone()
+    }
+
+    pub(crate) fn read_int_for_shadow(&self, address: u64, size: u16) -> u64 {
+        self.read_int(address, size)
+    }
+
+    fn maybe_record_wx(&mut self, from_pc: u64, to_pc: u64) {
+        if !self.written_addrs.contains(&to_pc) || self.wx_executed_written.contains(&to_pc) {
+            return;
+        }
+        let mut start = to_pc;
+        while start > 0 && self.written_addrs.contains(&(start - 1)) {
+            start -= 1;
+        }
+        let mut end = to_pc.saturating_add(1);
+        while self.written_addrs.contains(&end) {
+            self.wx_executed_written.insert(end);
+            end = end.saturating_add(1);
+        }
+        for addr in start..=to_pc {
+            self.wx_executed_written.insert(addr);
+        }
+        let stage = self.wx_transitions.len() + 1;
+        self.wx_transitions.push(crate::unpack::WxTransition {
+            stage,
+            step: self.step_count,
+            from_pc,
+            to_pc,
+            written_region_start: start,
+            written_region_size: (end - start) as usize,
+        });
+        let written_ranges = self
+            .extract_written_ranges()
+            .into_iter()
+            .map(|(a, buf)| (a, buf.len()))
+            .collect();
+        self.memory_snapshots
+            .push(crate::unpack::MemoryTimelineSnapshot {
+                stage,
+                step: self.step_count,
+                pc: to_pc,
+                overlay_bytes: self.ram_overlay.len(),
+                written_ranges,
+            });
+    }
+
+    fn push_detailed_trace_event(
+        &mut self,
+        insn: &ZirInsn,
+        trace_mem: Option<(u64, bool)>,
+        branch_target: Option<u64>,
+        branch_taken: Option<bool>,
+    ) {
+        if self.detailed_events.len() >= 50_000 {
+            return;
+        }
+        let prev_pc = self.detailed_events.last().map(|e| e.pc);
+        let regs_snapshot = if prev_pc != Some(insn.address) || branch_target.is_some() {
+            self.cpu.registers.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let (dst_reg, dst_val) = match &insn.output {
+            Some(out) if out.space == Space::Register => {
+                let name = out.name.clone().unwrap_or_default();
+                let val = self.read_var(out);
+                (Some(name), Some(val))
+            }
+            _ => (None, None),
+        };
+        let (mem_addr, mem_val, is_mem_write) = match trace_mem {
+            Some((addr, true)) => {
+                let sz = insn.inputs.get(1).map_or(8, |v| v.size);
+                (Some(addr), Some(self.read_int(addr, sz)), true)
+            }
+            Some((addr, false)) => {
+                let sz = insn.output.as_ref().map_or(8, |v| v.size);
+                (Some(addr), Some(self.read_int(addr, sz)), false)
+            }
+            None => (None, None, false),
+        };
+        self.detailed_events.push(crate::trace::TraceEvent {
+            step: self.step_count,
+            pc: insn.address,
+            op: format!("{:?}", insn.op),
+            insn_text: insn.note.clone(),
+            dst_reg,
+            dst_val,
+            mem_addr,
+            mem_val,
+            is_mem_write,
+            branch_target,
+            branch_taken,
+            regs_snapshot,
+        });
     }
 }
 
@@ -5520,6 +5701,46 @@ pub fn emulate_workspace_function_with_setup(
     }
     setup(&mut emu);
     emu.run_with_workspace_images(root, &[], extra, address, 16, false)
+}
+
+/// Emulate a function inside `analysis` with caller-provided setup and extraction hooks.
+#[allow(clippy::too_many_arguments)]
+pub fn emulate_analysis_with_hooks<T>(
+    analysis: &Analysis,
+    address: u64,
+    initial_regs: &BTreeMap<String, u64>,
+    initial_mem: &[(u64, Vec<u8>)],
+    max_steps: u64,
+    initialize_executable: bool,
+    setup: impl FnOnce(&mut ZirEmulator),
+    extract: impl FnOnce(&mut ZirEmulator) -> T,
+) -> Result<(EmuResult, T), String> {
+    let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
+    let mut emu = ZirEmulator::new(analysis.layout.architecture, analysis.layout.endian)
+        .with_address_space(space)
+        .with_max_steps(max_steps);
+    if analysis.layout.format == "PE" && analysis.layout.architecture == Architecture::X86_64 {
+        emu.set_reg("rsp", DEFAULT_STACK_BASE - 8);
+    }
+    emu.register_builtin_libc_stubs(analysis);
+    for (reg, &val) in initial_regs {
+        emu.set_reg(reg, val);
+    }
+    for (addr, data) in initial_mem {
+        emu.seed_memory(*addr, data);
+        if !data.is_empty() {
+            let start = *addr & !0xfff;
+            let end = addr
+                .saturating_add(data.len() as u64)
+                .next_multiple_of(0x1000)
+                .max(start.saturating_add(0x1000));
+            emu.win_extra_rw.push(start..end);
+        }
+    }
+    setup(&mut emu);
+    let res = emu.run_with_images(analysis, &[], address, 16, initialize_executable)?;
+    let extra = extract(&mut emu);
+    Ok((res, extra))
 }
 
 fn emulate_with_images(
@@ -6426,5 +6647,42 @@ mod tests {
         assert!(mem.is_code_dirty(page));
         assert!(mem.code_epoch() >= 2);
         drop(analysis);
+    }
+
+    #[test]
+    fn x86_64_sse2_byte_splat_and_pxor_executes_with_zero_unlifted() {
+        // Clang -O2 byte-splat pattern:
+        //   mov edx, 0x5a        -> ba 5a 00 00 00
+        //   movd xmm0, edx       -> 66 0f 6e c2
+        //   punpcklbw xmm0, xmm0 -> 66 0f 60 c0
+        //   pshuflw xmm0, xmm0,0 -> f2 0f 70 c0 00
+        //   pshufd xmm0, xmm0, 0 -> 66 0f 70 c0 00
+        //   movq rax, xmm0       -> 66 48 0f 7e c0
+        //   ret                  -> c3
+        let code: [u8; 29] = [
+            0xba, 0x5a, 0x00, 0x00, 0x00, 0x66, 0x0f, 0x6e, 0xc2, 0x66, 0x0f, 0x60, 0xc0, 0xf2,
+            0x0f, 0x70, 0xc0, 0x00, 0x66, 0x0f, 0x70, 0xc0, 0x00, 0x66, 0x48, 0x0f, 0x7e, 0xc0,
+            0xc3,
+        ];
+        let mut raw = zeus_core::arch::Layout::new("Raw", Architecture::X86_64, Endian::Little, 64);
+        raw.slice = 0..code.len();
+        raw.entry = Some(0x1000);
+        raw.sections.push(zeus_core::arch::Section {
+            group: "TEXT".into(),
+            name: ".text".into(),
+            address: 0x1000,
+            size: code.len() as u64,
+            offset: 0,
+            file_size: code.len(),
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        let mut analysis = Analysis::with_layout(Arc::from(&code[..]), raw, &mut |_| {});
+        assert!(analysis.define_code(0x1000, 16, Some("sse2_splat".into())));
+        let res = emulate_analysis_function(&analysis, 0x1000, &BTreeMap::new(), &[], 1_000)
+            .expect("emulate sse2_splat");
+        assert_eq!(res.unlifted_steps, 0);
+        assert_eq!(res.return_value, 0x5a5a_5a5a_5a5a_5a5a);
     }
 }

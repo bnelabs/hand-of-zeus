@@ -15,7 +15,8 @@ mod switches;
 mod value_flow;
 
 pub use ssa_decompile::{
-    LocalVarInfo, LocalVarOverride, SsaDecompileResult, decompile_ssa, decompile_ssa_with_overrides,
+    LocalVarInfo, LocalVarOverride, SsaDecompileResult, decompile_ssa, decompile_ssa_with_deobf,
+    decompile_ssa_with_overrides, decompile_zir_function,
 };
 
 use lift::{condition, lower};

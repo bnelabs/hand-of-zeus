@@ -6,4 +6,5 @@ pub mod demangle;
 pub mod dsc;
 pub mod metadata;
 pub mod patch_export;
+pub mod rebuild;
 pub mod swift_demangle;

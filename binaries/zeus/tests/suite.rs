@@ -64,6 +64,7 @@ fn cli_tools_exposes_all_suite_tools() {
         "zeus_workspace",
         "zeus_dsc",
         "zeus_managed",
+        "zeus_deobf",
     ];
     for expected in expected_tools {
         assert!(names.contains(&expected), "missing tool {expected}");

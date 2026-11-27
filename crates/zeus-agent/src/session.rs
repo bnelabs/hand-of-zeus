@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    io::Read,
     path::Path,
     rc::Rc,
     sync::Arc,
@@ -14,8 +15,10 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use zeus_analysis::{
-    analysis::Graph,
+    analysis::{Analysis, Graph},
     document::{Document, Selection, file_title},
+    dsc_loader::DscSession,
+    workspace::Workspace,
 };
 use zeus_core::{
     ByteSource,
@@ -23,6 +26,7 @@ use zeus_core::{
     db::ZeusDb,
     patch::PatchLayer,
     project::{self, Annotation},
+    workspace::ImageOrigin,
 };
 use zeus_decompiler::{self as decompiler, Pseudocode, SsaDecompileResult};
 use zeus_firmware::Mapping;
@@ -112,6 +116,8 @@ struct Stage {
 
 struct Case {
     document: Arc<Document>,
+    workspace: Workspace,
+    dsc: Option<Arc<DscSession>>,
     original_bytes: ByteSource,
     original: Selection,
     revision: u64,
@@ -339,7 +345,7 @@ impl Session {
                 let args: suite_tools::EmulateArgs = inputs(arguments)?;
                 let addr = case.resolve(&args.location)?;
                 case.prepare_function(addr);
-                suite_tools::run_emulate(&case.document, addr, args)
+                suite_tools::run_emulate_workspace(&case.workspace, &case.document, addr, args)
             }
             "zeus_taint" => {
                 stage("analyze_taint");
@@ -375,8 +381,35 @@ impl Session {
             }
             "zeus_metadata" => {
                 stage("read_runtime_metadata");
-                inputs::<Empty>(arguments)?;
-                suite_tools::run_metadata(&case.document)
+                let args: suite_tools::MetadataArgs = inputs(arguments)?;
+                suite_tools::run_metadata_workspace(&case.workspace, &case.document, args)
+            }
+            "zeus_workspace" => {
+                stage("manage_workspace");
+                let args: suite_tools::WorkspaceArgs = inputs(arguments)?;
+                let result = suite_tools::run_workspace(
+                    &mut case.workspace,
+                    &mut case.document,
+                    &case.draft.notes,
+                    args,
+                    stage,
+                )?;
+                case.cached_code = None;
+                case.cached_ssa.clear();
+                Ok(result)
+            }
+            "zeus_dsc" => {
+                stage("inspect_dyld_shared_cache");
+                let args: suite_tools::DscArgs = inputs(arguments)?;
+                let dsc = case
+                    .dsc
+                    .as_deref()
+                    .ok_or("No Apple dyld_shared_cache is opened in this session.")?;
+                let result =
+                    suite_tools::run_dsc(dsc, &mut case.workspace, &mut case.document, args)?;
+                case.cached_code = None;
+                case.cached_ssa.clear();
+                Ok(result)
             }
             "zeus_banks" => {
                 inputs::<Empty>(arguments)?;
@@ -417,6 +450,9 @@ impl Case {
             firmware: (launch.kind == InputKind::Firmware).then_some(Mapping::Image),
             ..Selection::default()
         };
+        let mut dsc: Option<Arc<DscSession>> = None;
+        let mut workspace_opt: Option<Workspace> = None;
+
         let (mut document, draft) = if let Some(path) = launch.project() {
             let (document, project) = Document::open_project(path, stage)?;
             let focus = if document.analysis.layout.section(project.address).is_some() {
@@ -431,11 +467,74 @@ impl Case {
                     notes: project.annotations,
                 },
             )
+        } else if let Some(path) = launch.input.as_deref() {
+            let mut head = [0u8; 16];
+            let read_len = std::fs::File::open(path)
+                .and_then(|mut f| f.read(&mut head))
+                .unwrap_or(0);
+            if read_len >= 16 && zeus_formats::dsc::is_dsc_magic(&head) {
+                stage("open_dyld_shared_cache");
+                let session = Arc::new(DscSession::open(path)?);
+                let placeholder = Analysis::analyze(
+                    Arc::from(&[0xc0, 0x03, 0x5f, 0xd6][..]),
+                    None,
+                    Some(RawOptions {
+                        architecture: session.header.architecture,
+                        base: 0,
+                        endian: Some(Endian::Little),
+                    }),
+                )?;
+                let document = Document::from_analysis(file_title(path), None, placeholder.clone());
+                let mut ws = Workspace::from_analysis(
+                    file_title(path),
+                    None,
+                    ImageOrigin::Memory {
+                        label: "dsc-placeholder".into(),
+                    },
+                    placeholder,
+                );
+                ws.dsc_cache_path = Some(session.cache_path.clone());
+                dsc = Some(session);
+                workspace_opt = Some(ws);
+                let draft = Draft {
+                    focus: document.start_address(),
+                    notes: BTreeMap::new(),
+                };
+                (document, draft)
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+                && read_len >= 4
+                && zeus_formats::apk::is_apk_or_zip(&head)
+            {
+                stage("open_apk_workspace");
+                let ws = Workspace::open_apk(path, None)?;
+                let primary_analysis = ws.primary().analysis.clone();
+                let document = Document::from_analysis(
+                    ws.primary().meta.name.clone(),
+                    Some(path.to_path_buf()),
+                    primary_analysis,
+                );
+                let focus = document.start_address();
+                workspace_opt = Some(ws);
+                (
+                    document,
+                    Draft {
+                        focus,
+                        notes: BTreeMap::new(),
+                    },
+                )
+            } else {
+                let document = Document::read(path, selection, true, stage)?;
+                let draft = Draft {
+                    focus: document.start_address(),
+                    notes: BTreeMap::new(),
+                };
+                (document, draft)
+            }
         } else {
-            let document = match &launch.input {
-                Some(path) => Document::read(path, selection, true, stage)?,
-                None => Document::builtin(selection, stage)?,
-            };
+            let document = Document::builtin(selection, stage)?;
             let draft = Draft {
                 focus: document.start_address(),
                 notes: BTreeMap::new(),
@@ -484,8 +583,60 @@ impl Case {
                 }
             }
         }
+        let mut workspace = workspace_opt.unwrap_or_else(|| Workspace::from_document(&document));
+        if let Some(path) = launch.project().filter(|path| project::is_zeusdb(path))
+            && let Some(manifest) = workspace.restore_from_zeusdb_into(path)?
+        {
+            if let Some(primary_meta) = manifest
+                .images
+                .iter()
+                .find(|m| m.is_primary || m.id == manifest.primary_id)
+            {
+                let p_meta = &mut workspace.primary_mut().meta;
+                p_meta.name = primary_meta.name.clone();
+                p_meta.install_name = primary_meta.install_name.clone();
+                p_meta.origin = primary_meta.origin.clone();
+                p_meta.mapped_base = primary_meta.mapped_base;
+                p_meta.mapped_size = primary_meta.mapped_size;
+                p_meta.dependencies = primary_meta.dependencies.clone();
+            }
+            if dsc.is_none()
+                && let Some(cache_path) = workspace.dsc_cache_path.as_deref()
+            {
+                dsc = DscSession::open(cache_path).ok().map(Arc::new);
+            }
+            let primary_id = workspace.primary_id();
+            if let Some(ref dsc_session) = dsc {
+                dsc_session.record_stub_and_metadata_xrefs(&mut workspace, primary_id);
+            }
+            let updates: Vec<(u64, String)> = workspace
+                .cross_xrefs()
+                .iter()
+                .filter(|x| x.from_image == primary_id)
+                .filter_map(|x| x.symbol.as_ref().map(|sym| (x.from_addr, sym.clone())))
+                .chain(
+                    workspace
+                        .primary()
+                        .analysis
+                        .layout
+                        .symbols
+                        .iter()
+                        .filter_map(|s| s.address.map(|a| (a, s.name.clone()))),
+                )
+                .collect();
+            for (addr, sym_name) in updates {
+                document.analysis.set_symbol_name(addr, sym_name);
+            }
+        }
+        let _ = suite_tools::resolve_workspace_ifuncs_with_emu(
+            &mut workspace,
+            Some(&mut document.analysis),
+        );
+        let _ = suite_tools::apply_jni_recovery(&mut workspace, Some(&mut document.analysis));
         Ok(Self {
             document: Arc::new(document),
+            workspace,
+            dsc,
             original_bytes,
             original,
             revision: 1,
@@ -580,33 +731,89 @@ impl Case {
             .iter()
             .filter_map(|function| (function.name == location).then_some(function.start));
         let mut addresses = notes.chain(symbols).chain(functions);
-        let address = addresses
-            .next()
-            .ok_or("Name not found in this mapping. Search the indexed lists for an address.")?;
-        if addresses.any(|other| other != address) {
-            return Err(
-                "Several locations use that name. Choose an exact hexadecimal address.".into(),
-            );
+        if let Some(address) = addresses.next() {
+            if addresses.any(|other| other != address) {
+                return Err(
+                    "Several locations use that name. Choose an exact hexadecimal address.".into(),
+                );
+            }
+            return Ok(address);
         }
-        Ok(address)
+        if let Ok((_, addr)) = self.workspace.resolve_location(location) {
+            return Ok(addr);
+        }
+        Err("Name not found in this mapping. Search the indexed lists for an address.".into())
     }
 
     fn prepare_function(&mut self, address: u64) {
+        if let Some(owner) = self.workspace.image_at(address).map(|i| i.meta.id)
+            && owner != self.workspace.primary_id()
+            && let Some(img) = self.workspace.image_mut(owner)
+        {
+            img.analysis.ensure_function_decoded(address);
+            if let Some(ref dsc_session) = self.dsc {
+                let _ = dsc_session.resolve_function_stubs(&mut self.workspace, owner, address);
+            }
+            return;
+        }
+        let primary_id = self.workspace.primary_id();
         if self.document.analysis.is_on_demand()
             && Arc::make_mut(&mut self.document)
                 .analysis
                 .ensure_function_decoded(address)
         {
+            let _ = self
+                .workspace
+                .primary_mut()
+                .analysis
+                .ensure_function_decoded(address);
             self.cached_code = None;
             self.cached_ssa.clear();
+        }
+        if let Some(ref dsc_session) = self.dsc {
+            let updates =
+                dsc_session.resolve_function_stubs(&mut self.workspace, primary_id, address);
+            if !updates.is_empty() {
+                let doc_analysis = &mut Arc::make_mut(&mut self.document).analysis;
+                for (va, sym) in updates {
+                    doc_analysis.set_symbol_name(va, sym);
+                }
+            }
         }
     }
 
     fn decompile_ssa(&mut self, address: u64, args: suite_tools::DecompileSsaArgs) -> ToolResult {
+        if let Some(owner) = self.workspace.image_at(address).map(|i| i.meta.id)
+            && owner != self.workspace.primary_id()
+        {
+            self.prepare_function(address);
+            let img = self
+                .workspace
+                .image(owner)
+                .ok_or("Mounted image disappeared.")?;
+            let merged = suite_tools::effective_workspace_types(
+                &self.workspace,
+                &self.types,
+                &img.analysis,
+                owner,
+            );
+            let types = merged.as_ref().unwrap_or(&self.types);
+            let result = suite_tools::compute_decompile_ssa(
+                &img.analysis,
+                types,
+                address,
+                args.type_pack.as_deref(),
+            )?;
+            return suite_tools::render_decompile_ssa(&img.analysis, address, args, &result);
+        }
         let cacheable = args.type_pack.is_none();
         let entry = self.take_decompilation(address, args.type_pack.as_deref())?;
-        let rendered =
-            suite_tools::render_decompile_ssa(&self.document, address, args, &entry.result);
+        let rendered = suite_tools::render_decompile_ssa(
+            &self.document.analysis,
+            address,
+            args,
+            &entry.result,
+        );
         if cacheable {
             self.cache_decompilation(entry);
         }
@@ -672,9 +879,14 @@ impl Case {
             return BTreeMap::new();
         };
         missing.remove(&largest);
-        let document = self.document.as_ref();
-        let types = &self.types;
-        let compute = |address| suite_tools::compute_decompile_ssa(document, types, address, None);
+        let merged = suite_tools::effective_workspace_types(
+            &self.workspace,
+            &self.types,
+            analysis,
+            self.workspace.primary_id(),
+        );
+        let types = merged.as_ref().unwrap_or(&self.types);
+        let compute = |address| suite_tools::compute_decompile_ssa(analysis, types, address, None);
         // Overlap the largest cold body with the other work without changing output or cache order.
         thread::scope(|scope| {
             let Ok(worker) = thread::Builder::new().spawn_scoped(scope, || compute(largest)) else {
@@ -711,8 +923,11 @@ impl Case {
         let summary = match &entry.summary {
             Some(summary) => summary.clone(),
             None => {
-                let summary =
-                    suite_tools::decompile_summary(&self.document, address, &entry.result)?;
+                let summary = suite_tools::decompile_summary(
+                    &self.document.analysis,
+                    address,
+                    &entry.result,
+                )?;
                 let raw =
                     serde_json::value::to_raw_value(&summary).map_err(|error| error.to_string())?;
                 let cacheable = raw.get().len() <= MAX_CACHED_SSA_JSON_BYTES;
@@ -742,11 +957,18 @@ impl Case {
         {
             return Ok(entry);
         }
+        let merged = suite_tools::effective_workspace_types(
+            &self.workspace,
+            &self.types,
+            &self.document.analysis,
+            self.workspace.primary_id(),
+        );
+        let types = merged.as_ref().unwrap_or(&self.types);
         Ok(CachedDecompilation {
             address,
             result: suite_tools::compute_decompile_ssa(
-                &self.document,
-                &self.types,
+                &self.document.analysis,
+                types,
                 address,
                 type_pack,
             )?,
@@ -770,7 +992,20 @@ impl Case {
         stage("select_function");
         let address = self.resolve(&args.location)?;
         self.prepare_function(address);
-        let analysis = &self.document.analysis;
+        let secondary_id = self
+            .workspace
+            .image_at(address)
+            .map(|i| i.meta.id)
+            .filter(|&id| id != self.workspace.primary_id());
+        let analysis = if let Some(id) = secondary_id {
+            &self
+                .workspace
+                .image(id)
+                .ok_or("Mounted image not found.")?
+                .analysis
+        } else {
+            &self.document.analysis
+        };
         let function = analysis.function(address)
             .ok_or("No recognized function at that address. Check sections and instructions in zeus_list, or compare a different mapping.")?;
         let unavailable = |reason| {
@@ -850,6 +1085,25 @@ impl Case {
         })?;
         result["location"] = evidence::location(analysis, address);
         result["total"] = json!(refs.len());
+        let cross: Vec<Value> = self
+            .workspace
+            .cross_xrefs()
+            .iter()
+            .filter(|x| x.from_addr == address || x.to_addr == address)
+            .map(|x| {
+                json!({
+                    "from_image": self.workspace.image(x.from_image).map(|i| i.meta.name.as_str()).unwrap_or("?"),
+                    "from_addr": format!("0x{:X}", x.from_addr),
+                    "to_image": self.workspace.image(x.to_image).map(|i| i.meta.name.as_str()).unwrap_or("?"),
+                    "to_addr": format!("0x{:X}", x.to_addr),
+                    "kind": x.kind.label(),
+                    "symbol": x.symbol,
+                })
+            })
+            .collect();
+        if !cross.is_empty() {
+            result["cross_image_xrefs"] = json!(cross);
+        }
         result["scope"] = json!(if analysis.project_index().is_some() {
             "Static references from the project index"
         } else if analysis.is_on_demand() {

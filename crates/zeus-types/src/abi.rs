@@ -21,6 +21,10 @@ pub enum CallingConvention {
     HexagonAbi,
     EbpfAbi,
     CellSpuAbi,
+    SwiftArm64,
+    SwiftX64,
+    ObjcStubArm64,
+    ObjcStubX64,
     Unknown,
 }
 
@@ -47,9 +51,15 @@ pub fn default_convention(arch: Architecture, format: &str) -> CallingConvention
 
 pub fn param_registers(conv: CallingConvention) -> &'static [&'static str] {
     match conv {
-        CallingConvention::SysVAmd64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        CallingConvention::SysVAmd64 | CallingConvention::SwiftX64 => {
+            &["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+        }
+        CallingConvention::ObjcStubX64 => &["rdi", "rdx", "rcx", "r8", "r9"],
         CallingConvention::Win64 => &["rcx", "rdx", "r8", "r9"],
-        CallingConvention::Aapcs64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+        CallingConvention::Aapcs64 | CallingConvention::SwiftArm64 => {
+            &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
+        }
+        CallingConvention::ObjcStubArm64 => &["x0", "x2", "x3", "x4", "x5", "x6", "x7"],
         CallingConvention::Aapcs32 => &["r0", "r1", "r2", "r3"],
         CallingConvention::RiscVLp64 => &["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"],
         CallingConvention::Fastcall => &["ecx", "edx"],
@@ -68,8 +78,13 @@ pub fn param_registers(conv: CallingConvention) -> &'static [&'static str] {
 
 pub fn return_register(conv: CallingConvention) -> &'static str {
     match conv {
-        CallingConvention::SysVAmd64 | CallingConvention::Win64 => "rax",
-        CallingConvention::Aapcs64 => "x0",
+        CallingConvention::SysVAmd64
+        | CallingConvention::SwiftX64
+        | CallingConvention::ObjcStubX64
+        | CallingConvention::Win64 => "rax",
+        CallingConvention::Aapcs64
+        | CallingConvention::SwiftArm64
+        | CallingConvention::ObjcStubArm64 => "x0",
         CallingConvention::Aapcs32
         | CallingConvention::SuperHAbi
         | CallingConvention::HexagonAbi
@@ -138,8 +153,12 @@ pub struct ScalarAbi {
 
 pub fn floating_registers(conv: CallingConvention) -> &'static [&'static str] {
     match conv {
-        CallingConvention::Aapcs64 => &["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"],
-        CallingConvention::SysVAmd64 => &[
+        CallingConvention::Aapcs64
+        | CallingConvention::SwiftArm64
+        | CallingConvention::ObjcStubArm64 => &["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"],
+        CallingConvention::SysVAmd64
+        | CallingConvention::SwiftX64
+        | CallingConvention::ObjcStubX64 => &[
             "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
         ],
         CallingConvention::Win64 => &["xmm0", "xmm1", "xmm2", "xmm3"],
@@ -156,9 +175,25 @@ impl ScalarAbi {
     ) -> Option<Self> {
         use CallingConvention as C;
         let convention = match (default, signature.convention) {
-            (C::Aapcs64 | C::SysVAmd64 | C::Win64, C::Unknown) => default,
-            (C::Aapcs64, C::Aapcs64) => C::Aapcs64,
-            (C::SysVAmd64 | C::Win64, actual @ (C::SysVAmd64 | C::Win64)) => actual,
+            (
+                C::Aapcs64
+                | C::SwiftArm64
+                | C::ObjcStubArm64
+                | C::SysVAmd64
+                | C::SwiftX64
+                | C::ObjcStubX64
+                | C::Win64,
+                C::Unknown,
+            ) => default,
+            (
+                C::Aapcs64 | C::SwiftArm64 | C::ObjcStubArm64,
+                actual @ (C::Aapcs64 | C::SwiftArm64 | C::ObjcStubArm64),
+            ) => actual,
+            (
+                C::SysVAmd64 | C::SwiftX64 | C::ObjcStubX64,
+                actual @ (C::SysVAmd64 | C::SwiftX64 | C::ObjcStubX64),
+            ) => actual,
+            (C::Win64, C::Win64) => C::Win64,
             _ => return None,
         };
         if signature.variadic && convention != C::Win64 {
@@ -166,17 +201,19 @@ impl ScalarAbi {
         }
         let gp = param_registers(convention);
         let fp = floating_registers(convention);
-        let kind = |ty: &TypeKind| match library.resolve_alias(ty)? {
-            TypeKind::Bool => Some((false, 1)),
-            TypeKind::Int { bits, .. } | TypeKind::Enum { bits, .. }
+        let kind = |ty: &TypeKind| match library.resolve_alias(ty) {
+            Some(TypeKind::Bool) => Some((false, 1)),
+            Some(TypeKind::Int { bits, .. } | TypeKind::Enum { bits, .. })
                 if matches!(bits, 8 | 16 | 32 | 64) =>
             {
                 Some((false, bits / 8))
             }
-            TypeKind::Pointer(_) => Some((false, 8)),
-            TypeKind::Float {
+            Some(TypeKind::Pointer(_)) => Some((false, 8)),
+            Some(TypeKind::Float {
                 bits: bits @ (32 | 64),
-            } => Some((true, bits / 8)),
+            }) => Some((true, bits / 8)),
+            // Allow unresolved opaque pointers directly (e.g. Pointer(Named("SwiftClass"))).
+            None if matches!(ty, TypeKind::Pointer(_)) => Some((false, 8)),
             _ => None,
         };
         let mut next_gp = 0;
@@ -184,7 +221,40 @@ impl ScalarAbi {
         // Both x64 conventions push the return address. Win64 also reserves four shadow slots.
         let mut next_stack = if convention == C::Win64 { 40 } else { 8 };
         let mut arguments = Vec::with_capacity(signature.params.len().min(gp.len() + fp.len()));
-        for (position, (_, ty)) in signature.params.iter().enumerate() {
+        for (position, (pname, ty)) in signature.params.iter().enumerate() {
+            if convention == C::SwiftArm64 {
+                match pname.as_str() {
+                    "self" => {
+                        arguments.push(AbiArgument::in_register("x20", 8));
+                        continue;
+                    }
+                    "swift_error" => {
+                        arguments.push(AbiArgument::in_register("x21", 8));
+                        continue;
+                    }
+                    "async_ctx" => {
+                        arguments.push(AbiArgument::in_register("x22", 8));
+                        continue;
+                    }
+                    _ => {}
+                }
+            } else if convention == C::SwiftX64 {
+                match pname.as_str() {
+                    "self" => {
+                        arguments.push(AbiArgument::in_register("r13", 8));
+                        continue;
+                    }
+                    "swift_error" => {
+                        arguments.push(AbiArgument::in_register("r12", 8));
+                        continue;
+                    }
+                    "async_ctx" => {
+                        arguments.push(AbiArgument::in_register("r14", 8));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let (floating, bytes) = kind(ty)?;
             let (bank, next) = if floating {
                 (fp, &mut next_fp)
@@ -285,5 +355,53 @@ mod tests {
         );
         stack.variadic = true;
         assert!(ScalarAbi::classify(&stack, &library, CallingConvention::SysVAmd64).is_none());
+
+        let swift_sig = FunctionSignature {
+            convention: CallingConvention::SwiftArm64,
+            return_type: Box::new(TypeKind::Int {
+                bits: 64,
+                signed: true,
+            }),
+            params: vec![
+                (
+                    "a0".into(),
+                    TypeKind::Int {
+                        bits: 64,
+                        signed: true,
+                    },
+                ),
+                (
+                    "scale".into(),
+                    TypeKind::Int {
+                        bits: 64,
+                        signed: true,
+                    },
+                ),
+                (
+                    "self".into(),
+                    TypeKind::Pointer(Box::new(TypeKind::Named("Vault".into()))),
+                ),
+                (
+                    "swift_error".into(),
+                    TypeKind::Pointer(Box::new(TypeKind::Void)),
+                ),
+            ],
+            variadic: false,
+        };
+        let swift_abi =
+            ScalarAbi::classify(&swift_sig, &library, CallingConvention::Aapcs64).unwrap();
+        assert_eq!(
+            swift_abi
+                .arguments
+                .iter()
+                .map(|a| a.location)
+                .collect::<Vec<_>>(),
+            vec![
+                AbiLocation::Register("x0"),
+                AbiLocation::Register("x1"),
+                AbiLocation::Register("x20"),
+                AbiLocation::Register("x21"),
+            ]
+        );
     }
 }

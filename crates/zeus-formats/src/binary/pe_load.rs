@@ -243,9 +243,11 @@ pub fn rebase_pe64(data: &[u8], layout: &Layout, base: u64) -> Result<Vec<u8>, S
     }
     let mut bytes = data.to_vec();
     let delta = base.wrapping_sub(mapped.start);
-    visit_dir64(data, layout, mapped.start, |_, offset, value| {
-        bytes[offset..offset + 8].copy_from_slice(&value.wrapping_add(delta).to_le_bytes());
-    })?;
+    if layout.pe_base_relocations.is_some() {
+        visit_dir64(data, layout, mapped.start, |_, offset, value| {
+            bytes[offset..offset + 8].copy_from_slice(&value.wrapping_add(delta).to_le_bytes());
+        })?;
+    }
     // RVAs in the import, exception and relocation tables remain unchanged.
     let base_offset = header + 48;
     bytes

@@ -6722,6 +6722,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tempfile",
  "yara-x",
  "zeus-arch",
  "zeus-core",

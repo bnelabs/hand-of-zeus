@@ -3,6 +3,7 @@ mod bytecode;
 mod compare;
 mod managed;
 
+pub use archive::read_zip_members_matching;
 pub use compare::Comparison;
 
 use serde::Serialize;

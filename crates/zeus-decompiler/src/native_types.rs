@@ -397,7 +397,7 @@ pub(crate) fn entry_stack_arguments(
 ) -> BTreeMap<i64, u16> {
     let base = match convention {
         CallingConvention::Win64 => 40,
-        CallingConvention::SysVAmd64 => 8,
+        CallingConvention::SysVAmd64 | CallingConvention::SwiftX64 => 8,
         _ => return BTreeMap::new(),
     };
     let mut observed = BTreeMap::<i64, u16>::new();

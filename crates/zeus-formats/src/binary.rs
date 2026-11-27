@@ -11,6 +11,7 @@ mod macho_unwind;
 mod pe_cpp;
 mod pe_load;
 mod pe_unwind;
+mod rebase;
 pub use embedded::{Embedded, embedded_extent, has_native_header};
 pub use macho_unwind::elf_exception_sites;
 pub use macho_unwind::exception_sites as macho_exception_sites;
@@ -28,6 +29,7 @@ pub use pe_unwind::{
     exception_sites as pe_exception_sites, exception_sites_in_image as pe_exception_sites_in_image,
     runtime_segment as pe_runtime_segment, shared_runtime_frame as pe_shared_runtime_frame,
 };
+pub use rebase::{rebase_elf, rebase_macho};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExceptionSite {
@@ -311,6 +313,7 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
     let mut symbols = None;
     let mut starts = None;
     let mut indirect = None;
+    let mut exports_trie = None;
     let mut stubs = Vec::new();
     for _ in 0..count {
         let kind = commands
@@ -393,11 +396,30 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
                 if let Some(offset) = command.u32(8) {
                     let library = command.name(offset as usize);
                     if !library.is_empty() {
-                        layout.libraries.push(library);
+                        layout.libraries.push(library.clone());
+                        if matches!(kind, 0x1f | 0x8000001f) {
+                            layout.macho_reexports.push(library);
+                        }
+                    }
+                }
+            }
+            0x8000001c => {
+                if let Some(offset) = command.u32(8) {
+                    let rpath = command.name(offset as usize);
+                    if !rpath.is_empty() {
+                        layout.macho_rpaths.push(rpath);
                     }
                 }
             }
             0x26 => starts = command.u32(8).zip(command.u32(12)),
+            0x80000033 => exports_trie = command.u32(8).zip(command.u32(12)),
+            0x22 | 0x80000022 if exports_trie.is_none() => {
+                if let (Some(off), Some(sz)) = (command.u32(40), command.u32(44))
+                    && sz > 0
+                {
+                    exports_trie = Some((off, sz));
+                }
+            }
             0x80000034 => {
                 layout.macho_chained_fixups =
                     command
@@ -539,6 +561,48 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
         layout.function_starts.extend(starts);
     }
     harvest_eh_frame_and_dwarf(data, &mut layout);
+    if let (Some(base), Some((exp_off, exp_sz))) = (layout.image_base, exports_trie)
+        && exp_sz > 0
+        && let Some(trie) = file.bytes(exp_off as usize, (exp_sz as usize).min(4 * 1024 * 1024))
+    {
+        for exp in crate::dsc::parse_macho_exports_trie(trie, base) {
+            if let Some(ord) = exp.reexport_library_ordinal
+                && ord > 0
+                && let Some(dep_lib) = layout.libraries.get((ord as usize).saturating_sub(1))
+            {
+                let target_sym = exp.reexport_name.unwrap_or_else(|| exp.name.clone());
+                layout
+                    .macho_export_reexports
+                    .insert(exp.name.clone(), (dep_lib.clone(), target_sym));
+            } else if let Some(addr) = exp.address {
+                let is_exec = layout.section(addr).is_some_and(|s| s.executable);
+                if is_exec && !layout.function_starts.contains(&addr) {
+                    layout.function_starts.push(addr);
+                }
+                if !layout
+                    .symbols
+                    .iter()
+                    .any(|s| s.address == Some(addr) && s.name == exp.name)
+                {
+                    layout.symbols.push(Symbol {
+                        name: exp.name,
+                        address: Some(addr),
+                        size: 0,
+                        kind: if is_exec {
+                            SymbolKind::Function
+                        } else {
+                            SymbolKind::Data
+                        },
+                    });
+                }
+            }
+        }
+    }
+    for (slot_va, imp_opt, _) in crate::metadata::macho_got_entries(data, &layout) {
+        if let Some(name) = imp_opt {
+            layout.macho_got_imports.insert(slot_va, name);
+        }
+    }
     Ok(layout)
 }
 
@@ -879,12 +943,31 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
                 if tag == 0 {
                     break;
                 }
-                if tag == 1 {
+                if matches!(tag, 1 | 14 | 15 | 29) {
                     let offset = record.word(if wide { 8 } else { 4 }, wide).unwrap();
                     if let Ok(offset) = usize::try_from(offset)
                         && let Some(bytes) = strings.get(offset..)
                     {
-                        layout.libraries.push(name(bytes));
+                        let text = name(bytes);
+                        match tag {
+                            1 => layout.libraries.push(text),
+                            14 => {
+                                if !text.is_empty() {
+                                    layout.elf_soname = Some(text);
+                                }
+                            }
+                            15 => {
+                                for entry in text.split(':').filter(|s| !s.is_empty()) {
+                                    layout.elf_rpath.push(entry.to_owned());
+                                }
+                            }
+                            29 => {
+                                for entry in text.split(':').filter(|s| !s.is_empty()) {
+                                    layout.elf_runpath.push(entry.to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 continue;
@@ -918,6 +1001,13 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
                 None
             };
             if address.is_some() || symbol_kind == SymbolKind::Import {
+                if symbol_kind != SymbolKind::Import && (info >> 4) == 2 {
+                    layout.elf_weak_symbols.insert(label.clone());
+                    let bare = label.split('@').next().unwrap_or(&label);
+                    if !bare.is_empty() && bare != label {
+                        layout.elf_weak_symbols.insert(bare.to_owned());
+                    }
+                }
                 layout.symbols.push(Symbol {
                     name: label,
                     kind: symbol_kind,
@@ -1496,25 +1586,20 @@ fn harvest_elf_plt_stubs<'a>(
 ) {
     let plt_sec = layout.sections.iter().find(|s| s.name == ".plt.sec");
     let plt = layout.sections.iter().find(|s| s.name == ".plt");
-    let (first_stub, stub_size, plt_end) = if let Some(s) = plt_sec {
-        (s.address, 16_u64, s.address.saturating_add(s.size))
+    let plt_window = if let Some(s) = plt_sec {
+        Some((s.address, 16_u64, s.address.saturating_add(s.size)))
     } else if let Some(s) = plt {
         let plt0 = match architecture {
             Architecture::Arm64 => 32_u64,
             Architecture::X86_64 | Architecture::X86 => 16_u64,
             _ => 16_u64,
         };
-        (
-            s.address.saturating_add(plt0),
-            16_u64,
-            s.address.saturating_add(s.size),
-        )
+        let first = s.address.saturating_add(plt0);
+        let end = s.address.saturating_add(s.size);
+        (first < end).then_some((first, 16_u64, end))
     } else {
-        return;
+        None
     };
-    if first_stub >= plt_end {
-        return;
-    }
 
     for index in 1..count {
         let Some(sec) = get_section(index) else {
@@ -1529,7 +1614,9 @@ fn harvest_elf_plt_stubs<'a>(
             .and_then(|n| n.get(name_off..))
             .map(name)
             .unwrap_or_default();
-        if sec_name != ".rela.plt" && sec_name != ".rel.plt" {
+        let is_plt_rel = sec_name == ".rela.plt" || sec_name == ".rel.plt";
+        let is_dyn_rel = sec_name == ".rela.dyn" || sec_name == ".rel.dyn";
+        if !is_plt_rel && !is_dyn_rel {
             continue;
         }
         let Some(rel_bytes) = file_range(sec).and_then(|r| data.get(r)) else {
@@ -1572,14 +1659,52 @@ fn harvest_elf_plt_stubs<'a>(
                 data: chunk,
                 endian,
             };
+            let Some(r_offset) = rec.word(0, wide) else {
+                break;
+            };
             let Some(r_info) = rec.word(if wide { 8 } else { 4 }, wide) else {
                 break;
             };
+            let r_type = if wide {
+                r_info & 0xFFFF_FFFF
+            } else {
+                r_info & 0xFF
+            };
+            let is_irelative = (architecture == Architecture::X86_64 && r_type == 37)
+                || (architecture == Architecture::Arm64 && r_type == 1032)
+                || (architecture == Architecture::X86 && r_type == 42);
+            if is_irelative && r_offset != 0 {
+                let resolver = if sh_type == 4 {
+                    rec.word(if wide { 16 } else { 8 }, wide).unwrap_or(0)
+                } else {
+                    0
+                };
+                if resolver != 0 {
+                    layout.elf_ifuncs.insert(r_offset, resolver);
+                    if layout.section(resolver).is_some_and(|s| s.executable)
+                        && !layout.function_starts.contains(&resolver)
+                    {
+                        layout.function_starts.push(resolver);
+                    }
+                    if let Some((first_stub, stub_size, plt_end)) = plt_window
+                        && is_plt_rel
+                    {
+                        let stub_va = first_stub.saturating_add((slot as u64) * stub_size);
+                        if stub_va < plt_end {
+                            layout.elf_ifuncs.insert(stub_va, resolver);
+                        }
+                    }
+                }
+                continue;
+            }
             let sym_idx = if wide {
                 (r_info >> 32) as usize
             } else {
                 (r_info >> 8) as usize
             };
+            if sym_idx == 0 {
+                continue;
+            }
             let Some(sym_off) = sym_idx.checked_mul(sym_stride) else {
                 continue;
             };
@@ -1590,23 +1715,52 @@ fn harvest_elf_plt_stubs<'a>(
             .record(sym_off, sym_stride) else {
                 continue;
             };
+            let st_info = sym_rec
+                .data
+                .get(if wide { 4 } else { 12 })
+                .copied()
+                .unwrap_or(0);
+            let st_type = st_info & 0x0f;
+            if st_type == 10 && r_offset != 0 {
+                // STT_GNU_IFUNC referenced via JUMP_SLOT / GLOB_DAT in a shared DSO.
+                let resolver = sym_rec.word(if wide { 8 } else { 4 }, wide).unwrap_or(0);
+                if resolver != 0 {
+                    layout.elf_ifuncs.insert(r_offset, resolver);
+                    if layout.section(resolver).is_some_and(|s| s.executable)
+                        && !layout.function_starts.contains(&resolver)
+                    {
+                        layout.function_starts.push(resolver);
+                    }
+                    if is_plt_rel && let Some((first_stub, stub_size, plt_end)) = plt_window {
+                        let stub_va = first_stub.saturating_add((slot as u64) * stub_size);
+                        if stub_va < plt_end {
+                            layout.elf_ifuncs.insert(stub_va, resolver);
+                        }
+                    }
+                    continue;
+                }
+            }
             let st_name = sym_rec.u32(0).unwrap() as usize;
             let sym_name = strtab.get(st_name..).map(name).unwrap_or_default();
             if sym_name.is_empty() {
                 continue;
             }
-            let stub_va = first_stub.saturating_add((slot as u64) * stub_size);
-            if stub_va >= plt_end {
-                break;
+            let bare_name = sym_name.split('@').next().unwrap_or(&sym_name).to_owned();
+            if r_offset != 0 {
+                layout.elf_got_imports.insert(r_offset, bare_name.clone());
             }
-            layout.symbols.push(Symbol {
-                name: format!("{sym_name}@plt"),
-                kind: SymbolKind::Import,
-                size: stub_size,
-                address: Some(stub_va),
-            });
+            if is_plt_rel && let Some((first_stub, stub_size, plt_end)) = plt_window {
+                let stub_va = first_stub.saturating_add((slot as u64) * stub_size);
+                if stub_va < plt_end {
+                    layout.symbols.push(Symbol {
+                        name: format!("{bare_name}@plt"),
+                        kind: SymbolKind::Import,
+                        size: stub_size,
+                        address: Some(stub_va),
+                    });
+                }
+            }
         }
-        break;
     }
 }
 
@@ -1774,6 +1928,92 @@ pub(super) fn pe(data: &[u8]) -> Result<Layout, String> {
                         });
                     }
                 }
+            }
+        }
+    }
+    // Delay Import Directory (directory index 13, byte offset 104).
+    if directory_count > 13
+        && let Some(delay_dir) = optional.u32(directories + 104).filter(|&r| r != 0)
+        && let Some(mut offset) = rva_offset(delay_dir, &layout.sections)
+    {
+        for _ in 0..4_096 {
+            let Some(desc) = file.record(offset, 32) else {
+                break;
+            };
+            offset += 32;
+            let attrs = desc.u32(0).unwrap_or(0);
+            let dll_val = desc.u32(4).unwrap_or(0);
+            let iat_val = desc.u32(12).unwrap_or(0);
+            let int_val = desc.u32(16).unwrap_or(0);
+            if dll_val == 0 && iat_val == 0 && int_val == 0 {
+                break;
+            }
+            let to_rva = |val: u32| -> Option<u32> {
+                if attrs & 1 != 0 {
+                    Some(val)
+                } else {
+                    u64::from(val)
+                        .checked_sub(base)
+                        .and_then(|d| u32::try_from(d).ok())
+                }
+            };
+            let Some(dll_rva) = to_rva(dll_val) else {
+                continue;
+            };
+            let Some(dll_off) = rva_offset(dll_rva, &layout.sections) else {
+                continue;
+            };
+            let library = file.name(dll_off);
+            if !library.is_empty()
+                && !layout
+                    .libraries
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(&library))
+            {
+                layout.libraries.push(library.clone());
+            }
+            let Some(iat_rva) = to_rva(iat_val) else {
+                continue;
+            };
+            let lookup_rva = to_rva(int_val).unwrap_or(iat_rva);
+            let Some(table_off) = rva_offset(lookup_rva, &layout.sections) else {
+                continue;
+            };
+            let word_len = if wide { 8 } else { 4 };
+            let ordinal_flag = if wide { 1_u64 << 63 } else { 1_u64 << 31 };
+            for slot in 0..16_384 {
+                if layout.symbols.len() >= 500_000 {
+                    break;
+                }
+                let Some(val) = file
+                    .word(table_off + slot * word_len, wide)
+                    .filter(|v| *v != 0)
+                else {
+                    break;
+                };
+                let address = base.checked_add(u64::from(iat_rva) + (slot * word_len) as u64);
+                let label = if val & ordinal_flag != 0 {
+                    let ord = (val & 0xFFFF) as u16;
+                    if let Some(addr) = address {
+                        layout.pe_ordinal_imports.insert(addr, ord);
+                    }
+                    format!("ordinal {ord}")
+                } else if let Some(hint_rva) = if attrs & 1 != 0 {
+                    u32::try_from(val).ok()
+                } else {
+                    val.checked_sub(base).and_then(|d| u32::try_from(d).ok())
+                } && let Some(name_off) = rva_offset(hint_rva, &layout.sections)
+                {
+                    file.name(name_off + 2)
+                } else {
+                    continue;
+                };
+                layout.symbols.push(Symbol {
+                    name: format!("{library}!{label}"),
+                    size: 0,
+                    kind: SymbolKind::Import,
+                    address,
+                });
             }
         }
     }

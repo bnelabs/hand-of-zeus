@@ -62,7 +62,7 @@ impl CallGraph<'_> {
         self.inferred_layouts = inferred.keys().copied().collect();
         self.layouts.extend(inferred);
         let stack_base = match convention {
-            CallingConvention::SysVAmd64 => 8,
+            CallingConvention::SysVAmd64 | CallingConvention::SwiftX64 => 8,
             CallingConvention::Win64 => 40,
             _ => return,
         };

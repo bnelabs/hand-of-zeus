@@ -43,6 +43,15 @@ pub fn demangle(symbol: &str) -> Option<String> {
         return Some(rendered);
     }
 
+    // 4. Swift 5+ (`$s`, `_$s`, `$S`, `_$S`)
+    if trimmed.starts_with("$s")
+        || trimmed.starts_with("_$s")
+        || trimmed.starts_with("$S")
+        || trimmed.starts_with("_$S")
+    {
+        return crate::swift_demangle::parse_swift_symbol(trimmed).map(|info| info.full_name);
+    }
+
     None
 }
 

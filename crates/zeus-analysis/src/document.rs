@@ -111,6 +111,96 @@ impl Document {
         } else {
             Reuse::None
         };
+        if is_zeusdb(path)
+            && let Ok(db) = zeus_core::db::ZeusDb::open(path)
+            && let Ok(Some(raw_manifest)) = db.get_kv(crate::workspace::WORKSPACE_MANIFEST_KEY)
+            && let Ok(manifest) =
+                serde_json::from_str::<zeus_core::workspace::WorkspaceManifest>(&raw_manifest)
+            && let Some(primary) = manifest
+                .images
+                .iter()
+                .find(|m| m.id == manifest.primary_id || m.is_primary)
+        {
+            match &primary.origin {
+                zeus_core::workspace::ImageOrigin::DscDylib {
+                    cache_path,
+                    install_name,
+                    ..
+                } => {
+                    let dsc = crate::dsc_loader::DscSession::open(cache_path)?;
+                    let entry = dsc
+                        .find_image(install_name)
+                        .ok_or_else(|| {
+                            format!(
+                                "DSC dylib '{install_name}' missing in {}.",
+                                cache_path.display()
+                            )
+                        })?
+                        .clone();
+                    let mut analysis = dsc.build_dylib_analysis(&entry)?;
+                    if reuse_index
+                        && let Ok(identity) = index::identity(
+                            &analysis.hash,
+                            &analysis.layout,
+                            None,
+                            project.binary.as_deref(),
+                        )
+                        && let Ok(Some(store)) = ProjectIndex::open(path, &identity)
+                    {
+                        let _ = analysis.attach_project_index(store);
+                    }
+                    return Ok((
+                        Self::from_analysis(primary.name.clone(), project.binary.clone(), analysis),
+                        project,
+                    ));
+                }
+                zeus_core::workspace::ImageOrigin::ApkMember {
+                    apk_path,
+                    member_path,
+                    abi,
+                } => {
+                    let apk_bytes = std::fs::read(apk_path)
+                        .map_err(|e| format!("Could not read APK {}: {e}", apk_path.display()))?;
+                    let libs = zeus_formats::apk::extract_apk_native_libs(&apk_bytes, Some(abi))?;
+                    let lib = libs
+                        .into_iter()
+                        .find(|l| l.path == *member_path)
+                        .ok_or_else(|| {
+                            format!(
+                                "APK member '{member_path}' missing in {}.",
+                                apk_path.display()
+                            )
+                        })?;
+                    let src = ByteSource::from(Arc::<[u8]>::from(lib.bytes));
+                    let hash = src.sha256().map_err(|e| e.to_string())?;
+                    let raw_layout = binary::parse(&src, None, None)?;
+                    let (orig_base, _) = crate::workspace::layout_span(&raw_layout);
+                    let layout = if primary.mapped_base != orig_base {
+                        binary::rebase_elf(&src, &raw_layout, primary.mapped_base)?
+                    } else {
+                        raw_layout
+                    };
+                    let mut analysis =
+                        Analysis::with_source_and_hash(src, layout, hash, false, stage);
+                    if reuse_index
+                        && let Ok(identity) = index::identity(
+                            &analysis.hash,
+                            &analysis.layout,
+                            None,
+                            project.binary.as_deref(),
+                        )
+                        && let Ok(Some(store)) = ProjectIndex::open(path, &identity)
+                    {
+                        let _ = analysis.attach_project_index(store);
+                    }
+                    return Ok((
+                        Self::from_analysis(primary.name.clone(), project.binary.clone(), analysis),
+                        project,
+                    ));
+                }
+                _ => {}
+            }
+        }
         let document = match &project.binary {
             Some(binary) => {
                 Self::read_with_banks(binary, selection, false, reuse, &project.banks, stage)?
@@ -447,6 +537,17 @@ impl Document {
             return address;
         }
         self.analysis.default_address()
+    }
+
+    pub fn from_analysis(title: String, path: Option<PathBuf>, analysis: Analysis) -> Self {
+        Self {
+            title,
+            path,
+            sample: None,
+            analysis,
+            firmware: None,
+            artifact: None,
+        }
     }
 
     pub fn project(&self, address: u64, annotations: BTreeMap<u64, Annotation>) -> Project {

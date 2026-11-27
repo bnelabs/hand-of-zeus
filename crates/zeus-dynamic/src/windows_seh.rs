@@ -574,6 +574,7 @@ pub(super) struct UnwindRequest {
 pub(super) struct Runtime<'image> {
     pub(super) root: &'image Analysis,
     modules: &'image [WindowsModule],
+    extra: Vec<&'image Analysis>,
     imports: BTreeMap<u64, Import>,
     linked_slots: BTreeSet<u64>,
     relocated_entries: OnceCell<BTreeSet<u64>>,
@@ -588,9 +589,19 @@ pub(super) struct Runtime<'image> {
 }
 
 impl<'image> Runtime<'image> {
+    #[allow(dead_code)]
     pub(super) fn for_images(
         analysis: &'image Analysis,
         modules: &'image [WindowsModule],
+        emu: &mut ZirEmulator,
+    ) -> Option<Self> {
+        Self::for_workspace_images(analysis, modules, &[], emu)
+    }
+
+    pub(super) fn for_workspace_images(
+        analysis: &'image Analysis,
+        modules: &'image [WindowsModule],
+        extra: &[&'image Analysis],
         emu: &mut ZirEmulator,
     ) -> Option<Self> {
         if analysis.layout.format != "PE" || analysis.layout.architecture != Architecture::X86_64 {
@@ -611,7 +622,10 @@ impl<'image> Runtime<'image> {
             .collect();
         let mut imports = BTreeMap::new();
         let mut linked_slots = BTreeSet::new();
-        for image in std::iter::once(analysis).chain(modules.iter().map(WindowsModule::analysis)) {
+        for image in std::iter::once(analysis)
+            .chain(modules.iter().map(WindowsModule::analysis))
+            .chain(extra.iter().copied())
+        {
             for sym in image
                 .layout
                 .symbols
@@ -622,6 +636,10 @@ impl<'image> Runtime<'image> {
                 else {
                     continue;
                 };
+                if emu.ram_overlay.contains_key(&slot) && modules.is_empty() && !extra.is_empty() {
+                    linked_slots.insert(slot);
+                    continue;
+                }
                 let name = image
                     .layout
                     .pe_ordinal_imports
@@ -644,12 +662,15 @@ impl<'image> Runtime<'image> {
             }
         }
         let memory = WinMemoryMap::from_images(
-            std::iter::once(analysis).chain(modules.iter().map(WindowsModule::analysis)),
+            std::iter::once(analysis)
+                .chain(modules.iter().map(WindowsModule::analysis))
+                .chain(extra.iter().copied()),
             &emu.win_extra_rw,
         );
         Some(Self {
             root: analysis,
             modules,
+            extra: extra.to_vec(),
             imports,
             linked_slots,
             relocated_entries: OnceCell::new(),
@@ -726,10 +747,18 @@ impl<'image> Runtime<'image> {
         if self.root.layout.section(address).is_some() {
             return Some(self.root);
         }
-        self.modules
+        if let Some(found) = self
+            .modules
             .iter()
             .find(|module| module.mapped_range().contains(&address))
             .map(WindowsModule::analysis)
+        {
+            return Some(found);
+        }
+        self.extra
+            .iter()
+            .copied()
+            .find(|image| image.layout.section(address).is_some())
     }
 
     pub(super) fn shared_runtime_frame(&self, from: u64, to: u64) -> bool {

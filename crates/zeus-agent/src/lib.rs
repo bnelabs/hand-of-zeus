@@ -526,6 +526,8 @@ const TOOLS: &[&str] = &[
     "zeus_sleigh_compile",
     "zeus_debug_info",
     "zeus_debug_gdb",
+    "zeus_workspace",
+    "zeus_dsc",
 ];
 
 fn tools_list(can_save: bool) -> Vec<Value> {
@@ -864,8 +866,10 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_metadata",
-            "Inspect extracted Objective-C classes/methods, Go gopclntab functions, Swift nominal types, C++ vtables, and subtype.",
-            json!({}),
+            "Inspect extracted Objective-C classes/protocols/categories/blocks, Go gopclntab functions, Swift nominal types/protocols/conformances/async continuations, C++ vtables, and cross-image metadata xrefs.",
+            json!({
+                "image": {"type": "string", "description": "Optional mounted image name/install_name in multi-image workspace."}
+            }),
             &[],
             true,
         ),
@@ -929,6 +933,45 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "memory_length": {"type": "integer", "minimum": 1, "maximum": 4096}
             }),
             &["host_port"],
+            false,
+        ),
+        tool(
+            "zeus_workspace",
+            "Manage multi-image analysis workspaces (list/mount/mount_apk/unmount images, inspect cross-image xrefs, resolve symbols/addresses across modules, recover JNI RegisterNatives, or save .zeusdb project).",
+            json!({
+                "action": {"enum": ["list", "mount", "mount_apk", "unmount", "xrefs", "resolve", "recover_jni", "save_project"]},
+                "path": {"type": "string"},
+                "base": {"type": "string", "description": "Optional 0x-prefixed target base address for mount."},
+                "resolve_deps": {"type": "boolean", "default": false},
+                "search_dirs": {"type": "array", "items": {"type": "string"}},
+                "image_id": {"type": "integer", "minimum": 1},
+                "name": {"type": "string"},
+                "image": {"type": "string"},
+                "address": {"type": "string"},
+                "kind": {"type": "string"},
+                "query": {"type": "string"},
+                "abi": {"type": "string"},
+                "output": {"type": "string"}
+            }),
+            &["action"],
+            false,
+        ),
+        tool(
+            "zeus_dsc",
+            "Inspect and selectively mount dylibs/frameworks from an Apple dyld_shared_cache without copying multi-GB files.",
+            json!({
+                "action": {"enum": ["info", "list", "mount", "symbols", "resolve_pointer", "resolve_stub"]},
+                "query": {"type": "string"},
+                "image": {"type": "string"},
+                "filter": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+                "transitive_depth": {"type": "integer", "minimum": 0, "maximum": 8},
+                "with_deps": {"type": "boolean", "default": false},
+                "address": {"type": "string"},
+                "slot_address": {"type": "string"},
+                "raw_value": {"type": "string"}
+            }),
+            &["action"],
             false,
         ),
     ];
@@ -1086,6 +1129,82 @@ define token op(8) opc=(0,7);
         .expect("switch to bank 0");
         assert_eq!(switched["banks"][0]["active"], true);
         assert_eq!(switched["banks"][1]["active"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_and_dsc_tools_are_registered_and_persist_to_zeusdb() {
+        let listed = tools_list(false);
+        assert!(listed.iter().any(|t| t["name"] == "zeus_workspace"));
+        assert!(listed.iter().any(|t| t["name"] == "zeus_dsc"));
+        assert!(TOOLS.contains(&"zeus_workspace"));
+        assert!(TOOLS.contains(&"zeus_dsc"));
+        let ws_tool = listed
+            .iter()
+            .find(|t| t["name"] == "zeus_workspace")
+            .expect("zeus_workspace schema");
+        let actions = ws_tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum");
+        assert!(actions.iter().any(|v| v == "recover_jni"));
+
+        let dir = std::env::temp_dir().join(format!("zeus_ws_agent_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("ws_agent.zeusdb");
+        let doc = Arc::new(Document::sample().expect("sample doc"));
+        let mut session = session::Session::new(Launch {
+            input: None,
+            output_dir: None,
+            raw: None,
+            kind: InputKind::Auto,
+        });
+        let list_res = session
+            .call("zeus_workspace", json!({"action": "list"}), &mut |_| {})
+            .expect("workspace list")
+            .into_value()
+            .expect("json");
+        assert_eq!(list_res["images_count"], 1);
+
+        let jni_res = session
+            .call(
+                "zeus_workspace",
+                json!({"action": "recover_jni"}),
+                &mut |_| {},
+            )
+            .expect("workspace recover_jni")
+            .into_value()
+            .expect("json");
+        assert_eq!(jni_res["recovered_count"], 0);
+
+        let dsc_err = session.call("zeus_dsc", json!({"action": "info"}), &mut |_| {});
+        assert!(dsc_err.is_err());
+
+        let save_res = session
+            .call(
+                "zeus_workspace",
+                json!({"action": "save_project", "output": db_path.to_string_lossy()}),
+                &mut |_| {},
+            )
+            .expect("save_project")
+            .into_value()
+            .expect("json");
+        assert_eq!(save_res["images_count"], 1);
+
+        let mut reopened = session::Session::new(Launch {
+            input: Some(db_path.clone()),
+            output_dir: None,
+            raw: None,
+            kind: InputKind::Project,
+        });
+        let relist = reopened
+            .call("zeus_workspace", json!({"action": "list"}), &mut |_| {})
+            .expect("reopen list")
+            .into_value()
+            .expect("json");
+        assert_eq!(relist["images_count"], 1);
+        assert_eq!(relist["images"][0]["sha256"], doc.analysis.hash);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

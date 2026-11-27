@@ -1429,8 +1429,9 @@ fn lift_instruction(
             });
         }
         "nop" | "endbr64" | "endbr32" | "bti" | "hint" | "pacibsp" | "paciasp" | "paciza"
-        | "pacizb" | "pacda" | "pacdb" | "autibsp" | "autiasp" | "autiza" | "autizb" | "autda"
-        | "autdb" | "xpaci" | "xpacd" => {
+        | "pacizb" | "paciaz" | "pacibz" | "pacia" | "pacib" | "pacia1716" | "pacib1716"
+        | "pacda" | "pacdb" | "autibsp" | "autiasp" | "autiza" | "autizb" | "autiaz" | "autibz"
+        | "autia" | "autib" | "autia1716" | "autib1716" | "autda" | "autdb" | "xpaci" | "xpacd" => {
             out.push(ZirInsn {
                 address: addr,
                 op: Op::Nop,

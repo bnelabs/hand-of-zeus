@@ -182,42 +182,53 @@ pub(super) struct PosixMemoryMap {
 }
 
 impl PosixMemoryMap {
+    #[cfg(test)]
     pub(super) fn from_layout(os: PosixOs, layout: &Layout, extra_rw: BTreeSet<u64>) -> Self {
+        Self::from_layouts(os, std::iter::once(layout), extra_rw)
+    }
+
+    pub(super) fn from_layouts<'l>(
+        os: PosixOs,
+        layouts: impl IntoIterator<Item = &'l Layout>,
+        extra_rw: BTreeSet<u64>,
+    ) -> Self {
         let page_size = os.page_size();
         let mask = !(page_size - 1);
         let mut base_pages = BTreeMap::<u64, PosixPageProt>::new();
-        for section in &layout.sections {
-            if section.size == 0
-                || section.address == 0
-                || section.name == "__PAGEZERO"
-                || section.group == "__PAGEZERO"
-            {
-                continue;
-            }
-            let prot = PosixPageProt {
-                read: true,
-                write: section.writable,
-                execute: section.executable,
-            };
-            let first = section.address & mask;
-            let last = section
-                .address
-                .saturating_add(section.size.saturating_sub(1))
-                & mask;
-            let mut page = first;
-            loop {
-                base_pages
-                    .entry(page)
-                    .and_modify(|existing| {
-                        existing.read |= prot.read;
-                        existing.write |= prot.write;
-                        existing.execute |= prot.execute;
-                    })
-                    .or_insert(prot);
-                if page == last {
-                    break;
+        for layout in layouts {
+            for section in &layout.sections {
+                if section.size == 0
+                    || section.address == 0
+                    || section.name == "__PAGEZERO"
+                    || section.group == "__PAGEZERO"
+                {
+                    continue;
                 }
-                page = page.saturating_add(page_size);
+                let prot = PosixPageProt {
+                    read: true,
+                    write: section.writable,
+                    execute: section.executable,
+                };
+                let first = section.address & mask;
+                let last = section
+                    .address
+                    .saturating_add(section.size.saturating_sub(1))
+                    & mask;
+                let mut page = first;
+                loop {
+                    base_pages
+                        .entry(page)
+                        .and_modify(|existing| {
+                            existing.read |= prot.read;
+                            existing.write |= prot.write;
+                            existing.execute |= prot.execute;
+                        })
+                        .or_insert(prot);
+                    if page == last {
+                        break;
+                    }
+                    page = page.saturating_add(page_size);
+                }
             }
         }
         Self {
@@ -625,6 +636,7 @@ pub(super) struct CatchTransfer {
 pub(super) struct PosixRuntime<'a> {
     pub(super) os: PosixOs,
     pub(super) root: &'a Analysis,
+    pub(super) extra: Vec<&'a Analysis>,
     pub(super) memory: PosixMemoryMap,
     imports: BTreeMap<u64, PosixImport>,
     got_slots: BTreeMap<u64, PosixImport>,
@@ -638,16 +650,27 @@ pub(super) struct PosixRuntime<'a> {
 }
 
 impl<'a> PosixRuntime<'a> {
+    #[allow(dead_code)]
     pub(super) fn for_analysis(analysis: &'a Analysis, emu: &mut ZirEmulator) -> Option<Self> {
+        Self::for_images(analysis, &[], emu)
+    }
+
+    pub(super) fn for_images(
+        analysis: &'a Analysis,
+        extra: &[&'a Analysis],
+        emu: &mut ZirEmulator,
+    ) -> Option<Self> {
         let os = PosixOs::from_layout(&analysis.layout)?;
         let is_darwin = os.is_darwin();
         let mut imports = BTreeMap::new();
-        for sym in &analysis.layout.symbols {
-            let Some(addr) = sym.address else {
-                continue;
-            };
-            if let Some(imp) = classify_posix_import(&sym.name, is_darwin) {
-                imports.insert(addr, imp);
+        for img in std::iter::once(analysis).chain(extra.iter().copied()) {
+            for sym in &img.layout.symbols {
+                let Some(addr) = sym.address else {
+                    continue;
+                };
+                if let Some(imp) = classify_posix_import(&sym.name, is_darwin) {
+                    imports.insert(addr, imp);
+                }
             }
         }
         let mut got_slots = BTreeMap::new();
@@ -664,13 +687,17 @@ impl<'a> PosixRuntime<'a> {
                         emu.seed_memory(slot_va, &synth.to_le_bytes());
                         got_slots.insert(synth, imp);
                         got_tinfo_map.insert(slot_va, synth);
-                    } else if let Some(local_va) = analysis.layout.symbols.iter().find_map(|s| {
-                        let addr = s.address?;
-                        (addr != slot_va
-                            && s.kind != zeus_core::arch::SymbolKind::Import
-                            && s.name.trim_start_matches('_') == needle)
-                            .then_some(addr)
-                    }) {
+                    } else if let Some(local_va) = std::iter::once(analysis)
+                        .chain(extra.iter().copied())
+                        .flat_map(|img| img.layout.symbols.iter())
+                        .find_map(|s| {
+                            let addr = s.address?;
+                            (addr != slot_va
+                                && s.kind != zeus_core::arch::SymbolKind::Import
+                                && s.name.trim_start_matches('_') == needle)
+                                .then_some(addr)
+                        })
+                    {
                         emu.seed_memory(slot_va, &local_va.to_le_bytes());
                         got_tinfo_map.insert(slot_va, local_va);
                     } else {
@@ -718,10 +745,15 @@ impl<'a> PosixRuntime<'a> {
                 p = next;
             }
         }
-        let memory = PosixMemoryMap::from_layout(os, &analysis.layout, extra_rw);
+        let memory = PosixMemoryMap::from_layouts(
+            os,
+            std::iter::once(&analysis.layout).chain(extra.iter().map(|img| &img.layout)),
+            extra_rw,
+        );
         Some(Self {
             os,
             root: analysis,
+            extra: extra.to_vec(),
             memory,
             imports,
             got_slots,
@@ -733,6 +765,12 @@ impl<'a> PosixRuntime<'a> {
             jmp_bufs: RefCell::new(BTreeMap::new()),
             next_invocation: Cell::new(1),
         })
+    }
+
+    pub(super) fn function_at(&self, address: u64) -> Option<&zeus_analysis::Function> {
+        self.root
+            .function(address)
+            .or_else(|| self.extra.iter().find_map(|img| img.function(address)))
     }
 
     pub(super) fn next_invocation_id(&self) -> u64 {
@@ -754,9 +792,13 @@ impl<'a> PosixRuntime<'a> {
 
     pub(super) fn is_external_symbol(&self, address: u64) -> bool {
         self.synthetic_symbols.contains_key(&address)
-            || self.root.layout.symbols.iter().any(|s| {
-                s.address == Some(address) && s.kind == zeus_core::arch::SymbolKind::Import
-            })
+            || std::iter::once(self.root)
+                .chain(self.extra.iter().copied())
+                .any(|img| {
+                    img.layout.symbols.iter().any(|s| {
+                        s.address == Some(address) && s.kind == zeus_core::arch::SymbolKind::Import
+                    })
+                })
     }
 
     pub(super) fn run_import(

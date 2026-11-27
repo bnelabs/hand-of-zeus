@@ -17,3 +17,6 @@ zeus-core.workspace = true
 zeus-firmware.workspace = true
 zeus-formats.workspace = true
 zeus-types.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

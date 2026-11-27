@@ -49,10 +49,16 @@ impl Permissions {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Backing {
     /// Mapped directly to a file range inside the original binary bytes.
     File {
+        file_offset: usize,
+        file_size: usize,
+    },
+    /// Mapped to a file range inside an external mounted image's `ByteSource`.
+    External {
+        source: ByteSource,
         file_offset: usize,
         file_size: usize,
     },
@@ -62,8 +68,9 @@ pub enum Backing {
     Zero,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Segment {
+    pub image_id: u32,
     pub name: String,
     pub group: String,
     pub base: u64,
@@ -99,30 +106,7 @@ impl AddressSpace {
     }
 
     pub fn from_source(bytes: ByteSource, layout: &Layout) -> Self {
-        let segments = layout
-            .sections
-            .iter()
-            .map(|section| {
-                let backing = if let Some(data) = &section.data {
-                    Backing::Overlay(Arc::clone(data))
-                } else if section.file_size > 0 {
-                    Backing::File {
-                        file_offset: layout.slice.start.saturating_add(section.offset),
-                        file_size: section.file_size,
-                    }
-                } else {
-                    Backing::Zero
-                };
-                Segment {
-                    name: section.name.clone(),
-                    group: section.group.clone(),
-                    base: section.address,
-                    size: section.size,
-                    permissions: Permissions::from_section(section),
-                    backing,
-                }
-            })
-            .collect();
+        let segments = Self::segments_for_layout(0, None, layout);
         let mut active_banks = BTreeMap::new();
         for bank in &layout.banks {
             if bank.active {
@@ -137,6 +121,59 @@ impl AddressSpace {
             active_banks,
             slice_start: layout.slice.start,
         }
+    }
+
+    fn segments_for_layout(
+        image_id: u32,
+        external: Option<&ByteSource>,
+        layout: &Layout,
+    ) -> Vec<Segment> {
+        layout
+            .sections
+            .iter()
+            .map(|section| {
+                let backing = if let Some(data) = &section.data {
+                    Backing::Overlay(Arc::clone(data))
+                } else if section.file_size > 0 {
+                    let file_offset = layout.slice.start.saturating_add(section.offset);
+                    if let Some(source) = external {
+                        Backing::External {
+                            source: source.clone(),
+                            file_offset,
+                            file_size: section.file_size,
+                        }
+                    } else {
+                        Backing::File {
+                            file_offset,
+                            file_size: section.file_size,
+                        }
+                    }
+                } else {
+                    Backing::Zero
+                };
+                Segment {
+                    image_id,
+                    name: section.name.clone(),
+                    group: section.group.clone(),
+                    base: section.address,
+                    size: section.size,
+                    permissions: Permissions::from_section(section),
+                    backing,
+                }
+            })
+            .collect()
+    }
+
+    /// Mount an additional image's sections into this unified address space.
+    pub fn mount_layout(&mut self, image_id: u32, source: ByteSource, layout: &Layout) {
+        self.unmount_image(image_id);
+        let segments = Self::segments_for_layout(image_id, Some(&source), layout);
+        self.segments.extend(segments);
+    }
+
+    /// Remove all segments belonging to `image_id`.
+    pub fn unmount_image(&mut self, image_id: u32) {
+        self.segments.retain(|seg| seg.image_id != image_id);
     }
 
     pub fn segments(&self) -> &[Segment] {
@@ -257,6 +294,11 @@ impl AddressSpace {
                 file_offset,
                 file_size,
             } if delta < *file_size => file_offset.checked_add(delta),
+            Backing::External {
+                file_offset,
+                file_size,
+                ..
+            } if delta < *file_size && segment.image_id == 0 => file_offset.checked_add(delta),
             _ => None,
         }
     }
@@ -316,6 +358,20 @@ impl AddressSpace {
                     let start = file_offset.checked_add(delta)?;
                     let patched = self.patches.read_range(&self.bytes, start, file_avail)?;
                     out[..file_avail].copy_from_slice(&patched);
+                }
+                Some(out)
+            }
+            Backing::External {
+                source,
+                file_offset,
+                file_size,
+            } => {
+                let mut out = vec![0u8; length];
+                let file_avail = file_size.saturating_sub(delta).min(length);
+                if file_avail > 0 {
+                    let start = file_offset.checked_add(delta)?;
+                    let slice = source.get(start..start.checked_add(file_avail)?)?;
+                    out[..file_avail].copy_from_slice(slice);
                 }
                 Some(out)
             }
@@ -426,6 +482,7 @@ mod tests {
         assert_eq!(space.address_at(2), Some(0x4002));
 
         space.add_overlay(Segment {
+            image_id: 0,
             name: "mmio".into(),
             group: "Overlay".into(),
             base: 0xE000_0000,

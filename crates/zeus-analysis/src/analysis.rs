@@ -148,11 +148,32 @@ impl Analysis {
         Self::with_source(bytes.into(), layout, hash, false, stage)
     }
 
+    pub fn with_source_and_hash(
+        bytes: ByteSource,
+        layout: Layout,
+        hash: String,
+        force_on_demand: bool,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Self {
+        Self::with_source_inner(bytes, layout, hash, false, force_on_demand, stage)
+    }
+
     pub(crate) fn with_source(
         bytes: ByteSource,
         layout: Layout,
         hash: String,
         indexed: bool,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Self {
+        Self::with_source_inner(bytes, layout, hash, indexed, false, stage)
+    }
+
+    fn with_source_inner(
+        bytes: ByteSource,
+        layout: Layout,
+        hash: String,
+        indexed: bool,
+        force_on_demand: bool,
         stage: &mut dyn FnMut(&'static str),
     ) -> Self {
         let payload = &bytes[layout.slice.clone()];
@@ -167,8 +188,10 @@ impl Analysis {
             total.saturating_add(section.bytes(payload).len())
         });
         let has_code_sections = !exec_sections.is_empty();
-        let on_demand =
-            indexed || bytes.len() > LARGE_FILE_BYTES || total_exec_bytes > LARGE_CODE_BYTES;
+        let on_demand = force_on_demand
+            || indexed
+            || bytes.len() > LARGE_FILE_BYTES
+            || total_exec_bytes > LARGE_CODE_BYTES;
         if has_code_sections && !on_demand {
             stage("decode_instructions");
             if let Err(error) = Decoder::new(layout.architecture, layout.endian) {
@@ -674,6 +697,19 @@ impl Analysis {
 
     pub fn is_noreturn(&self, address: u64) -> bool {
         self.noreturn_functions.contains(&address)
+    }
+
+    /// Assign or update a symbol/stub display name at `address` without changing `function.source`.
+    pub fn set_symbol_name(&mut self, address: u64, name: impl Into<String>) {
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.names.insert(address, trimmed.to_owned());
+        if let Some(pretty) = demangle::demangle(trimmed) {
+            self.demangled_names.insert(address, pretty);
+        }
     }
 
     /// Assign or update a user-visible symbol/function name at `address`.

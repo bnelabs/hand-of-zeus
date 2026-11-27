@@ -376,6 +376,7 @@ pub struct ZirEmulator {
     backing: Option<AddressSpace>,
     code_epoch: u64,
     windows_modules: BTreeMap<u64, AddressSpace>,
+    stub_redirects: BTreeMap<u64, u64>,
     written_addrs: BTreeSet<u64>,
     call_stubs: BTreeMap<u64, CallStub>,
     heap_cursor: u64,
@@ -457,6 +458,7 @@ impl ZirEmulator {
             backing: None,
             code_epoch: 1,
             windows_modules: BTreeMap::new(),
+            stub_redirects: BTreeMap::new(),
             written_addrs: BTreeSet::new(),
             call_stubs: BTreeMap::new(),
             heap_cursor: DEFAULT_HEAP_BASE,
@@ -2134,8 +2136,28 @@ impl ZirEmulator {
         max_call_depth: usize,
         initialize_executable: bool,
     ) -> Result<EmuResult, String> {
-        let entry_addr = analysis
-            .function(entry_addr)
+        self.run_with_workspace_images(
+            analysis,
+            modules,
+            &[],
+            entry_addr,
+            max_call_depth,
+            initialize_executable,
+        )
+    }
+
+    fn run_with_workspace_images(
+        &mut self,
+        analysis: &Analysis,
+        modules: &[WindowsModule],
+        extra: &[&Analysis],
+        entry_addr: u64,
+        max_call_depth: usize,
+        initialize_executable: bool,
+    ) -> Result<EmuResult, String> {
+        let entry_addr = std::iter::once(analysis)
+            .chain(extra.iter().copied())
+            .find_map(|img| img.function(entry_addr))
             .ok_or_else(|| format!("No recognized function at 0x{entry_addr:X}."))?
             .start;
         self.exception_events.clear();
@@ -2150,10 +2172,10 @@ impl ZirEmulator {
                 )
             })
             .collect();
-        let runtime = windows_seh::Runtime::for_images(analysis, modules, self);
+        let runtime = windows_seh::Runtime::for_workspace_images(analysis, modules, extra, self);
         let posix = runtime
             .is_none()
-            .then(|| posix_runtime::PosixRuntime::for_analysis(analysis, self))
+            .then(|| posix_runtime::PosixRuntime::for_images(analysis, extra, self))
             .flatten();
         self.win_memory = runtime.as_ref().map(|rt| rt.memory.clone());
         self.posix_memory = posix.as_ref().map(|rt| rt.memory.clone());
@@ -2216,8 +2238,9 @@ impl ZirEmulator {
                 }
             }
         }
-        let stop = self.run_interprocedurally_with_posix(
+        let stop = self.run_interprocedurally_with_images(
             analysis,
+            extra,
             entry_addr,
             max_call_depth,
             runtime.as_ref(),
@@ -2325,14 +2348,48 @@ impl ZirEmulator {
         windows: Option<&windows_seh::Runtime<'_>>,
         posix: Option<&posix_runtime::PosixRuntime<'_>>,
         funclet: bool,
+        escaped: Option<&mut Option<windows_seh::Exception>>,
+    ) -> Result<EmuStopReason, String> {
+        self.run_interprocedurally_with_images(
+            analysis,
+            &[],
+            entry_addr,
+            max_call_depth,
+            windows,
+            posix,
+            funclet,
+            escaped,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_interprocedurally_with_images(
+        &mut self,
+        analysis: &Analysis,
+        extra: &[&Analysis],
+        entry_addr: u64,
+        max_call_depth: usize,
+        windows: Option<&windows_seh::Runtime<'_>>,
+        posix: Option<&posix_runtime::PosixRuntime<'_>>,
+        funclet: bool,
         mut escaped: Option<&mut Option<windows_seh::Exception>>,
     ) -> Result<EmuStopReason, String> {
         let mut funcs = BTreeMap::<u64, LoadedFunction>::new();
         let posix_invocation_id = posix.map_or(0, |rt| rt.next_invocation_id());
         let has_x64_return_slot = self.architecture == Architecture::X86_64;
         let track_call_sites = has_x64_return_slot || posix.is_some();
-        let analysis_at =
-            |address| windows.map_or(Some(analysis), |runtime| runtime.analysis(address));
+        let analysis_at = |address| {
+            if let Some(runtime) = windows {
+                return runtime.analysis(address);
+            }
+            if analysis.layout.section(address).is_some() {
+                return Some(analysis);
+            }
+            extra
+                .iter()
+                .copied()
+                .find(|img| img.layout.section(address).is_some())
+        };
         let detached_entry = |emu: &Self, target| {
             let recognized = analysis_at(target).is_some_and(|image| {
                 image
@@ -2719,7 +2776,7 @@ impl ZirEmulator {
             {
                 return Ok((function, block, index));
             }
-            if !overridden && let Some(target_fn) = runtime.root.function(next_pc) {
+            if !overridden && let Some(target_fn) = runtime.function_at(next_pc) {
                 let start = target_fn.start;
                 cache_function(emu, start, funcs, false).map_err(EmuStopReason::Halted)?;
                 if let Some((block, index)) = funcs[&start].position(next_pc) {
@@ -3177,6 +3234,12 @@ impl ZirEmulator {
                     }
                     let resolved_target =
                         windows.map_or(target, |runtime| runtime.import_target(self, target));
+                    let resolved_target = self
+                        .stub_redirects
+                        .get(&resolved_target)
+                        .copied()
+                        .or_else(|| self.stub_redirects.get(&target).copied())
+                        .unwrap_or(resolved_target);
                     if let Some(stub) = self
                         .call_stubs
                         .get(&target)
@@ -4433,6 +4496,7 @@ impl ZirEmulator {
                         }
                         let target =
                             windows.map_or(target, |runtime| runtime.import_target(self, target));
+                        let target = self.stub_redirects.get(&target).copied().unwrap_or(target);
                         if let Some(stub) = self.call_stubs.get(&target).cloned() {
                             let value = stub(self);
                             if let Some(frame) = call_stack.pop() {
@@ -5350,6 +5414,112 @@ pub fn emulate_analysis_function_with_loader(
         max_steps,
         true,
     )
+}
+
+/// Execute a function inside a multi-image workspace (macOS Mach-O/DSC, Linux/Android ELF, or Win64 PE).
+#[allow(clippy::too_many_arguments)]
+pub fn emulate_workspace_function(
+    root: &Analysis,
+    extra: &[&Analysis],
+    slot_bindings: &BTreeMap<u64, u64>,
+    stub_redirects: &BTreeMap<u64, u64>,
+    address: u64,
+    initial_regs: &BTreeMap<String, u64>,
+    initial_mem: &[(u64, Vec<u8>)],
+    max_steps: u64,
+) -> Result<EmuResult, String> {
+    emulate_workspace_function_with_setup(
+        root,
+        extra,
+        slot_bindings,
+        stub_redirects,
+        address,
+        initial_regs,
+        initial_mem,
+        max_steps,
+        |_| {},
+    )
+}
+
+/// Execute a workspace function after applying a caller-supplied setup closure to `ZirEmulator`
+/// (used by synthetic JNI `RegisterNatives` probes and runtime inspectors).
+#[allow(clippy::too_many_arguments)]
+pub fn emulate_workspace_function_with_setup(
+    root: &Analysis,
+    extra: &[&Analysis],
+    slot_bindings: &BTreeMap<u64, u64>,
+    stub_redirects: &BTreeMap<u64, u64>,
+    address: u64,
+    initial_regs: &BTreeMap<String, u64>,
+    initial_mem: &[(u64, Vec<u8>)],
+    max_steps: u64,
+    setup: impl FnOnce(&mut ZirEmulator),
+) -> Result<EmuResult, String> {
+    let mut space = AddressSpace::from_source(root.bytes.clone(), &root.layout);
+    for (idx, image) in extra.iter().enumerate() {
+        space.mount_layout(idx as u32 + 1, image.bytes.clone(), &image.layout);
+    }
+    let mut emu = ZirEmulator::new(root.layout.architecture, root.layout.endian)
+        .with_address_space(space)
+        .with_max_steps(max_steps);
+    emu.stub_redirects = stub_redirects.clone();
+    if root.layout.format == "PE" && root.layout.architecture == Architecture::X86_64 {
+        emu.set_reg("rsp", DEFAULT_STACK_BASE - 8);
+    }
+    let word_bytes = usize::from(root.layout.bits / 8).clamp(4, 8);
+    for (&slot_va, &target_va) in slot_bindings {
+        let raw = match root.layout.endian {
+            Endian::Little => target_va.to_le_bytes(),
+            Endian::Big => target_va.to_be_bytes(),
+        };
+        let bytes = if word_bytes == 4 {
+            &raw[4..8]
+        } else {
+            &raw[..8]
+        };
+        let bytes = if root.layout.endian == Endian::Little && word_bytes == 4 {
+            &target_va.to_le_bytes()[..4]
+        } else {
+            bytes
+        };
+        emu.seed_memory(slot_va, bytes);
+    }
+    for img in std::iter::once(root).chain(extra.iter().copied()) {
+        if img.layout.macho_chained_fixups.is_some() && img.layout.bits == 64 {
+            for class in &img.metadata.cpp_classes {
+                for table in &class.vtables {
+                    for slot in &table.slots {
+                        if let (Some(addr), Some(target)) =
+                            (table.address_point.checked_add(slot.offset), slot.target)
+                        {
+                            let word = match img.layout.endian {
+                                Endian::Little => target.to_le_bytes(),
+                                Endian::Big => target.to_be_bytes(),
+                            };
+                            emu.seed_memory(addr, &word);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    emu.register_builtin_libc_stubs(root);
+    for (reg, &val) in initial_regs {
+        emu.set_reg(reg, val);
+    }
+    for (addr, data) in initial_mem {
+        emu.seed_memory(*addr, data);
+        if !data.is_empty() {
+            let start = *addr & !0xfff;
+            let end = addr
+                .saturating_add(data.len() as u64)
+                .next_multiple_of(0x1000)
+                .max(start.saturating_add(0x1000));
+            emu.win_extra_rw.push(start..end);
+        }
+    }
+    setup(&mut emu);
+    emu.run_with_workspace_images(root, &[], extra, address, 16, false)
 }
 
 fn emulate_with_images(

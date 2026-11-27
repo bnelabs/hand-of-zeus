@@ -116,7 +116,6 @@ pub fn decompile_ssa_with_overrides(
     let raw_blocks = graph.native_blocks(&analysis.instructions);
 
     let conv = default_convention(arch, analysis.layout.format);
-    let abi_regs = param_registers(conv);
     let ptr_bytes = u64::from(arch.bits() / 8).max(2);
     let default_types = TypeLibrary::default();
     let debug = analysis.embedded_debug();
@@ -154,6 +153,11 @@ pub fn decompile_ssa_with_overrides(
     let debug_prototype =
         configured_sig(function.start).is_none() && debug_sig(function.start).is_some();
     let known_signature = lookup_sig(function.start);
+    let conv = known_signature
+        .map(|sig| sig.convention)
+        .filter(|&c| c != CallingConvention::Unknown)
+        .unwrap_or(conv);
+    let abi_regs = param_registers(conv);
     let catch_scopes = exceptions::catch_scopes(exception_sites.as_deref().unwrap_or(&[]));
     let transfers = exceptions::frame_transfers(&catch_scopes, &raw_blocks);
     let mut lifted =

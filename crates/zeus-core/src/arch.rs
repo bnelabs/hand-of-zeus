@@ -289,6 +289,15 @@ pub struct PeTlsTemplate {
     pub alignment: u32,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DscPacMeta {
+    pub target_va: u64,
+    pub key: String,
+    pub diversity: u16,
+    pub addr_div: bool,
+    pub slide_version: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub format: &'static str,
@@ -309,6 +318,17 @@ pub struct Layout {
     pub dwarf_sections: BTreeMap<String, Range<usize>>,
     pub debug_void_functions: BTreeSet<u64>,
     pub macho_chained_fixups: Option<Range<usize>>,
+    pub macho_rpaths: Vec<String>,
+    pub macho_reexports: Vec<String>,
+    pub macho_got_imports: BTreeMap<u64, String>,
+    pub macho_export_reexports: BTreeMap<String, (String, String)>,
+    pub elf_soname: Option<String>,
+    pub elf_rpath: Vec<String>,
+    pub elf_runpath: Vec<String>,
+    pub elf_got_imports: BTreeMap<u64, String>,
+    pub elf_ifuncs: BTreeMap<u64, u64>,
+    pub elf_weak_symbols: BTreeSet<String>,
+    pub dsc_pac_pointers: BTreeMap<u64, DscPacMeta>,
     /// PE SizeOfImage, including the headers and the reserved gaps between sections.
     pub pe_image_size: Option<u64>,
     pub pe_exports: Vec<PeExport>,
@@ -348,6 +368,17 @@ impl Layout {
             dwarf_sections: BTreeMap::new(),
             debug_void_functions: BTreeSet::new(),
             macho_chained_fixups: None,
+            macho_rpaths: Vec::new(),
+            macho_reexports: Vec::new(),
+            macho_got_imports: BTreeMap::new(),
+            macho_export_reexports: BTreeMap::new(),
+            elf_soname: None,
+            elf_rpath: Vec::new(),
+            elf_runpath: Vec::new(),
+            elf_got_imports: BTreeMap::new(),
+            elf_ifuncs: BTreeMap::new(),
+            elf_weak_symbols: BTreeSet::new(),
+            dsc_pac_pointers: BTreeMap::new(),
             pe_image_size: None,
             pe_exports: Vec::new(),
             pe_ordinal_imports: BTreeMap::new(),

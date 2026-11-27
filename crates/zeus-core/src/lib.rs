@@ -5,6 +5,7 @@ pub mod memory;
 pub mod patch;
 pub mod project;
 pub mod undo;
+pub mod workspace;
 
 mod byte_source;
 pub use byte_source::ByteSource;

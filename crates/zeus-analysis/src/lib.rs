@@ -2,9 +2,11 @@ pub mod analysis;
 pub mod bindiff;
 mod demand;
 pub mod document;
+pub mod dsc_loader;
 pub mod flirt;
 pub mod index;
 pub mod signatures;
+pub mod workspace;
 pub mod yara;
 
 pub use analysis::{
@@ -17,4 +19,5 @@ pub use flirt::{
     parse_pat_file,
 };
 pub use signatures::{BinaryFingerprint, SignatureHit, SignatureRule};
+pub use workspace::{MountedImage, Workspace};
 pub use yara::{YaraHit, YaraOccurrence};

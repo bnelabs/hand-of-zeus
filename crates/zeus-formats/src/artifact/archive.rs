@@ -229,6 +229,94 @@ fn zip(bytes: &[u8], report: &mut Report) -> Option<()> {
     Some(())
 }
 
+/// Read all ZIP members whose archive path satisfies `predicate`.
+pub fn read_zip_members_matching(
+    bytes: &[u8],
+    mut predicate: impl FnMut(&str) -> bool,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let (directory, count) = zip_directory(bytes)
+        .ok_or_else(|| "Archive has no valid ZIP central directory.".to_owned())?;
+    let data = bytes
+        .get(directory.clone())
+        .ok_or_else(|| "Truncated ZIP central directory.".to_owned())?;
+    let mut cursor = 0;
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for _ in 0..count.min(MAX_ENTRIES) {
+        let Some(header) = slice(data, cursor, 46) else {
+            break;
+        };
+        if !header.starts_with(ZIP_CENTRAL) {
+            break;
+        }
+        let Some(name_len) = le16(header, 28).map(usize::from) else {
+            break;
+        };
+        let Some(extra_len) = le16(header, 30).map(usize::from) else {
+            break;
+        };
+        let Some(comment_len) = le16(header, 32).map(usize::from) else {
+            break;
+        };
+        let name_offset = cursor + 46;
+        let Some(name_bytes) = slice(data, name_offset, name_len) else {
+            break;
+        };
+        let Some(extra) = slice(data, name_offset + name_len, extra_len) else {
+            break;
+        };
+        cursor = name_offset + name_len + extra_len + comment_len;
+        if cursor > data.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        if name.ends_with('/') || !predicate(&name) {
+            continue;
+        }
+        let Some((size, packed, local, disk)) = zip_member_sizes(header, extra) else {
+            continue;
+        };
+        if disk != 0 {
+            continue;
+        }
+        let Some(flags) = le16(header, 8) else {
+            continue;
+        };
+        let Some(method) = le16(header, 10) else {
+            continue;
+        };
+        if flags & 1 != 0 || !matches!(method, 0 | 8) || size > MAX_MEMBER_BYTES as u64 {
+            continue;
+        }
+        let Some(payload_offset) =
+            zip_data_offset(bytes, local, packed, directory.start, name_bytes, method)
+        else {
+            continue;
+        };
+        let Ok(packed_usize) = usize::try_from(packed) else {
+            continue;
+        };
+        let size_usize = size as usize;
+        if total_bytes.saturating_add(size_usize) > MAX_NESTED_BYTES {
+            return Err("Extracted ZIP members exceed 64 MiB safety limit.".into());
+        }
+        let Some(crc) = le32(header, 16) else {
+            continue;
+        };
+        let payload = Payload::Zip {
+            offset: payload_offset,
+            packed: packed_usize,
+            size: size_usize,
+            crc,
+            method,
+        };
+        let data = payload.read(bytes)?;
+        total_bytes = total_bytes.saturating_add(data.len());
+        out.push((name, data.into_owned()));
+    }
+    Ok(out)
+}
+
 fn is_dex_member(name: &str) -> bool {
     let leaf = name.rsplit('/').next().unwrap_or(name);
     leaf.strip_prefix("classes")

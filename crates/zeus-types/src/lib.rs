@@ -2,6 +2,7 @@ pub mod abi;
 pub mod constraints;
 pub mod importer;
 pub mod layout;
+pub mod objc;
 pub mod pack;
 pub mod parser;
 pub mod stdlib;
@@ -16,6 +17,10 @@ pub use abi::{
 pub use constraints::{TypeConstraints, TypeFact, TypeVariable};
 pub use importer::import_debug_info;
 pub use layout::{FieldLayout, TypeLayout, compute_layout};
+pub use objc::{
+    parse_objc_method_signature, parse_objc_type_encoding,
+    synthesize_objc_stub_signature_from_selector,
+};
 pub use parser::parse_c_declarations;
 pub use stdlib::{builtin_stdlib_prototypes, normalize_symbol_name};
 

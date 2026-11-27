@@ -268,7 +268,9 @@ fn statement(
                 Architecture::Other(_) => return unlifted(),
             };
             match row.mnemonic.as_str() {
-                "ret" | "exit" | "rts" | "rtl" | "blr" if row.operands.is_empty() => {
+                "ret" | "retaa" | "retab" | "exit" | "rts" | "rtl" | "blr"
+                    if row.operands.is_empty() =>
+                {
                     control(format!("return {register};"))
                 }
                 "ret" if matches!(architecture, Architecture::X86 | Architecture::X86_64) => {

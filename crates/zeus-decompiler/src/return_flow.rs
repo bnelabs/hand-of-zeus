@@ -84,8 +84,12 @@ pub(crate) fn refine(
 
 fn banks(convention: CallingConvention) -> &'static [&'static str] {
     match convention {
-        CallingConvention::Aapcs64 => &["x0", "v0", "x1", "v1", "v2", "v3"],
-        CallingConvention::SysVAmd64 => &["rax", "xmm0", "rdx", "xmm1", "st0", "st1"],
+        CallingConvention::Aapcs64
+        | CallingConvention::SwiftArm64
+        | CallingConvention::ObjcStubArm64 => &["x0", "v0", "x1", "v1", "v2", "v3"],
+        CallingConvention::SysVAmd64
+        | CallingConvention::SwiftX64
+        | CallingConvention::ObjcStubX64 => &["rax", "xmm0", "rdx", "xmm1", "st0", "st1"],
         CallingConvention::Win64 => &["rax", "xmm0"],
         CallingConvention::Aapcs32 => &["r0"],
         CallingConvention::RiscVLp64 => &["a0"],
@@ -132,12 +136,16 @@ fn preserves_entry_results(code: &ZirFunction, convention: CallingConvention) ->
                     .output
                     .as_ref()
                     .is_none_or(|out| bank_of(out, result_banks).is_none())
-                    && (convention != CallingConvention::Aapcs64
-                        || !insn.inputs.iter().any(|input| {
-                            input.space == Space::Register
-                                && input.version == 0
-                                && input.name.as_deref() == Some("x8")
-                        }))
+                    && (!matches!(
+                        convention,
+                        CallingConvention::Aapcs64
+                            | CallingConvention::SwiftArm64
+                            | CallingConvention::ObjcStubArm64
+                    ) || !insn.inputs.iter().any(|input| {
+                        input.space == Space::Register
+                            && input.version == 0
+                            && input.name.as_deref() == Some("x8")
+                    }))
             })
         })
 }
@@ -309,8 +317,12 @@ fn scan_site(
                 // x0 can become the next call's first argument. SysV AL can be
                 // its hidden vector-argument count, even when the ISA has one operand.
                 trial.integer_uncertain |= match convention {
-                    CallingConvention::Aapcs64 => live[0] != 0,
-                    CallingConvention::SysVAmd64 => live[0] & 1 != 0,
+                    CallingConvention::Aapcs64
+                    | CallingConvention::SwiftArm64
+                    | CallingConvention::ObjcStubArm64 => live[0] != 0,
+                    CallingConvention::SysVAmd64
+                    | CallingConvention::SwiftX64
+                    | CallingConvention::ObjcStubX64 => live[0] & 1 != 0,
                     _ => false,
                 };
                 live.fill(0);

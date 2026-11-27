@@ -27,6 +27,10 @@ enum Storage {
         snapshot: Arc<Mutex<File>>,
         overlays: Vec<Arc<PatchLayer>>,
     },
+    /// Zero-copy read-only mmap directly over an immutable system file (e.g. dyld_shared_cache).
+    ReadOnlyDirect {
+        bytes: Mmap,
+    },
 }
 
 impl ByteSource {
@@ -134,8 +138,41 @@ impl ByteSource {
         Self::map_snapshot(file)
     }
 
+    /// Map an immutable file read-only without copying it to a temporary snapshot.
+    /// Ideal for multi-gigabyte read-only caches (e.g. Apple dyld_shared_cache).
+    pub fn open_read_only_direct(path: &Path) -> io::Result<Self> {
+        let meta = path.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Select a regular file.",
+            ));
+        }
+        let file = File::open(path)?;
+        let len = meta.len();
+        if usize::try_from(len)
+            .ok()
+            .filter(|&n| n <= isize::MAX as usize)
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "File exceeds the addressable image size.",
+            ));
+        }
+        if len == 0 {
+            return Ok(Self::from(Arc::from(&[][..])));
+        }
+        // SAFETY: Caller uses this for immutable files (such as OS dyld_shared_cache).
+        let bytes = unsafe { MmapOptions::new().map(&file)? };
+        Ok(Self::new(Storage::ReadOnlyDirect { bytes }))
+    }
+
     pub fn is_file_backed(&self) -> bool {
-        matches!(&self.0.storage, Storage::Mapped { .. })
+        matches!(
+            &self.0.storage,
+            Storage::Mapped { .. } | Storage::ReadOnlyDirect { .. }
+        )
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -173,6 +210,7 @@ impl ByteSource {
         }
         match &self.0.storage {
             Storage::Owned(bytes) => Ok(Self::from(Arc::from(patches.apply_to(bytes)))),
+            Storage::ReadOnlyDirect { bytes } => Ok(Self::from(Arc::from(patches.apply_to(bytes)))),
             Storage::Mapped {
                 snapshot, overlays, ..
             } => {
@@ -193,6 +231,7 @@ impl ByteSource {
     pub fn with_mutable_copy<T>(&self, edit: impl FnOnce(&mut [u8]) -> T) -> io::Result<T> {
         match &self.0.storage {
             Storage::Owned(bytes) => Ok(edit(&mut bytes.to_vec())),
+            Storage::ReadOnlyDirect { bytes } => Ok(edit(&mut bytes.to_vec())),
             Storage::Mapped {
                 snapshot, overlays, ..
             } => Ok(edit(&mut copy_mapping(snapshot, overlays)?)),
@@ -218,7 +257,7 @@ impl AsRef<[u8]> for ByteSource {
     fn as_ref(&self) -> &[u8] {
         match &self.0.storage {
             Storage::Owned(bytes) => bytes,
-            Storage::Mapped { bytes, .. } => bytes,
+            Storage::Mapped { bytes, .. } | Storage::ReadOnlyDirect { bytes } => bytes,
         }
     }
 }

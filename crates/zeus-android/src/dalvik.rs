@@ -167,6 +167,7 @@ pub fn disassemble_code(
             for c in cases {
                 resolved.push(base_pc.wrapping_add_signed(c.target_pc as i32));
             }
+            insn.imm = Some(i64::from(pay_pc));
             insn.targets = resolved;
         }
     }

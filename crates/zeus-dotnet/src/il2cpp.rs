@@ -2,6 +2,7 @@
 
 use crate::pe_cli::{le16, le32, le64, parse_pe_cli_offsets};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use zeus_core::arch::{Layout, SymbolKind};
 use zeus_types::{CallingConvention, FunctionSignature, TypeKind};
@@ -59,6 +60,22 @@ pub struct Il2CppImageDef {
     pub custom_attribute_start: u32,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppGenericParamDef {
+    pub name: String,
+    pub owner_index: i32,
+    pub num: u16,
+    pub flags: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppPropertyDef {
+    pub name: String,
+    pub get_method: i32,
+    pub set_method: i32,
+    pub token: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Il2CppMetadata {
     pub version: u32,
@@ -67,6 +84,12 @@ pub struct Il2CppMetadata {
     pub methods: Vec<Il2CppMethodDef>,
     pub fields: Vec<Il2CppFieldDef>,
     pub params: Vec<Il2CppParamDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generic_params: Vec<Il2CppGenericParamDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<Il2CppPropertyDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decrypted_xor_key: Option<String>,
     pub string_literals: Vec<String>,
     pub vtable_methods: Vec<u32>,
 }
@@ -107,15 +130,101 @@ pub struct Il2CppReconstruction {
     pub string_literals: Vec<String>,
 }
 
+/// Recover plain `global-metadata.dat` bytes, auto-probing 1-byte or 4-byte repeating XOR keys
+/// against magic `0xFAB1_1BAF` + version `24..=35`, or applying an explicit `xor_key`.
+pub fn decrypt_il2cpp_metadata<'a>(
+    bytes: &'a [u8],
+    explicit_key: Option<&[u8]>,
+) -> Result<(Cow<'a, [u8]>, Option<String>), String> {
+    if bytes.len() < 64 {
+        return Err("Truncated Unity IL2CPP metadata buffer.".into());
+    }
+    if let Some(key) = explicit_key.filter(|k| !k.is_empty()) {
+        let dec: Vec<u8> = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ key[i % key.len()])
+            .collect();
+        if le32(&dec, 0) == Some(IL2CPP_METADATA_MAGIC)
+            && le32(&dec, 4).is_some_and(|v| (24..=35).contains(&v))
+        {
+            let khex: String = key.iter().map(|b| format!("{b:02X}")).collect();
+            return Ok((Cow::Owned(dec), Some(format!("0x{khex}"))));
+        }
+        return Err("Explicit XOR key did not yield a valid IL2CPP metadata header.".into());
+    }
+    if le32(bytes, 0) == Some(IL2CPP_METADATA_MAGIC)
+        && le32(bytes, 4).is_some_and(|v| (24..=35).contains(&v))
+    {
+        return Ok((Cow::Borrowed(bytes), None));
+    }
+
+    let magic_le = IL2CPP_METADATA_MAGIC.to_le_bytes();
+    let cand4: [u8; 4] = [
+        bytes[0] ^ magic_le[0],
+        bytes[1] ^ magic_le[1],
+        bytes[2] ^ magic_le[2],
+        bytes[3] ^ magic_le[3],
+    ];
+    let try_key = |key: &[u8]| -> Option<Vec<u8>> {
+        let dec_ver_bytes: [u8; 4] = [
+            bytes[4] ^ key[4 % key.len()],
+            bytes[5] ^ key[5 % key.len()],
+            bytes[6] ^ key[6 % key.len()],
+            bytes[7] ^ key[7 % key.len()],
+        ];
+        let ver = u32::from_le_bytes(dec_ver_bytes);
+        if !(24..=35).contains(&ver) {
+            return None;
+        }
+        let dec_sl = u32::from_le_bytes([
+            bytes[8] ^ key[8 % key.len()],
+            bytes[9] ^ key[9 % key.len()],
+            bytes[10] ^ key[10 % key.len()],
+            bytes[11] ^ key[11 % key.len()],
+        ]) as usize;
+        if dec_sl > bytes.len() {
+            return None;
+        }
+        Some(
+            bytes
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ key[i % key.len()])
+                .collect(),
+        )
+    };
+
+    // Single-byte XOR key (all 4 header key bytes equal) or 4-byte repeating XOR key.
+    if cand4.iter().all(|&b| b == cand4[0])
+        && let Some(dec) = try_key(&[cand4[0]])
+    {
+        return Ok((Cow::Owned(dec), Some(format!("0x{:02X}", cand4[0]))));
+    }
+    if let Some(dec) = try_key(&cand4) {
+        return Ok((
+            Cow::Owned(dec),
+            Some(format!(
+                "0x{:02X}{:02X}{:02X}{:02X}",
+                cand4[0], cand4[1], cand4[2], cand4[3]
+            )),
+        ));
+    }
+    Err("Not a valid Unity IL2CPP global-metadata.dat file.".into())
+}
+
 pub fn is_il2cpp_metadata(bytes: &[u8]) -> bool {
-    bytes.len() >= 64 && le32(bytes, 0) == Some(IL2CPP_METADATA_MAGIC)
+    decrypt_il2cpp_metadata(bytes, None).is_ok()
 }
 
 impl Il2CppMetadata {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if !is_il2cpp_metadata(bytes) {
-            return Err("Not a valid Unity IL2CPP global-metadata.dat file.".into());
-        }
+        Self::parse_with_key(bytes, None)
+    }
+
+    pub fn parse_with_key(raw_bytes: &[u8], explicit_key: Option<&[u8]>) -> Result<Self, String> {
+        let (dec_cow, decrypted_xor_key) = decrypt_il2cpp_metadata(raw_bytes, explicit_key)?;
+        let bytes: &[u8] = &dec_cow;
         let version = le32(bytes, 4).ok_or("Missing metadata version.")?;
         if !(24..=35).contains(&version) {
             return Err(format!("Unsupported IL2CPP metadata version {version}."));
@@ -154,9 +263,11 @@ impl Il2CppMetadata {
         let (sl_off, sl_sz) = pair(0);
         let (sld_off, sld_sz) = pair(1);
         let (str_off, str_sz) = pair(2);
+        let (prop_off, prop_sz) = pair(4);
         let (mth_off, mth_sz) = pair(5);
         let (prm_off, prm_sz) = pair(10);
         let (fld_off, fld_sz) = pair(11);
+        let (gp_off, gp_sz) = pair(12);
         let (vtb_off, vtb_sz) = pair(17);
         let (typ_off, typ_sz) = pair(19);
         let img_idx = if version < 27 { 21 } else { 20 };
@@ -263,15 +374,41 @@ impl Il2CppMetadata {
             .filter_map(|c| le32(c, 0))
             .collect();
 
-        // TypeDefinitions: detect stride cleanly (88 bytes in v27+, 92/104 in v24)
-        let typ_bytes = slice_of(typ_off, typ_sz);
-        let t_stride = if typ_sz % 88 == 0 {
-            88
-        } else if typ_sz % 92 == 0 {
-            92
+        // Properties (16 bytes: nameIndex, get, set, attrs, token)
+        let prop_bytes = slice_of(prop_off, prop_sz);
+        let prop_stride = if prop_sz % 20 == 0 && prop_sz % 16 != 0 {
+            20
         } else {
-            104
+            16
         };
+        let mut properties = Vec::new();
+        for chunk in prop_bytes.chunks_exact(prop_stride) {
+            properties.push(Il2CppPropertyDef {
+                name: read_str(le32(chunk, 0).unwrap_or(0) as usize),
+                get_method: le32(chunk, 4).unwrap_or(0) as i32,
+                set_method: le32(chunk, 8).unwrap_or(0) as i32,
+                token: le32(chunk, prop_stride - 4).unwrap_or(0),
+            });
+        }
+
+        // GenericParameters (16 bytes: ownerIndex, nameIndex, constraintsStart, constraintsCount, num, flags)
+        let gp_bytes = slice_of(gp_off, gp_sz);
+        let mut generic_params = Vec::new();
+        for chunk in gp_bytes.as_chunks::<16>().0 {
+            generic_params.push(Il2CppGenericParamDef {
+                owner_index: le32(chunk, 0).unwrap_or(0) as i32,
+                name: read_str(le32(chunk, 4).unwrap_or(0) as usize),
+                num: le16(chunk, 12).unwrap_or(0),
+                flags: le16(chunk, 14).unwrap_or(0),
+            });
+        }
+
+        // TypeDefinitions: detect stride across Unity v24–v31+ (88 / 92 / 100 / 104 / 112 bytes).
+        let typ_bytes = slice_of(typ_off, typ_sz);
+        let t_stride = [88usize, 92, 100, 104, 112]
+            .into_iter()
+            .find(|&s| typ_sz > 0 && typ_sz.is_multiple_of(s))
+            .unwrap_or(if version < 27 { 104 } else { 88 });
         let mut types = Vec::new();
         for (idx, chunk) in typ_bytes.chunks_exact(t_stride).enumerate() {
             let name = read_str(le32(chunk, 0).unwrap_or(0) as usize);
@@ -340,6 +477,9 @@ impl Il2CppMetadata {
             methods,
             fields,
             params,
+            generic_params,
+            properties,
+            decrypted_xor_key,
             string_literals,
             vtable_methods,
         })

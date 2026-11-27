@@ -1,13 +1,16 @@
-//! CIL stack-to-SSA lifter, ZIR bridge, high-level C# decompiler (`async`/`await`, `yield`, LINQ, lambdas, EH), and taint tracker.
+//! CIL stack-to-SSA lifter, ZIR bridge, dominator/post-dominator C# decompiler
+//! (`async`/`await`, `yield`, `using`, `foreach`, `lock`, `switch`, LINQ, lambdas, EH),
+//! constant/branch deobfuscation, and inter-procedural P/Invoke taint tracker.
 
 use crate::cil::{
     CilCfg, CilInsn, CilOperand, build_cil_cfg, disassemble_cil, resolve_token_label,
 };
-use crate::pe_cli::{CliAssemblyInfo, DotNetMethod, DotNetTypeDef};
+use crate::pe_cli::{CliAssemblyInfo, DotNetMethod, DotNetTypeDef, EhClause};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use zeus_core::arch::Architecture;
+use zeus_ir::structured::{CfgNode, CfgTermKind, Region, structure_cfg};
 use zeus_ir::{Op, VarNode, ZirBlock, ZirFunction, ZirInsn};
 
 #[derive(Clone, Debug, Serialize)]
@@ -21,6 +24,12 @@ pub struct CilDecompileResult {
     pub ssa_phi_count: usize,
     pub zir_instruction_count: usize,
     pub block_count: usize,
+    #[serde(default)]
+    pub struct_loops: usize,
+    #[serde(default)]
+    pub folded_constants: usize,
+    #[serde(default)]
+    pub structured_ast: bool,
     pub lines: Vec<String>,
     pub text: String,
     #[serde(skip)]
@@ -38,6 +47,8 @@ pub struct CilTaintCallHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinvoke_entry: Option<String>,
     pub tainted_arg_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_chain: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -48,6 +59,36 @@ pub struct CilTaintReport {
     pub call_hits: Vec<CilTaintCallHit>,
 }
 
+#[derive(Clone, Debug)]
+struct StackVal {
+    expr: String,
+    const_val: Option<i64>,
+}
+
+impl StackVal {
+    fn expr_only(expr: impl Into<String>) -> Self {
+        Self {
+            expr: expr.into(),
+            const_val: None,
+        }
+    }
+
+    fn constant(v: i64) -> Self {
+        Self {
+            expr: format_const_cs(v),
+            const_val: Some(v),
+        }
+    }
+}
+
+fn format_const_cs(v: i64) -> String {
+    if !(-0xFFFF..=0xFFFF).contains(&v) {
+        format!("0x{v:X}")
+    } else {
+        v.to_string()
+    }
+}
+
 pub fn decompile_method(
     cli: &CliAssemblyInfo,
     td: &DotNetTypeDef,
@@ -55,7 +96,6 @@ pub fn decompile_method(
 ) -> CilDecompileResult {
     let is_async = method.state_machine_kind.as_deref() == Some("async");
     let is_iterator = method.state_machine_kind.as_deref() == Some("iterator");
-    let is_pinvoke = method.pinvoke.is_some();
     let sig = format_cs_signature(td, method, is_async);
 
     if let Some(pinv) = &method.pinvoke {
@@ -77,13 +117,15 @@ pub fn decompile_method(
             ssa_phi_count: 0,
             zir_instruction_count: 0,
             block_count: 0,
+            struct_loops: 0,
+            folded_constants: 0,
+            structured_ast: false,
             lines,
             text,
             zir: empty_zir(&method.name),
         };
     }
 
-    // If this is an async or iterator stub, locate the compiler-generated state machine's MoveNext().
     if (is_async || is_iterator)
         && let Some(sm_name) = &method.state_machine_type
         && let Some((sm_td, move_next)) = find_state_machine_movenext(cli, sm_name)
@@ -92,7 +134,7 @@ pub fn decompile_method(
         let cfg = build_cil_cfg(cli, &sm_body.code, &sm_body.eh_clauses);
         let (zir, ssa_phi_count) = lift_cil_to_zir_ssa(cli, move_next, &cfg);
         let zir_count = zir.instruction_count();
-        let lines = if is_async {
+        let (lines, struct_loops, folded_constants) = if is_async {
             recover_async_body(cli, sm_td, move_next, method, &cfg)
         } else {
             recover_iterator_body(cli, sm_td, move_next, method, &cfg)
@@ -113,6 +155,9 @@ pub fn decompile_method(
             ssa_phi_count,
             zir_instruction_count: zir_count,
             block_count: cfg.blocks.len(),
+            struct_loops,
+            folded_constants,
+            structured_ast: true,
             lines,
             text,
             zir,
@@ -128,10 +173,13 @@ pub fn decompile_method(
             signature: sig,
             is_async,
             is_iterator,
-            is_pinvoke,
+            is_pinvoke: false,
             ssa_phi_count: 0,
             zir_instruction_count: 0,
             block_count: 0,
+            struct_loops: 0,
+            folded_constants: 0,
+            structured_ast: false,
             lines,
             text,
             zir: empty_zir(&method.name),
@@ -141,7 +189,7 @@ pub fn decompile_method(
     let cfg = build_cil_cfg(cli, &body.code, &body.eh_clauses);
     let (zir, ssa_phi_count) = lift_cil_to_zir_ssa(cli, method, &cfg);
     let zir_count = zir.instruction_count();
-    let lines = recover_standard_body(cli, td, method, &cfg);
+    let (lines, struct_loops, folded_constants) = recover_structured_body(cli, td, method, &cfg);
     let mut text = String::new();
     let _ = writeln!(text, "{sig} {{");
     for l in &lines {
@@ -155,10 +203,13 @@ pub fn decompile_method(
         signature: sig,
         is_async,
         is_iterator,
-        is_pinvoke,
+        is_pinvoke: false,
         ssa_phi_count,
         zir_instruction_count: zir_count,
         block_count: cfg.blocks.len(),
+        struct_loops,
+        folded_constants,
+        structured_ast: true,
         lines,
         text,
         zir,
@@ -343,8 +394,7 @@ fn lift_cil_to_zir_ssa(
                         0x63 => Op::AShr,
                         0x64 => Op::LShr,
                         0xFE01 => Op::Eq,
-                        0xFE02 | 0xFE03 => Op::SLt,
-                        0xFE04 | 0xFE05 => Op::SLt,
+                        0xFE02..=0xFE05 => Op::SLt,
                         _ => Op::Add,
                     };
                     out.push(ZirInsn {
@@ -488,12 +538,287 @@ fn lift_cil_to_zir_ssa(
     )
 }
 
-fn recover_standard_body(
+fn eval_cil_binop(op: u16, a: i64, b: i64) -> Option<i64> {
+    match op {
+        0x58 => Some(a.wrapping_add(b)),
+        0x59 => Some(a.wrapping_sub(b)),
+        0x5A => Some(a.wrapping_mul(b)),
+        0x5B | 0x5C => (b != 0).then(|| a.wrapping_div(b)),
+        0x5D | 0x5E => (b != 0).then(|| a.wrapping_rem(b)),
+        0x5F => Some(a & b),
+        0x60 => Some(a | b),
+        0x61 => Some(a ^ b),
+        0x62 => Some(a.wrapping_shl((b & 0x3F) as u32)),
+        0x63 => Some(a.wrapping_shr((b & 0x3F) as u32)),
+        0x64 => Some(((a as u64).wrapping_shr((b & 0x3F) as u32)) as i64),
+        0xFE01 => Some(i64::from(a == b)),
+        0xFE02 | 0xFE03 => Some(i64::from(a > b)),
+        0xFE04 | 0xFE05 => Some(i64::from(a < b)),
+        _ => None,
+    }
+}
+
+fn eval_cil_cond_branch(op: u16, a: i64, b: i64) -> Option<bool> {
+    match op {
+        0x2C | 0x39 => Some(a == 0),
+        0x2D | 0x3A => Some(a != 0),
+        0x2E | 0x3B => Some(a == b),
+        0x2F | 0x3C | 0x34 | 0x41 => Some(a >= b),
+        0x30 | 0x3D | 0x35 | 0x42 => Some(a > b),
+        0x31 | 0x3E | 0x36 | 0x43 => Some(a <= b),
+        0x32 | 0x3F | 0x37 | 0x44 => Some(a < b),
+        0x33 | 0x40 => Some(a != b),
+        _ => None,
+    }
+}
+
+fn cil_const_value(ci: &CilInsn) -> Option<i64> {
+    match ci.opcode {
+        0x15 => Some(-1),
+        0x16..=0x1E => Some(i64::from(ci.opcode) - 0x16),
+        0x1F..=0x21 => match ci.operand {
+            CilOperand::Int(v) => Some(v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn build_cil_cfg_nodes_and_prune(cfg: &CilCfg) -> (Vec<CfgNode>, usize) {
+    let off_to_blk: BTreeMap<u32, usize> =
+        cfg.blocks.iter().map(|b| (b.start_offset, b.id)).collect();
+    let mut folded = 0usize;
+
+    let mut loc_consts: BTreeMap<u16, i64> = BTreeMap::new();
+    let mut nodes: Vec<CfgNode> = cfg
+        .blocks
+        .iter()
+        .map(|blk| {
+            loc_consts.clear();
+            let mut st: Vec<Option<i64>> = Vec::new();
+            for ci in &blk.insns {
+                match ci.opcode {
+                    0x15..=0x21 => st.push(cil_const_value(ci)),
+                    0x06..=0x09 | 0x11 | 0xFE0C => {
+                        st.push(loc_consts.get(&var_index(ci)).copied());
+                    }
+                    0x0A..=0x0D | 0x13 | 0xFE0E => {
+                        let top = st.pop().flatten();
+                        if let Some(v) = top {
+                            loc_consts.insert(var_index(ci), v);
+                        } else {
+                            loc_consts.remove(&var_index(ci));
+                        }
+                    }
+                    0x58..=0x64 | 0xFE01..=0xFE05 => {
+                        let b = st.pop().flatten();
+                        let a = st.pop().flatten();
+                        if let (Some(av), Some(bv)) = (a, b)
+                            && let Some(r) = eval_cil_binop(ci.opcode, av, bv)
+                        {
+                            folded += 1;
+                            st.push(Some(r));
+                        } else {
+                            st.push(None);
+                        }
+                    }
+                    0x65 | 0x66 => {
+                        let a = st.pop().flatten();
+                        if let Some(av) = a {
+                            folded += 1;
+                            st.push(Some(if ci.opcode == 0x65 {
+                                av.wrapping_neg()
+                            } else {
+                                !av
+                            }));
+                        } else {
+                            st.push(None);
+                        }
+                    }
+                    0x25 => st.push(st.last().copied().flatten()),
+                    0x26 => {
+                        let _ = st.pop();
+                    }
+                    _ => {}
+                }
+            }
+
+            let fallthrough = (blk.id + 1 < cfg.blocks.len()).then_some(blk.id + 1);
+            let Some(last) = blk.insns.last() else {
+                return CfgNode {
+                    id: blk.id,
+                    succs: blk.successors.clone(),
+                    preds: Vec::new(),
+                    kind: CfgTermKind::Fallthrough,
+                };
+            };
+
+            if last.is_return {
+                return CfgNode {
+                    id: blk.id,
+                    succs: Vec::new(),
+                    preds: Vec::new(),
+                    kind: CfgTermKind::Return,
+                };
+            }
+            if last.is_throw {
+                return CfgNode {
+                    id: blk.id,
+                    succs: Vec::new(),
+                    preds: Vec::new(),
+                    kind: CfgTermKind::Throw,
+                };
+            }
+            if matches!(last.opcode, 0xDD | 0xDE) {
+                if let Some(t) = last
+                    .targets
+                    .first()
+                    .and_then(|o| off_to_blk.get(o).copied())
+                {
+                    return CfgNode {
+                        id: blk.id,
+                        succs: vec![t],
+                        preds: Vec::new(),
+                        kind: CfgTermKind::UncondJump(t),
+                    };
+                }
+                return CfgNode {
+                    id: blk.id,
+                    succs: Vec::new(),
+                    preds: Vec::new(),
+                    kind: CfgTermKind::Fallthrough,
+                };
+            }
+            if last.opcode == 0x45 {
+                let mut grouped: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
+                let mut order = Vec::new();
+                for (case_idx, tgt_off) in last.targets.iter().enumerate() {
+                    if let Some(&tb) = off_to_blk.get(tgt_off) {
+                        if !grouped.contains_key(&tb) {
+                            order.push(tb);
+                        }
+                        grouped.entry(tb).or_default().push(case_idx as i64);
+                    }
+                }
+                let cases: Vec<(Vec<i64>, usize)> = order
+                    .iter()
+                    .map(|tb| (grouped.remove(tb).unwrap_or_default(), *tb))
+                    .collect();
+                let mut succs = order;
+                if let Some(ft) = fallthrough
+                    && !succs.contains(&ft)
+                {
+                    succs.push(ft);
+                }
+                return CfgNode {
+                    id: blk.id,
+                    succs,
+                    preds: Vec::new(),
+                    kind: CfgTermKind::Switch {
+                        cases,
+                        default: fallthrough,
+                    },
+                };
+            }
+            if last.is_branch {
+                let tgt = last
+                    .targets
+                    .first()
+                    .and_then(|o| off_to_blk.get(o).copied());
+                if last.is_unconditional {
+                    if let Some(t) = tgt {
+                        return CfgNode {
+                            id: blk.id,
+                            succs: vec![t],
+                            preds: Vec::new(),
+                            kind: CfgTermKind::UncondJump(t),
+                        };
+                    }
+                } else if let Some(t) = tgt {
+                    let ft = fallthrough.unwrap_or(t);
+                    // Opaque predicate pruning when stack operands right before branch are constant.
+                    let known = if matches!(last.opcode, 0x2C | 0x2D | 0x39 | 0x3A) {
+                        st.pop()
+                            .flatten()
+                            .and_then(|a| eval_cil_cond_branch(last.opcode, a, 0))
+                    } else {
+                        let b = st.pop().flatten();
+                        let a = st.pop().flatten();
+                        a.zip(b)
+                            .and_then(|(av, bv)| eval_cil_cond_branch(last.opcode, av, bv))
+                    };
+                    if let Some(taken) = known {
+                        folded += 1;
+                        let live = if taken { t } else { ft };
+                        return CfgNode {
+                            id: blk.id,
+                            succs: vec![live],
+                            preds: Vec::new(),
+                            kind: CfgTermKind::UncondJump(live),
+                        };
+                    }
+                    let mut succs = vec![t];
+                    if ft != t {
+                        succs.push(ft);
+                    }
+                    return CfgNode {
+                        id: blk.id,
+                        succs,
+                        preds: Vec::new(),
+                        kind: CfgTermKind::CondBranch {
+                            true_target: t,
+                            false_target: ft,
+                        },
+                    };
+                }
+            }
+            CfgNode {
+                id: blk.id,
+                succs: fallthrough.into_iter().collect(),
+                preds: Vec::new(),
+                kind: CfgTermKind::Fallthrough,
+            }
+        })
+        .collect();
+
+    for u in 0..nodes.len() {
+        let succs = nodes[u].succs.clone();
+        for v in succs {
+            if v < nodes.len() && !nodes[v].preds.contains(&u) {
+                nodes[v].preds.push(u);
+            }
+        }
+    }
+    (nodes, folded)
+}
+
+struct CilEmitCtx<'a> {
+    cli: &'a CliAssemblyInfo,
+    td: &'a DotNetTypeDef,
+    cfg: &'a CilCfg,
+    cfg_nodes: &'a [CfgNode],
+    arg_names: Vec<String>,
+    local_names: BTreeMap<u16, String>,
+    stack: Vec<StackVal>,
+    const_locs: BTreeMap<u16, i64>,
+    lock_depth: usize,
+    folded_constants: usize,
+}
+
+struct CilEhState {
+    eh_clauses: Vec<EhClause>,
+    off_to_blk: BTreeMap<u32, usize>,
+    active_try_offsets: Vec<(u32, u32)>,
+    handled_tries: BTreeSet<u32>,
+    emitted_handlers: BTreeSet<u32>,
+}
+
+fn recover_structured_body(
     cli: &CliAssemblyInfo,
     td: &DotNetTypeDef,
     method: &DotNetMethod,
     cfg: &CilCfg,
-) -> Vec<String> {
+) -> (Vec<String>, usize, usize) {
     let mut lines = Vec::new();
     let is_static = (method.flags & 0x0010) != 0;
     let body = method.body.as_ref().expect("body");
@@ -522,174 +847,530 @@ fn recover_standard_body(
         local_names.insert(idx as u16, name);
     }
 
-    let mut try_starts: BTreeMap<u32, String> = BTreeMap::new();
-    let mut try_ends: BTreeSet<u32> = BTreeSet::new();
-    let mut handler_starts: BTreeMap<u32, String> = BTreeMap::new();
-    let mut handler_ends: BTreeSet<u32> = BTreeSet::new();
-    for eh in &cfg.eh_clauses {
-        try_starts.insert(eh.try_offset, "try {".into());
-        try_ends.insert(eh.try_offset + eh.try_length);
-        let h_hdr = match eh.kind_label() {
-            "finally" => "finally {".into(),
-            "fault" => "fault {".into(),
-            "filter" => "catch when (...) {".into(),
-            _ => {
-                let ex_ty = if eh.class_token != 0 {
-                    resolve_token_label(cli, eh.class_token)
-                } else {
-                    "Exception".into()
-                };
-                format!("catch ({ex_ty} ex) {{")
-            }
-        };
-        handler_starts.insert(eh.handler_offset, h_hdr);
-        handler_ends.insert(eh.handler_offset + eh.handler_length);
+    if cfg.blocks.is_empty() {
+        return (lines, 0, 0);
     }
 
-    let mut stack: Vec<String> = Vec::new();
-    let mut in_try = false;
-    let mut in_handler = false;
-    let mut lock_depth = 0usize;
+    let (cfg_nodes, pruned_folds) = build_cil_cfg_nodes_and_prune(cfg);
+    let structured = structure_cfg(&cfg_nodes, 0);
+    let off_to_blk: BTreeMap<u32, usize> =
+        cfg.blocks.iter().map(|b| (b.start_offset, b.id)).collect();
 
-    for blk in &cfg.blocks {
-        if in_try && try_ends.contains(&blk.start_offset) {
-            lines.push("    }".into());
-            in_try = false;
-        }
-        if in_handler && handler_ends.contains(&blk.start_offset) {
-            lines.push("    }".into());
-            in_handler = false;
-        }
-        if try_starts.contains_key(&blk.start_offset) && !in_try {
-            lines.push("    try {".into());
-            in_try = true;
-        }
-        if let Some(hh) = handler_starts.get(&blk.start_offset) {
-            if in_try {
-                lines.push("    }".into());
-                in_try = false;
-            }
-            if in_handler {
-                lines.push("    }".into());
-            }
-            lines.push(format!("    {hh}"));
-            in_handler = true;
-        }
+    let mut ctx = CilEmitCtx {
+        cli,
+        td,
+        cfg,
+        cfg_nodes: &cfg_nodes,
+        arg_names,
+        local_names,
+        stack: Vec::new(),
+        const_locs: BTreeMap::new(),
+        lock_depth: 0,
+        folded_constants: pruned_folds,
+    };
+    let mut eh_state = CilEhState {
+        eh_clauses: cfg.eh_clauses.clone(),
+        off_to_blk,
+        active_try_offsets: Vec::new(),
+        handled_tries: BTreeSet::new(),
+        emitted_handlers: BTreeSet::new(),
+    };
 
-        let pad = "    ".repeat(1 + usize::from(in_try || in_handler) + lock_depth);
-        for ci in &blk.insns {
-            emit_cil_insn(
-                cli,
-                td,
-                ci,
-                &arg_names,
-                &local_names,
-                &mut stack,
-                &mut lock_depth,
-                &pad,
-                &mut lines,
-            );
-        }
-    }
-    while lock_depth > 0 {
-        lock_depth -= 1;
+    emit_cil_region(
+        &mut ctx,
+        &mut eh_state,
+        &structured.region,
+        1,
+        &mut lines,
+        false,
+    );
+    close_tries_outside(&mut ctx, &mut eh_state, u32::MAX, 1, &mut lines);
+
+    while ctx.lock_depth > 0 {
+        ctx.lock_depth -= 1;
         lines.push("    }".into());
     }
-    if in_try || in_handler {
-        lines.push("    }".into());
-    }
-    lines
+
+    lines = postprocess_cs_sugar(lines);
+    (lines, structured.loop_count, ctx.folded_constants)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_cil_insn(
-    cli: &CliAssemblyInfo,
-    _td: &DotNetTypeDef,
-    ci: &CilInsn,
-    arg_names: &[String],
-    local_names: &BTreeMap<u16, String>,
-    stack: &mut Vec<String>,
-    lock_depth: &mut usize,
-    pad: &str,
+fn close_tries_outside(
+    ctx: &mut CilEmitCtx<'_>,
+    eh_state: &mut CilEhState,
+    next_pc: u32,
+    indent: usize,
     lines: &mut Vec<String>,
 ) {
-    let pop1 = |st: &mut Vec<String>| st.pop().unwrap_or_else(|| "/*pop*/0".into());
+    while let Some(&(t_start, t_end)) = eh_state.active_try_offsets.last() {
+        if next_pc >= t_start && next_pc < t_end {
+            break;
+        }
+        eh_state.active_try_offsets.pop();
+        if !eh_state.handled_tries.insert(t_start) {
+            continue;
+        }
+        let matching: Vec<EhClause> = eh_state
+            .eh_clauses
+            .iter()
+            .filter(|e| e.try_offset == t_start)
+            .cloned()
+            .collect();
+        let pad = "    ".repeat(indent + eh_state.active_try_offsets.len());
+
+        // Collapse pure IDisposable try { ... } finally { ... Dispose(); } wrappers into `using` sugar when no catch exists.
+        let is_pure_dispose_finally = matching.len() == 1
+            && matching[0].kind_label() == "finally"
+            && eh_state
+                .off_to_blk
+                .get(&matching[0].handler_offset)
+                .and_then(|&hb| ctx.cfg.blocks.get(hb))
+                .is_some_and(|blk| {
+                    blk.insns.iter().any(|i| {
+                        matches!(i.opcode, 0x28 | 0x6F)
+                            && match i.operand {
+                                CilOperand::Token(tok) => {
+                                    resolve_token_label(ctx.cli, tok).ends_with("::Dispose")
+                                }
+                                _ => false,
+                            }
+                    })
+                });
+        if is_pure_dispose_finally {
+            eh_state.emitted_handlers.insert(matching[0].handler_offset);
+            lines.push(format!("{pad}}} /* using scope disposed */"));
+            continue;
+        }
+
+        lines.push(format!("{pad}}}"));
+        for clause in matching {
+            if !eh_state.emitted_handlers.insert(clause.handler_offset) {
+                continue;
+            }
+            let h_hdr = match clause.kind_label() {
+                "finally" => "finally {".into(),
+                "fault" => "fault {".into(),
+                "filter" => "catch when (...) {".into(),
+                _ => {
+                    let ex_ty = if clause.class_token != 0 {
+                        resolve_token_label(ctx.cli, clause.class_token)
+                    } else {
+                        "Exception".into()
+                    };
+                    format!("catch ({ex_ty} ex) {{")
+                }
+            };
+            lines.push(format!("{pad}{h_hdr}"));
+            if let Some(&hb) = eh_state.off_to_blk.get(&clause.handler_offset) {
+                let sub = structure_cfg(ctx.cfg_nodes, hb);
+                emit_cil_region(
+                    ctx,
+                    eh_state,
+                    &sub.region,
+                    indent + eh_state.active_try_offsets.len() + 1,
+                    lines,
+                    false,
+                );
+            }
+            lines.push(format!("{pad}}}"));
+        }
+    }
+}
+
+fn emit_cil_region(
+    ctx: &mut CilEmitCtx<'_>,
+    eh_state: &mut CilEhState,
+    region: &Region,
+    indent: usize,
+    lines: &mut Vec<String>,
+    strip_tail_branch: bool,
+) {
+    match region {
+        Region::Seq(items) => {
+            let last_idx = items.len().saturating_sub(1);
+            for (idx, item) in items.iter().enumerate() {
+                emit_cil_region(
+                    ctx,
+                    eh_state,
+                    item,
+                    indent,
+                    lines,
+                    strip_tail_branch && idx == last_idx,
+                );
+            }
+        }
+        Region::Block(b_id) => {
+            ctx.const_locs.clear();
+            if let Some(blk) = ctx.cfg.blocks.get(*b_id).cloned() {
+                let start_off = blk.start_offset;
+                close_tries_outside(ctx, eh_state, start_off, indent, lines);
+
+                if !eh_state.emitted_handlers.contains(&start_off) {
+                    let mut starts_here: Vec<(u32, u32)> = eh_state
+                        .eh_clauses
+                        .iter()
+                        .filter(|e| {
+                            e.try_offset == start_off
+                                && !eh_state
+                                    .active_try_offsets
+                                    .iter()
+                                    .any(|(s, _)| *s == e.try_offset)
+                                && !eh_state.handled_tries.contains(&e.try_offset)
+                        })
+                        .map(|e| (e.try_offset, e.try_offset + e.try_length))
+                        .collect();
+                    starts_here.sort_by_key(|(s, e)| (*s, std::cmp::Reverse(*e)));
+                    starts_here.dedup();
+                    for (ts, te) in starts_here {
+                        let pad = "    ".repeat(indent + eh_state.active_try_offsets.len());
+                        lines.push(format!("{pad}try {{"));
+                        eh_state.active_try_offsets.push((ts, te));
+                    }
+                }
+
+                let insns = &blk.insns;
+                let structured_tail = !matches!(
+                    ctx.cfg_nodes.get(*b_id).map(|n| &n.kind),
+                    Some(CfgTermKind::Fallthrough | CfgTermKind::Return | CfgTermKind::Throw)
+                        | None
+                );
+                let count = if (strip_tail_branch || structured_tail)
+                    && insns.last().is_some_and(|i| {
+                        i.is_branch || i.opcode == 0x45 || matches!(i.opcode, 0xDD | 0xDE)
+                    }) {
+                    insns.len().saturating_sub(1)
+                } else {
+                    insns.len()
+                };
+                let eff_pad =
+                    "    ".repeat(indent + eh_state.active_try_offsets.len() + ctx.lock_depth);
+                for ci in &insns[..count] {
+                    emit_cil_insn(ctx, ci, &eff_pad, lines);
+                }
+            }
+        }
+        Region::IfElse {
+            head,
+            negate_cond,
+            then_body,
+            else_body,
+        } => {
+            emit_cil_region(ctx, eh_state, &Region::Block(*head), indent, lines, true);
+            let cond = format_cil_branch_cond(ctx, *head, *negate_cond);
+            let eff_indent = indent + eh_state.active_try_offsets.len() + ctx.lock_depth;
+            let eff_pad = "    ".repeat(eff_indent);
+            lines.push(format!("{eff_pad}if ({cond}) {{"));
+            emit_cil_region(ctx, eh_state, then_body, indent + 1, lines, false);
+            if let Some(eb) = else_body {
+                lines.push(format!("{eff_pad}}} else {{"));
+                emit_cil_region(ctx, eh_state, eb, indent + 1, lines, false);
+            }
+            lines.push(format!("{eff_pad}}}"));
+        }
+        Region::While {
+            header,
+            negate_cond,
+            body,
+        } => {
+            let line_mark = lines.len();
+            emit_cil_region(ctx, eh_state, &Region::Block(*header), indent, lines, true);
+            let eff_indent = indent + eh_state.active_try_offsets.len() + ctx.lock_depth;
+            let eff_pad = "    ".repeat(eff_indent);
+            let is_cond = matches!(
+                ctx.cfg_nodes.get(*header).map(|n| &n.kind),
+                Some(CfgTermKind::CondBranch { .. })
+            );
+            if !is_cond {
+                lines.push(format!("{eff_pad}while (true) {{"));
+                emit_cil_region(ctx, eh_state, body, indent + 1, lines, false);
+                lines.push(format!("{eff_pad}}}"));
+            } else if lines.len() == line_mark {
+                let cond = format_cil_branch_cond(ctx, *header, *negate_cond);
+                lines.push(format!("{eff_pad}while ({cond}) {{"));
+                emit_cil_region(ctx, eh_state, body, indent + 1, lines, false);
+                lines.push(format!("{eff_pad}}}"));
+            } else {
+                // Header emitted statements before testing the condition; drain those into `while (true)`.
+                let hdr_stmts: Vec<String> = lines.drain(line_mark..).collect();
+                let cond = format_cil_branch_cond(ctx, *header, *negate_cond);
+                lines.push(format!("{eff_pad}while (true) {{"));
+                for s in hdr_stmts {
+                    lines.push(format!("    {s}"));
+                }
+                lines.push(format!("{eff_pad}    if (!({cond})) break;"));
+                emit_cil_region(ctx, eh_state, body, indent + 1, lines, false);
+                lines.push(format!("{eff_pad}}}"));
+            }
+        }
+        Region::DoWhile {
+            body,
+            latch,
+            negate_cond,
+        } => {
+            let eff_indent = indent + eh_state.active_try_offsets.len() + ctx.lock_depth;
+            let eff_pad = "    ".repeat(eff_indent);
+            lines.push(format!("{eff_pad}do {{"));
+            emit_cil_region(ctx, eh_state, body, indent + 1, lines, true);
+            let cond = format_cil_branch_cond(ctx, *latch, *negate_cond);
+            lines.push(format!("{eff_pad}}} while ({cond});"));
+        }
+        Region::Switch {
+            head,
+            cases,
+            default,
+        } => {
+            emit_cil_region(ctx, eh_state, &Region::Block(*head), indent, lines, true);
+            let sel = ctx
+                .stack
+                .pop()
+                .map(|s| s.expr)
+                .unwrap_or_else(|| "selector".into());
+            let eff_indent = indent + eh_state.active_try_offsets.len() + ctx.lock_depth;
+            let eff_pad = "    ".repeat(eff_indent);
+            let case_pad = "    ".repeat(eff_indent + 1);
+            lines.push(format!("{eff_pad}switch ({sel}) {{"));
+            for (keys, body) in cases {
+                for k in keys {
+                    lines.push(format!("{case_pad}case {k}:"));
+                }
+                emit_cil_region(ctx, eh_state, body, indent + 2, lines, false);
+                if !cil_region_terminates(body) {
+                    lines.push(format!("{}break;", "    ".repeat(eff_indent + 2)));
+                }
+            }
+            if let Some(def) = default {
+                lines.push(format!("{case_pad}default:"));
+                emit_cil_region(ctx, eh_state, def, indent + 2, lines, false);
+                if !cil_region_terminates(def) {
+                    lines.push(format!("{}break;", "    ".repeat(eff_indent + 2)));
+                }
+            }
+            lines.push(format!("{eff_pad}}}"));
+        }
+        Region::Break => {
+            let pad = "    ".repeat(indent + eh_state.active_try_offsets.len() + ctx.lock_depth);
+            lines.push(format!("{pad}break;"));
+        }
+        Region::Continue => {
+            let pad = "    ".repeat(indent + eh_state.active_try_offsets.len() + ctx.lock_depth);
+            lines.push(format!("{pad}continue;"));
+        }
+        Region::Goto(b_id) => {
+            let off = ctx
+                .cfg
+                .blocks
+                .get(*b_id)
+                .map(|b| b.start_offset)
+                .unwrap_or(*b_id as u32);
+            let pad = "    ".repeat(indent + eh_state.active_try_offsets.len() + ctx.lock_depth);
+            lines.push(format!("{pad}goto IL_{off:04X};"));
+        }
+    }
+}
+
+fn cil_region_terminates(r: &Region) -> bool {
+    match r {
+        Region::Break | Region::Continue | Region::Goto(_) => true,
+        Region::Seq(v) => v.last().is_some_and(cil_region_terminates),
+        _ => false,
+    }
+}
+
+fn format_cil_branch_cond(ctx: &mut CilEmitCtx<'_>, head: usize, negate: bool) -> String {
+    let Some(last) = ctx.cfg.blocks.get(head).and_then(|b| b.insns.last()) else {
+        return if negate {
+            "false".into()
+        } else {
+            "true".into()
+        };
+    };
+    let pop1 = |st: &mut Vec<StackVal>| st.pop().unwrap_or_else(|| StackVal::expr_only("0"));
+    match last.opcode {
+        0x2C | 0x39 => {
+            let v = pop1(&mut ctx.stack).expr;
+            if negate { v } else { format!("!({v})") }
+        }
+        0x2D | 0x3A => {
+            let v = pop1(&mut ctx.stack).expr;
+            if negate { format!("!({v})") } else { v }
+        }
+        0x2E..=0x37 | 0x3B..=0x44 => {
+            let rhs = pop1(&mut ctx.stack).expr;
+            let lhs = pop1(&mut ctx.stack).expr;
+            let base = match last.opcode {
+                0x2E | 0x3B => "==",
+                0x2F | 0x3C | 0x34 | 0x41 => ">=",
+                0x30 | 0x3D | 0x35 | 0x42 => ">",
+                0x31 | 0x3E | 0x36 | 0x43 => "<=",
+                0x32 | 0x3F | 0x37 | 0x44 => "<",
+                0x33 | 0x40 => "!=",
+                _ => "==",
+            };
+            let cmp = if !negate {
+                base
+            } else {
+                match base {
+                    "==" => "!=",
+                    "!=" => "==",
+                    ">=" => "<",
+                    ">" => "<=",
+                    "<=" => ">",
+                    "<" => ">=",
+                    _ => "!=",
+                }
+            };
+            format!("{lhs} {cmp} {rhs}")
+        }
+        _ => {
+            if negate {
+                "false".into()
+            } else {
+                "true".into()
+            }
+        }
+    }
+}
+
+fn postprocess_cs_sugar(lines: Vec<String>) -> Vec<String> {
+    // Recognize canonical C# foreach pattern:
+    //   vE = seq.GetEnumerator();
+    //   try {
+    //   while (vE.MoveNext()) {
+    //       elem = vE.Current;
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if i + 3 < lines.len()
+            && let Some((lhs, rhs)) = lines[i].trim().split_once(" = ")
+            && let Some(seq) = rhs.strip_suffix(".GetEnumerator();")
+        {
+            let enumerator = lhs.trim();
+            let try_line = lines[i + 1].trim();
+            let while_line = lines[i + 2].trim();
+            if try_line == "try {" && while_line == format!("while ({enumerator}.MoveNext()) {{") {
+                let mut indent = lines[i + 1].len() - lines[i + 1].trim_start().len();
+                let pad = " ".repeat(indent);
+                let mut elem_var = "item".to_owned();
+                let mut body_skip = 0usize;
+                if let Some((el_l, el_r)) = lines[i + 3].trim().split_once(" = ")
+                    && el_r == format!("{enumerator}.Current;")
+                {
+                    elem_var = el_l.trim().to_owned();
+                    body_skip = 1;
+                }
+                indent = indent.max(4);
+                let _ = indent;
+                out.push(format!("{pad}foreach (var {elem_var} in {seq}) {{"));
+                i += 3 + body_skip;
+                continue;
+            }
+        }
+        out.push(lines[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn emit_cil_insn(ctx: &mut CilEmitCtx<'_>, ci: &CilInsn, pad: &str, lines: &mut Vec<String>) {
+    let pop1 = |st: &mut Vec<StackVal>| st.pop().unwrap_or_else(|| StackVal::expr_only("0"));
     let loc_name = |idx: u16| {
-        local_names
+        ctx.local_names
             .get(&idx)
             .cloned()
             .unwrap_or_else(|| format!("v{idx}"))
     };
     let arg_name = |idx: u16| {
-        arg_names
+        ctx.arg_names
             .get(usize::from(idx))
             .cloned()
             .unwrap_or_else(|| format!("arg{idx}"))
     };
+    let _ = ctx.td;
 
     match ci.opcode {
-        0x00 | 0x01 | 0xFE12..=0xFE14 | 0xFE16 | 0xFE1E => {}
-        0x02..=0x05 | 0x0E | 0xFE09 => stack.push(arg_name(var_index(ci))),
-        0x06..=0x09 | 0x11 | 0xFE0C => stack.push(loc_name(var_index(ci))),
+        0x00 | 0x01 | 0xFE12..=0xFE14 | 0xFE16 | 0xFE1E | 0x67..=0x6E | 0xFE18 => {}
+        0x02..=0x05 | 0x0E | 0xFE09 => {
+            ctx.stack.push(StackVal::expr_only(arg_name(var_index(ci))));
+        }
+        0x06..=0x09 | 0x11 | 0xFE0C => {
+            let idx = var_index(ci);
+            let name = loc_name(idx);
+            let cv = ctx.const_locs.get(&idx).copied();
+            ctx.stack.push(StackVal {
+                expr: name,
+                const_val: cv,
+            });
+        }
         0x0F | 0x12 | 0xFE0A | 0xFE0D => {
             let name = if matches!(ci.opcode, 0x0F | 0xFE0A) {
                 arg_name(var_index(ci))
             } else {
                 loc_name(var_index(ci))
             };
-            stack.push(format!("ref {name}"));
+            ctx.stack.push(StackVal::expr_only(format!("ref {name}")));
         }
         0x0A..=0x0D | 0x13 | 0xFE0E => {
-            let val = pop1(stack);
-            let ln = loc_name(var_index(ci));
-            lines.push(format!("{pad}{ln} = {val};"));
+            let val = pop1(&mut ctx.stack);
+            let idx = var_index(ci);
+            if let Some(cv) = val.const_val {
+                ctx.const_locs.insert(idx, cv);
+            } else {
+                ctx.const_locs.remove(&idx);
+            }
+            let ln = loc_name(idx);
+            lines.push(format!("{pad}{ln} = {};", val.expr));
         }
         0x10 | 0xFE0B => {
-            let val = pop1(stack);
+            let val = pop1(&mut ctx.stack);
             let an = arg_name(var_index(ci));
-            lines.push(format!("{pad}{an} = {val};"));
+            lines.push(format!("{pad}{an} = {};", val.expr));
         }
-        0x14 => stack.push("null".into()),
+        0x14 => ctx.stack.push(StackVal::expr_only("null")),
         0x15..=0x21 => {
-            let v = match ci.opcode {
-                0x15 => -1,
-                0x16..=0x1E => i64::from(ci.opcode) - 0x16,
-                _ => match ci.operand {
-                    CilOperand::Int(n) => n,
-                    _ => 0,
-                },
-            };
-            stack.push(v.to_string());
+            let v = cil_const_value(ci).unwrap_or(0);
+            ctx.stack.push(StackVal::constant(v));
         }
         0x22 | 0x23 => {
             if let CilOperand::Float(ref f) = ci.operand {
-                stack.push(f.clone());
+                ctx.stack.push(StackVal::expr_only(f.clone()));
             } else {
-                stack.push("0.0".into());
+                ctx.stack.push(StackVal::expr_only("0.0"));
             }
         }
         0x25 => {
-            let top = stack.last().cloned().unwrap_or_else(|| "null".into());
-            stack.push(top);
+            let top = ctx
+                .stack
+                .last()
+                .cloned()
+                .unwrap_or_else(|| StackVal::expr_only("null"));
+            ctx.stack.push(top);
         }
         0x26 => {
-            let _ = pop1(stack);
+            let _ = pop1(&mut ctx.stack);
         }
         0x72 => {
             let tok = match ci.operand {
                 CilOperand::UserString(t) => t,
                 _ => 0,
             };
-            let s = cli
+            let s = ctx
+                .cli
                 .user_strings
                 .get(&tok)
                 .map(|s| format!("{s:?}"))
                 .unwrap_or_else(|| "\"\"".into());
-            stack.push(s);
+            ctx.stack.push(StackVal::expr_only(s));
         }
         0x58..=0x64 | 0xFE01..=0xFE05 => {
-            let rhs = pop1(stack);
-            let lhs = pop1(stack);
+            let rhs = pop1(&mut ctx.stack);
+            let lhs = pop1(&mut ctx.stack);
+            if let (Some(av), Some(bv)) = (lhs.const_val, rhs.const_val)
+                && let Some(folded) = eval_cil_binop(ci.opcode, av, bv)
+            {
+                ctx.folded_constants += 1;
+                ctx.stack.push(StackVal::constant(folded));
+                return;
+            }
             let sym = match ci.opcode {
                 0x58 => "+",
                 0x59 => "-",
@@ -706,165 +1387,196 @@ fn emit_cil_insn(
                 0xFE04 | 0xFE05 => "<",
                 _ => "+",
             };
-            stack.push(format!("({lhs} {sym} {rhs})"));
+            ctx.stack.push(StackVal::expr_only(format!(
+                "({} {sym} {})",
+                lhs.expr, rhs.expr
+            )));
         }
         0x65 => {
-            let v = pop1(stack);
-            stack.push(format!("-({v})"));
+            let v = pop1(&mut ctx.stack);
+            if let Some(cv) = v.const_val {
+                ctx.folded_constants += 1;
+                ctx.stack.push(StackVal::constant(cv.wrapping_neg()));
+            } else {
+                ctx.stack
+                    .push(StackVal::expr_only(format!("-({})", v.expr)));
+            }
         }
         0x66 => {
-            let v = pop1(stack);
-            stack.push(format!("~({v})"));
+            let v = pop1(&mut ctx.stack);
+            if let Some(cv) = v.const_val {
+                ctx.folded_constants += 1;
+                ctx.stack.push(StackVal::constant(!cv));
+            } else {
+                ctx.stack
+                    .push(StackVal::expr_only(format!("~({})", v.expr)));
+            }
+        }
+        0x74 | 0x75 => {
+            let obj = pop1(&mut ctx.stack);
+            let tok = match ci.operand {
+                CilOperand::Token(t) => t,
+                _ => 0,
+            };
+            let ty = resolve_token_label(ctx.cli, tok);
+            if ci.opcode == 0x74 {
+                ctx.stack
+                    .push(StackVal::expr_only(format!("(({ty}){})", obj.expr)));
+            } else {
+                ctx.stack
+                    .push(StackVal::expr_only(format!("({} as {ty})", obj.expr)));
+            }
         }
         0x7B => {
-            let obj = pop1(stack);
+            let obj = pop1(&mut ctx.stack);
             let tok = match ci.operand {
                 CilOperand::Token(t) => t,
                 _ => 0,
             };
-            let lbl = resolve_token_label(cli, tok);
+            let lbl = resolve_token_label(ctx.cli, tok);
             let fname = lbl.rsplit("::").next().unwrap_or(&lbl);
-            stack.push(format!("{obj}.{fname}"));
+            ctx.stack
+                .push(StackVal::expr_only(format!("{}.{fname}", obj.expr)));
         }
         0x7D => {
-            let val = pop1(stack);
-            let obj = pop1(stack);
+            let val = pop1(&mut ctx.stack);
+            let obj = pop1(&mut ctx.stack);
             let tok = match ci.operand {
                 CilOperand::Token(t) => t,
                 _ => 0,
             };
-            let lbl = resolve_token_label(cli, tok);
+            let lbl = resolve_token_label(ctx.cli, tok);
             let fname = lbl.rsplit("::").next().unwrap_or(&lbl);
-            lines.push(format!("{pad}{obj}.{fname} = {val};"));
+            lines.push(format!("{pad}{}.{fname} = {};", obj.expr, val.expr));
         }
         0x7E => {
             let tok = match ci.operand {
                 CilOperand::Token(t) => t,
                 _ => 0,
             };
-            let lbl = resolve_token_label(cli, tok).replace("::", ".");
-            stack.push(lbl);
+            let lbl = resolve_token_label(ctx.cli, tok).replace("::", ".");
+            ctx.stack.push(StackVal::expr_only(lbl));
         }
         0x80 => {
-            let val = pop1(stack);
+            let val = pop1(&mut ctx.stack);
             let tok = match ci.operand {
                 CilOperand::Token(t) => t,
                 _ => 0,
             };
-            let lbl = resolve_token_label(cli, tok).replace("::", ".");
-            lines.push(format!("{pad}{lbl} = {val};"));
+            let lbl = resolve_token_label(ctx.cli, tok).replace("::", ".");
+            lines.push(format!("{pad}{lbl} = {};", val.expr));
         }
         0x8D => {
-            let len = pop1(stack);
+            let len = pop1(&mut ctx.stack);
             let tok = match ci.operand {
                 CilOperand::Token(t) => t,
                 _ => 0,
             };
-            let ty = resolve_token_label(cli, tok);
-            stack.push(format!("new {ty}[{len}]"));
+            let ty = resolve_token_label(ctx.cli, tok);
+            ctx.stack
+                .push(StackVal::expr_only(format!("new {ty}[{}]", len.expr)));
         }
         0x8E => {
-            let arr = pop1(stack);
-            stack.push(format!("{arr}.Length"));
+            let arr = pop1(&mut ctx.stack);
+            ctx.stack
+                .push(StackVal::expr_only(format!("{}.Length", arr.expr)));
         }
         0x90..=0x9A | 0xA3 => {
-            let idx = pop1(stack);
-            let arr = pop1(stack);
-            stack.push(format!("{arr}[{idx}]"));
+            let idx = pop1(&mut ctx.stack);
+            let arr = pop1(&mut ctx.stack);
+            ctx.stack
+                .push(StackVal::expr_only(format!("{}[{}]", arr.expr, idx.expr)));
         }
         0x9B..=0xA2 | 0xA4 => {
-            let val = pop1(stack);
-            let idx = pop1(stack);
-            let arr = pop1(stack);
-            lines.push(format!("{pad}{arr}[{idx}] = {val};"));
+            let val = pop1(&mut ctx.stack);
+            let idx = pop1(&mut ctx.stack);
+            let arr = pop1(&mut ctx.stack);
+            lines.push(format!("{pad}{}[{}] = {};", arr.expr, idx.expr, val.expr));
         }
         0x73 => {
-            // newobj
             let tok = match ci.operand {
                 CilOperand::Token(t) => t,
                 _ => 0,
             };
-            let (argc, _) = call_arity(cli, tok, true);
+            let (argc, _) = call_arity(ctx.cli, tok, true);
             let mut args = Vec::with_capacity(argc);
             for _ in 0..argc {
-                args.push(pop1(stack));
+                args.push(pop1(&mut ctx.stack).expr);
             }
             args.reverse();
-            let full = resolve_token_label(cli, tok);
+            let full = resolve_token_label(ctx.cli, tok);
             let owner = full.split("::").next().unwrap_or(&full);
-            // Detect display-class lambda delegate creation `new Func<...>(target, ldftn)`.
             if (owner.contains("Func") || owner.contains("Action") || owner.contains("Predicate"))
                 && args.len() == 2
                 && let Some(target_method) = args[1].strip_prefix("&")
             {
-                let inlined = inline_lambda_body(cli, target_method);
-                stack.push(inlined);
+                let inlined = inline_lambda_body(ctx.cli, target_method);
+                ctx.stack.push(StackVal::expr_only(inlined));
             } else {
-                stack.push(format!("new {owner}({})", args.join(", ")));
+                ctx.stack.push(StackVal::expr_only(format!(
+                    "new {owner}({})",
+                    args.join(", ")
+                )));
             }
         }
         0xFE06 | 0xFE07 => {
-            // ldftn / ldvirtftn
             if ci.opcode == 0xFE07 {
-                let _ = pop1(stack);
+                let _ = pop1(&mut ctx.stack);
             }
             let tok = match ci.operand {
                 CilOperand::Token(t) => t,
                 _ => 0,
             };
-            stack.push(format!("&{}", resolve_token_label(cli, tok)));
+            ctx.stack.push(StackVal::expr_only(format!(
+                "&{}",
+                resolve_token_label(ctx.cli, tok)
+            )));
         }
         0x28 | 0x6F => {
-            // call / callvirt
             let tok = match ci.operand {
                 CilOperand::Token(t) => t,
                 _ => 0,
             };
-            let (n_args, has_ret) = call_arity(cli, tok, false);
+            let (n_args, has_ret) = call_arity(ctx.cli, tok, false);
             let mut args = Vec::with_capacity(n_args);
             for _ in 0..n_args {
-                args.push(pop1(stack));
+                args.push(pop1(&mut ctx.stack).expr);
             }
             args.reverse();
-            let full = resolve_token_label(cli, tok);
+            let full = resolve_token_label(ctx.cli, tok);
             let (owner, mname) = full.split_once("::").unwrap_or(("Module", &full));
 
-            // Recognize Monitor.Enter / Monitor.Exit -> lock (...)
             if owner.ends_with("Monitor") && mname == "Enter" && !args.is_empty() {
-                *lock_depth += 1;
+                ctx.lock_depth += 1;
                 lines.push(format!("{pad}lock ({}) {{", args[0]));
                 return;
             }
             if owner.ends_with("Monitor") && mname == "Exit" {
-                if *lock_depth > 0 {
-                    *lock_depth -= 1;
-                    lines.push("    }".into());
+                if ctx.lock_depth > 0 {
+                    ctx.lock_depth -= 1;
+                    lines.push(format!("{pad}}}"));
                 }
                 return;
             }
-            // Recognize IDisposable.Dispose -> using cleanup note
             if mname == "Dispose" && args.len() == 1 {
                 lines.push(format!("{pad}/* using dispose */ {}.Dispose();", args[0]));
                 return;
             }
-            // Recognize String.Concat
             if owner.ends_with("String") && mname == "Concat" {
-                stack.push(args.join(" + "));
+                ctx.stack.push(StackVal::expr_only(args.join(" + ")));
                 return;
             }
-            // Recognize LINQ Enumerable.* fluent chains
             if owner.contains("Enumerable") && !args.is_empty() {
                 let recv = args.remove(0);
                 let expr = format!("{recv}.{mname}({})", args.join(", "));
                 if has_ret {
-                    stack.push(expr);
+                    ctx.stack.push(StackVal::expr_only(expr));
                 } else {
                     lines.push(format!("{pad}{expr};"));
                 }
                 return;
             }
 
-            // Recognize Property getters/setters & Event add/remove
             let call_expr = if let Some(prop) = mname.strip_prefix("get_")
                 && args.len() == 1
             {
@@ -884,7 +1596,7 @@ fn emit_cil_insn(
             {
                 lines.push(format!("{pad}{}.{evt} -= {};", args[0], args[1]));
                 return;
-            } else if has_this_call(cli, tok) && !args.is_empty() {
+            } else if has_this_call(ctx.cli, tok) && !args.is_empty() {
                 let recv = args.remove(0);
                 format!("{recv}.{mname}({})", args.join(", "))
             } else {
@@ -892,35 +1604,35 @@ fn emit_cil_insn(
             };
 
             if has_ret {
-                stack.push(call_expr);
+                ctx.stack.push(StackVal::expr_only(call_expr));
             } else {
                 lines.push(format!("{pad}{call_expr};"));
             }
         }
         0x2A => {
-            if let Some(val) = stack.pop() {
-                lines.push(format!("{pad}return {val};"));
+            if let Some(val) = ctx.stack.pop() {
+                lines.push(format!("{pad}return {};", val.expr));
             } else {
                 lines.push(format!("{pad}return;"));
             }
         }
         0x7A => {
-            let ex = pop1(stack);
-            lines.push(format!("{pad}throw {ex};"));
+            let ex = pop1(&mut ctx.stack);
+            lines.push(format!("{pad}throw {};", ex.expr));
         }
         0x2C | 0x39 => {
-            let v = pop1(stack);
+            let v = pop1(&mut ctx.stack).expr;
             let tgt = ci.targets.first().copied().unwrap_or(0);
             lines.push(format!("{pad}if (!({v})) goto IL_{tgt:04X};"));
         }
         0x2D | 0x3A => {
-            let v = pop1(stack);
+            let v = pop1(&mut ctx.stack).expr;
             let tgt = ci.targets.first().copied().unwrap_or(0);
             lines.push(format!("{pad}if ({v}) goto IL_{tgt:04X};"));
         }
         0x2E..=0x37 | 0x3B..=0x44 => {
-            let rhs = pop1(stack);
-            let lhs = pop1(stack);
+            let rhs = pop1(&mut ctx.stack).expr;
+            let lhs = pop1(&mut ctx.stack).expr;
             let cmp = match ci.opcode {
                 0x2E | 0x3B => "==",
                 0x2F | 0x3C | 0x34 | 0x41 => ">=",
@@ -938,16 +1650,15 @@ fn emit_cil_insn(
             lines.push(format!("{pad}goto IL_{tgt:04X};"));
         }
         0x45 => {
-            let sel = pop1(stack);
+            let sel = pop1(&mut ctx.stack).expr;
             lines.push(format!(
                 "{pad}switch ({sel}) {{ /* {} targets */ }}",
                 ci.targets.len()
             ));
         }
         0xDD | 0xDE => {
-            stack.clear();
+            ctx.stack.clear();
         }
-        0xDC => {}
         _ => {}
     }
 }
@@ -995,7 +1706,7 @@ fn inline_lambda_body(cli: &CliAssemblyInfo, target_label: &str) -> String {
         return format!("(/* lambda */ {mname})");
     };
     let cfg = build_cil_cfg(cli, &body.code, &[]);
-    let lines = recover_standard_body(cli, td, m, &cfg);
+    let (lines, _, _) = recover_structured_body(cli, td, m, &cfg);
     let ret_expr = lines
         .iter()
         .find_map(|l| {
@@ -1031,18 +1742,27 @@ fn recover_async_body(
     move_next: &DotNetMethod,
     outer_method: &DotNetMethod,
     cfg: &CilCfg,
-) -> Vec<String> {
+) -> (Vec<String>, usize, usize) {
     let mut lines = vec!["    // Recovered from IAsyncStateMachine.MoveNext".into()];
-    let raw = recover_standard_body(cli, sm_td, move_next, cfg);
+    let (raw, loops, folds) = recover_structured_body(cli, sm_td, move_next, cfg);
     let mut await_idx = 0usize;
     for l in &raw {
         let trimmed = l.trim();
-        if trimmed.contains("GetAwaiter(") || trimmed.contains("AwaitUnsafeOnCompleted(") {
+        if trimmed.contains("GetAwaiter(")
+            || trimmed.contains("AwaitUnsafeOnCompleted(")
+            || trimmed.contains("AwaitOnCompleted(")
+            || trimmed.contains("<>t__builder")
+            || trimmed.contains("<>1__state")
+            || trimmed.contains("SetStateMachine")
+        {
             continue;
         }
         if trimmed.contains("GetResult(") {
             await_idx += 1;
-            lines.push(format!("    await /* awaited_op_{await_idx} */ {trimmed}"));
+            let lead = &l[..l.len() - l.trim_start().len()];
+            lines.push(format!(
+                "{lead}await /* awaited_op_{await_idx} */ {trimmed}"
+            ));
             continue;
         }
         if trimmed.contains("SetResult(") {
@@ -1051,21 +1771,15 @@ fn recover_async_body(
                 .nth(1)
                 .and_then(|s| s.strip_suffix(");"))
             {
+                let lead = &l[..l.len() - l.trim_start().len()];
                 if !inner.is_empty() {
-                    lines.push(format!("    return {inner};"));
+                    lines.push(format!("{lead}return {inner};"));
                 } else {
-                    lines.push("    return;".into());
+                    lines.push(format!("{lead}return;"));
                 }
             }
             continue;
         }
-        if trimmed.contains("<>1__state")
-            || trimmed.contains("<>t__builder")
-            || trimmed.contains("SetStateMachine")
-        {
-            continue;
-        }
-        // Rewrite captured parameter field reads `this.<param>` -> `param`
         let mut rewritten = l.clone();
         for p in &outer_method.params {
             if !p.name.is_empty() {
@@ -1077,7 +1791,7 @@ fn recover_async_body(
     if lines.len() == 1 {
         lines.push("    await Task.Yield();".into());
     }
-    lines
+    (lines, loops, folds)
 }
 
 fn recover_iterator_body(
@@ -1086,15 +1800,16 @@ fn recover_iterator_body(
     move_next: &DotNetMethod,
     outer_method: &DotNetMethod,
     cfg: &CilCfg,
-) -> Vec<String> {
+) -> (Vec<String>, usize, usize) {
     let mut lines =
         vec!["    // Recovered from IEnumerator.MoveNext iterator state machine".into()];
-    let raw = recover_standard_body(cli, sm_td, move_next, cfg);
+    let (raw, loops, folds) = recover_structured_body(cli, sm_td, move_next, cfg);
     for l in &raw {
         let trimmed = l.trim();
+        let lead = &l[..l.len() - l.trim_start().len()];
         if let Some((_, rhs)) = trimmed.split_once("<>2__current = ") {
             let val = rhs.trim_end_matches(';');
-            let mut clean = format!("    yield return {val};");
+            let mut clean = format!("{lead}yield return {val};");
             for p in &outer_method.params {
                 if !p.name.is_empty() {
                     clean = clean.replace(&format!("this.{}", p.name), &p.name);
@@ -1103,10 +1818,8 @@ fn recover_iterator_body(
             }
             lines.push(clean);
         } else if trimmed == "return 0;" || trimmed == "return false;" {
-            lines.push("    yield break;".into());
+            lines.push(format!("{lead}yield break;"));
         } else if !trimmed.contains("<>1__state")
-            && !trimmed.starts_with("if (")
-            && !trimmed.starts_with("goto ")
             && !trimmed.starts_with("switch ")
             && !trimmed.contains("return 1;")
         {
@@ -1120,7 +1833,7 @@ fn recover_iterator_body(
             lines.push(clean);
         }
     }
-    lines
+    (lines, loops, folds)
 }
 
 fn var_index(ci: &CilInsn) -> u16 {
@@ -1198,18 +1911,79 @@ fn call_arity(cli: &CliAssemblyInfo, mut tok: u32, is_newobj: bool) -> (usize, b
     }
 }
 
-/// Forward CIL evaluation-stack + local/field taint analysis (bridges to `[DllImport]` P/Invoke).
+fn find_cil_callee<'a>(
+    cli: &'a CliAssemblyInfo,
+    mut tok: u32,
+    owner: &str,
+    mname: &str,
+) -> Option<(&'a DotNetTypeDef, &'a DotNetMethod)> {
+    if (tok >> 24) == 0x2B
+        && let Some((_, _, base_tok)) = cli.method_specs.get(&tok)
+    {
+        tok = *base_tok;
+    }
+    if (tok >> 24) == 0x06 {
+        for td in &cli.types {
+            if let Some(m) = td.methods.iter().find(|m| m.token == tok) {
+                return Some((td, m));
+            }
+        }
+    }
+    for td in &cli.types {
+        let clean_full = td.full_name.split('`').next().unwrap_or(&td.full_name);
+        let clean_owner = owner.split('`').next().unwrap_or(owner);
+        if (td.full_name == owner || clean_full == clean_owner)
+            && let Some(m) = td.methods.iter().find(|m| m.name == mname)
+        {
+            return Some((td, m));
+        }
+    }
+    None
+}
+
+/// Inter-procedural forward CIL evaluation-stack + local/field taint analysis (max depth 4,
+/// propagating through managed helpers to transitive `[DllImport]` P/Invoke sinks).
 pub fn trace_cil_taint(
     cli: &CliAssemblyInfo,
-    _td: &DotNetTypeDef,
+    td: &DotNetTypeDef,
     method: &DotNetMethod,
     seed_param_idx: Option<usize>,
     seed_substring: Option<&str>,
+) -> CilTaintReport {
+    trace_cil_taint_recursive(
+        cli,
+        td,
+        method,
+        seed_param_idx,
+        seed_substring,
+        0,
+        &[],
+        &mut BTreeSet::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_cil_taint_recursive(
+    cli: &CliAssemblyInfo,
+    td: &DotNetTypeDef,
+    method: &DotNetMethod,
+    seed_param_idx: Option<usize>,
+    seed_substring: Option<&str>,
+    depth: usize,
+    chain_prefix: &[String],
+    visited: &mut BTreeSet<(u32, usize)>,
 ) -> CilTaintReport {
     let mut report = CilTaintReport::default();
     let Some(body) = &method.body else {
         return report;
     };
+    let visit_key = (method.token, seed_param_idx.unwrap_or(usize::MAX));
+    if !visited.insert(visit_key) {
+        return report;
+    }
+    let mut cur_chain = chain_prefix.to_vec();
+    cur_chain.push(format!("{}.{}", td.full_name, method.name));
+
     let insns = disassemble_cil(cli, &body.code);
     let is_static = (method.flags & 0x0010) != 0;
 
@@ -1314,28 +2088,69 @@ pub fn trace_cil_taint(
                         .map(|(i, _)| i - param_offset)
                         .collect();
                     let any_tainted = arg_taints.iter().any(|&t| t);
+                    let mut ret_tainted = any_tainted || seeded_here;
+
                     if any_tainted {
-                        let pinv = cli.types.iter().find_map(|t| {
-                            t.methods
-                                .iter()
-                                .find(|m| m.token == tok)
-                                .and_then(|m| m.pinvoke.clone())
+                        let callee = find_cil_callee(cli, tok, owner, mname);
+                        let pinv = callee.and_then(|(_, cm)| cm.pinvoke.clone()).or_else(|| {
+                            cli.types.iter().find_map(|t| {
+                                t.methods
+                                    .iter()
+                                    .find(|m| m.token == tok)
+                                    .and_then(|m| m.pinvoke.clone())
+                            })
                         });
+
+                        let mut hit_chain = cur_chain.clone();
+                        hit_chain.push(format!("{owner}.{mname}"));
                         let hit = CilTaintCallHit {
                             il_offset: ci.offset,
-                            target_type: owner.to_owned(),
+                            target_type: callee
+                                .map(|(ctd, _)| ctd.full_name.clone())
+                                .unwrap_or_else(|| owner.to_owned()),
                             target_method: mname.to_owned(),
                             is_pinvoke: pinv.is_some(),
                             pinvoke_module: pinv.as_ref().map(|p| p.module_name.clone()),
                             pinvoke_entry: pinv.as_ref().map(|p| p.entry_point.clone()),
-                            tainted_arg_indices: tainted_indices,
+                            tainted_arg_indices: tainted_indices.clone(),
+                            call_chain: hit_chain,
                         };
                         if !report.call_hits.contains(&hit) {
                             report.call_hits.push(hit);
                         }
+
+                        if pinv.is_none()
+                            && depth < 4
+                            && let Some((ctd, cm)) = callee
+                            && cm.body.is_some()
+                        {
+                            let mut sub_ret = false;
+                            for &aidx in &tainted_indices {
+                                let sub = trace_cil_taint_recursive(
+                                    cli,
+                                    ctd,
+                                    cm,
+                                    Some(aidx),
+                                    None,
+                                    depth + 1,
+                                    &cur_chain,
+                                    visited,
+                                );
+                                sub_ret |= sub.returns_tainted;
+                                for tf in sub.tainted_fields {
+                                    tainted_fields.insert(tf);
+                                }
+                                for sh in sub.call_hits {
+                                    if !report.call_hits.contains(&sh) {
+                                        report.call_hits.push(sh);
+                                    }
+                                }
+                            }
+                            ret_tainted = sub_ret || ret_tainted;
+                        }
                     }
                     if has_ret {
-                        stack.push(any_tainted || seeded_here);
+                        stack.push(ret_tainted);
                     }
                 }
                 0x2A if stack.pop().unwrap_or(false) => {
@@ -1349,6 +2164,7 @@ pub fn trace_cil_taint(
         }
     }
 
+    visited.remove(&visit_key);
     report.tainted_locals = tainted_locs.into_iter().map(|i| format!("v{i}")).collect();
     report.tainted_fields = tainted_fields.into_iter().collect();
     report

@@ -15,7 +15,9 @@ pub mod kotlin;
 use arsc::ResourceTable;
 use axml::AndroidManifest;
 use dalvik::format_smali;
-use decompile::{DalvikDecompileResult, DalvikTaintReport, decompile_method, trace_dalvik_taint};
+use decompile::{
+    DalvikDecompileResult, DalvikTaintReport, decompile_method, trace_dalvik_taint_in_bundle,
+};
 use dex::{
     ACC_NATIVE, DexClass, DexEncodedMethod, DexFile, OatContainerInfo, VdexContainerInfo,
     descriptor_to_java, parse_oat, parse_odex, parse_vdex,
@@ -285,7 +287,8 @@ impl AndroidBundle {
         let (dex, cls, method) = self
             .find_method(class_query, method_query)
             .ok_or_else(|| format!("Android method '{method_query}' not found."))?;
-        Ok(trace_dalvik_taint(
+        Ok(trace_dalvik_taint_in_bundle(
+            &self.dex_files,
             dex,
             cls,
             method,

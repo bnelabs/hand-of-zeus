@@ -271,24 +271,16 @@ __declspec(dllexport) int64_t r2r_compute(int64_t x, int64_t y) {
     m_eps = struct.pack("<III", 1, 0x06000001, 0)  # count=1, token=0x06000001, rt_idx=0
 
     rtr_rva = sec_rva + len(blob)
-    rtr_hdr_len = 16 + 3 * 16
+    rtr_hdr_len = 16 + 3 * 12
     comp_rva = rtr_rva + rtr_hdr_len
     rt_rva = comp_rva + len(comp_id)
     ep_rva = rt_rva + len(rt_funcs)
-    rtr_blob = (
-        struct.pack("<IHHI", 0x00525452, 9, 0, 0) + struct.pack("<I", 3)
-        + struct.pack("<IIII", 100, comp_rva, len(comp_id), 0)
-        + struct.pack("<IIII", 102, rt_rva, len(rt_funcs), 0)
-        + struct.pack("<IIII", 103, ep_rva, len(m_eps), 0)
-        + comp_id + rt_funcs + m_eps
-    )
-    # Fix RTR header packing (magic, major, minor, flags, n_sections) = 16 bytes
     rtr_hdr = struct.pack("<IHHII", 0x00525452, 9, 0, 0, 3)
     rtr_blob = (
         rtr_hdr
-        + struct.pack("<IIII", 100, comp_rva, len(comp_id), 0)
-        + struct.pack("<IIII", 102, rt_rva, len(rt_funcs), 0)
-        + struct.pack("<IIII", 103, ep_rva, len(m_eps), 0)
+        + struct.pack("<III", 100, comp_rva, len(comp_id))
+        + struct.pack("<III", 102, rt_rva, len(rt_funcs))
+        + struct.pack("<III", 103, ep_rva, len(m_eps))
         + comp_id + rt_funcs + m_eps
     )
     blob.extend(rtr_blob)

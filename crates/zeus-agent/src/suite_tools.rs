@@ -2782,10 +2782,15 @@ pub(crate) struct ManagedArgs {
     #[serde(default)]
     pub source_substring: Option<String>,
     #[serde(default)]
+    pub xor_key: Option<String>,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
-fn sync_workspace_primary_symbols(ws: &Workspace, doc: &mut Arc<Document>) {
+pub(crate) fn sync_workspace_analysis_symbols(
+    ws: &Workspace,
+    doc_analysis: &mut zeus_analysis::Analysis,
+) {
     let pid = ws.primary_id();
     let updates: Vec<(u64, String, bool)> = ws
         .primary()
@@ -2797,8 +2802,13 @@ fn sync_workspace_primary_symbols(ws: &Workspace, doc: &mut Arc<Document>) {
         .chain(
             ws.cross_xrefs()
                 .iter()
-                .filter(|x| x.to_image == pid)
+                .filter(|x| x.from_image == pid || x.to_image == pid)
                 .filter_map(|x| {
+                    let addr = if x.to_image == pid {
+                        x.to_addr
+                    } else {
+                        x.from_addr
+                    };
                     let is_managed_rename = matches!(
                         x.kind,
                         CrossXrefKind::Il2CppMethod
@@ -2808,17 +2818,21 @@ fn sync_workspace_primary_symbols(ws: &Workspace, doc: &mut Arc<Document>) {
                     );
                     x.symbol
                         .as_ref()
-                        .map(|s| (x.to_addr, s.clone(), is_managed_rename))
+                        .map(|s| (addr, s.clone(), is_managed_rename))
                 }),
         )
         .collect();
-    let doc_analysis = &mut Arc::make_mut(doc).analysis;
+    // Cap eager per-entrypoint `define_code` refreshes on massive R2R assemblies (> 128 methods)
+    // so initial load stays sub-second; individual methods still decode on demand.
+    let mut split_budget = 128usize;
     for (addr, sym_name, rename_fn) in updates {
-        if doc_analysis
-            .function(addr)
-            .is_none_or(|f| rename_fn && f.start != addr)
+        if split_budget > 0
+            && doc_analysis
+                .function(addr)
+                .is_none_or(|f| rename_fn && f.start != addr)
         {
             let _ = doc_analysis.define_code(addr, 256, Some(sym_name.clone()));
+            split_budget -= 1;
         }
         if rename_fn {
             doc_analysis.rename_symbol(addr, sym_name);
@@ -2826,6 +2840,11 @@ fn sync_workspace_primary_symbols(ws: &Workspace, doc: &mut Arc<Document>) {
             doc_analysis.set_symbol_name(addr, sym_name);
         }
     }
+}
+
+fn sync_workspace_primary_symbols(ws: &Workspace, doc: &mut Arc<Document>) {
+    let doc_analysis = &mut Arc::make_mut(doc).analysis;
+    sync_workspace_analysis_symbols(ws, doc_analysis);
 }
 
 pub(crate) fn run_managed(
@@ -2888,6 +2907,9 @@ pub(crate) fn run_managed(
                         "version": meta.version,
                         "images_count": meta.images.len(),
                         "types_count": meta.types.len(),
+                        "generic_params_count": meta.generic_params.len(),
+                        "properties_count": meta.properties.len(),
+                        "decrypted_xor_key": meta.decrypted_xor_key,
                         "reconstructed_methods": recon.methods.len(),
                         "reconstructed_classes": recon.classes.len(),
                         "string_literals_count": recon.string_literals.len(),
@@ -3167,14 +3189,38 @@ pub(crate) fn run_managed(
                     .as_deref()
                     .and_then(|n| ws.image_by_name(n).map(|i| i.meta.id))
             });
-            let (meta, methods_applied, classes_count) =
-                ws.apply_il2cpp_metadata(Path::new(path), target_id)?;
+            let key_bytes: Option<Vec<u8>> = args.xor_key.as_deref().and_then(|s| {
+                let hex_str = s
+                    .strip_prefix("0x")
+                    .or_else(|| s.strip_prefix("0X"))
+                    .unwrap_or(s);
+                if hex_str.len() >= 2
+                    && hex_str.len().is_multiple_of(2)
+                    && hex_str.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    (0..hex_str.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16).ok())
+                        .collect()
+                } else {
+                    Some(s.as_bytes().to_vec())
+                }
+            });
+            let (meta, methods_applied, classes_count) = ws.apply_il2cpp_metadata_with_key(
+                Path::new(path),
+                target_id,
+                key_bytes.as_deref(),
+            )?;
+            let overlay_meta = ws.il2cpp_overlays().get(&meta.id).map(|(m, _)| m.clone());
             sync_workspace_primary_symbols(ws, document);
             Ok(json!({
                 "module": meta,
                 "methods_applied": methods_applied,
                 "classes_count": classes_count,
                 "bridges_count": ws.managed_bridges().len(),
+                "decrypted_xor_key": overlay_meta.as_ref().and_then(|m| m.decrypted_xor_key.clone()),
+                "generic_params_count": overlay_meta.as_ref().map_or(0, |m| m.generic_params.len()),
+                "properties_count": overlay_meta.as_ref().map_or(0, |m| m.properties.len()),
             }))
         }
         "mount" => {

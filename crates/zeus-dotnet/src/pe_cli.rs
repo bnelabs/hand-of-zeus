@@ -158,6 +158,7 @@ pub fn is_dotnet_pe(bytes: &[u8]) -> bool {
 
 pub(crate) struct PeSectionMap {
     pub is_pe64: bool,
+    pub machine: u16,
     pub image_base: u64,
     pub header_size: u32,
     pub sections: Vec<(u32, u32, u32)>, // (rva, raw_size, raw_ptr)
@@ -188,6 +189,7 @@ pub(crate) fn parse_pe_cli_offsets(bytes: &[u8]) -> Option<PeSectionMap> {
     if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
         return None;
     }
+    let machine = le16(bytes, pe + 4)?;
     let nsec = usize::from(le16(bytes, pe + 6)?);
     let opt_sz = usize::from(le16(bytes, pe + 20)?);
     let opt = pe + 24;
@@ -221,6 +223,7 @@ pub(crate) fn parse_pe_cli_offsets(bytes: &[u8]) -> Option<PeSectionMap> {
     }
     Some(PeSectionMap {
         is_pe64,
+        machine,
         image_base,
         header_size,
         sections,

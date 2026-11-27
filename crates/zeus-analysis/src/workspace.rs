@@ -1506,12 +1506,21 @@ impl Workspace {
         metadata_path: &Path,
         target_image_id: Option<u32>,
     ) -> Result<(ManagedModuleMeta, usize, usize), String> {
+        self.apply_il2cpp_metadata_with_key(metadata_path, target_image_id, None)
+    }
+
+    pub fn apply_il2cpp_metadata_with_key(
+        &mut self,
+        metadata_path: &Path,
+        target_image_id: Option<u32>,
+        xor_key: Option<&[u8]>,
+    ) -> Result<(ManagedModuleMeta, usize, usize), String> {
         let abs = std::fs::canonicalize(metadata_path)
             .map_err(|e| format!("Could not resolve {}: {e}", metadata_path.display()))?;
         let bytes =
             std::fs::read(&abs).map_err(|e| format!("Could not read {}: {e}", abs.display()))?;
         let sha = zeus_core::sha256_hex(&bytes);
-        let meta = Il2CppMetadata::parse(&bytes)?;
+        let meta = Il2CppMetadata::parse_with_key(&bytes, xor_key)?;
 
         let tid = target_image_id
             .or_else(|| {

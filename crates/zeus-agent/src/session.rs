@@ -621,52 +621,8 @@ impl Case {
             if let Some(ref dsc_session) = dsc {
                 dsc_session.record_stub_and_metadata_xrefs(&mut workspace, primary_id);
             }
-            let updates: Vec<(u64, String, bool)> = workspace
-                .cross_xrefs()
-                .iter()
-                .filter(|x| x.from_image == primary_id || x.to_image == primary_id)
-                .filter_map(|x| {
-                    let addr = if x.to_image == primary_id {
-                        x.to_addr
-                    } else {
-                        x.from_addr
-                    };
-                    let rename_fn = matches!(
-                        x.kind,
-                        zeus_core::workspace::CrossXrefKind::Il2CppMethod
-                            | zeus_core::workspace::CrossXrefKind::R2RPrecompiled
-                            | zeus_core::workspace::CrossXrefKind::OatPrecompiled
-                            | zeus_core::workspace::CrossXrefKind::JniRegisterNatives
-                    );
-                    x.symbol.as_ref().map(|sym| (addr, sym.clone(), rename_fn))
-                })
-                .chain(
-                    workspace
-                        .primary()
-                        .analysis
-                        .layout
-                        .symbols
-                        .iter()
-                        .filter_map(|s| s.address.map(|a| (a, s.name.clone(), false))),
-                )
-                .collect();
-            for (addr, sym_name, rename_fn) in updates {
-                if document
-                    .analysis
-                    .function(addr)
-                    .is_none_or(|f| rename_fn && f.start != addr)
-                {
-                    let _ = document
-                        .analysis
-                        .define_code(addr, 256, Some(sym_name.clone()));
-                }
-                if rename_fn {
-                    document.analysis.rename_symbol(addr, sym_name);
-                } else {
-                    document.analysis.set_symbol_name(addr, sym_name);
-                }
-            }
         }
+        suite_tools::sync_workspace_analysis_symbols(&workspace, &mut document.analysis);
         let _ = suite_tools::resolve_workspace_ifuncs_with_emu(
             &mut workspace,
             Some(&mut document.analysis),

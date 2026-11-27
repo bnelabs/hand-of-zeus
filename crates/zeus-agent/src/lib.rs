@@ -992,6 +992,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "to": {"type": "string"},
                 "param_index": {"type": "integer", "minimum": 0},
                 "source_substring": {"type": "string"},
+                "xor_key": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 5000}
             }),
             &["action"],

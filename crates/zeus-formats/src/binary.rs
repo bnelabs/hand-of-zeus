@@ -1777,11 +1777,11 @@ pub(super) fn pe(data: &[u8]) -> Result<Layout, String> {
         .record(offset + 4, 20)
         .ok_or("Truncated PE file header.")?;
     let architecture = match coff.u16(0).unwrap() {
-        0x14c => Architecture::X86,
-        0x8664 => Architecture::X86_64,
+        0x14c | 0x4708 | 0x7a35 => Architecture::X86,
+        0x8664 | 0xc020 | 0xfd1d | 0x2ba0 => Architecture::X86_64,
         0x1c0 => Architecture::Arm,
         0x1c2 | 0x1c4 => Architecture::Thumb,
-        0xaa64 => Architecture::Arm64,
+        0xaa64 | 0xec20 | 0xd11d | 0x07a0 => Architecture::Arm64,
         0x5032 => Architecture::RiscV32,
         0x5064 => Architecture::RiscV64,
         other => Architecture::Other(other.into()),

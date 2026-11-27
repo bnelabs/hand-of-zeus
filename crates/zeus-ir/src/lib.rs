@@ -8,6 +8,7 @@ pub mod range;
 pub mod simd;
 pub mod sleigh;
 pub mod ssa;
+pub mod structured;
 pub mod x86;
 
 pub use ir::{Op, Space, VarNode, X86Repeat, X86StringOp, ZirBlock, ZirFunction, ZirInsn};

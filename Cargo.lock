@@ -6701,9 +6701,11 @@ dependencies = [
  "serde",
  "serde_json",
  "zeus-analysis",
+ "zeus-android",
  "zeus-arch",
  "zeus-core",
  "zeus-decompiler",
+ "zeus-dotnet",
  "zeus-dynamic",
  "zeus-firmware",
  "zeus-formats",
@@ -6724,10 +6726,24 @@ dependencies = [
  "serde_json",
  "tempfile",
  "yara-x",
+ "zeus-android",
  "zeus-arch",
  "zeus-core",
+ "zeus-dotnet",
  "zeus-firmware",
  "zeus-formats",
+ "zeus-types",
+]
+
+[[package]]
+name = "zeus-android"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zeus-core",
+ "zeus-formats",
+ "zeus-ir",
  "zeus-types",
 ]
 
@@ -6767,6 +6783,18 @@ dependencies = [
  "serde",
  "zeus-analysis",
  "zeus-arch",
+ "zeus-core",
+ "zeus-formats",
+ "zeus-ir",
+ "zeus-types",
+]
+
+[[package]]
+name = "zeus-dotnet"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "zeus-core",
  "zeus-formats",
  "zeus-ir",

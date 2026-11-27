@@ -63,6 +63,13 @@ pub enum CrossXrefKind {
     SwiftWitness,
     SwiftAsyncResume,
     DataPtr,
+    JniStaticExport,
+    JniRegisterNatives,
+    JniNativeCallback,
+    PInvokeImport,
+    R2RPrecompiled,
+    Il2CppMethod,
+    OatPrecompiled,
 }
 
 impl CrossXrefKind {
@@ -81,8 +88,80 @@ impl CrossXrefKind {
             Self::SwiftWitness => "SwiftWitness",
             Self::SwiftAsyncResume => "SwiftAsyncResume",
             Self::DataPtr => "DataPtr",
+            Self::JniStaticExport => "JniStaticExport",
+            Self::JniRegisterNatives => "JniRegisterNatives",
+            Self::JniNativeCallback => "JniNativeCallback",
+            Self::PInvokeImport => "PInvokeImport",
+            Self::R2RPrecompiled => "R2RPrecompiled",
+            Self::Il2CppMethod => "Il2CppMethod",
+            Self::OatPrecompiled => "OatPrecompiled",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedKind {
+    Apk,
+    Dex,
+    Odex,
+    Vdex,
+    Oat,
+    DotNet,
+    Il2CppMetadata,
+}
+
+impl ManagedKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Apk => "APK",
+            Self::Dex => "DEX",
+            Self::Odex => "ODEX",
+            Self::Vdex => "VDEX",
+            Self::Oat => "OAT",
+            Self::DotNet => ".NET",
+            Self::Il2CppMetadata => "IL2CPP",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "origin_kind", rename_all = "snake_case")]
+pub enum ManagedOrigin {
+    File {
+        path: PathBuf,
+        kind: ManagedKind,
+    },
+    ApkArchive {
+        apk_path: PathBuf,
+    },
+    Il2CppOverlay {
+        metadata_path: PathBuf,
+        target_image_id: u32,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ManagedModuleMeta {
+    pub id: u32,
+    pub name: String,
+    pub kind: ManagedKind,
+    pub origin: ManagedOrigin,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ManagedNativeBridge {
+    pub managed_module: String,
+    pub managed_class: String,
+    pub managed_method: String,
+    pub managed_signature: String,
+    pub native_image_id: u32,
+    pub native_image_name: String,
+    pub native_addr: u64,
+    pub native_symbol: String,
+    pub kind: CrossXrefKind,
+    pub direction: String,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -109,6 +188,8 @@ pub struct WorkspaceManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub search_dirs: Vec<PathBuf>,
     pub images: Vec<MountedImageMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_modules: Vec<ManagedModuleMeta>,
 }
 
 impl WorkspaceManifest {
@@ -121,6 +202,7 @@ impl WorkspaceManifest {
             apk_abi: None,
             search_dirs: Vec::new(),
             images,
+            managed_modules: Vec::new(),
         }
     }
 }

@@ -828,6 +828,12 @@ impl Analysis {
             functions.push(uf);
         }
         functions.sort_by_key(|f| f.start);
+        for i in 0..functions.len().saturating_sub(1) {
+            let next_start = functions[i + 1].start;
+            if functions[i].end > next_start {
+                functions[i].end = next_start;
+            }
+        }
         if let Some(demand) = self.demand.as_mut() {
             demand.apply_function_extents(&mut functions);
         }

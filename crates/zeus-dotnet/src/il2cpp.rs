@@ -1,0 +1,735 @@
+//! Pure-Rust Unity IL2CPP reconstructor (`global-metadata.dat` v24–v31+ + ELF/PE registration locator).
+
+use crate::pe_cli::{le16, le32, le64, parse_pe_cli_offsets};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use zeus_core::arch::{Layout, SymbolKind};
+use zeus_types::{CallingConvention, FunctionSignature, TypeKind};
+
+const IL2CPP_METADATA_MAGIC: u32 = 0xFAB1_1BAF;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppTypeDef {
+    pub index: usize,
+    pub name: String,
+    pub namespace: String,
+    pub full_name: String,
+    pub flags: u32,
+    pub field_start: u32,
+    pub field_count: u16,
+    pub method_start: u32,
+    pub method_count: u16,
+    pub vtable_start: u32,
+    pub vtable_count: u16,
+    pub property_start: u32,
+    pub property_count: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppMethodDef {
+    pub index: usize,
+    pub name: String,
+    pub token: u32,
+    pub flags: u32,
+    pub param_start: u32,
+    pub param_count: u16,
+    pub method_index: i32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppFieldDef {
+    pub index: usize,
+    pub name: String,
+    pub type_index: i32,
+    pub token: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppParamDef {
+    pub name: String,
+    pub token: u32,
+    pub type_index: i32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppImageDef {
+    pub name: String,
+    pub type_start: u32,
+    pub type_count: u32,
+    pub custom_attribute_start: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Il2CppMetadata {
+    pub version: u32,
+    pub images: Vec<Il2CppImageDef>,
+    pub types: Vec<Il2CppTypeDef>,
+    pub methods: Vec<Il2CppMethodDef>,
+    pub fields: Vec<Il2CppFieldDef>,
+    pub params: Vec<Il2CppParamDef>,
+    pub string_literals: Vec<String>,
+    pub vtable_methods: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppReconstructedMethod {
+    pub va: u64,
+    pub class_name: String,
+    pub method_name: String,
+    pub full_name: String,
+    pub is_static: bool,
+    pub param_names: Vec<String>,
+    pub token: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppReconstructedField {
+    pub name: String,
+    pub offset: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Il2CppReconstructedClass {
+    pub full_name: String,
+    pub namespace: String,
+    pub name: String,
+    pub fields: Vec<Il2CppReconstructedField>,
+    pub methods: Vec<(String, u64)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Il2CppReconstruction {
+    pub metadata_version: u32,
+    pub code_registration_va: Option<u64>,
+    pub metadata_registration_va: Option<u64>,
+    pub methods: Vec<Il2CppReconstructedMethod>,
+    pub classes: Vec<Il2CppReconstructedClass>,
+    pub string_literals: Vec<String>,
+}
+
+pub fn is_il2cpp_metadata(bytes: &[u8]) -> bool {
+    bytes.len() >= 64 && le32(bytes, 0) == Some(IL2CPP_METADATA_MAGIC)
+}
+
+impl Il2CppMetadata {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if !is_il2cpp_metadata(bytes) {
+            return Err("Not a valid Unity IL2CPP global-metadata.dat file.".into());
+        }
+        let version = le32(bytes, 4).ok_or("Missing metadata version.")?;
+        if !(24..=35).contains(&version) {
+            return Err(format!("Unsupported IL2CPP metadata version {version}."));
+        }
+
+        // Parse header (offset, size) pairs starting at byte 8.
+        // Layout mapping across Unity v24–v31:
+        //  0: stringLiteral (off, size)
+        //  1: stringLiteralData (off, size)
+        //  2: string (off, size)
+        //  3: events
+        //  4: properties
+        //  5: methods
+        //  6: parameterDefaultValues
+        //  7: fieldDefaultValues
+        //  8: fieldAndParameterDefaultValueData
+        //  9: fieldMarshaledSizes
+        // 10: parameters
+        // 11: fields
+        // 12: genericParameters
+        // 13: genericParameterConstraints
+        // 14: genericContainers
+        // 15: nestedTypes
+        // 16: interfaces
+        // 17: vtableMethods
+        // 18: interfaceOffsets
+        // 19: typeDefinitions
+        // In v24..26: 20=rgctxEntries, 21=images, 22=assemblies
+        // In v27+: 20=images, 21=assemblies (rgctxEntries moved into CodeRegistration)
+        let pair = |idx: usize| -> (usize, usize) {
+            let off = 8 + idx * 8;
+            let o = le32(bytes, off).unwrap_or(0) as usize;
+            let s = le32(bytes, off + 4).unwrap_or(0) as usize;
+            (o, s)
+        };
+        let (sl_off, sl_sz) = pair(0);
+        let (sld_off, sld_sz) = pair(1);
+        let (str_off, str_sz) = pair(2);
+        let (mth_off, mth_sz) = pair(5);
+        let (prm_off, prm_sz) = pair(10);
+        let (fld_off, fld_sz) = pair(11);
+        let (vtb_off, vtb_sz) = pair(17);
+        let (typ_off, typ_sz) = pair(19);
+        let img_idx = if version < 27 { 21 } else { 20 };
+        let (img_off, img_sz) = pair(img_idx);
+
+        let slice_of = |off: usize, sz: usize| -> &[u8] {
+            bytes
+                .get(off..off.saturating_add(sz).min(bytes.len()))
+                .unwrap_or(&[])
+        };
+
+        let string_table = slice_of(str_off, str_sz);
+        let read_str = |idx: usize| -> String {
+            let Some(tail) = string_table.get(idx..) else {
+                return String::new();
+            };
+            let nul = tail
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(tail.len().min(512));
+            String::from_utf8_lossy(&tail[..nul]).into_owned()
+        };
+
+        // String literals
+        let sl_bytes = slice_of(sl_off, sl_sz);
+        let sld_bytes = slice_of(sld_off, sld_sz);
+        let mut string_literals = Vec::new();
+        for chunk in sl_bytes.as_chunks::<8>().0 {
+            let len = le32(chunk, 0).unwrap_or(0) as usize;
+            let data_off = le32(chunk, 4).unwrap_or(0) as usize;
+            let end = data_off.saturating_add(len).min(sld_bytes.len());
+            string_literals.push(
+                String::from_utf8_lossy(sld_bytes.get(data_off..end).unwrap_or(&[])).into_owned(),
+            );
+        }
+
+        // Parameters (12 bytes each: nameIndex, token, typeIndex)
+        let prm_bytes = slice_of(prm_off, prm_sz);
+        let mut params = Vec::new();
+        for chunk in prm_bytes.as_chunks::<12>().0 {
+            params.push(Il2CppParamDef {
+                name: read_str(le32(chunk, 0).unwrap_or(0) as usize),
+                token: le32(chunk, 4).unwrap_or(0),
+                type_index: le32(chunk, 8).unwrap_or(0) as i32,
+            });
+        }
+
+        // Fields (12 bytes each: nameIndex, typeIndex, token)
+        let fld_bytes = slice_of(fld_off, fld_sz);
+        let mut fields = Vec::new();
+        for (idx, chunk) in fld_bytes.as_chunks::<12>().0.iter().enumerate() {
+            fields.push(Il2CppFieldDef {
+                index: idx,
+                name: read_str(le32(chunk, 0).unwrap_or(0) as usize),
+                type_index: le32(chunk, 4).unwrap_or(0) as i32,
+                token: le32(chunk, 8).unwrap_or(0),
+            });
+        }
+
+        // Methods (40 bytes in v24..31: nameIndex(0), declaringType(4), returnType(8), parameterStart(12), genericContainerIndex(16), token(20), flags(24), iflags(26), slot(28), paramCount(30), ... OR v24-27 with methodIndex/invokerIndex)
+        let mth_bytes = slice_of(mth_off, mth_sz);
+        let m_stride = if version >= 29 && mth_sz % 32 == 0 && mth_sz % 40 != 0 {
+            32
+        } else {
+            40
+        };
+        let mut methods = Vec::new();
+        for (idx, chunk) in mth_bytes.chunks_exact(m_stride).enumerate() {
+            let name = read_str(le32(chunk, 0).unwrap_or(0) as usize);
+            let param_start = le32(chunk, 12).unwrap_or(0);
+            let (token, flags, param_count, method_index) = if m_stride == 32 {
+                // compact v29+: name(0), decl(4), ret(8), pstart(12), gci(16), token(20), flags(24), iflags(26), slot(28), pcount(30)
+                (
+                    le32(chunk, 20).unwrap_or(0),
+                    u32::from(le16(chunk, 24).unwrap_or(0)),
+                    le16(chunk, 30).unwrap_or(0),
+                    idx as i32,
+                )
+            } else {
+                // classic 40-byte Il2CppMethodDefinition
+                let method_idx = le32(chunk, 20).unwrap_or(0) as i32;
+                let token = le32(chunk, 28).unwrap_or(0);
+                let flags = u32::from(le16(chunk, 32).unwrap_or(0));
+                let pcount = le16(chunk, 38).unwrap_or(0);
+                (token, flags, pcount, method_idx)
+            };
+            methods.push(Il2CppMethodDef {
+                index: idx,
+                name,
+                token,
+                flags,
+                param_start,
+                param_count,
+                method_index,
+            });
+        }
+
+        // Vtable methods
+        let vtb_bytes = slice_of(vtb_off, vtb_sz);
+        let vtable_methods: Vec<u32> = vtb_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter_map(|c| le32(c, 0))
+            .collect();
+
+        // TypeDefinitions: detect stride cleanly (88 bytes in v27+, 92/104 in v24)
+        let typ_bytes = slice_of(typ_off, typ_sz);
+        let t_stride = if typ_sz % 88 == 0 {
+            88
+        } else if typ_sz % 92 == 0 {
+            92
+        } else {
+            104
+        };
+        let mut types = Vec::new();
+        for (idx, chunk) in typ_bytes.chunks_exact(t_stride).enumerate() {
+            let name = read_str(le32(chunk, 0).unwrap_or(0) as usize);
+            let namespace = read_str(le32(chunk, 4).unwrap_or(0) as usize);
+            let full_name = if namespace.is_empty() {
+                name.clone()
+            } else {
+                format!("{namespace}.{name}")
+            };
+            // Standard offsets in Il2CppTypeDefinition:
+            // 0:nameIndex, 4:namespaceIndex, 8:byvalTypeIndex, 12:declaringTypeIndex(or byrefTypeIndex in v24),
+            // 16:parentIndex, 20:elementTypeIndex, 24:genericContainerIndex, 28:flags,
+            // 32:fieldStart, 36:methodStart, 40:eventStart, 44:propertyStart,
+            // 48:nestedTypesStart, 52:interfacesStart, 56:vtableStart, 60:interfaceOffsetsStart,
+            // 64:method_count(u16), 66:property_count(u16), 68:field_count(u16), 70:event_count(u16), 72:nested_type_count(u16), 74:vtable_count(u16)
+            let flags_off = if t_stride >= 92 { 32 } else { 28 };
+            let f_start_off = flags_off + 4;
+            let m_start_off = flags_off + 8;
+            let p_start_off = flags_off + 16;
+            let v_start_off = flags_off + 28;
+            let counts_off = flags_off + 36;
+            types.push(Il2CppTypeDef {
+                index: idx,
+                name,
+                namespace,
+                full_name,
+                flags: le32(chunk, flags_off).unwrap_or(0),
+                field_start: le32(chunk, f_start_off).unwrap_or(0),
+                method_start: le32(chunk, m_start_off).unwrap_or(0),
+                property_start: le32(chunk, p_start_off).unwrap_or(0),
+                vtable_start: le32(chunk, v_start_off).unwrap_or(0),
+                method_count: le16(chunk, counts_off).unwrap_or(0),
+                property_count: le16(chunk, counts_off + 2).unwrap_or(0),
+                field_count: le16(chunk, counts_off + 4).unwrap_or(0),
+                vtable_count: le16(chunk, counts_off + 10).unwrap_or(0),
+            });
+        }
+
+        // Images (40 bytes in v27+, 24 in v24)
+        let img_bytes = slice_of(img_off, img_sz);
+        let i_stride = if img_sz % 40 == 0 {
+            40
+        } else if img_sz % 24 == 0 {
+            24
+        } else {
+            40
+        };
+        let mut images = Vec::new();
+        for chunk in img_bytes.chunks_exact(i_stride) {
+            images.push(Il2CppImageDef {
+                name: read_str(le32(chunk, 0).unwrap_or(0) as usize),
+                type_start: le32(chunk, 8).unwrap_or(0),
+                type_count: le32(chunk, 12).unwrap_or(0),
+                custom_attribute_start: if i_stride >= 40 {
+                    le32(chunk, 28).unwrap_or(0)
+                } else {
+                    0
+                },
+            });
+        }
+
+        Ok(Self {
+            version,
+            images,
+            types,
+            methods,
+            fields,
+            params,
+            string_literals,
+            vtable_methods,
+        })
+    }
+
+    /// Reconstruct native methods, class layouts, and string literals against a mounted ELF/PE binary.
+    pub fn reconstruct_against_binary(
+        &self,
+        bin_bytes: &[u8],
+        layout: &Layout,
+    ) -> Il2CppReconstruction {
+        let ptr_bytes = usize::from(layout.bits / 8).clamp(4, 8);
+        let payload = bin_bytes.get(layout.slice.clone()).unwrap_or(bin_bytes);
+
+        // Materialize ELF `.rela.dyn` R_*_RELATIVE relocations in case the primary ET_DYN hasn't been rebased.
+        let mut rela_ptrs: BTreeMap<u64, u64> = BTreeMap::new();
+        if layout.format == "ELF" && ptr_bytes == 8 {
+            let base = layout.image_base.unwrap_or(0);
+            for rel_sec in layout.sections.iter().filter(|s| s.name == ".rela.dyn") {
+                for chunk in rel_sec
+                    .bytes(payload)
+                    .as_chunks::<24>()
+                    .0
+                    .iter()
+                    .take(200_000)
+                {
+                    let r_off = le64(chunk, 0).unwrap_or(0);
+                    let r_info = le64(chunk, 8).unwrap_or(0);
+                    let r_type = r_info & 0xFFFF_FFFF;
+                    let r_addend = le64(chunk, 16).unwrap_or(0) as i64;
+                    if matches!(r_type, 8 | 1027 | 37 | 1032) {
+                        let slot_va = base.saturating_add(r_off);
+                        let target_va = base.wrapping_add_signed(r_addend);
+                        rela_ptrs.insert(slot_va, target_va);
+                    }
+                }
+            }
+        }
+
+        let read_va_bytes = |va: u64, len: usize| -> Option<&[u8]> {
+            let sec = layout.section(va)?;
+            let delta = usize::try_from(va - sec.address).ok()?;
+            sec.bytes(payload).get(delta..delta.checked_add(len)?)
+        };
+        let read_ptr = |va: u64| -> Option<u64> {
+            let b = read_va_bytes(va, ptr_bytes)?;
+            let raw = if ptr_bytes == 8 {
+                le64(b, 0)
+            } else {
+                le32(b, 0).map(u64::from)
+            }?;
+            if raw != 0 {
+                Some(raw)
+            } else {
+                rela_ptrs.get(&va).copied().or(Some(0))
+            }
+        };
+        let read_u32_va = |va: u64| -> Option<u32> {
+            let b = read_va_bytes(va, 4)?;
+            le32(b, 0)
+        };
+        let read_cstr = |va: u64| -> Option<String> {
+            let sec = layout.section(va)?;
+            let delta = usize::try_from(va - sec.address).ok()?;
+            let payload = bin_bytes.get(layout.slice.clone()).unwrap_or(bin_bytes);
+            let tail = sec.bytes(payload).get(delta..)?;
+            let nul = tail.iter().take(256).position(|&b| b == 0)?;
+            std::str::from_utf8(&tail[..nul]).ok().map(str::to_owned)
+        };
+        let is_exec =
+            |va: u64| -> bool { va != 0 && layout.section(va).is_some_and(|s| s.executable) };
+
+        let find_sym = |needles: &[&str]| -> Option<u64> {
+            layout
+                .symbols
+                .iter()
+                .find(|s| {
+                    s.kind != SymbolKind::Import
+                        && s.address.is_some_and(|a| a != 0)
+                        && needles.iter().any(|n| s.name.contains(n))
+                })
+                .and_then(|s| s.address)
+        };
+
+        let mut code_reg_va = find_sym(&["CodeRegistration"]);
+        let mut meta_reg_va = find_sym(&["MetadataRegistration"]);
+
+        // Fallback structural scan across non-executable data sections for CodeGenModule / methodPointers.
+        let mut module_method_ptrs: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut global_method_ptrs: Vec<u64> = Vec::new();
+
+        if let Some(cr_va) = code_reg_va {
+            // Try modern v24.2+–v31 Il2CppCodeRegistration tail: (..., codeGenModulesCount, codeGenModules)
+            // Also try classic Il2CppCodeRegistration head: (methodPointersCount, methodPointers, ...)
+            let mut found_modules = false;
+            for off in (0..128).step_by(ptr_bytes) {
+                let count = read_ptr(cr_va + off as u64).unwrap_or(0) as usize;
+                let ptr = read_ptr(cr_va + (off + ptr_bytes) as u64).unwrap_or(0);
+                if (1..=256).contains(&count) && ptr != 0 && layout.section(ptr).is_some() {
+                    // Check if ptr[0] -> Il2CppCodeGenModule { const char* name; uint32_t methodPointerCount; const void** methodPointers; }
+                    if let Some(mod0) = read_ptr(ptr)
+                        && let Some(name_ptr) = read_ptr(mod0)
+                        && let Some(mod_name) = read_cstr(name_ptr)
+                        && self.images.iter().any(|img| img.name == mod_name)
+                    {
+                        found_modules = true;
+                        for mi in 0..count {
+                            if let Some(m_va) = read_ptr(ptr + (mi * ptr_bytes) as u64)
+                                && let Some(np) = read_ptr(m_va)
+                                && let Some(mname) = read_cstr(np)
+                            {
+                                let mcount =
+                                    read_u32_va(m_va + ptr_bytes as u64).unwrap_or(0) as usize;
+                                let mptrs_va = read_ptr(m_va + (ptr_bytes * 2) as u64).unwrap_or(0);
+                                let mut ptrs = Vec::with_capacity(mcount.min(65_536));
+                                for j in 0..mcount.min(65_536) {
+                                    ptrs.push(
+                                        read_ptr(mptrs_va + (j * ptr_bytes) as u64).unwrap_or(0),
+                                    );
+                                }
+                                module_method_ptrs.insert(mname, ptrs);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if !found_modules {
+                let mcount = read_ptr(cr_va).unwrap_or(0) as usize;
+                let mptrs_va = read_ptr(cr_va + ptr_bytes as u64).unwrap_or(0);
+                if (1..=200_000).contains(&mcount) && mptrs_va != 0 {
+                    for j in 0..mcount {
+                        global_method_ptrs
+                            .push(read_ptr(mptrs_va + (j * ptr_bytes) as u64).unwrap_or(0));
+                    }
+                }
+            }
+        } else {
+            // Structural scan in non-exec sections for an Il2CppCodeGenModule matching self.images[0].name
+            let img_names: Vec<&str> = self.images.iter().map(|i| i.name.as_str()).collect();
+            for sec in &layout.sections {
+                if sec.executable {
+                    continue;
+                }
+                let max_scan = sec.backed_size().min(512 * 1024);
+                for off in (0..max_scan.saturating_sub(ptr_bytes * 3)).step_by(ptr_bytes) {
+                    let va = sec.address + off as u64;
+                    if let Some(name_ptr) = read_ptr(va)
+                        && let Some(name) = read_cstr(name_ptr)
+                        && img_names.contains(&name.as_str())
+                    {
+                        let mcount = read_u32_va(va + ptr_bytes as u64).unwrap_or(0) as usize;
+                        let mptrs_va = read_ptr(va + (ptr_bytes * 2) as u64).unwrap_or(0);
+                        if (1..=65_536).contains(&mcount)
+                            && mptrs_va != 0
+                            && read_ptr(mptrs_va).is_some_and(is_exec)
+                        {
+                            let mut ptrs = Vec::with_capacity(mcount);
+                            for j in 0..mcount {
+                                ptrs.push(read_ptr(mptrs_va + (j * ptr_bytes) as u64).unwrap_or(0));
+                            }
+                            module_method_ptrs.insert(name, ptrs);
+                            if code_reg_va.is_none() {
+                                code_reg_va = Some(va);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Field offsets from Il2CppMetadataRegistration (or structural fallback)
+        let mut field_offsets: BTreeMap<usize, u32> = BTreeMap::new();
+        if let Some(mr_va) = meta_reg_va {
+            // Il2CppMetadataRegistration:
+            // ... fieldOffsetsCount (at +24/+48), const int32_t** fieldOffsets
+            for off in (0..128).step_by(ptr_bytes) {
+                let count = read_ptr(mr_va + off as u64).unwrap_or(0) as usize;
+                let ptr = read_ptr(mr_va + (off + ptr_bytes) as u64).unwrap_or(0);
+                if count == self.types.len() && ptr != 0 && layout.section(ptr).is_some() {
+                    for (t_idx, td) in self.types.iter().enumerate() {
+                        if td.field_count == 0 {
+                            continue;
+                        }
+                        if let Some(arr_va) = read_ptr(ptr + (t_idx * ptr_bytes) as u64)
+                            && arr_va != 0
+                        {
+                            for fi in 0..usize::from(td.field_count) {
+                                if let Some(foff) = read_u32_va(arr_va + (fi * 4) as u64) {
+                                    field_offsets.insert(td.field_start as usize + fi, foff);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Map token -> method VA using per-module codeGenModules or global methodPointers.
+        let mut token_to_va: BTreeMap<(usize, u32), u64> = BTreeMap::new();
+        for (img_idx, img) in self.images.iter().enumerate() {
+            if let Some(ptrs) = module_method_ptrs.get(&img.name) {
+                let t_start = img.type_start as usize;
+                let t_end = t_start
+                    .saturating_add(img.type_count as usize)
+                    .min(self.types.len());
+                for td in &self.types[t_start..t_end] {
+                    let m_start = td.method_start as usize;
+                    let m_end = m_start
+                        .saturating_add(usize::from(td.method_count))
+                        .min(self.methods.len());
+                    for md in &self.methods[m_start..m_end] {
+                        let rid = (md.token & 0x00FF_FFFF) as usize;
+                        if rid > 0 && rid <= ptrs.len() {
+                            let va = ptrs[rid - 1];
+                            if is_exec(va) {
+                                token_to_va.insert((img_idx, md.token), va);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut reconstructed_methods = Vec::new();
+        let mut reconstructed_classes = Vec::new();
+        for (img_idx, img) in self.images.iter().enumerate() {
+            let t_start = img.type_start as usize;
+            let t_end = t_start
+                .saturating_add(img.type_count as usize)
+                .min(self.types.len());
+            for td in &self.types[t_start..t_end] {
+                let mut cls_fields = Vec::new();
+                let f_start = td.field_start as usize;
+                let f_end = f_start
+                    .saturating_add(usize::from(td.field_count))
+                    .min(self.fields.len());
+                for f_idx in f_start..f_end {
+                    let f = &self.fields[f_idx];
+                    let off = field_offsets
+                        .get(&f_idx)
+                        .copied()
+                        .unwrap_or(0x10 + ((f_idx - f_start) as u32) * 8);
+                    cls_fields.push(Il2CppReconstructedField {
+                        name: f.name.clone(),
+                        offset: off,
+                    });
+                }
+
+                let mut cls_methods = Vec::new();
+                let m_start = td.method_start as usize;
+                let m_end = m_start
+                    .saturating_add(usize::from(td.method_count))
+                    .min(self.methods.len());
+                for md in &self.methods[m_start..m_end] {
+                    let va = token_to_va.get(&(img_idx, md.token)).copied().or_else(|| {
+                        usize::try_from(md.method_index)
+                            .ok()
+                            .and_then(|i| global_method_ptrs.get(i).copied())
+                            .filter(|&a| is_exec(a))
+                    });
+                    if let Some(va) = va {
+                        let p_start = md.param_start as usize;
+                        let p_end = p_start
+                            .saturating_add(usize::from(md.param_count))
+                            .min(self.params.len());
+                        let param_names = self.params[p_start..p_end]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| {
+                                if p.name.is_empty() {
+                                    format!("arg{i}")
+                                } else {
+                                    p.name.clone()
+                                }
+                            })
+                            .collect();
+                        let full_name = format!("{}.{}", td.full_name, md.name);
+                        let is_static = (md.flags & 0x0010) != 0;
+                        cls_methods.push((md.name.clone(), va));
+                        reconstructed_methods.push(Il2CppReconstructedMethod {
+                            va,
+                            class_name: td.full_name.clone(),
+                            method_name: md.name.clone(),
+                            full_name,
+                            is_static,
+                            param_names,
+                            token: md.token,
+                        });
+                    }
+                }
+                reconstructed_classes.push(Il2CppReconstructedClass {
+                    full_name: td.full_name.clone(),
+                    namespace: td.namespace.clone(),
+                    name: td.name.clone(),
+                    fields: cls_fields,
+                    methods: cls_methods,
+                });
+            }
+        }
+
+        let _ = parse_pe_cli_offsets;
+        if meta_reg_va.is_none() && !field_offsets.is_empty() {
+            meta_reg_va = Some(0);
+        }
+
+        Il2CppReconstruction {
+            metadata_version: self.version,
+            code_registration_va: code_reg_va,
+            metadata_registration_va: meta_reg_va,
+            methods: reconstructed_methods,
+            classes: reconstructed_classes,
+            string_literals: self.string_literals.clone(),
+        }
+    }
+}
+
+pub type Il2CppTypeEntries = (Vec<(String, TypeKind)>, Vec<(String, FunctionSignature)>);
+
+impl Il2CppReconstruction {
+    pub fn to_type_entries(
+        &self,
+        convention: CallingConvention,
+        ptr_bits: u16,
+    ) -> Il2CppTypeEntries {
+        let mut structs = Vec::new();
+        for cls in &self.classes {
+            if cls.fields.is_empty() {
+                continue;
+            }
+            let mut fields = vec![zeus_types::Field {
+                name: "klass".into(),
+                ty: TypeKind::Pointer(Box::new(TypeKind::Void)),
+                offset: Some(0),
+            }];
+            for f in &cls.fields {
+                fields.push(zeus_types::Field {
+                    name: f.name.clone(),
+                    ty: TypeKind::Int {
+                        bits: ptr_bits.max(32),
+                        signed: false,
+                    },
+                    offset: Some(u64::from(f.offset)),
+                });
+            }
+            structs.push((
+                cls.full_name.clone(),
+                TypeKind::Struct {
+                    fields,
+                    packed: true,
+                },
+            ));
+        }
+
+        let mut sigs = Vec::new();
+        for m in &self.methods {
+            let mut params = Vec::new();
+            if !m.is_static {
+                params.push((
+                    "this".into(),
+                    TypeKind::Pointer(Box::new(TypeKind::Named(m.class_name.clone()))),
+                ));
+            }
+            for pname in &m.param_names {
+                params.push((
+                    pname.clone(),
+                    TypeKind::Int {
+                        bits: ptr_bits.max(32),
+                        signed: true,
+                    },
+                ));
+            }
+            params.push((
+                "method_info".into(),
+                TypeKind::Pointer(Box::new(TypeKind::Void)),
+            ));
+            sigs.push((
+                m.full_name.clone(),
+                FunctionSignature {
+                    convention,
+                    return_type: Box::new(TypeKind::Int {
+                        bits: ptr_bits.max(32),
+                        signed: true,
+                    }),
+                    params,
+                    variadic: false,
+                },
+            ));
+        }
+        (structs, sigs)
+    }
+}

@@ -5,12 +5,24 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
 };
+use zeus_android::{
+    AndroidBundle,
+    dex::ACC_NATIVE,
+    is_android_managed_bytes,
+    jni::{mangle_jni_symbol, scan_native_jni_callbacks},
+};
 use zeus_core::{
     ByteSource,
     arch::{Layout, PeExportTarget, PeSymbol, SymbolKind},
     db::{IndexCounts, ZeusDb},
     project::Project,
-    workspace::{CrossImageXref, CrossXrefKind, ImageOrigin, MountedImageMeta, WorkspaceManifest},
+    workspace::{
+        CrossImageXref, CrossXrefKind, ImageOrigin, ManagedKind, ManagedModuleMeta,
+        ManagedNativeBridge, ManagedOrigin, MountedImageMeta, WorkspaceManifest,
+    },
+};
+use zeus_dotnet::{
+    DotNetAssembly, Il2CppMetadata, Il2CppReconstruction, is_dotnet_pe, is_il2cpp_metadata,
 };
 use zeus_formats::binary;
 
@@ -18,6 +30,7 @@ pub const WORKSPACE_MANIFEST_KEY: &str = "workspace_manifest_v1";
 pub const WORKSPACE_XREFS_KEY: &str = "workspace_cross_xrefs_v1";
 pub const WORKSPACE_BINDINGS_KEY: &str = "workspace_slot_bindings_v1";
 pub const WORKSPACE_STUBS_KEY: &str = "workspace_stub_redirects_v1";
+pub const WORKSPACE_BRIDGES_KEY: &str = "workspace_managed_bridges_v1";
 
 const DEFAULT_REBASE_START: u64 = 0x2_0000_0000;
 const REBASE_ALIGN: u64 = 0x1_0000;
@@ -52,10 +65,16 @@ impl RangeExt for u64 {
 pub struct Workspace {
     primary_id: u32,
     next_id: u32,
+    next_managed_id: u32,
     images: BTreeMap<u32, MountedImage>,
     cross_xrefs: Vec<CrossImageXref>,
     slot_bindings: BTreeMap<u64, u64>,
     stub_redirects: BTreeMap<u64, u64>,
+    managed_modules: Vec<ManagedModuleMeta>,
+    android_bundles: BTreeMap<u32, AndroidBundle>,
+    dotnet_assemblies: BTreeMap<u32, DotNetAssembly>,
+    il2cpp_overlays: BTreeMap<u32, (Il2CppMetadata, Il2CppReconstruction)>,
+    managed_bridges: Vec<ManagedNativeBridge>,
     pub dsc_cache_path: Option<PathBuf>,
     pub apk_path: Option<PathBuf>,
     pub apk_abi: Option<String>,
@@ -92,9 +111,9 @@ impl Workspace {
         let (mapped_base, mapped_size) = layout_span(&analysis.layout);
         let meta = MountedImageMeta {
             id: 1,
-            name,
+            name: name.clone(),
             install_name,
-            origin,
+            origin: origin.clone(),
             format: analysis.layout.format.to_owned(),
             architecture: analysis.layout.architecture,
             endian: analysis.layout.endian,
@@ -109,18 +128,27 @@ impl Workspace {
         };
         let mut images = BTreeMap::new();
         images.insert(1, MountedImage { meta, analysis });
-        Self {
+        let mut ws = Self {
             primary_id: 1,
             next_id: 2,
+            next_managed_id: 1,
             images,
             cross_xrefs: Vec::new(),
             slot_bindings: BTreeMap::new(),
             stub_redirects: BTreeMap::new(),
+            managed_modules: Vec::new(),
+            android_bundles: BTreeMap::new(),
+            dotnet_assemblies: BTreeMap::new(),
+            il2cpp_overlays: BTreeMap::new(),
+            managed_bridges: Vec::new(),
             dsc_cache_path: None,
             apk_path: None,
             apk_abi: None,
             search_dirs: Vec::new(),
-        }
+        };
+        ws.auto_register_managed_from_image(1, &name, &origin);
+        ws.link_managed_native_bridges(&[]);
+        ws
     }
 
     pub fn primary_id(&self) -> u32 {
@@ -210,6 +238,15 @@ impl Workspace {
     }
 
     pub fn allocate_base(&self, size: u64, alignment: u64) -> Result<u64, String> {
+        self.allocate_base_for_bits(size, alignment, self.primary().meta.bits)
+    }
+
+    pub fn allocate_base_for_bits(
+        &self,
+        size: u64,
+        alignment: u64,
+        bits: u8,
+    ) -> Result<u64, String> {
         let align = alignment.max(0x1000);
         let span = size.max(0x1000).next_multiple_of(align);
         let mut occupied: Vec<Range<u64>> = self
@@ -219,7 +256,7 @@ impl Workspace {
             .filter(|r| r.start < r.end)
             .collect();
         occupied.sort_by_key(|r| r.start);
-        let mut candidate = if self.primary().meta.bits <= 32 {
+        let mut candidate = if bits > 0 && bits <= 32 {
             0x2000_0000_u64
         } else {
             DEFAULT_REBASE_START
@@ -316,7 +353,7 @@ impl Workspace {
             None if self.has_collision(&(span_base..span_base.saturating_add(span_size)))
                 || orig_base == 0 =>
             {
-                self.allocate_base(span_size.max(0x1000), REBASE_ALIGN)?
+                self.allocate_base_for_bits(span_size.max(0x1000), REBASE_ALIGN, layout.bits)?
             }
             None => orig_base,
         };
@@ -352,14 +389,17 @@ impl Workspace {
         } else {
             Analysis::with_source_and_hash(bytes, layout, hash, false, &mut |_| {})
         };
-        self.mount_analysis(
-            name,
+        let id = self.mount_analysis(
+            name.clone(),
             None,
-            ImageOrigin::File { path: abs },
+            ImageOrigin::File { path: abs.clone() },
             orig_base,
             slide,
             analysis,
-        )
+        )?;
+        self.auto_register_managed_from_image(id, &name, &ImageOrigin::File { path: abs });
+        self.link_managed_native_bridges(&[]);
+        Ok(id)
     }
 
     /// Mount an image from `path` (or locate existing primary) and transitively mount its
@@ -460,93 +500,147 @@ impl Workspace {
         Ok(mounted_ids)
     }
 
-    /// Open an Android `.apk` bundle by extracting `lib/<abi>/*.so` and mounting all native libs.
+    /// Open an Android `.apk` bundle by extracting `lib/<abi>/*.so` and DEX/AXML/ARSC managed modules.
     pub fn open_apk(apk_path: &Path, abi: Option<&str>) -> Result<Self, String> {
         let abs = std::fs::canonicalize(apk_path)
             .map_err(|e| format!("Could not resolve {}: {e}", apk_path.display()))?;
         let apk_bytes = std::fs::read(&abs)
             .map_err(|e| format!("Could not read APK {}: {e}", abs.display()))?;
-        let mut libs = zeus_formats::apk::extract_apk_native_libs(&apk_bytes, abi)?;
-        if libs.is_empty() {
-            return Err("APK contains no extractable native ELF shared libraries.".into());
-        }
-        // Prefer the library with JNI_OnLoad / most JNI exports / first alphabetically as primary.
-        libs.sort_by(|a, b| {
-            let a_onload = a.jni_exports.iter().any(|j| j.symbol == "JNI_OnLoad");
-            let b_onload = b.jni_exports.iter().any(|j| j.symbol == "JNI_OnLoad");
-            b_onload
-                .cmp(&a_onload)
-                .then_with(|| b.jni_exports.len().cmp(&a.jni_exports.len()))
-                .then_with(|| a.basename.cmp(&b.basename))
-        });
+        let apk_title = zeus_core::file_title(&abs);
+        let android_bundle = AndroidBundle::from_apk_bytes(&apk_bytes, apk_title.clone()).ok();
+        let libs_res = zeus_formats::apk::extract_apk_native_libs(&apk_bytes, abi);
 
-        let chosen_abi = libs[0].abi.clone();
-        let primary_lib = libs.remove(0);
-        let p_src = ByteSource::from(std::sync::Arc::<[u8]>::from(primary_lib.bytes));
-        let p_hash = p_src.sha256().map_err(|e| e.to_string())?;
-        let p_layout_raw = binary::parse(&p_src, None, None)?;
-        let (p_orig, _) = layout_span(&p_layout_raw);
-        let p_target = if p_orig == 0 { 0x1_0000_0000 } else { p_orig };
-        let p_layout = if p_target != p_orig {
-            binary::rebase_elf(&p_src, &p_layout_raw, p_target)?
-        } else {
-            p_layout_raw
+        let mut ws = match libs_res {
+            Ok(mut libs) if !libs.is_empty() => {
+                // Prefer the library with JNI_OnLoad / most JNI exports / first alphabetically as primary.
+                libs.sort_by(|a, b| {
+                    let a_onload = a.jni_exports.iter().any(|j| j.symbol == "JNI_OnLoad");
+                    let b_onload = b.jni_exports.iter().any(|j| j.symbol == "JNI_OnLoad");
+                    b_onload
+                        .cmp(&a_onload)
+                        .then_with(|| b.jni_exports.len().cmp(&a.jni_exports.len()))
+                        .then_with(|| a.basename.cmp(&b.basename))
+                });
+                let chosen_abi = libs[0].abi.clone();
+                let primary_lib = libs.remove(0);
+                let p_src = ByteSource::from(std::sync::Arc::<[u8]>::from(primary_lib.bytes));
+                let p_hash = p_src.sha256().map_err(|e| e.to_string())?;
+                let p_layout_raw = binary::parse(&p_src, None, None)?;
+                let (p_orig, _) = layout_span(&p_layout_raw);
+                let p_target = if p_orig == 0 { 0x1_0000_0000 } else { p_orig };
+                let p_layout = if p_target != p_orig {
+                    binary::rebase_elf(&p_src, &p_layout_raw, p_target)?
+                } else {
+                    p_layout_raw
+                };
+                let p_analysis =
+                    Analysis::with_source_and_hash(p_src, p_layout, p_hash, false, &mut |_| {});
+                let mut ws = Self::from_analysis(
+                    primary_lib.basename.clone(),
+                    Some(primary_lib.basename),
+                    ImageOrigin::ApkMember {
+                        apk_path: abs.clone(),
+                        member_path: primary_lib.path,
+                        abi: chosen_abi.clone(),
+                    },
+                    p_analysis,
+                );
+                ws.apk_path = Some(abs.clone());
+                ws.apk_abi = Some(chosen_abi);
+
+                for lib in libs {
+                    let src = ByteSource::from(std::sync::Arc::<[u8]>::from(lib.bytes));
+                    let hash = src.sha256().map_err(|e| e.to_string())?;
+                    let raw_layout = binary::parse(&src, None, None)?;
+                    let (orig_base, orig_size) = layout_span(&raw_layout);
+                    let target_base = if orig_base == 0
+                        || ws.has_collision(&(orig_base..orig_base.saturating_add(orig_size)))
+                    {
+                        ws.allocate_base(orig_size, REBASE_ALIGN)?
+                    } else {
+                        orig_base
+                    };
+                    let rebased = binary::rebase_elf(&src, &raw_layout, target_base)?;
+                    let slide = target_base.wrapping_sub(orig_base) as i64;
+                    let analysis =
+                        Analysis::with_source_and_hash(src, rebased, hash, false, &mut |_| {});
+                    ws.mount_analysis(
+                        lib.basename.clone(),
+                        Some(lib.basename),
+                        ImageOrigin::ApkMember {
+                            apk_path: abs.clone(),
+                            member_path: lib.path,
+                            abi: lib.abi,
+                        },
+                        orig_base,
+                        slide,
+                        analysis,
+                    )?;
+                }
+                ws
+            }
+            _ => {
+                let Some(_) = android_bundle else {
+                    return Err(
+                        "APK contains neither extractable native ELF libraries nor DEX/Manifest."
+                            .into(),
+                    );
+                };
+                let src = ByteSource::from(std::sync::Arc::<[u8]>::from(apk_bytes.as_slice()));
+                let hash = src.sha256().map_err(|e| e.to_string())?;
+                let layout = Layout::file_bytes("Android APK", apk_bytes.len());
+                let analysis =
+                    Analysis::with_source_and_hash(src, layout, hash, false, &mut |_| {});
+                let mut ws = Self::from_analysis(
+                    apk_title.clone(),
+                    None,
+                    ImageOrigin::File { path: abs.clone() },
+                    analysis,
+                );
+                ws.apk_path = Some(abs.clone());
+                ws
+            }
         };
-        let p_analysis =
-            Analysis::with_source_and_hash(p_src, p_layout, p_hash, false, &mut |_| {});
-        let mut ws = Self::from_analysis(
-            primary_lib.basename.clone(),
-            Some(primary_lib.basename),
-            ImageOrigin::ApkMember {
-                apk_path: abs.clone(),
-                member_path: primary_lib.path,
-                abi: chosen_abi.clone(),
-            },
-            p_analysis,
-        );
-        ws.apk_path = Some(abs.clone());
-        ws.apk_abi = Some(chosen_abi.clone());
 
-        for lib in libs {
-            let src = ByteSource::from(std::sync::Arc::<[u8]>::from(lib.bytes));
-            let hash = src.sha256().map_err(|e| e.to_string())?;
-            let raw_layout = binary::parse(&src, None, None)?;
-            let (orig_base, orig_size) = layout_span(&raw_layout);
-            let target_base = if orig_base == 0
-                || ws.has_collision(&(orig_base..orig_base.saturating_add(orig_size)))
-            {
-                ws.allocate_base(orig_size, REBASE_ALIGN)?
-            } else {
-                orig_base
-            };
-            let rebased = binary::rebase_elf(&src, &raw_layout, target_base)?;
-            let slide = target_base.wrapping_sub(orig_base) as i64;
-            let analysis = Analysis::with_source_and_hash(src, rebased, hash, false, &mut |_| {});
-            ws.mount_analysis(
-                lib.basename.clone(),
-                Some(lib.basename),
-                ImageOrigin::ApkMember {
-                    apk_path: abs.clone(),
-                    member_path: lib.path,
-                    abi: lib.abi,
-                },
-                orig_base,
-                slide,
-                analysis,
-            )?;
+        if let Some(bundle) = android_bundle {
+            let sha = zeus_core::sha256_hex(&apk_bytes);
+            ws.register_android_bundle(
+                apk_title,
+                ManagedKind::Apk,
+                ManagedOrigin::ApkArchive { apk_path: abs },
+                sha,
+                bundle,
+            );
         }
         ws.resolve_import_links();
+        ws.link_managed_native_bridges(&[]);
         Ok(ws)
     }
 
-    /// Mount all native `.so` libraries from `apk_path` into an existing `Workspace`.
+    /// Mount all native `.so` libraries and managed DEX/AXML/ARSC modules from `apk_path`.
     pub fn mount_apk(&mut self, apk_path: &Path, abi: Option<&str>) -> Result<Vec<u32>, String> {
         let abs = std::fs::canonicalize(apk_path)
             .map_err(|e| format!("Could not resolve {}: {e}", apk_path.display()))?;
         let apk_bytes = std::fs::read(&abs)
             .map_err(|e| format!("Could not read APK {}: {e}", abs.display()))?;
-        let libs = zeus_formats::apk::extract_apk_native_libs(&apk_bytes, abi)?;
         self.apk_path = Some(abs.clone());
+        if let Ok(bundle) = AndroidBundle::from_apk_bytes(&apk_bytes, zeus_core::file_title(&abs))
+            && !self.managed_modules.iter().any(
+                |m| matches!(&m.origin, ManagedOrigin::ApkArchive { apk_path: p } if p == &abs),
+            )
+        {
+            let sha = zeus_core::sha256_hex(&apk_bytes);
+            self.register_android_bundle(
+                zeus_core::file_title(&abs),
+                ManagedKind::Apk,
+                ManagedOrigin::ApkArchive {
+                    apk_path: abs.clone(),
+                },
+                sha,
+                bundle,
+            );
+        }
+        let libs = zeus_formats::apk::extract_apk_native_libs(&apk_bytes, abi).unwrap_or_default();
         if let Some(first) = libs.first() {
             self.apk_abi = Some(first.abi.clone());
         }
@@ -596,6 +690,7 @@ impl Workspace {
             mounted.push(id);
         }
         self.resolve_import_links();
+        self.link_managed_native_bridges(&[]);
         Ok(mounted)
     }
 
@@ -1236,6 +1331,558 @@ impl Workspace {
         }
     }
 
+    pub fn managed_modules(&self) -> &[ManagedModuleMeta] {
+        &self.managed_modules
+    }
+
+    pub fn android_bundles(&self) -> &BTreeMap<u32, AndroidBundle> {
+        &self.android_bundles
+    }
+
+    pub fn dotnet_assemblies(&self) -> &BTreeMap<u32, DotNetAssembly> {
+        &self.dotnet_assemblies
+    }
+
+    pub fn il2cpp_overlays(&self) -> &BTreeMap<u32, (Il2CppMetadata, Il2CppReconstruction)> {
+        &self.il2cpp_overlays
+    }
+
+    pub fn managed_bridges(&self) -> &[ManagedNativeBridge] {
+        &self.managed_bridges
+    }
+
+    fn register_android_bundle(
+        &mut self,
+        name: String,
+        kind: ManagedKind,
+        origin: ManagedOrigin,
+        sha256: String,
+        bundle: AndroidBundle,
+    ) -> u32 {
+        let id = self.next_managed_id;
+        self.next_managed_id = self.next_managed_id.saturating_add(1);
+        self.managed_modules.push(ManagedModuleMeta {
+            id,
+            name,
+            kind,
+            origin,
+            sha256,
+        });
+        self.android_bundles.insert(id, bundle);
+        id
+    }
+
+    fn register_dotnet_assembly(
+        &mut self,
+        name: String,
+        origin: ManagedOrigin,
+        sha256: String,
+        asm: DotNetAssembly,
+    ) -> u32 {
+        let id = self.next_managed_id;
+        self.next_managed_id = self.next_managed_id.saturating_add(1);
+        self.managed_modules.push(ManagedModuleMeta {
+            id,
+            name,
+            kind: ManagedKind::DotNet,
+            origin,
+            sha256,
+        });
+        self.dotnet_assemblies.insert(id, asm);
+        id
+    }
+
+    fn auto_register_managed_from_image(&mut self, img_id: u32, name: &str, origin: &ImageOrigin) {
+        let Some(img) = self.images.get(&img_id) else {
+            return;
+        };
+        let bytes = &img.analysis.bytes;
+        let sha256 = img.analysis.hash.clone();
+        let m_origin = match origin {
+            ImageOrigin::File { path } => ManagedOrigin::File {
+                path: path.clone(),
+                kind: if is_dotnet_pe(bytes) {
+                    ManagedKind::DotNet
+                } else if bytes.starts_with(b"dey\n") {
+                    ManagedKind::Odex
+                } else if bytes.starts_with(b"vdex") {
+                    ManagedKind::Vdex
+                } else if bytes.starts_with(b"\x7fELF") {
+                    ManagedKind::Oat
+                } else {
+                    ManagedKind::Dex
+                },
+            },
+            _ => return,
+        };
+        if is_dotnet_pe(bytes) {
+            if let Ok(asm) = DotNetAssembly::from_bytes(bytes, name)
+                && !self
+                    .managed_modules
+                    .iter()
+                    .any(|m| m.sha256 == sha256 && m.kind == ManagedKind::DotNet)
+            {
+                self.register_dotnet_assembly(name.to_owned(), m_origin, sha256, asm);
+            }
+        } else if is_android_managed_bytes(bytes)
+            && let Ok(bundle) = AndroidBundle::from_bytes(bytes, name)
+            && !self
+                .managed_modules
+                .iter()
+                .any(|m| m.sha256 == sha256 && m.kind == bundle.kind)
+        {
+            self.register_android_bundle(name.to_owned(), bundle.kind, m_origin, sha256, bundle);
+        }
+    }
+
+    pub fn mount_managed_file(
+        &mut self,
+        path: &Path,
+        target_image_id: Option<u32>,
+    ) -> Result<ManagedModuleMeta, String> {
+        let abs = std::fs::canonicalize(path)
+            .map_err(|e| format!("Could not resolve {}: {e}", path.display()))?;
+        let bytes =
+            std::fs::read(&abs).map_err(|e| format!("Could not read {}: {e}", abs.display()))?;
+        let title = zeus_core::file_title(&abs);
+        let sha = zeus_core::sha256_hex(&bytes);
+
+        if is_il2cpp_metadata(&bytes) {
+            let (meta, _, _) = self.apply_il2cpp_metadata(&abs, target_image_id)?;
+            return Ok(meta);
+        }
+        if zeus_formats::apk::is_apk_or_zip(&bytes) {
+            let _ = self.mount_apk(&abs, None);
+            if let Some(m) = self.managed_modules.last().cloned() {
+                return Ok(m);
+            }
+            return Err("APK contained no managed or native modules.".into());
+        }
+        if is_dotnet_pe(&bytes) {
+            let asm = DotNetAssembly::from_bytes(&bytes, &title)?;
+            let id = self.register_dotnet_assembly(
+                title,
+                ManagedOrigin::File {
+                    path: abs,
+                    kind: ManagedKind::DotNet,
+                },
+                sha,
+                asm,
+            );
+            self.link_managed_native_bridges(&[]);
+            return Ok(self
+                .managed_modules
+                .iter()
+                .find(|m| m.id == id)
+                .cloned()
+                .expect("registered"));
+        }
+        if is_android_managed_bytes(&bytes) {
+            let bundle = AndroidBundle::from_bytes(&bytes, &title)?;
+            let kind = bundle.kind;
+            let id = self.register_android_bundle(
+                title,
+                kind,
+                ManagedOrigin::File { path: abs, kind },
+                sha,
+                bundle,
+            );
+            self.link_managed_native_bridges(&[]);
+            return Ok(self
+                .managed_modules
+                .iter()
+                .find(|m| m.id == id)
+                .cloned()
+                .expect("registered"));
+        }
+        Err(format!(
+            "{} is not a supported managed module (.apk/.dex/.odex/.vdex/.oat/.NET/global-metadata.dat).",
+            abs.display()
+        ))
+    }
+
+    pub fn apply_il2cpp_metadata(
+        &mut self,
+        metadata_path: &Path,
+        target_image_id: Option<u32>,
+    ) -> Result<(ManagedModuleMeta, usize, usize), String> {
+        let abs = std::fs::canonicalize(metadata_path)
+            .map_err(|e| format!("Could not resolve {}: {e}", metadata_path.display()))?;
+        let bytes =
+            std::fs::read(&abs).map_err(|e| format!("Could not read {}: {e}", abs.display()))?;
+        let sha = zeus_core::sha256_hex(&bytes);
+        let meta = Il2CppMetadata::parse(&bytes)?;
+
+        let tid = target_image_id
+            .or_else(|| {
+                self.images
+                    .values()
+                    .find(|i| {
+                        let low = i.meta.name.to_ascii_lowercase();
+                        low.contains("il2cpp") || low.contains("gameassembly")
+                    })
+                    .map(|i| i.meta.id)
+            })
+            .unwrap_or(self.primary_id);
+
+        let (target_name, recon) = {
+            let img = self
+                .images
+                .get(&tid)
+                .ok_or_else(|| format!("Target image id {tid} not found."))?;
+            (
+                img.meta.name.clone(),
+                meta.reconstruct_against_binary(&img.analysis.bytes, &img.analysis.layout),
+            )
+        };
+
+        let methods_applied = recon.methods.len();
+        let classes_count = recon.classes.len();
+
+        if let Some(img) = self.images.get_mut(&tid) {
+            for m in &recon.methods {
+                if img.analysis.function(m.va).is_none_or(|f| f.start != m.va) {
+                    let _ = img
+                        .analysis
+                        .define_code(m.va, 256, Some(m.full_name.clone()));
+                }
+                img.analysis.rename_symbol(m.va, m.full_name.clone());
+            }
+        }
+
+        let mod_id = if let Some(existing) = self.managed_modules.iter().find(|m| {
+            matches!(
+                &m.origin,
+                ManagedOrigin::Il2CppOverlay { metadata_path: p, target_image_id: t }
+                    if p == &abs && *t == tid
+            )
+        }) {
+            existing.id
+        } else {
+            let id = self.next_managed_id;
+            self.next_managed_id = self.next_managed_id.saturating_add(1);
+            self.managed_modules.push(ManagedModuleMeta {
+                id,
+                name: zeus_core::file_title(&abs),
+                kind: ManagedKind::Il2CppMetadata,
+                origin: ManagedOrigin::Il2CppOverlay {
+                    metadata_path: abs,
+                    target_image_id: tid,
+                },
+                sha256: sha,
+            });
+            id
+        };
+
+        for m in &recon.methods {
+            self.add_cross_xref(CrossImageXref {
+                from_image: tid,
+                from_addr: m.va,
+                to_image: tid,
+                to_addr: m.va,
+                kind: CrossXrefKind::Il2CppMethod,
+                symbol: Some(m.full_name.clone()),
+            });
+            let bridge = ManagedNativeBridge {
+                managed_module: "IL2CPP".into(),
+                managed_class: m.class_name.clone(),
+                managed_method: m.method_name.clone(),
+                managed_signature: format!("({})", m.param_names.join(", ")),
+                native_image_id: tid,
+                native_image_name: target_name.clone(),
+                native_addr: m.va,
+                native_symbol: m.full_name.clone(),
+                kind: CrossXrefKind::Il2CppMethod,
+                direction: "il2cpp_to_native".into(),
+            };
+            if !self.managed_bridges.contains(&bridge) {
+                self.managed_bridges.push(bridge);
+            }
+        }
+
+        self.il2cpp_overlays.insert(mod_id, (meta, recon));
+        let mod_meta = self
+            .managed_modules
+            .iter()
+            .find(|m| m.id == mod_id)
+            .cloned()
+            .expect("registered");
+        Ok((mod_meta, methods_applied, classes_count))
+    }
+
+    /// Link Dalvik JNI (`Java_*` & `RegisterNatives`), OAT, reverse Native->Java callbacks,
+    /// .NET `[DllImport]` P/Invoke, and ReadyToRun entrypoints across mounted workspace images.
+    pub fn link_managed_native_bridges(&mut self, recovered_jni: &[(String, String, String, u64)]) {
+        self.managed_bridges
+            .retain(|b| b.kind == CrossXrefKind::Il2CppMethod);
+
+        let mut new_xrefs = Vec::new();
+        let mut new_bridges = Vec::new();
+
+        // 1. Android Dalvik <-> Native JNI + OAT AOT + Native -> Java callbacks
+        let known_classes: Vec<String> = self
+            .android_bundles
+            .values()
+            .flat_map(|b| {
+                b.dex_files
+                    .iter()
+                    .flat_map(|d| d.classes.iter().map(|c| c.java_name.clone()))
+            })
+            .collect();
+
+        for bundle in self.android_bundles.values() {
+            for dex in &bundle.dex_files {
+                for cls in &dex.classes {
+                    for m in &cls.methods {
+                        if let Some(oat_va) = m.oat_code_offset
+                            && let Some(owner) = self.image_at(oat_va)
+                        {
+                            new_xrefs.push(CrossImageXref {
+                                from_image: self.primary_id,
+                                from_addr: oat_va,
+                                to_image: owner.meta.id,
+                                to_addr: oat_va,
+                                kind: CrossXrefKind::OatPrecompiled,
+                                symbol: Some(format!("{}.{}", cls.java_name, m.name)),
+                            });
+                            new_bridges.push(ManagedNativeBridge {
+                                managed_module: bundle.name.clone(),
+                                managed_class: cls.java_name.clone(),
+                                managed_method: m.name.clone(),
+                                managed_signature: m.proto.descriptor(),
+                                native_image_id: owner.meta.id,
+                                native_image_name: owner.meta.name.clone(),
+                                native_addr: oat_va,
+                                native_symbol: format!("oat_{}", m.name),
+                                kind: CrossXrefKind::OatPrecompiled,
+                                direction: "oat_to_native".into(),
+                            });
+                        }
+
+                        if (m.access_flags & ACC_NATIVE) == 0 {
+                            continue;
+                        }
+                        let params_desc = m.proto.params.join("");
+                        let overload_sym =
+                            mangle_jni_symbol(&cls.java_name, &m.name, Some(&params_desc));
+                        let short_sym = mangle_jni_symbol(&cls.java_name, &m.name, None);
+
+                        // Static Java_* export lookup across all mounted native images.
+                        for img in self.images.values() {
+                            if img.meta.bits == 0 {
+                                continue;
+                            }
+                            let hit = find_symbol_in_analysis(&img.analysis, &overload_sym)
+                                .map(|va| (va, overload_sym.clone()))
+                                .or_else(|| {
+                                    find_symbol_in_analysis(&img.analysis, &short_sym)
+                                        .map(|va| (va, short_sym.clone()))
+                                });
+                            if let Some((va, sym_name)) = hit {
+                                new_xrefs.push(CrossImageXref {
+                                    from_image: self.primary_id,
+                                    from_addr: va,
+                                    to_image: img.meta.id,
+                                    to_addr: va,
+                                    kind: CrossXrefKind::JniStaticExport,
+                                    symbol: Some(sym_name.clone()),
+                                });
+                                new_bridges.push(ManagedNativeBridge {
+                                    managed_module: bundle.name.clone(),
+                                    managed_class: cls.java_name.clone(),
+                                    managed_method: m.name.clone(),
+                                    managed_signature: m.proto.descriptor(),
+                                    native_image_id: img.meta.id,
+                                    native_image_name: img.meta.name.clone(),
+                                    native_addr: va,
+                                    native_symbol: sym_name,
+                                    kind: CrossXrefKind::JniStaticExport,
+                                    direction: "managed_to_native".into(),
+                                });
+                            }
+                        }
+
+                        // Dynamic RegisterNatives match
+                        for (r_cls, r_mth, r_sig, r_va) in recovered_jni {
+                            let r_java = r_cls.replace('/', ".");
+                            if r_java == cls.java_name && r_mth == &m.name {
+                                let (nid, nname) = self
+                                    .image_at(*r_va)
+                                    .map(|i| (i.meta.id, i.meta.name.clone()))
+                                    .unwrap_or((self.primary_id, self.primary().meta.name.clone()));
+                                let sym = format!("Java_{}_{}", r_cls.replace('/', "_"), r_mth);
+                                new_xrefs.push(CrossImageXref {
+                                    from_image: self.primary_id,
+                                    from_addr: *r_va,
+                                    to_image: nid,
+                                    to_addr: *r_va,
+                                    kind: CrossXrefKind::JniRegisterNatives,
+                                    symbol: Some(sym.clone()),
+                                });
+                                new_bridges.push(ManagedNativeBridge {
+                                    managed_module: bundle.name.clone(),
+                                    managed_class: cls.java_name.clone(),
+                                    managed_method: m.name.clone(),
+                                    managed_signature: if r_sig.is_empty() {
+                                        m.proto.descriptor()
+                                    } else {
+                                        r_sig.clone()
+                                    },
+                                    native_image_id: nid,
+                                    native_image_name: nname,
+                                    native_addr: *r_va,
+                                    native_symbol: sym,
+                                    kind: CrossXrefKind::JniRegisterNatives,
+                                    direction: "managed_to_native".into(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Reverse Native -> Java callbacks in mounted ELF images.
+        if !known_classes.is_empty() {
+            for img in self.images.values() {
+                if img.analysis.layout.format != "ELF" || img.meta.bits == 0 {
+                    continue;
+                }
+                for cb in scan_native_jni_callbacks(
+                    &img.analysis.bytes,
+                    &img.analysis.layout,
+                    &known_classes,
+                ) {
+                    new_xrefs.push(CrossImageXref {
+                        from_image: img.meta.id,
+                        from_addr: cb.native_addr,
+                        to_image: self.primary_id,
+                        to_addr: cb.native_addr,
+                        kind: CrossXrefKind::JniNativeCallback,
+                        symbol: Some(format!(
+                            "{}.{}",
+                            cb.class_name,
+                            cb.member_name.as_deref().unwrap_or("<class>")
+                        )),
+                    });
+                    new_bridges.push(ManagedNativeBridge {
+                        managed_module: "APK/DEX".into(),
+                        managed_class: cb.class_name,
+                        managed_method: cb.member_name.unwrap_or_else(|| "<class>".into()),
+                        managed_signature: cb.descriptor.unwrap_or_default(),
+                        native_image_id: img.meta.id,
+                        native_image_name: img.meta.name.clone(),
+                        native_addr: cb.native_addr,
+                        native_symbol: img
+                            .analysis
+                            .function(cb.native_addr)
+                            .map(|f| f.name.clone())
+                            .unwrap_or_else(|| format!("0x{:X}", cb.native_addr)),
+                        kind: CrossXrefKind::JniNativeCallback,
+                        direction: "native_to_managed".into(),
+                    });
+                }
+            }
+        }
+
+        // 2. .NET P/Invoke & ReadyToRun entrypoints
+        for asm in self.dotnet_assemblies.values() {
+            for td in &asm.cli.types {
+                for m in &td.methods {
+                    let Some(pinv) = &m.pinvoke else {
+                        continue;
+                    };
+                    let mod_low = pinv.module_name.to_ascii_lowercase();
+                    let mod_stem = mod_low
+                        .trim_end_matches(".dll")
+                        .trim_end_matches(".dylib")
+                        .trim_end_matches(".so");
+                    for img in self.images.values() {
+                        if img.meta.bits == 0 {
+                            continue;
+                        }
+                        let img_low = img.meta.name.to_ascii_lowercase();
+                        let img_stem = img_low
+                            .trim_end_matches(".dll")
+                            .trim_end_matches(".dylib")
+                            .trim_end_matches(".so");
+                        let matches_lib = img_low == mod_low
+                            || img_stem == mod_stem
+                            || img_stem == format!("lib{mod_stem}")
+                            || format!("lib{img_stem}") == mod_stem;
+                        if !matches_lib {
+                            continue;
+                        }
+                        if let Some(va) = find_symbol_in_analysis(&img.analysis, &pinv.entry_point)
+                        {
+                            new_xrefs.push(CrossImageXref {
+                                from_image: self.primary_id,
+                                from_addr: va,
+                                to_image: img.meta.id,
+                                to_addr: va,
+                                kind: CrossXrefKind::PInvokeImport,
+                                symbol: Some(format!("{}!{}", pinv.module_name, pinv.entry_point)),
+                            });
+                            new_bridges.push(ManagedNativeBridge {
+                                managed_module: asm.name.clone(),
+                                managed_class: td.full_name.clone(),
+                                managed_method: m.name.clone(),
+                                managed_signature: format!("params({})", m.signature.params.len()),
+                                native_image_id: img.meta.id,
+                                native_image_name: img.meta.name.clone(),
+                                native_addr: va,
+                                native_symbol: pinv.entry_point.clone(),
+                                kind: CrossXrefKind::PInvokeImport,
+                                direction: "managed_to_native".into(),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(r2r) = &asm.r2r {
+                for ep in &r2r.entrypoints {
+                    let (nid, nname) = self
+                        .image_at(ep.native_va)
+                        .map(|i| (i.meta.id, i.meta.name.clone()))
+                        .unwrap_or((self.primary_id, self.primary().meta.name.clone()));
+                    new_xrefs.push(CrossImageXref {
+                        from_image: self.primary_id,
+                        from_addr: ep.native_va,
+                        to_image: nid,
+                        to_addr: ep.native_va,
+                        kind: CrossXrefKind::R2RPrecompiled,
+                        symbol: Some(ep.method_name.clone()),
+                    });
+                    let (cls, mth) = ep
+                        .method_name
+                        .rsplit_once('.')
+                        .unwrap_or(("", &ep.method_name));
+                    new_bridges.push(ManagedNativeBridge {
+                        managed_module: asm.name.clone(),
+                        managed_class: cls.to_owned(),
+                        managed_method: mth.to_owned(),
+                        managed_signature: format!("R2R_RTF#{}", ep.runtime_function_idx),
+                        native_image_id: nid,
+                        native_image_name: nname,
+                        native_addr: ep.native_va,
+                        native_symbol: ep.method_name.clone(),
+                        kind: CrossXrefKind::R2RPrecompiled,
+                        direction: "r2r_to_native".into(),
+                    });
+                }
+            }
+        }
+
+        for xref in new_xrefs {
+            self.add_cross_xref(xref);
+        }
+        for b in new_bridges {
+            if !self.managed_bridges.contains(&b) {
+                self.managed_bridges.push(b);
+            }
+        }
+    }
+
     pub fn manifest(&self) -> WorkspaceManifest {
         WorkspaceManifest {
             schema_version: zeus_core::workspace::WORKSPACE_SCHEMA_VERSION,
@@ -1245,10 +1892,11 @@ impl Workspace {
             apk_abi: self.apk_abi.clone(),
             search_dirs: self.search_dirs.clone(),
             images: self.images.values().map(|img| img.meta.clone()).collect(),
+            managed_modules: self.managed_modules.clone(),
         }
     }
 
-    /// Persist workspace manifest, cross-image xrefs, and slot/stub bindings into `.zeusdb`.
+    /// Persist workspace manifest, cross-image xrefs, slot/stub bindings, and managed bridges into `.zeusdb`.
     pub fn persist_to_zeusdb(&self, db: &ZeusDb) -> Result<(), String> {
         let manifest_json = serde_json::to_string(&self.manifest()).map_err(|e| e.to_string())?;
         let xrefs_json = serde_json::to_string(&self.cross_xrefs).map_err(|e| e.to_string())?;
@@ -1260,10 +1908,13 @@ impl Workspace {
             stubs: self.stub_redirects.iter().map(|(&k, &v)| (k, v)).collect(),
         })
         .map_err(|e| e.to_string())?;
+        let bridges_json =
+            serde_json::to_string(&self.managed_bridges).map_err(|e| e.to_string())?;
         db.set_kv(WORKSPACE_MANIFEST_KEY, Some(&manifest_json))?;
         db.set_kv(WORKSPACE_XREFS_KEY, Some(&xrefs_json))?;
         db.set_kv(WORKSPACE_BINDINGS_KEY, Some(&bindings_json))?;
         db.set_kv(WORKSPACE_STUBS_KEY, Some(&stubs_json))?;
+        db.set_kv(WORKSPACE_BRIDGES_KEY, Some(&bridges_json))?;
         Ok(())
     }
 
@@ -1398,6 +2049,49 @@ impl Workspace {
                 self.stub_redirects.insert(stub, target);
             }
         }
+        for mmeta in &manifest.managed_modules {
+            let already = self
+                .managed_modules
+                .iter()
+                .any(|e| e.origin == mmeta.origin && e.sha256 == mmeta.sha256);
+            if already {
+                continue;
+            }
+            match &mmeta.origin {
+                ManagedOrigin::File { path, .. } => {
+                    let _ = self.mount_managed_file(path, None);
+                }
+                ManagedOrigin::ApkArchive { apk_path } => {
+                    if let Ok(apk_bytes) = std::fs::read(apk_path)
+                        && let Ok(bundle) = AndroidBundle::from_apk_bytes(&apk_bytes, &mmeta.name)
+                    {
+                        self.register_android_bundle(
+                            mmeta.name.clone(),
+                            ManagedKind::Apk,
+                            mmeta.origin.clone(),
+                            mmeta.sha256.clone(),
+                            bundle,
+                        );
+                    }
+                }
+                ManagedOrigin::Il2CppOverlay {
+                    metadata_path,
+                    target_image_id,
+                } => {
+                    let _ = self.apply_il2cpp_metadata(metadata_path, Some(*target_image_id));
+                }
+            }
+        }
+        if let Some(raw_bridges) = db.get_kv(WORKSPACE_BRIDGES_KEY)? {
+            let bridges: Vec<ManagedNativeBridge> = serde_json::from_str(&raw_bridges)
+                .map_err(|e| format!("Corrupt workspace managed bridges in .zeusdb: {e}"))?;
+            for b in bridges {
+                if !self.managed_bridges.contains(&b) {
+                    self.managed_bridges.push(b);
+                }
+            }
+        }
+        self.link_managed_native_bridges(&[]);
         Ok(Some(manifest))
     }
 }

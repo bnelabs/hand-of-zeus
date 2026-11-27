@@ -386,9 +386,16 @@ impl Document {
             artifact::inspect(&bytes).map(Arc::new)
         };
         let non_native = selection.raw.is_none() && !binary::has_native_header(&bytes);
-        let mapping = selection
-            .firmware
-            .or_else(|| (non_native && artifact.is_none()).then_some(Mapping::Image));
+        let android_non_native = non_native
+            && (zeus_android::is_android_managed_bytes(&bytes)
+                || (path
+                    .as_deref()
+                    .and_then(|p| p.extension().and_then(|e| e.to_str()))
+                    .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+                    && zeus_formats::apk::is_apk_or_zip(&bytes)));
+        let mapping = selection.firmware.or_else(|| {
+            (non_native && artifact.is_none() && !android_non_native).then_some(Mapping::Image)
+        });
         stage("map_file");
         let (mut layout, firmware) = match mapping {
             Some(mapping) => {
@@ -410,7 +417,10 @@ impl Document {
                 (layout, Some(FirmwareDocument { report, mapping }))
             }
             None if non_native => {
-                let format = artifact.as_ref().expect("artifact was indexed").format;
+                let format = artifact
+                    .as_ref()
+                    .map(|a| a.format)
+                    .unwrap_or("Android Bytecode");
                 (binary::Layout::file_bytes(format, bytes.len()), None)
             }
             None => {

@@ -945,7 +945,11 @@ pub fn apply_pdb_file(
     path: &Path,
     import_types: bool,
 ) -> Result<DebugInfo, String> {
-    let info = parse_pdb_source(open_pdb_file(path)?, import_types)?;
+    let source = open_pdb_file(path)?;
+    if source.0.get(0..4) == Some(b"BSJB") {
+        return Ok(DebugInfo::default());
+    }
+    let info = parse_pdb_source(source, import_types)?;
     apply_pdb_symbols(layout, &info);
     Ok(info)
 }
@@ -955,8 +959,12 @@ pub fn visit_pdb_types(
     path: &Path,
     visit: impl FnMut(DebugType) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut pdb =
-        PDB::open(open_pdb_file(path)?).map_err(|error| format!("Invalid PDB file. {error}"))?;
+    let source = open_pdb_file(path)?;
+    if source.0.get(0..4) == Some(b"BSJB") {
+        // Roslyn .NET Portable PDB (`BSJB` CLI metadata stream); CodeView MSF types are absent.
+        return Ok(());
+    }
+    let mut pdb = PDB::open(source).map_err(|error| format!("Invalid PDB file. {error}"))?;
     scan_pdb_types(&mut pdb, visit)
 }
 

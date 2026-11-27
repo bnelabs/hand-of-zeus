@@ -9,9 +9,11 @@ description = "Headless CLI and stdio MCP server for Hand of Zeus"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 zeus-analysis.workspace = true
+zeus-android.workspace = true
 zeus-arch.workspace = true
 zeus-core.workspace = true
 zeus-decompiler.workspace = true
+zeus-dotnet.workspace = true
 zeus-dynamic.workspace = true
 zeus-firmware.workspace = true
 zeus-formats.workspace = true

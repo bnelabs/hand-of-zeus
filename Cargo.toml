@@ -4,6 +4,8 @@ members = [
     "crates/zeus-core",
     "crates/zeus-sleigh",
     "crates/zeus-formats",
+    "crates/zeus-android",
+    "crates/zeus-dotnet",
     "crates/zeus-arch",
     "crates/zeus-ir",
     "crates/zeus-types",
@@ -69,6 +71,8 @@ yaxpeax-avr = "0.1"
 zeus-core = { path = "crates/zeus-core" }
 zeus-sleigh = { path = "crates/zeus-sleigh" }
 zeus-formats = { path = "crates/zeus-formats" }
+zeus-android = { path = "crates/zeus-android" }
+zeus-dotnet = { path = "crates/zeus-dotnet" }
 zeus-arch = { path = "crates/zeus-arch" }
 zeus-ir = { path = "crates/zeus-ir" }
 zeus-types = { path = "crates/zeus-types" }

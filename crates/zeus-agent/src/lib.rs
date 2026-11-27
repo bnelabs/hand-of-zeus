@@ -528,6 +528,7 @@ const TOOLS: &[&str] = &[
     "zeus_debug_gdb",
     "zeus_workspace",
     "zeus_dsc",
+    "zeus_managed",
 ];
 
 fn tools_list(can_save: bool) -> Vec<Value> {
@@ -970,6 +971,28 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "address": {"type": "string"},
                 "slot_address": {"type": "string"},
                 "raw_value": {"type": "string"}
+            }),
+            &["action"],
+            false,
+        ),
+        tool(
+            "zeus_managed",
+            "Inspect, disassemble (Smali/CIL), SSA-decompile (Java/Kotlin/C#), link JNI/P/Invoke/R2R/IL2CPP bridges, and trace cross-boundary call paths and taint across Android (APK/DEX/ODEX/VDEX/OAT/AXML/ARSC) and .NET/Unity (ECMA-335/R2R/IL2CPP).",
+            json!({
+                "action": {"enum": ["info", "manifest", "resources", "classes", "methods", "disassemble", "decompile", "bridges", "apply_il2cpp", "mount", "call_path", "taint"]},
+                "path": {"type": "string"},
+                "image": {"type": "string"},
+                "image_id": {"type": "integer", "minimum": 1},
+                "class_name": {"type": "string"},
+                "method": {"type": "string"},
+                "location": {"type": "string"},
+                "query": {"type": "string"},
+                "kind": {"type": "string"},
+                "from": {"type": "string"},
+                "to": {"type": "string"},
+                "param_index": {"type": "integer", "minimum": 0},
+                "source_substring": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 5000}
             }),
             &["action"],
             false,

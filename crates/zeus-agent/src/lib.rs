@@ -526,6 +526,9 @@ const TOOLS: &[&str] = &[
     "zeus_sleigh_compile",
     "zeus_debug_info",
     "zeus_debug_gdb",
+    "zeus_debug_dump",
+    "zeus_probe",
+    "zeus_ttd",
     "zeus_workspace",
     "zeus_dsc",
     "zeus_managed",
@@ -937,6 +940,68 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "memory_length": {"type": "integer", "minimum": 1, "maximum": 4096}
             }),
             &["host_port"],
+            false,
+        ),
+        tool(
+            "zeus_debug_dump",
+            "Inspect, read virtual/physical memory, recover PEB/TEB/threads, backtrace, and mount Windows Minidump (.dmp) and Kernel Crash Dump (PAGEDU64) files offline.",
+            json!({
+                "action": {"enum": ["inspect", "mount", "read_memory", "threads", "backtrace", "peb_teb"]},
+                "path": {"type": "string"},
+                "thread_id": {"type": "integer", "minimum": 0},
+                "address": {"type": "string"},
+                "length": {"type": "integer", "minimum": 1, "maximum": 65536}
+            }),
+            &["action"],
+            false,
+        ),
+        tool(
+            "zeus_probe",
+            "Compile stealth dynamic instrumentation plans (Rhai/Wasm, ARM64/x86_64 relocating detours, zero-.text-patch HW-BP hooks), ingest lock-free ZEUSPRB1 shared-memory ring buffers into static analysis feedback, check consent gates, and query remote zeus-stub targets.",
+            json!({
+                "action": {"enum": ["compile_plan", "ingest_ring", "apply_feedback", "feedback_status", "live_attach_check", "stub_query"]},
+                "script": {"type": "string"},
+                "specs": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                "arch": {"type": "string"},
+                "trampoline_base": {"type": "string"},
+                "wasm_filter_wat": {"type": "string"},
+                "path": {"type": "string"},
+                "hex": {"type": "string"},
+                "events": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                "apply": {"type": "boolean", "default": true},
+                "pid": {"type": "integer", "minimum": 0},
+                "explicit_user_consent": {"type": "boolean", "default": false},
+                "host_port": {"type": "string"},
+                "install_hook": {"type": "object", "additionalProperties": true},
+                "drain": {"type": "boolean", "default": false}
+            }),
+            &["action"],
+            false,
+        ),
+        tool(
+            "zeus_ttd",
+            "Decode Intel PT & ARM CoreSight ETMv4 traces, run deterministic Time-Travel Debugging (step, reverse_step, continue, reverse_continue, seek, watch_history), and control QEMU QMP / Windows KDNet-EXDI targets.",
+            json!({
+                "action": {"enum": ["decode_pt", "decode_coresight", "load", "step", "reverse_step", "continue", "reverse_continue", "seek", "watch_history", "query_state", "hypervisor_qmp", "kdnet_probe"]},
+                "path": {"type": "string"},
+                "hex": {"type": "string"},
+                "trace": {"type": "object", "additionalProperties": true},
+                "trace_id": {"type": "string"},
+                "seq": {"type": "integer", "minimum": 0},
+                "breakpoints": {"type": "array", "items": {"type": "string"}},
+                "address": {"type": "string"},
+                "size": {"type": "integer", "minimum": 1, "maximum": 4096},
+                "length": {"type": "integer", "minimum": 1, "maximum": 4096},
+                "apply_feedback": {"type": "boolean", "default": false},
+                "host_port": {"type": "string"},
+                "gdb_host_port": {"type": "string"},
+                "qmp_command": {"type": "string"},
+                "snapshot_name": {"type": "string"},
+                "hmp_command": {"type": "string"},
+                "kdnet_key": {"type": "string"},
+                "kdnet_op": {"type": "string"}
+            }),
+            &["action"],
             false,
         ),
         tool(
@@ -1386,6 +1451,92 @@ define token op(8) opc=(0,7);
             .expect("json");
         assert_eq!(list_res["traces_count"], 1);
         assert_eq!(list_res["traces"][0]["trace_id"], "imported_vm_1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m15_tools_are_registered_and_persist_to_zeusdb() {
+        let listed = tools_list(false);
+        for name in ["zeus_debug_dump", "zeus_probe", "zeus_ttd"] {
+            assert!(listed.iter().any(|t| t["name"] == name), "missing {name}");
+            assert!(TOOLS.contains(&name), "TOOLS missing {name}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("zeus_m15_agent_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("m15_agent.zeusdb");
+
+        let mut session = session::Session::new(Launch {
+            input: None,
+            output_dir: None,
+            raw: None,
+            kind: InputKind::Auto,
+        });
+
+        let plan = session
+            .call(
+                "zeus_probe",
+                json!({
+                    "action": "compile_plan",
+                    "arch": "arm64",
+                    "script": "hook_hwbp(0x1000, \"target_fn\", 2);"
+                }),
+                &mut |_| {},
+            )
+            .expect("compile_plan")
+            .into_value()
+            .expect("json");
+        assert_eq!(plan["zero_text_patch"], true);
+        assert!(plan["total_payload_bytes"].as_u64().unwrap() < 100 * 1024);
+
+        let pt_bytes = zeus_dynamic::encode_intel_pt_sample(0x40_1000, &[true, false], 0x40_2200);
+        let pt_res = session
+            .call(
+                "zeus_ttd",
+                json!({
+                    "action": "decode_pt",
+                    "hex": zeus_dynamic::gdb_rsp::hex_encode(&pt_bytes),
+                    "apply_feedback": true
+                }),
+                &mut |_| {},
+            )
+            .expect("decode_pt")
+            .into_value()
+            .expect("json");
+        assert!(pt_res["events_count"].as_u64().unwrap() >= 3);
+
+        session
+            .call(
+                "zeus_workspace",
+                json!({"action": "save_project", "output": db_path.to_string_lossy()}),
+                &mut |_| {},
+            )
+            .expect("save_project");
+
+        let mut reopened = session::Session::new(Launch {
+            input: Some(db_path),
+            output_dir: None,
+            raw: None,
+            kind: InputKind::Project,
+        });
+        let fb = reopened
+            .call(
+                "zeus_probe",
+                json!({"action": "feedback_status"}),
+                &mut |_| {},
+            )
+            .expect("feedback_status")
+            .into_value()
+            .expect("json");
+        assert_eq!(fb["has_feedback"], true);
+        let ttd_state = reopened
+            .call("zeus_ttd", json!({"action": "query_state"}), &mut |_| {})
+            .expect("query_state")
+            .into_value()
+            .expect("json");
+        assert_eq!(ttd_state["trace_id"], "intel_pt_1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

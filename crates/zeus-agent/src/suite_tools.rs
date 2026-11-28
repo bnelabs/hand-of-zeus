@@ -4269,3 +4269,795 @@ pub(crate) fn run_deobf(
         )),
     }
 }
+
+pub(crate) fn apply_dynamic_feedback_to_decompile(
+    ws: &Workspace,
+    analysis: &Analysis,
+    func_addr: u64,
+    result: &mut Value,
+) {
+    if ws.m15_dynamic_feedback.is_null() {
+        return;
+    }
+    let Ok(bundle) = serde_json::from_value::<zeus_dynamic::DynamicFeedbackBundle>(
+        ws.m15_dynamic_feedback.clone(),
+    ) else {
+        return;
+    };
+    let Some(func) = analysis.function(func_addr) else {
+        return;
+    };
+
+    let indirects: Vec<_> = bundle
+        .indirect_calls
+        .iter()
+        .filter(|ic| ic.call_site >= func.start && ic.call_site < func.end)
+        .cloned()
+        .collect();
+    let fn_obs: Vec<_> = bundle
+        .function_observations
+        .iter()
+        .filter(|fo| fo.address >= func.start && fo.address < func.end)
+        .cloned()
+        .collect();
+    let strings: Vec<_> = bundle
+        .recovered_strings
+        .iter()
+        .filter(|s| s.address == 0 || (s.address >= func.start && s.address < func.end))
+        .cloned()
+        .collect();
+
+    if indirects.is_empty() && fn_obs.is_empty() && strings.is_empty() {
+        return;
+    }
+
+    result["dynamic_feedback"] = json!({
+        "indirect_calls": indirects,
+        "function_observations": fn_obs,
+        "recovered_strings": strings,
+    });
+
+    let mut summary_parts = Vec::new();
+    if !fn_obs.is_empty() {
+        let total_hits: u64 = fn_obs.iter().map(|f| f.call_count).sum();
+        summary_parts.push(format!("observed_calls={total_hits}"));
+    }
+    for ic in &indirects {
+        let tgt = ic.target_symbol.as_deref().unwrap_or("target");
+        summary_parts.push(format!(
+            "indirect(0x{:X}->{}@0x{:X}, hits={})",
+            ic.call_site, tgt, ic.target, ic.hit_count
+        ));
+    }
+    for s in &strings {
+        summary_parts.push(format!("buffer=\"{}\"", s.utf8_preview));
+    }
+    let summary_comment = format!("/* [dynamic] {} */", summary_parts.join("; "));
+
+    if let Some(lines) = result.get_mut("lines").and_then(Value::as_array_mut) {
+        let mut annotated_indirect = false;
+        for line in lines.iter_mut() {
+            let line_addr = line
+                .get("address")
+                .and_then(Value::as_str)
+                .and_then(|s| evidence::address(s).ok());
+            if let Some(addr) = line_addr
+                && let Some(ic) = indirects.iter().find(|i| i.call_site == addr)
+            {
+                let sym = ic.target_symbol.as_deref().unwrap_or("resolved_target");
+                if let Some(txt) = line.get("text").and_then(Value::as_str) {
+                    let updated = format!(
+                        "{txt} // [dynamic] -> {sym} (0x{:X}, hits={})",
+                        ic.target, ic.hit_count
+                    );
+                    line["text"] = Value::String(updated);
+                    annotated_indirect = true;
+                }
+            }
+        }
+        if !annotated_indirect
+            && !indirects.is_empty()
+            && let Some(line) = lines.iter_mut().find(|l| {
+                l.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains("(*") || t.contains("call"))
+            })
+        {
+            let ic = &indirects[0];
+            let sym = ic.target_symbol.as_deref().unwrap_or("resolved_target");
+            if let Some(txt) = line.get("text").and_then(Value::as_str) {
+                let updated = format!(
+                    "{txt} // [dynamic] -> {sym} (0x{:X}, hits={})",
+                    ic.target, ic.hit_count
+                );
+                line["text"] = Value::String(updated);
+            }
+        }
+        lines.insert(
+            0,
+            json!({
+                "address": format!("0x{:X}", func.start),
+                "file_offset": analysis.layout.file_offset(func.start),
+                "line": 0,
+                "needs_review": false,
+                "text": summary_comment,
+            }),
+        );
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DebugDumpArgs {
+    pub action: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<u32>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub length: Option<usize>,
+}
+
+pub(crate) fn run_debug_dump(
+    ws: &mut Workspace,
+    dump_session: &mut Option<zeus_dynamic::DumpDebugSession>,
+    args: DebugDumpArgs,
+) -> ToolResult {
+    if let Some(path_str) = args.path.as_deref() {
+        let path = Path::new(path_str);
+        let bytes = zeus_core::read_bounded_file(path)?;
+        let session = zeus_dynamic::DumpDebugSession::open(bytes)?;
+        let meta = json!({
+            "path": path_str,
+            "kind": session.dump().kind,
+            "architecture": session.dump().architecture.label(),
+            "modules_count": session.modules().len(),
+            "threads_count": session.threads().len(),
+            "has_exception": session.dump().exception.is_some(),
+            "has_kernel": session.dump().kernel.is_some(),
+        });
+        ws.m15_dumps.push(meta);
+        *dump_session = Some(session);
+    }
+    let session = dump_session
+        .as_ref()
+        .ok_or("Provide `path` to a Windows Minidump (.dmp) or Kernel Crash Dump (PAGEDU64).")?;
+    let dump = session.dump();
+    match args.action.as_str() {
+        "inspect" => Ok(json!({
+            "action": "inspect",
+            "kind": dump.kind,
+            "architecture": dump.architecture.label(),
+            "system_info": dump.system_info,
+            "modules": dump.modules,
+            "threads_count": dump.threads.len(),
+            "exception": dump.exception,
+            "kernel": dump.kernel,
+            "memory_ranges_count": dump.memory_ranges.len(),
+            "physical_runs_count": dump.physical_runs.len(),
+            "peb_teb_count": dump.peb_teb.len(),
+        })),
+        "threads" => Ok(json!({
+            "action": "threads",
+            "threads": session.threads(),
+        })),
+        "peb_teb" => Ok(json!({
+            "action": "peb_teb",
+            "peb_teb": session.peb_teb(),
+        })),
+        "read_memory" => {
+            let addr_s = args
+                .address
+                .as_deref()
+                .ok_or("Provide `address` for zeus_debug_dump action='read_memory'.")?;
+            let va = evidence::address(addr_s)?;
+            let len = args.length.unwrap_or(64).clamp(1, 65536);
+            let bytes = session.read_memory(va, len)?;
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let ascii: String = bytes
+                .iter()
+                .map(|&b| {
+                    if (0x20..=0x7E).contains(&b) {
+                        b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            Ok(json!({
+                "action": "read_memory",
+                "address": format!("0x{va:X}"),
+                "length": bytes.len(),
+                "hex": hex,
+                "ascii": ascii,
+            }))
+        }
+        "backtrace" => {
+            let frames = session.backtrace(args.thread_id, None)?;
+            Ok(json!({
+                "action": "backtrace",
+                "frames": frames,
+            }))
+        }
+        "mount" => {
+            let dump_analysis = session.build_analysis()?;
+            let entry = dump_analysis.layout.entry;
+            let base = dump_analysis.layout.image_base.unwrap_or(0);
+            let fn_count = dump_analysis.functions.len();
+            let id = ws.mount_analysis(
+                "crash_dump".into(),
+                None,
+                zeus_core::workspace::ImageOrigin::Memory {
+                    label: "crash_dump".into(),
+                },
+                base,
+                0,
+                dump_analysis,
+            )?;
+            Ok(json!({
+                "action": "mount",
+                "mounted_image_id": id,
+                "image_base": format!("0x{base:X}"),
+                "entry": entry.map(|e| format!("0x{e:X}")),
+                "functions_count": fn_count,
+            }))
+        }
+        other => Err(format!(
+            "Unknown zeus_debug_dump action '{other}'. Use 'inspect', 'mount', 'read_memory', 'threads', 'backtrace', or 'peb_teb'."
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProbeArgs {
+    pub action: String,
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub specs: Option<Vec<zeus_dynamic::HookSpec>>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub trampoline_base: Option<String>,
+    #[serde(default)]
+    pub wasm_filter_wat: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub hex: Option<String>,
+    #[serde(default)]
+    pub events: Option<Vec<zeus_dynamic::ProbeEventRecord>>,
+    #[serde(default)]
+    pub apply: Option<bool>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub explicit_user_consent: Option<bool>,
+    #[serde(default)]
+    pub host_port: Option<String>,
+    #[serde(default)]
+    pub install_hook: Option<zeus_dynamic::StubProbeInstall>,
+    #[serde(default)]
+    pub drain: Option<bool>,
+}
+
+fn merge_dynamic_feedback(
+    ws: &mut Workspace,
+    incoming: zeus_dynamic::DynamicFeedbackBundle,
+) -> zeus_dynamic::DynamicFeedbackBundle {
+    let mut current: zeus_dynamic::DynamicFeedbackBundle = if ws.m15_dynamic_feedback.is_null() {
+        zeus_dynamic::DynamicFeedbackBundle::default()
+    } else {
+        serde_json::from_value(ws.m15_dynamic_feedback.clone()).unwrap_or_default()
+    };
+    current.hook_events_total += incoming.hook_events_total;
+    for ic in incoming.indirect_calls {
+        if let Some(existing) = current
+            .indirect_calls
+            .iter_mut()
+            .find(|e| e.call_site == ic.call_site && e.target == ic.target)
+        {
+            existing.hit_count += ic.hit_count;
+            if existing.target_symbol.is_none() {
+                existing.target_symbol = ic.target_symbol;
+            }
+        } else {
+            current.indirect_calls.push(ic);
+        }
+    }
+    for fo in incoming.function_observations {
+        if let Some(existing) = current
+            .function_observations
+            .iter_mut()
+            .find(|e| e.address == fo.address)
+        {
+            existing.call_count += fo.call_count;
+            if fo.last_return.is_some() {
+                existing.last_return = fo.last_return;
+            }
+        } else {
+            current.function_observations.push(fo);
+        }
+    }
+    for s in incoming.recovered_strings {
+        if !current
+            .recovered_strings
+            .iter()
+            .any(|e| e.utf8_preview == s.utf8_preview && e.address == s.address)
+        {
+            current.recovered_strings.push(s);
+        }
+    }
+    current.heap_allocations.extend(incoming.heap_allocations);
+    ws.m15_dynamic_feedback = serde_json::to_value(&current).unwrap_or(Value::Null);
+    current
+}
+
+pub(crate) fn run_probe(
+    ws: &mut Workspace,
+    document: &mut Arc<Document>,
+    args: ProbeArgs,
+) -> ToolResult {
+    match args.action.as_str() {
+        "compile_plan" => {
+            let mut specs = if let Some(script) = args.script.as_deref() {
+                zeus_dynamic::compile_rhai_hook_script(script)?
+            } else if let Some(s) = args.specs {
+                s
+            } else {
+                return Err(
+                    "Provide `script` (Rhai) or `specs` for zeus_probe action='compile_plan'."
+                        .into(),
+                );
+            };
+            if let Some(wat_src) = args.wasm_filter_wat.as_deref()
+                && let Some(first) = specs.first_mut()
+            {
+                first.wasm_filter_wat = Some(wat_src.to_owned());
+            }
+            let arch = args
+                .arch
+                .as_deref()
+                .and_then(Architecture::from_name)
+                .unwrap_or(document.analysis.layout.architecture);
+            let tramp_base = args
+                .trampoline_base
+                .as_deref()
+                .map(evidence::address)
+                .transpose()?
+                .unwrap_or(0x1000_0000);
+            let plan = zeus_dynamic::compile_probe_plan(
+                &specs,
+                arch,
+                Some(&document.analysis),
+                tramp_base,
+            )?;
+            Ok(serde_json::to_value(plan).map_err(|e| e.to_string())?)
+        }
+        "ingest_ring" => {
+            let events = if let Some(path) = args.path.as_deref() {
+                let bytes = std::fs::read(path)
+                    .map_err(|e| format!("Failed to read probe ring {path}: {e}"))?;
+                zeus_dynamic::decode_probe_ring(&bytes)?.events
+            } else if let Some(hex) = args.hex.as_deref() {
+                let bytes = zeus_dynamic::gdb_rsp::hex_decode(hex)?;
+                zeus_dynamic::decode_probe_ring(&bytes)?.events
+            } else if let Some(evs) = args.events {
+                evs
+            } else {
+                return Err(
+                    "Provide `path`, `hex`, or `events` for zeus_probe action='ingest_ring'."
+                        .into(),
+                );
+            };
+            let bundle = zeus_dynamic::aggregate_probe_feedback(&events, Some(&document.analysis));
+            let applied = args.apply.unwrap_or(true);
+            let merged = if applied {
+                let m = merge_dynamic_feedback(ws, bundle.clone());
+                let doc_an = &mut Arc::make_mut(document).analysis;
+                for ic in &m.indirect_calls {
+                    if let Some(sym) = &ic.target_symbol {
+                        doc_an.set_symbol_name(ic.target, sym.clone());
+                    }
+                }
+                m
+            } else {
+                bundle
+            };
+            Ok(json!({
+                "action": "ingest_ring",
+                "applied": applied,
+                "events_ingested": events.len(),
+                "feedback": merged,
+            }))
+        }
+        "apply_feedback" => {
+            let events = args.events.unwrap_or_default();
+            let bundle = zeus_dynamic::aggregate_probe_feedback(&events, Some(&document.analysis));
+            let merged = merge_dynamic_feedback(ws, bundle);
+            Ok(json!({
+                "action": "apply_feedback",
+                "feedback": merged,
+            }))
+        }
+        "feedback_status" => Ok(json!({
+            "action": "feedback_status",
+            "has_feedback": !ws.m15_dynamic_feedback.is_null(),
+            "feedback": ws.m15_dynamic_feedback,
+        })),
+        "live_attach_check" => {
+            let pid = args.pid.unwrap_or(0);
+            let consent = args.explicit_user_consent.unwrap_or(false);
+            let gate = zeus_dynamic::validate_live_attach_consent(pid, consent);
+            Ok(json!({
+                "action": "live_attach_check",
+                "allowed": gate.is_ok(),
+                "error": gate.err(),
+                "platform": zeus_dynamic::native_platform_info(),
+            }))
+        }
+        "stub_query" => {
+            let ep = args
+                .host_port
+                .as_deref()
+                .ok_or("Provide `host_port` for zeus_probe action='stub_query'.")?;
+            let mut client =
+                zeus_dynamic::GdbRspClient::connect(ep.trim(), std::time::Duration::from_secs(3))?;
+            let supported = client.query_supported().unwrap_or_default();
+            let info_raw = client.command("qZeus.Info")?;
+            let info: Value = serde_json::from_str(&info_raw).unwrap_or(Value::String(info_raw));
+            let install_reply = if let Some(inst) = args.install_hook {
+                let payload = format!(
+                    "qZeus.ProbeInstall:{}",
+                    serde_json::to_string(&inst).map_err(|e| e.to_string())?
+                );
+                Some(client.command(&payload)?)
+            } else {
+                None
+            };
+            let drained = if args.drain.unwrap_or(false) {
+                let raw = client.command("qZeus.ProbeDrain")?;
+                serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw))
+            } else {
+                Value::Null
+            };
+            let _ = client.detach();
+            Ok(json!({
+                "action": "stub_query",
+                "host_port": ep,
+                "supported": supported,
+                "info": info,
+                "install_reply": install_reply,
+                "drained_events": drained,
+            }))
+        }
+        other => Err(format!(
+            "Unknown zeus_probe action '{other}'. Use 'compile_plan', 'ingest_ring', 'apply_feedback', 'feedback_status', 'live_attach_check', or 'stub_query'."
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TtdArgs {
+    pub action: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub hex: Option<String>,
+    #[serde(default)]
+    pub trace: Option<zeus_dynamic::TtdTrace>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<usize>,
+    #[serde(default)]
+    pub breakpoints: Option<Vec<String>>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub length: Option<usize>,
+    #[serde(default)]
+    pub apply_feedback: Option<bool>,
+    #[serde(default)]
+    pub host_port: Option<String>,
+    #[serde(default)]
+    pub gdb_host_port: Option<String>,
+    #[serde(default)]
+    pub qmp_command: Option<String>,
+    #[serde(default)]
+    pub snapshot_name: Option<String>,
+    #[serde(default)]
+    pub hmp_command: Option<String>,
+    #[serde(default)]
+    pub kdnet_key: Option<String>,
+    #[serde(default)]
+    pub kdnet_op: Option<String>,
+}
+
+fn read_bytes_from_path_or_hex(path: Option<&str>, hex: Option<&str>) -> Result<Vec<u8>, String> {
+    if let Some(p) = path {
+        std::fs::read(p).map_err(|e| format!("Failed to read {p}: {e}"))
+    } else if let Some(h) = hex {
+        zeus_dynamic::gdb_rsp::hex_decode(h)
+    } else {
+        Err("Provide `path` or `hex` byte payload.".into())
+    }
+}
+
+pub(crate) fn run_ttd(
+    ws: &mut Workspace,
+    document: &Document,
+    ttd_session: &mut Option<zeus_dynamic::TimeTravelSession>,
+    args: TtdArgs,
+) -> ToolResult {
+    match args.action.as_str() {
+        "decode_pt" => {
+            let bytes = read_bytes_from_path_or_hex(args.path.as_deref(), args.hex.as_deref())?;
+            let pkts = zeus_dynamic::decode_intel_pt(&bytes)?;
+            let tid = args.trace_id.as_deref().unwrap_or("intel_pt_1");
+            let exec_trace =
+                zeus_dynamic::reconstruct_pt_trace(&pkts, Some(&document.analysis), tid);
+            let ttd = zeus_dynamic::TtdTrace::from_execution_trace(&exec_trace);
+            let feedback = if args.apply_feedback.unwrap_or(false) {
+                let s = zeus_dynamic::TimeTravelSession::new(ttd.clone());
+                let fb = s.to_dynamic_feedback(Some(&document.analysis));
+                Some(merge_dynamic_feedback(ws, fb))
+            } else {
+                None
+            };
+            if let Ok(v) = serde_json::to_value(&ttd) {
+                ws.m15_ttd_traces.push(v);
+            }
+            *ttd_session = Some(zeus_dynamic::TimeTravelSession::new(ttd));
+            Ok(json!({
+                "action": "decode_pt",
+                "packets_count": pkts.len(),
+                "events_count": exec_trace.total_steps,
+                "indirect_targets": exec_trace.indirect_targets.iter().map(|(a, b)| json!([format!("0x{a:X}"), format!("0x{b:X}")])).collect::<Vec<_>>(),
+                "feedback": feedback,
+            }))
+        }
+        "decode_coresight" => {
+            let bytes = read_bytes_from_path_or_hex(args.path.as_deref(), args.hex.as_deref())?;
+            let pkts = zeus_dynamic::decode_coresight_etmv4(&bytes)?;
+            let tid = args.trace_id.as_deref().unwrap_or("coresight_etmv4_1");
+            let exec_trace = zeus_dynamic::reconstruct_etmv4_trace(&pkts, tid);
+            let ttd = zeus_dynamic::TtdTrace::from_execution_trace(&exec_trace);
+            if let Ok(v) = serde_json::to_value(&ttd) {
+                ws.m15_ttd_traces.push(v);
+            }
+            *ttd_session = Some(zeus_dynamic::TimeTravelSession::new(ttd));
+            Ok(json!({
+                "action": "decode_coresight",
+                "packets_count": pkts.len(),
+                "events_count": exec_trace.total_steps,
+                "indirect_targets": exec_trace.indirect_targets.iter().map(|(a, b)| json!([format!("0x{a:X}"), format!("0x{b:X}")])).collect::<Vec<_>>(),
+            }))
+        }
+        "load" => {
+            let ttd = if let Some(t) = args.trace {
+                t
+            } else {
+                let bytes = read_bytes_from_path_or_hex(args.path.as_deref(), args.hex.as_deref())?;
+                if bytes.starts_with(&zeus_dynamic::HZTT_MAGIC) {
+                    zeus_dynamic::TtdTrace::decode_hztt(&bytes)?
+                } else {
+                    serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("Invalid TtdTrace JSON: {e}"))?
+                }
+            };
+            let count = ttd.events.len();
+            let id = ttd.trace_id.clone();
+            if let Ok(v) = serde_json::to_value(&ttd) {
+                ws.m15_ttd_traces.push(v);
+            }
+            let sess = zeus_dynamic::TimeTravelSession::new(ttd);
+            if args.apply_feedback.unwrap_or(false) {
+                let fb = sess.to_dynamic_feedback(Some(&document.analysis));
+                merge_dynamic_feedback(ws, fb);
+            }
+            *ttd_session = Some(sess);
+            Ok(json!({
+                "action": "load",
+                "trace_id": id,
+                "events_count": count,
+            }))
+        }
+        "step" | "reverse_step" | "continue" | "reverse_continue" | "seek" | "query_state"
+        | "watch_history" => {
+            let sess = ttd_session.as_mut().ok_or(
+                "No active TTD trace loaded in session; call `zeus_ttd` action='load' first.",
+            )?;
+            let bps: Vec<u64> = args
+                .breakpoints
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|s| evidence::address(s).ok())
+                .collect();
+            match args.action.as_str() {
+                "step" => {
+                    sess.step_forward()?;
+                }
+                "reverse_step" => {
+                    sess.reverse_step()?;
+                }
+                "continue" => {
+                    sess.continue_forward(&bps);
+                }
+                "reverse_continue" => {
+                    sess.reverse_continue(&bps);
+                }
+                "seek" => {
+                    let target = args.seq.ok_or("Provide `seq` for action='seek'.")?;
+                    sess.seek(target)?;
+                }
+                "watch_history" => {
+                    let addr_s = args
+                        .address
+                        .as_deref()
+                        .ok_or("Provide `address` for action='watch_history'.")?;
+                    let va = evidence::address(addr_s)?;
+                    let size = args.size.unwrap_or(4).clamp(1, 4096);
+                    let hits = sess.watch_history(va, size);
+                    return Ok(json!({
+                        "action": "watch_history",
+                        "address": format!("0x{va:X}"),
+                        "hits_count": hits.len(),
+                        "hits": hits,
+                    }));
+                }
+                _ => {}
+            }
+            let mem_preview = if let Some(addr_s) = args.address.as_deref() {
+                let va = evidence::address(addr_s)?;
+                let len = args.length.unwrap_or(16).clamp(1, 4096);
+                let bytes = sess.read_memory(va, len);
+                Some(json!({
+                    "address": format!("0x{va:X}"),
+                    "hex": zeus_dynamic::gdb_rsp::hex_encode(&bytes),
+                    "ascii": bytes.iter().map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' }).collect::<String>(),
+                }))
+            } else {
+                None
+            };
+            Ok(json!({
+                "action": args.action,
+                "trace_id": sess.trace().trace_id,
+                "seq": sess.current_seq(),
+                "total_events": sess.total_events(),
+                "pc": format!("0x{:X}", sess.current_pc()),
+                "registers": sess.registers(),
+                "memory": mem_preview,
+            }))
+        }
+        "hypervisor_qmp" => {
+            let ep = args
+                .host_port
+                .as_deref()
+                .ok_or("Provide `host_port` for zeus_ttd action='hypervisor_qmp'.")?;
+            let mut hv = zeus_dynamic::HypervisorDebugSession::connect(
+                ep.trim(),
+                args.gdb_host_port.as_deref(),
+                std::time::Duration::from_secs(3),
+            )?;
+            let cmd = args.qmp_command.as_deref().unwrap_or("query-status");
+            let qmp_result = match cmd {
+                "query-status" => {
+                    serde_json::to_value(hv.qmp.query_status()?).unwrap_or(Value::Null)
+                }
+                "stop" => {
+                    hv.qmp.stop()?;
+                    serde_json::to_value(hv.qmp.query_status()?).unwrap_or(Value::Null)
+                }
+                "cont" => {
+                    hv.qmp.cont()?;
+                    serde_json::to_value(hv.qmp.query_status()?).unwrap_or(Value::Null)
+                }
+                "snapshot_save" => {
+                    let tag = args.snapshot_name.as_deref().unwrap_or("zeus_snap");
+                    json!({ "output": hv.qmp.save_snapshot(tag)? })
+                }
+                "snapshot_load" => {
+                    let tag = args.snapshot_name.as_deref().unwrap_or("zeus_snap");
+                    json!({ "output": hv.qmp.load_snapshot(tag)? })
+                }
+                "hmp" => {
+                    let hmp = args
+                        .hmp_command
+                        .as_deref()
+                        .ok_or("Provide `hmp_command` when qmp_command='hmp'.")?;
+                    json!({ "output": hv.qmp.human_monitor_command(hmp)? })
+                }
+                other => hv.qmp.execute(other, None)?,
+            };
+            let gdb_regs = if let Some(ref mut gdb) = hv.gdb {
+                let raw = gdb.read_registers().ok();
+                let _ = gdb.detach();
+                raw.map(|b| zeus_dynamic::gdb_rsp::hex_encode(&b))
+            } else {
+                None
+            };
+            Ok(json!({
+                "action": "hypervisor_qmp",
+                "qmp_command": cmd,
+                "result": qmp_result,
+                "async_events_count": hv.qmp.events.len(),
+                "gdb_registers_hex": gdb_regs,
+            }))
+        }
+        "kdnet_probe" => {
+            use std::net::ToSocketAddrs;
+            use zeus_dynamic::ExdiTarget;
+            let ep = args
+                .host_port
+                .as_deref()
+                .ok_or("Provide `host_port` for zeus_ttd action='kdnet_probe'.")?;
+            let remote = ep
+                .trim()
+                .to_socket_addrs()
+                .map_err(|e| format!("Invalid KDNet address '{ep}': {e}"))?
+                .next()
+                .ok_or("KDNet host resolved to zero addresses")?;
+            let key_str = args
+                .kdnet_key
+                .as_deref()
+                .ok_or("Provide `kdnet_key` (w.x.y.z) for kdnet_probe.")?;
+            let key = zeus_dynamic::KdNetKey::from_dotted_base36(key_str)?;
+            let client =
+                zeus_dynamic::KdNetClient::connect(remote, key, std::time::Duration::from_secs(3))?;
+            let mut exdi = zeus_dynamic::ExdiKdNetAdapter { client };
+            let op = args.kdnet_op.as_deref().unwrap_or("get_version");
+            let data = match op {
+                "get_version" => {
+                    let (maj, min) = exdi.get_version()?;
+                    json!({ "major": maj, "minor": min })
+                }
+                "read_virtual" => {
+                    let addr_s = args
+                        .address
+                        .as_deref()
+                        .ok_or("Provide `address` for kdnet_op='read_virtual'.")?;
+                    let va = evidence::address(addr_s)?;
+                    let len = args.length.unwrap_or(64).clamp(1, 4096) as u32;
+                    let bytes = exdi.read_virtual(va, len)?;
+                    json!({
+                        "address": format!("0x{va:X}"),
+                        "hex": zeus_dynamic::gdb_rsp::hex_encode(&bytes),
+                    })
+                }
+                "read_physical" => {
+                    let addr_s = args
+                        .address
+                        .as_deref()
+                        .ok_or("Provide `address` for kdnet_op='read_physical'.")?;
+                    let phys = evidence::address(addr_s)?;
+                    let len = args.length.unwrap_or(64).clamp(1, 4096) as u32;
+                    let bytes = exdi.read_physical(phys, len)?;
+                    json!({
+                        "address": format!("0x{phys:X}"),
+                        "hex": zeus_dynamic::gdb_rsp::hex_encode(&bytes),
+                    })
+                }
+                "read_context" => {
+                    let regs = exdi.read_context(0)?;
+                    json!({ "registers": regs })
+                }
+                other => return Err(format!("Unknown kdnet_op '{other}'.")),
+            };
+            Ok(json!({
+                "action": "kdnet_probe",
+                "op": op,
+                "result": data,
+            }))
+        }
+        other => Err(format!(
+            "Unknown zeus_ttd action '{other}'. Use 'decode_pt', 'decode_coresight', 'load', 'step', 'reverse_step', 'continue', 'reverse_continue', 'seek', 'watch_history', 'query_state', 'hypervisor_qmp', or 'kdnet_probe'."
+        )),
+    }
+}

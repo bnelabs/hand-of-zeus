@@ -1,0 +1,1408 @@
+#![forbid(unsafe_code)]
+//! Pure-Rust, zero-`unsafe` Windows Minidump (`MDMP`) and Kernel Crash Dump (`PAGEDU64`) reader.
+//!
+//! Supports offline inspection, virtual/physical memory reads, 4-level x86-64 page-table
+//! translation, multi-thread `CONTEXT` decoding, PEB/TEB recovery, and `Layout` projection
+//! for mounting crash dumps directly into `zeus-analysis` and `zeus-dynamic`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use zeus_core::arch::{Architecture, Endian, Layout, Section, Symbol, SymbolKind};
+
+const MDMP_MAGIC: u32 = 0x504D_444D; // "MDMP"
+const PAGE_MAGIC: u32 = 0x4547_4150; // "PAGE"
+const DU64_MAGIC: u32 = 0x3436_5544; // "DU64"
+
+const STREAM_THREAD_LIST: u32 = 3;
+const STREAM_MODULE_LIST: u32 = 4;
+const STREAM_MEMORY_LIST: u32 = 5;
+const STREAM_EXCEPTION: u32 = 6;
+const STREAM_SYSTEM_INFO: u32 = 7;
+const STREAM_MEMORY64_LIST: u32 = 9;
+const STREAM_MISC_INFO: u32 = 15;
+const STREAM_MEMORY_INFO_LIST: u32 = 16;
+
+const KERNEL_HEADER_SIZE: usize = 0x2000;
+const PAGE_SIZE: u64 = 4096;
+const MAX_STREAMS: usize = 4096;
+const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrashDumpKind {
+    Minidump,
+    KernelDumpFull,
+    KernelDumpSummary,
+    KernelDumpTriage,
+    KernelDumpBitmap,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DumpSystemInfo {
+    pub architecture: String,
+    pub processor_count: u32,
+    pub os_major: u32,
+    pub os_minor: u32,
+    pub build_number: u32,
+    pub process_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DumpModule {
+    pub name: String,
+    pub base_address: u64,
+    pub size_of_image: u32,
+    pub checksum: u32,
+    pub timestamp: u32,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DumpThread {
+    pub thread_id: u32,
+    pub suspend_count: u32,
+    pub teb_address: u64,
+    pub stack_start: u64,
+    pub stack_size: u32,
+    pub pc: u64,
+    pub sp: u64,
+    pub registers: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DumpException {
+    pub thread_id: u32,
+    pub code: u32,
+    pub flags: u32,
+    pub address: u64,
+    pub parameters: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DumpMemoryRange {
+    pub virtual_address: u64,
+    pub size: u64,
+    pub file_offset: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DumpMemoryInfo {
+    pub base_address: u64,
+    pub region_size: u64,
+    pub state: u32,
+    pub protect: u32,
+    pub mem_type: u32,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DumpPebTebInfo {
+    pub thread_id: u32,
+    pub teb_address: u64,
+    pub peb_address: u64,
+    pub being_debugged: Option<u8>,
+    pub image_base_address: Option<u64>,
+    pub ldr_address: Option<u64>,
+    pub ldr_modules: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalMemoryRun {
+    pub base_page: u64,
+    pub page_count: u64,
+    pub file_offset: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KernelBugCheck {
+    pub code: u32,
+    pub parameters: [u64; 4],
+    pub directory_table_base: u64,
+    pub pfn_database: u64,
+    pub ps_loaded_module_list: u64,
+    pub ps_active_process_head: u64,
+    pub kd_debugger_data_block: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CrashDump {
+    pub kind: CrashDumpKind,
+    pub architecture: Architecture,
+    pub system_info: DumpSystemInfo,
+    pub modules: Vec<DumpModule>,
+    pub threads: Vec<DumpThread>,
+    pub exception: Option<DumpException>,
+    pub memory_ranges: Vec<DumpMemoryRange>,
+    pub memory_info: Vec<DumpMemoryInfo>,
+    pub peb_teb: Vec<DumpPebTebInfo>,
+    pub kernel: Option<KernelBugCheck>,
+    pub physical_runs: Vec<PhysicalMemoryRun>,
+}
+
+fn le_u16(data: &[u8], off: usize) -> Option<u16> {
+    let b: [u8; 2] = data.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(b))
+}
+
+fn le_u32(data: &[u8], off: usize) -> Option<u32> {
+    let b: [u8; 4] = data.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn le_u64(data: &[u8], off: usize) -> Option<u64> {
+    let b: [u8; 8] = data.get(off..off.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+fn read_utf16le_minidump_string(data: &[u8], rva: usize) -> Option<String> {
+    let byte_len = le_u32(data, rva)? as usize;
+    let start = rva.checked_add(4)?;
+    let end = start.checked_add(byte_len.min(4096))?;
+    let slice = data.get(start..end)?;
+    let mut units = Vec::with_capacity(slice.len() / 2);
+    for &pair in slice.as_chunks::<2>().0 {
+        let ch = u16::from_le_bytes(pair);
+        if ch == 0 {
+            break;
+        }
+        units.push(ch);
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn read_unicode_string_from_va(
+    dump: &CrashDump,
+    data: &[u8],
+    unicode_str_va: u64,
+    is_64: bool,
+) -> Option<String> {
+    let hdr_len = if is_64 { 16 } else { 8 };
+    let hdr = dump.read_virtual(data, unicode_str_va, hdr_len).ok()?;
+    let byte_len = le_u16(&hdr, 0)? as usize;
+    if byte_len == 0 || byte_len > 512 {
+        return None;
+    }
+    let buf_va = if is_64 {
+        le_u64(&hdr, 8)?
+    } else {
+        u64::from(le_u32(&hdr, 4)?)
+    };
+    if buf_va == 0 {
+        return None;
+    }
+    let raw = dump.read_virtual(data, buf_va, byte_len).ok()?;
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&u| u != 0)
+        .collect();
+    if units.is_empty() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+fn decode_windows_context(ctx: &[u8], arch: Architecture) -> (u64, u64, BTreeMap<String, u64>) {
+    let mut regs = BTreeMap::new();
+    match arch {
+        Architecture::X86_64 => {
+            if ctx.len() < 0x100 {
+                return (0, 0, regs);
+            }
+            if let Some(eflags) = le_u32(ctx, 0x44) {
+                regs.insert("eflags".into(), u64::from(eflags));
+            }
+            for (idx, name) in ["dr0", "dr1", "dr2", "dr3", "dr6", "dr7"]
+                .iter()
+                .enumerate()
+            {
+                let off = 0x48 + idx * 8;
+                if let Some(val) = le_u64(ctx, off) {
+                    regs.insert((*name).into(), val);
+                }
+            }
+            let gpr_names = [
+                "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
+                "r12", "r13", "r14", "r15",
+            ];
+            for (idx, name) in gpr_names.iter().enumerate() {
+                if let Some(val) = le_u64(ctx, 0x78 + idx * 8) {
+                    regs.insert((*name).into(), val);
+                }
+            }
+            let rip = le_u64(ctx, 0xF8).unwrap_or(0);
+            let rsp = regs.get("rsp").copied().unwrap_or(0);
+            regs.insert("rip".into(), rip);
+            (rip, rsp, regs)
+        }
+        Architecture::X86 => {
+            if ctx.len() < 0xCC {
+                return (0, 0, regs);
+            }
+            for (off, name) in [
+                (0x04, "dr0"),
+                (0x08, "dr1"),
+                (0x0C, "dr2"),
+                (0x10, "dr3"),
+                (0x14, "dr6"),
+                (0x18, "dr7"),
+                (0x9C, "edi"),
+                (0xA0, "esi"),
+                (0xA4, "ebx"),
+                (0xA8, "edx"),
+                (0xAC, "ecx"),
+                (0xB0, "eax"),
+                (0xB4, "ebp"),
+                (0xB8, "eip"),
+                (0xC0, "eflags"),
+                (0xC4, "esp"),
+            ] {
+                if let Some(val) = le_u32(ctx, off) {
+                    regs.insert(name.into(), u64::from(val));
+                }
+            }
+            let eip = regs.get("eip").copied().unwrap_or(0);
+            let esp = regs.get("esp").copied().unwrap_or(0);
+            (eip, esp, regs)
+        }
+        Architecture::Arm64 => {
+            if ctx.len() < 0x110 {
+                return (0, 0, regs);
+            }
+            if let Some(cpsr) = le_u32(ctx, 0x04) {
+                regs.insert("cpsr".into(), u64::from(cpsr));
+            }
+            for idx in 0..29 {
+                if let Some(val) = le_u64(ctx, 0x08 + idx * 8) {
+                    regs.insert(format!("x{idx}"), val);
+                }
+            }
+            let fp = le_u64(ctx, 0xF0).unwrap_or(0);
+            let lr = le_u64(ctx, 0xF8).unwrap_or(0);
+            let sp = le_u64(ctx, 0x100).unwrap_or(0);
+            let pc = le_u64(ctx, 0x108).unwrap_or(0);
+            regs.insert("fp".into(), fp);
+            regs.insert("lr".into(), lr);
+            regs.insert("sp".into(), sp);
+            regs.insert("pc".into(), pc);
+            (pc, sp, regs)
+        }
+        _ => (0, 0, regs),
+    }
+}
+
+/// Parse either a Windows Minidump (`MDMP`) or a Windows Kernel Crash Dump (`PAGEDU64`).
+pub fn parse_crash_dump(data: &[u8]) -> Result<CrashDump, String> {
+    if data.len() < 32 {
+        return Err("Crash dump shorter than 32-byte header.".into());
+    }
+    let magic = le_u32(data, 0).unwrap_or(0);
+    if magic == MDMP_MAGIC {
+        parse_minidump(data)
+    } else if magic == PAGE_MAGIC && le_u32(data, 4) == Some(DU64_MAGIC) {
+        parse_kernel_dump(data)
+    } else {
+        Err(format!(
+            "Unrecognized crash dump signature 0x{magic:08X} (expected MDMP or PAGEDU64)."
+        ))
+    }
+}
+
+/// Parse a Windows user/triage/full Minidump (`MDMP`).
+pub fn parse_minidump(data: &[u8]) -> Result<CrashDump, String> {
+    if data.len() < 32 {
+        return Err("Minidump header truncated.".into());
+    }
+    if le_u32(data, 0) != Some(MDMP_MAGIC) {
+        return Err("Invalid MDMP magic.".into());
+    }
+    let num_streams = le_u32(data, 8).ok_or("Missing NumberOfStreams")? as usize;
+    let dir_rva = le_u32(data, 12).ok_or("Missing StreamDirectoryRva")? as usize;
+    if num_streams > MAX_STREAMS {
+        return Err(format!("Minidump stream count {num_streams} exceeds cap."));
+    }
+    let dir_bytes = num_streams
+        .checked_mul(12)
+        .ok_or("Minidump directory size overflow")?;
+    if dir_rva
+        .checked_add(dir_bytes)
+        .is_none_or(|end| end > data.len())
+    {
+        return Err("Minidump stream directory extends beyond EOF.".into());
+    }
+
+    let mut stream_spans: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+    for i in 0..num_streams {
+        let base = dir_rva + i * 12;
+        let stream_type = le_u32(data, base).ok_or("Corrupt stream type")?;
+        let size = le_u32(data, base + 4).ok_or("Corrupt stream size")? as usize;
+        let rva = le_u32(data, base + 8).ok_or("Corrupt stream rva")? as usize;
+        if rva.checked_add(size).is_none_or(|end| end > data.len()) {
+            return Err(format!(
+                "Minidump stream {stream_type} ({rva}..+{size}) out of bounds."
+            ));
+        }
+        stream_spans.insert(stream_type, (rva, size));
+    }
+
+    let mut arch = Architecture::X86_64;
+    let mut sys_info = DumpSystemInfo::default();
+    if let Some(&(rva, size)) = stream_spans.get(&STREAM_SYSTEM_INFO)
+        && size >= 24
+    {
+        let proc_arch = le_u16(data, rva).unwrap_or(9);
+        arch = match proc_arch {
+            0 => Architecture::X86,
+            5 => Architecture::Arm,
+            9 => Architecture::X86_64,
+            12 => Architecture::Arm64,
+            other => Architecture::Other(u32::from(other)),
+        };
+        sys_info.architecture = arch.label().to_owned();
+        sys_info.processor_count = u32::from(*data.get(rva + 6).unwrap_or(&1));
+        sys_info.os_major = le_u32(data, rva + 8).unwrap_or(0);
+        sys_info.os_minor = le_u32(data, rva + 12).unwrap_or(0);
+        sys_info.build_number = le_u32(data, rva + 16).unwrap_or(0);
+    }
+    if let Some(&(rva, size)) = stream_spans.get(&STREAM_MISC_INFO)
+        && size >= 12
+    {
+        sys_info.process_id = le_u32(data, rva + 8);
+    }
+
+    let mut modules = Vec::new();
+    if let Some(&(rva, size)) = stream_spans.get(&STREAM_MODULE_LIST)
+        && size >= 4
+    {
+        let count = le_u32(data, rva).unwrap_or(0) as usize;
+        let entry_size = 108usize;
+        if count <= 8192
+            && rva
+                .checked_add(4)
+                .and_then(|s| count.checked_mul(entry_size).and_then(|n| s.checked_add(n)))
+                .is_some_and(|end| end <= rva + size)
+        {
+            for idx in 0..count {
+                let off = rva + 4 + idx * entry_size;
+                let base_address = le_u64(data, off).unwrap_or(0);
+                let size_of_image = le_u32(data, off + 8).unwrap_or(0);
+                let checksum = le_u32(data, off + 12).unwrap_or(0);
+                let timestamp = le_u32(data, off + 16).unwrap_or(0);
+                let name_rva = le_u32(data, off + 20).unwrap_or(0) as usize;
+                let name = read_utf16le_minidump_string(data, name_rva)
+                    .unwrap_or_else(|| format!("module_{base_address:x}"));
+                modules.push(DumpModule {
+                    name,
+                    base_address,
+                    size_of_image,
+                    checksum,
+                    timestamp,
+                });
+            }
+        }
+    }
+
+    let mut threads = Vec::new();
+    if let Some(&(rva, size)) = stream_spans.get(&STREAM_THREAD_LIST)
+        && size >= 4
+    {
+        let count = le_u32(data, rva).unwrap_or(0) as usize;
+        let entry_size = 48usize;
+        if count <= 4096
+            && rva
+                .checked_add(4)
+                .and_then(|s| count.checked_mul(entry_size).and_then(|n| s.checked_add(n)))
+                .is_some_and(|end| end <= rva + size)
+        {
+            for idx in 0..count {
+                let off = rva + 4 + idx * entry_size;
+                let thread_id = le_u32(data, off).unwrap_or(0);
+                let suspend_count = le_u32(data, off + 4).unwrap_or(0);
+                let teb_address = le_u64(data, off + 16).unwrap_or(0);
+                let stack_start = le_u64(data, off + 24).unwrap_or(0);
+                let stack_size = le_u32(data, off + 32).unwrap_or(0);
+                let ctx_size = le_u32(data, off + 40).unwrap_or(0) as usize;
+                let ctx_rva = le_u32(data, off + 44).unwrap_or(0) as usize;
+                let (pc, sp, registers) =
+                    if let Some(ctx) = data.get(ctx_rva..ctx_rva.saturating_add(ctx_size)) {
+                        decode_windows_context(ctx, arch)
+                    } else {
+                        (0, 0, BTreeMap::new())
+                    };
+                threads.push(DumpThread {
+                    thread_id,
+                    suspend_count,
+                    teb_address,
+                    stack_start,
+                    stack_size,
+                    pc,
+                    sp,
+                    registers,
+                });
+            }
+        }
+    }
+
+    let mut exception = None;
+    if let Some(&(rva, size)) = stream_spans.get(&STREAM_EXCEPTION)
+        && size >= 160
+    {
+        let thread_id = le_u32(data, rva).unwrap_or(0);
+        let code = le_u32(data, rva + 8).unwrap_or(0);
+        let flags = le_u32(data, rva + 12).unwrap_or(0);
+        let address = le_u64(data, rva + 24).unwrap_or(0);
+        let num_params = (le_u32(data, rva + 32).unwrap_or(0) as usize).min(15);
+        let mut parameters = Vec::with_capacity(num_params);
+        for p in 0..num_params {
+            parameters.push(le_u64(data, rva + 40 + p * 8).unwrap_or(0));
+        }
+        exception = Some(DumpException {
+            thread_id,
+            code,
+            flags,
+            address,
+            parameters,
+        });
+    }
+
+    let mut memory_ranges = Vec::new();
+    if let Some(&(rva, size)) = stream_spans.get(&STREAM_MEMORY_LIST)
+        && size >= 4
+    {
+        let count = le_u32(data, rva).unwrap_or(0) as usize;
+        if count <= 65536
+            && rva
+                .checked_add(4)
+                .and_then(|s| count.checked_mul(16).and_then(|n| s.checked_add(n)))
+                .is_some_and(|end| end <= rva + size)
+        {
+            for idx in 0..count {
+                let off = rva + 4 + idx * 16;
+                let va = le_u64(data, off).unwrap_or(0);
+                let sz = u64::from(le_u32(data, off + 8).unwrap_or(0));
+                let file_off = u64::from(le_u32(data, off + 12).unwrap_or(0));
+                if sz > 0
+                    && file_off
+                        .checked_add(sz)
+                        .is_some_and(|end| end <= data.len() as u64)
+                {
+                    memory_ranges.push(DumpMemoryRange {
+                        virtual_address: va,
+                        size: sz,
+                        file_offset: file_off,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(&(rva, size)) = stream_spans.get(&STREAM_MEMORY64_LIST)
+        && size >= 16
+    {
+        let count = le_u64(data, rva).unwrap_or(0) as usize;
+        let mut cur_rva = le_u64(data, rva + 8).unwrap_or(0);
+        if count <= 262_144
+            && rva
+                .checked_add(16)
+                .and_then(|s| count.checked_mul(16).and_then(|n| s.checked_add(n)))
+                .is_some_and(|end| end <= rva + size)
+        {
+            for idx in 0..count {
+                let off = rva + 16 + idx * 16;
+                let va = le_u64(data, off).unwrap_or(0);
+                let sz = le_u64(data, off + 8).unwrap_or(0);
+                if sz > 0
+                    && cur_rva
+                        .checked_add(sz)
+                        .is_some_and(|end| end <= data.len() as u64)
+                {
+                    memory_ranges.push(DumpMemoryRange {
+                        virtual_address: va,
+                        size: sz,
+                        file_offset: cur_rva,
+                    });
+                }
+                cur_rva = cur_rva.saturating_add(sz);
+            }
+        }
+    }
+
+    let mut memory_info = Vec::new();
+    if let Some(&(rva, size)) = stream_spans.get(&STREAM_MEMORY_INFO_LIST)
+        && size >= 16
+    {
+        let hdr_sz = le_u32(data, rva).unwrap_or(16) as usize;
+        let entry_sz = le_u32(data, rva + 4).unwrap_or(48) as usize;
+        let count = le_u64(data, rva + 8).unwrap_or(0) as usize;
+        if entry_sz >= 48
+            && count <= 65536
+            && rva
+                .checked_add(hdr_sz)
+                .and_then(|s| count.checked_mul(entry_sz).and_then(|n| s.checked_add(n)))
+                .is_some_and(|end| end <= rva + size)
+        {
+            for idx in 0..count {
+                let off = rva + hdr_sz + idx * entry_sz;
+                memory_info.push(DumpMemoryInfo {
+                    base_address: le_u64(data, off).unwrap_or(0),
+                    region_size: le_u64(data, off + 16).unwrap_or(0),
+                    state: le_u32(data, off + 24).unwrap_or(0),
+                    protect: le_u32(data, off + 28).unwrap_or(0),
+                    mem_type: le_u32(data, off + 32).unwrap_or(0),
+                });
+            }
+        }
+    }
+
+    let mut dump = CrashDump {
+        kind: CrashDumpKind::Minidump,
+        architecture: arch,
+        system_info: sys_info,
+        modules,
+        threads,
+        exception,
+        memory_ranges,
+        memory_info,
+        peb_teb: Vec::new(),
+        kernel: None,
+        physical_runs: Vec::new(),
+    };
+    dump.populate_peb_teb(data);
+    Ok(dump)
+}
+
+/// Parse a 64-bit Windows Kernel Crash Dump (`PAGEDU64`).
+pub fn parse_kernel_dump(data: &[u8]) -> Result<CrashDump, String> {
+    if data.len() < KERNEL_HEADER_SIZE {
+        return Err("Kernel dump shorter than 8192-byte DUMP_HEADER64.".into());
+    }
+    if le_u32(data, 0) != Some(PAGE_MAGIC) || le_u32(data, 4) != Some(DU64_MAGIC) {
+        return Err("Invalid PAGEDU64 kernel dump signature.".into());
+    }
+    let major = le_u32(data, 0x08).unwrap_or(0);
+    let minor = le_u32(data, 0x0C).unwrap_or(0);
+    let cr3 = le_u64(data, 0x10).unwrap_or(0);
+    let pfn_db = le_u64(data, 0x18).unwrap_or(0);
+    let ps_loaded_module_list = le_u64(data, 0x20).unwrap_or(0);
+    let ps_active_process_head = le_u64(data, 0x28).unwrap_or(0);
+    let machine = le_u32(data, 0x30).unwrap_or(0x8664);
+    let cpu_count = le_u32(data, 0x34).unwrap_or(1);
+    let bugcheck_code = le_u32(data, 0x38).unwrap_or(0);
+    let bugcheck_params = [
+        le_u64(data, 0x40).unwrap_or(0),
+        le_u64(data, 0x48).unwrap_or(0),
+        le_u64(data, 0x50).unwrap_or(0),
+        le_u64(data, 0x58).unwrap_or(0),
+    ];
+    let dump_type = le_u32(data, 0xF98).unwrap_or(1);
+    let kd_data_block = le_u64(data, 0x1058).unwrap_or(0);
+
+    let arch = match machine {
+        0x8664 => Architecture::X86_64,
+        0xAA64 => Architecture::Arm64,
+        0x014C => Architecture::X86,
+        other => Architecture::Other(other),
+    };
+    let kind = match dump_type {
+        2 => CrashDumpKind::KernelDumpSummary,
+        4 => CrashDumpKind::KernelDumpTriage,
+        5 | 6 => CrashDumpKind::KernelDumpBitmap,
+        _ => CrashDumpKind::KernelDumpFull,
+    };
+
+    let num_runs = (le_u32(data, 0x88).unwrap_or(0) as usize).min(256);
+    let mut physical_runs = Vec::with_capacity(num_runs);
+    let mut cur_file_off = KERNEL_HEADER_SIZE as u64;
+    for idx in 0..num_runs {
+        let off = 0x98 + idx * 16;
+        if off + 16 > KERNEL_HEADER_SIZE {
+            break;
+        }
+        let base_page = le_u64(data, off).unwrap_or(0);
+        let page_count = le_u64(data, off + 8).unwrap_or(0);
+        let run_bytes = page_count.saturating_mul(PAGE_SIZE);
+        if page_count > 0
+            && cur_file_off
+                .checked_add(run_bytes)
+                .is_some_and(|end| end <= data.len() as u64)
+        {
+            physical_runs.push(PhysicalMemoryRun {
+                base_page,
+                page_count,
+                file_offset: cur_file_off,
+            });
+        }
+        cur_file_off = cur_file_off.saturating_add(run_bytes);
+    }
+
+    let mut threads = Vec::new();
+    if let Some(ctx) = data.get(0x320..0x320 + 0x4D0) {
+        let (pc, sp, registers) = decode_windows_context(ctx, arch);
+        if !registers.is_empty() {
+            threads.push(DumpThread {
+                thread_id: 0,
+                suspend_count: 0,
+                teb_address: 0,
+                stack_start: sp,
+                stack_size: 0,
+                pc,
+                sp,
+                registers,
+            });
+        }
+    }
+
+    let exception = data.get(0xF00..0xF00 + 152).and_then(|exc| {
+        let code = le_u32(exc, 0)?;
+        let flags = le_u32(exc, 4)?;
+        let address = le_u64(exc, 16)?;
+        let count = (le_u32(exc, 24).unwrap_or(0) as usize).min(15);
+        let mut parameters = Vec::with_capacity(count);
+        for i in 0..count {
+            parameters.push(le_u64(exc, 32 + i * 8).unwrap_or(0));
+        }
+        if code == 0 && address == 0 {
+            None
+        } else {
+            Some(DumpException {
+                thread_id: 0,
+                code,
+                flags,
+                address,
+                parameters,
+            })
+        }
+    });
+
+    Ok(CrashDump {
+        kind,
+        architecture: arch,
+        system_info: DumpSystemInfo {
+            architecture: arch.label().to_owned(),
+            processor_count: cpu_count,
+            os_major: major,
+            os_minor: minor,
+            build_number: 0,
+            process_id: None,
+        },
+        modules: Vec::new(),
+        threads,
+        exception,
+        memory_ranges: Vec::new(),
+        memory_info: Vec::new(),
+        peb_teb: Vec::new(),
+        kernel: Some(KernelBugCheck {
+            code: bugcheck_code,
+            parameters: bugcheck_params,
+            directory_table_base: cr3,
+            pfn_database: pfn_db,
+            ps_loaded_module_list,
+            ps_active_process_head,
+            kd_debugger_data_block: kd_data_block,
+        }),
+        physical_runs,
+    })
+}
+
+impl CrashDump {
+    fn populate_peb_teb(&mut self, data: &[u8]) {
+        let is_64 = self.architecture.bits() == 64;
+        let teb_peb_off = if is_64 { 0x60 } else { 0x30 };
+        let mut seen_pebs = Vec::new();
+        for thr in &self.threads {
+            if thr.teb_address == 0 {
+                continue;
+            }
+            let Ok(ptr_bytes) = self.read_virtual(data, thr.teb_address + teb_peb_off, 8) else {
+                continue;
+            };
+            let peb_address = if is_64 {
+                le_u64(&ptr_bytes, 0).unwrap_or(0)
+            } else {
+                u64::from(le_u32(&ptr_bytes, 0).unwrap_or(0))
+            };
+            if peb_address == 0 || seen_pebs.contains(&peb_address) {
+                continue;
+            }
+            seen_pebs.push(peb_address);
+            let peb_buf = self
+                .read_virtual(data, peb_address, if is_64 { 0x20 } else { 0x10 })
+                .unwrap_or_default();
+            let being_debugged = peb_buf.get(2).copied();
+            let image_base_address = if is_64 {
+                le_u64(&peb_buf, 0x10)
+            } else {
+                le_u32(&peb_buf, 0x08).map(u64::from)
+            };
+            let ldr_address = if is_64 {
+                le_u64(&peb_buf, 0x18)
+            } else {
+                le_u32(&peb_buf, 0x0C).map(u64::from)
+            };
+            let mut ldr_modules = Vec::new();
+            if let Some(ldr_va) = ldr_address.filter(|&v| v != 0)
+                && let Ok(ldr_hdr) =
+                    self.read_virtual(data, ldr_va + if is_64 { 0x20 } else { 0x14 }, 8)
+            {
+                let head = ldr_va + if is_64 { 0x20 } else { 0x14 };
+                let mut cur = if is_64 {
+                    le_u64(&ldr_hdr, 0).unwrap_or(0)
+                } else {
+                    u64::from(le_u32(&ldr_hdr, 0).unwrap_or(0))
+                };
+                for _ in 0..32 {
+                    if cur == 0 || cur == head {
+                        break;
+                    }
+                    let entry_base = cur.saturating_sub(if is_64 { 0x10 } else { 0x08 });
+                    let name_field = entry_base + if is_64 { 0x58 } else { 0x2C };
+                    if let Some(name) = read_unicode_string_from_va(self, data, name_field, is_64) {
+                        ldr_modules.push(name);
+                    }
+                    let Ok(next_bytes) = self.read_virtual(data, cur, 8) else {
+                        break;
+                    };
+                    let next = if is_64 {
+                        le_u64(&next_bytes, 0).unwrap_or(0)
+                    } else {
+                        u64::from(le_u32(&next_bytes, 0).unwrap_or(0))
+                    };
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+            }
+            self.peb_teb.push(DumpPebTebInfo {
+                thread_id: thr.thread_id,
+                teb_address: thr.teb_address,
+                peb_address,
+                being_debugged,
+                image_base_address,
+                ldr_address,
+                ldr_modules,
+            });
+        }
+    }
+
+    /// Read raw physical memory from a kernel dump using `physical_runs`.
+    pub fn read_physical(
+        &self,
+        data: &[u8],
+        phys_addr: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, String> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if len > MAX_READ_BYTES {
+            return Err("Physical read exceeds 16 MiB cap.".into());
+        }
+        let mut out = Vec::with_capacity(len);
+        let mut cur = phys_addr;
+        while out.len() < len {
+            let page = cur / PAGE_SIZE;
+            let page_off = (cur % PAGE_SIZE) as usize;
+            let run = self
+                .physical_runs
+                .iter()
+                .find(|r| page >= r.base_page && page < r.base_page.saturating_add(r.page_count))
+                .ok_or_else(|| format!("Physical address 0x{cur:X} not present in kernel dump"))?;
+            let run_offset = (page - run.base_page) * PAGE_SIZE + page_off as u64;
+            let file_off = run.file_offset.saturating_add(run_offset) as usize;
+            let avail_in_page = (PAGE_SIZE as usize - page_off).min(len - out.len());
+            let slice = data
+                .get(file_off..file_off.saturating_add(avail_in_page))
+                .ok_or("Physical read exceeded dump EOF")?;
+            out.extend_from_slice(slice);
+            cur = cur.saturating_add(avail_in_page as u64);
+        }
+        Ok(out)
+    }
+
+    fn read_phys_u64(&self, data: &[u8], phys_addr: u64) -> Option<u64> {
+        let bytes = self.read_physical(data, phys_addr, 8).ok()?;
+        le_u64(&bytes, 0)
+    }
+
+    /// 4-level x86-64 virtual-to-physical page table translation (4 KiB, 2 MiB, and 1 GiB pages).
+    pub fn translate_va_x64(&self, data: &[u8], cr3: u64, va: u64) -> Option<u64> {
+        let pml4_base = cr3 & 0x000F_FFFF_FFFF_F000;
+        let pml4_idx = (va >> 39) & 0x1FF;
+        let pml4e = self.read_phys_u64(data, pml4_base + pml4_idx * 8)?;
+        if pml4e & 1 == 0 {
+            return None;
+        }
+        let pdpt_base = pml4e & 0x000F_FFFF_FFFF_F000;
+        let pdpt_idx = (va >> 30) & 0x1FF;
+        let pdpte = self.read_phys_u64(data, pdpt_base + pdpt_idx * 8)?;
+        if pdpte & 1 == 0 {
+            return None;
+        }
+        if pdpte & 0x80 != 0 {
+            // 1 GiB page
+            let phys_page = pdpte & 0x000F_FFFF_C000_0000;
+            return Some(phys_page | (va & 0x3FFF_FFFF));
+        }
+        let pd_base = pdpte & 0x000F_FFFF_FFFF_F000;
+        let pd_idx = (va >> 21) & 0x1FF;
+        let pde = self.read_phys_u64(data, pd_base + pd_idx * 8)?;
+        if pde & 1 == 0 {
+            return None;
+        }
+        if pde & 0x80 != 0 {
+            // 2 MiB large page
+            let phys_page = pde & 0x000F_FFFF_FFE0_0000;
+            return Some(phys_page | (va & 0x1F_FFFF));
+        }
+        let pt_base = pde & 0x000F_FFFF_FFFF_F000;
+        let pt_idx = (va >> 12) & 0x1FF;
+        let pte = self.read_phys_u64(data, pt_base + pt_idx * 8)?;
+        if pte & 1 == 0 {
+            return None;
+        }
+        let phys_page = pte & 0x000F_FFFF_FFFF_F000;
+        Some(phys_page | (va & 0xFFF))
+    }
+
+    /// Read virtual memory from either a Minidump (`memory_ranges`) or a Kernel Dump (`CR3` translation).
+    pub fn read_virtual(&self, data: &[u8], va: u64, len: usize) -> Result<Vec<u8>, String> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if len > MAX_READ_BYTES {
+            return Err("Virtual memory read exceeds 16 MiB bound.".into());
+        }
+        if let Some(kernel) = &self.kernel {
+            let mut out = Vec::with_capacity(len);
+            let mut cur = va;
+            while out.len() < len {
+                let phys = self
+                    .translate_va_x64(data, kernel.directory_table_base, cur)
+                    .ok_or_else(|| format!("Unmapped kernel/virtual address 0x{cur:X}"))?;
+                let page_rem = (PAGE_SIZE - (cur % PAGE_SIZE)) as usize;
+                let take = page_rem.min(len - out.len());
+                let chunk = self.read_physical(data, phys, take)?;
+                out.extend_from_slice(&chunk);
+                cur = cur.saturating_add(take as u64);
+            }
+            return Ok(out);
+        }
+
+        let mut out = Vec::with_capacity(len);
+        let mut cur = va;
+        while out.len() < len {
+            let range = self
+                .memory_ranges
+                .iter()
+                .find(|r| {
+                    cur >= r.virtual_address && cur < r.virtual_address.saturating_add(r.size)
+                })
+                .ok_or_else(|| format!("Virtual address 0x{cur:X} not mapped in minidump"))?;
+            let delta = cur - range.virtual_address;
+            let avail = (range.size - delta) as usize;
+            let take = avail.min(len - out.len());
+            let file_off = range.file_offset.saturating_add(delta) as usize;
+            let slice = data
+                .get(file_off..file_off.saturating_add(take))
+                .ok_or("Minidump memory slice truncated")?;
+            out.extend_from_slice(slice);
+            cur = cur.saturating_add(take as u64);
+        }
+        Ok(out)
+    }
+
+    /// Materialize mapped virtual segments into a flat image buffer and [`Layout`] for `Analysis` / `Workspace`.
+    pub fn to_layout(&self, data: &[u8]) -> (Vec<u8>, Layout) {
+        let mut image = Vec::new();
+        let mut layout = Layout::new(
+            match self.kind {
+                CrashDumpKind::Minidump => "Windows Minidump",
+                _ => "Windows Kernel Crash Dump",
+            },
+            self.architecture,
+            Endian::Little,
+            self.architecture.bits(),
+        );
+
+        let mut primary_base = self.modules.first().map(|m| m.base_address);
+        let mut entry_pc = self
+            .exception
+            .as_ref()
+            .map(|e| e.address)
+            .filter(|&a| a != 0)
+            .or_else(|| self.threads.first().map(|t| t.pc).filter(|&a| a != 0));
+
+        if self.kernel.is_some() {
+            // Map contiguous virtual pages visible around thread/exception PCs and module bases.
+            let mut candidate_vas = Vec::new();
+            if let Some(pc) = entry_pc {
+                candidate_vas.push(pc & !0xFFF);
+            }
+            for t in &self.threads {
+                if t.pc != 0 {
+                    candidate_vas.push(t.pc & !0xFFF);
+                }
+            }
+            for m in &self.modules {
+                candidate_vas.push(m.base_address & !0xFFF);
+            }
+            candidate_vas.sort_unstable();
+            candidate_vas.dedup();
+            for page_va in candidate_vas {
+                if let Ok(page_bytes) = self.read_virtual(data, page_va, PAGE_SIZE as usize) {
+                    let offset = image.len();
+                    image.extend_from_slice(&page_bytes);
+                    layout.sections.push(Section {
+                        group: "Dump".into(),
+                        name: format!("kpage_{page_va:x}"),
+                        address: page_va,
+                        size: PAGE_SIZE,
+                        offset,
+                        file_size: PAGE_SIZE as usize,
+                        executable: true,
+                        writable: true,
+                        data: None,
+                    });
+                    if primary_base.is_none() {
+                        primary_base = Some(page_va);
+                    }
+                }
+            }
+        } else {
+            for (idx, r) in self.memory_ranges.iter().enumerate() {
+                if r.size == 0 || r.size > MAX_READ_BYTES as u64 {
+                    continue;
+                }
+                let start = r.file_offset as usize;
+                let end = start.saturating_add(r.size as usize);
+                let Some(slice) = data.get(start..end) else {
+                    continue;
+                };
+                let offset = image.len();
+                image.extend_from_slice(slice);
+                let is_exec = self
+                    .memory_info
+                    .iter()
+                    .find(|mi| {
+                        r.virtual_address >= mi.base_address
+                            && r.virtual_address < mi.base_address.saturating_add(mi.region_size)
+                    })
+                    .map(|mi| matches!(mi.protect, 0x10 | 0x20 | 0x40 | 0x80))
+                    .unwrap_or_else(|| {
+                        self.modules.iter().any(|m| {
+                            r.virtual_address >= m.base_address
+                                && r.virtual_address
+                                    < m.base_address.saturating_add(u64::from(m.size_of_image))
+                        })
+                    });
+                let sec_name = self
+                    .modules
+                    .iter()
+                    .find(|m| {
+                        r.virtual_address >= m.base_address
+                            && r.virtual_address
+                                < m.base_address.saturating_add(u64::from(m.size_of_image))
+                    })
+                    .map(|m| format!("{}_{idx}", short_module_name(&m.name)))
+                    .unwrap_or_else(|| format!("mem_{idx}"));
+                layout.sections.push(Section {
+                    group: "Dump".into(),
+                    name: sec_name,
+                    address: r.virtual_address,
+                    size: r.size,
+                    offset,
+                    file_size: slice.len(),
+                    executable: is_exec,
+                    writable: true,
+                    data: None,
+                });
+                if primary_base.is_none() {
+                    primary_base = Some(r.virtual_address);
+                }
+            }
+        }
+
+        layout.image_base = primary_base;
+        layout.entry = entry_pc.take();
+        layout.slice = 0..image.len();
+
+        for m in &self.modules {
+            let short = short_module_name(&m.name);
+            layout.symbols.push(Symbol {
+                name: format!("mod!{short}"),
+                address: Some(m.base_address),
+                size: u64::from(m.size_of_image),
+                kind: SymbolKind::Data,
+            });
+        }
+        if let Some(exc) = &self.exception
+            && exc.address != 0
+        {
+            layout.function_starts.push(exc.address);
+            layout.symbols.push(Symbol {
+                name: format!("crash_site_{:08x}", exc.code),
+                address: Some(exc.address),
+                size: 0,
+                kind: SymbolKind::Function,
+            });
+        }
+        for t in &self.threads {
+            if t.pc != 0 {
+                layout.function_starts.push(t.pc);
+                layout.symbols.push(Symbol {
+                    name: format!("thread_{}_pc", t.thread_id),
+                    address: Some(t.pc),
+                    size: 0,
+                    kind: SymbolKind::Function,
+                });
+            }
+        }
+        layout.function_starts.sort_unstable();
+        layout.function_starts.dedup();
+        (image, layout)
+    }
+}
+
+fn short_module_name(full: &str) -> &str {
+    full.rsplit(['\\', '/']).next().unwrap_or(full)
+}
+
+/// Deterministic builder for an x86-64 Windows Minidump (`.dmp`) fixture with modules, threads, TEB/PEB, and exception.
+pub fn build_synthetic_minidump(
+    arch: Architecture,
+    modules: &[(&str, u64, u32)],
+    threads: &[(u32, u64, u64, u64)],       // (tid, teb_va, pc, sp)
+    exception: Option<(u32, u32, u64)>,     // (tid, code, address)
+    memory_regions: &[(u64, Vec<u8>, u32)], // (va, bytes, protect)
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let has_exc = exception.is_some();
+    let num_streams = if has_exc { 7u32 } else { 6u32 };
+    let dir_rva = 32usize;
+    let dir_size = num_streams as usize * 12;
+    out.resize(dir_rva + dir_size, 0);
+    // Header
+    out[0..4].copy_from_slice(&MDMP_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&0x0000_A793u32.to_le_bytes());
+    out[8..12].copy_from_slice(&num_streams.to_le_bytes());
+    out[12..16].copy_from_slice(&(dir_rva as u32).to_le_bytes());
+
+    let mut dir_entries: Vec<(u32, u32, u32)> = Vec::new();
+    let push_bytes = |buf: &mut Vec<u8>, chunk: &[u8]| -> u32 {
+        let rva = buf.len() as u32;
+        buf.extend_from_slice(chunk);
+        rva
+    };
+
+    // 1. SystemInfoStream (56 bytes)
+    let mut sys = vec![0u8; 56];
+    let proc_arch: u16 = match arch {
+        Architecture::X86 => 0,
+        Architecture::Arm => 5,
+        Architecture::Arm64 => 12,
+        _ => 9,
+    };
+    sys[0..2].copy_from_slice(&proc_arch.to_le_bytes());
+    sys[6] = 4;
+    sys[8..12].copy_from_slice(&10u32.to_le_bytes());
+    sys[12..16].copy_from_slice(&0u32.to_le_bytes());
+    sys[16..20].copy_from_slice(&22631u32.to_le_bytes());
+    let sys_rva = push_bytes(&mut out, &sys);
+    dir_entries.push((STREAM_SYSTEM_INFO, sys.len() as u32, sys_rva));
+
+    // 2. MiscInfoStream (24 bytes)
+    let mut misc = vec![0u8; 24];
+    misc[0..4].copy_from_slice(&24u32.to_le_bytes());
+    misc[4..8].copy_from_slice(&1u32.to_le_bytes());
+    misc[8..12].copy_from_slice(&4242u32.to_le_bytes());
+    let misc_rva = push_bytes(&mut out, &misc);
+    dir_entries.push((STREAM_MISC_INFO, misc.len() as u32, misc_rva));
+
+    // 3. ModuleListStream
+    let mut name_rvas = Vec::with_capacity(modules.len());
+    for (name, _, _) in modules {
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let byte_len = (utf16.len() * 2) as u32;
+        let mut s = Vec::with_capacity(4 + byte_len as usize + 2);
+        s.extend_from_slice(&byte_len.to_le_bytes());
+        for u in utf16 {
+            s.extend_from_slice(&u.to_le_bytes());
+        }
+        s.extend_from_slice(&0u16.to_le_bytes());
+        name_rvas.push(push_bytes(&mut out, &s));
+    }
+    let mut mod_stream = Vec::new();
+    mod_stream.extend_from_slice(&(modules.len() as u32).to_le_bytes());
+    for ((_, base, sz), name_rva) in modules.iter().zip(name_rvas) {
+        let mut entry = vec![0u8; 108];
+        entry[0..8].copy_from_slice(&base.to_le_bytes());
+        entry[8..12].copy_from_slice(&sz.to_le_bytes());
+        entry[20..24].copy_from_slice(&name_rva.to_le_bytes());
+        mod_stream.extend_from_slice(&entry);
+    }
+    let mod_rva = push_bytes(&mut out, &mod_stream);
+    dir_entries.push((STREAM_MODULE_LIST, mod_stream.len() as u32, mod_rva));
+
+    // 4. ThreadListStream
+    let mut ctx_spans = Vec::with_capacity(threads.len());
+    for (_, _, pc, sp) in threads {
+        let ctx_bytes = encode_synthetic_context(arch, *pc, *sp);
+        let ctx_rva = push_bytes(&mut out, &ctx_bytes);
+        ctx_spans.push((ctx_bytes.len() as u32, ctx_rva));
+    }
+    let mut thr_stream = Vec::new();
+    thr_stream.extend_from_slice(&(threads.len() as u32).to_le_bytes());
+    for ((tid, teb, _, sp), (ctx_sz, ctx_rva)) in threads.iter().zip(ctx_spans) {
+        let mut entry = vec![0u8; 48];
+        entry[0..4].copy_from_slice(&tid.to_le_bytes());
+        entry[16..24].copy_from_slice(&teb.to_le_bytes());
+        entry[24..32].copy_from_slice(&sp.to_le_bytes());
+        entry[40..44].copy_from_slice(&ctx_sz.to_le_bytes());
+        entry[44..48].copy_from_slice(&ctx_rva.to_le_bytes());
+        thr_stream.extend_from_slice(&entry);
+    }
+    let thr_rva = push_bytes(&mut out, &thr_stream);
+    dir_entries.push((STREAM_THREAD_LIST, thr_stream.len() as u32, thr_rva));
+
+    // 5. MemoryListStream + MemoryInfoListStream
+    let mut mem_spans = Vec::with_capacity(memory_regions.len());
+    for (_, bytes, _) in memory_regions {
+        let rva = push_bytes(&mut out, bytes);
+        mem_spans.push((bytes.len() as u32, rva));
+    }
+    let mut mem_stream = Vec::new();
+    mem_stream.extend_from_slice(&(memory_regions.len() as u32).to_le_bytes());
+    for ((va, _, _), (sz, rva)) in memory_regions.iter().zip(&mem_spans) {
+        mem_stream.extend_from_slice(&va.to_le_bytes());
+        mem_stream.extend_from_slice(&sz.to_le_bytes());
+        mem_stream.extend_from_slice(&rva.to_le_bytes());
+    }
+    let mem_rva = push_bytes(&mut out, &mem_stream);
+    dir_entries.push((STREAM_MEMORY_LIST, mem_stream.len() as u32, mem_rva));
+
+    let mut minfo_stream = Vec::new();
+    minfo_stream.extend_from_slice(&16u32.to_le_bytes());
+    minfo_stream.extend_from_slice(&48u32.to_le_bytes());
+    minfo_stream.extend_from_slice(&(memory_regions.len() as u64).to_le_bytes());
+    for (va, bytes, protect) in memory_regions {
+        let mut e = vec![0u8; 48];
+        e[0..8].copy_from_slice(&va.to_le_bytes());
+        e[8..16].copy_from_slice(&va.to_le_bytes());
+        e[16..24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        e[24..28].copy_from_slice(&0x1000u32.to_le_bytes()); // MEM_COMMIT
+        e[28..32].copy_from_slice(&protect.to_le_bytes());
+        e[32..36].copy_from_slice(&0x20000u32.to_le_bytes());
+        minfo_stream.extend_from_slice(&e);
+    }
+    let minfo_rva = push_bytes(&mut out, &minfo_stream);
+    dir_entries.push((
+        STREAM_MEMORY_INFO_LIST,
+        minfo_stream.len() as u32,
+        minfo_rva,
+    ));
+
+    if let Some((exc_tid, code, addr)) = exception {
+        let mut exc = vec![0u8; 168];
+        exc[0..4].copy_from_slice(&exc_tid.to_le_bytes());
+        exc[8..12].copy_from_slice(&code.to_le_bytes());
+        exc[24..32].copy_from_slice(&addr.to_le_bytes());
+        let exc_rva = push_bytes(&mut out, &exc);
+        dir_entries.push((STREAM_EXCEPTION, exc.len() as u32, exc_rva));
+    }
+
+    for (idx, (stype, size, rva)) in dir_entries.into_iter().enumerate() {
+        let off = dir_rva + idx * 12;
+        out[off..off + 4].copy_from_slice(&stype.to_le_bytes());
+        out[off + 4..off + 8].copy_from_slice(&size.to_le_bytes());
+        out[off + 8..off + 12].copy_from_slice(&rva.to_le_bytes());
+    }
+    out
+}
+
+fn encode_synthetic_context(arch: Architecture, pc: u64, sp: u64) -> Vec<u8> {
+    match arch {
+        Architecture::X86_64 => {
+            let mut ctx = vec![0u8; 1232];
+            ctx[0x30..0x34].copy_from_slice(&0x0010_000Fu32.to_le_bytes());
+            ctx[0x98..0xA0].copy_from_slice(&sp.to_le_bytes());
+            ctx[0xF8..0x100].copy_from_slice(&pc.to_le_bytes());
+            ctx
+        }
+        Architecture::Arm64 => {
+            let mut ctx = vec![0u8; 400];
+            ctx[0x100..0x108].copy_from_slice(&sp.to_le_bytes());
+            ctx[0x108..0x110].copy_from_slice(&pc.to_le_bytes());
+            ctx
+        }
+        _ => {
+            let mut ctx = vec![0u8; 716];
+            ctx[0xB8..0xBC].copy_from_slice(&(pc as u32).to_le_bytes());
+            ctx[0xC4..0xC8].copy_from_slice(&(sp as u32).to_le_bytes());
+            ctx
+        }
+    }
+}
+
+/// Deterministic builder for a 64-bit Windows Kernel Crash Dump (`PAGEDU64`) with real 4-level x64 page tables.
+pub fn build_synthetic_kernel_dump_x64(
+    bugcheck_code: u32,
+    crash_pc: u64,
+    crash_sp: u64,
+    mapped_4k: (u64, &[u8]),
+    mapped_2m_va: Option<(u64, &[u8])>,
+) -> Vec<u8> {
+    // Physical pages:
+    // page 1 (0x1000): PML4
+    // page 2 (0x2000): PDPT
+    // page 3 (0x3000): PD
+    // page 4 (0x4000): PT
+    // page 5 (0x5000): 4 KiB target code page
+    // pages 0x200..0x400 (base_page = 0x200, 512 pages = 2 MiB): optional 2 MiB large page
+    let mut phys_pages: Vec<[u8; 4096]> = vec![[0u8; 4096]; 6];
+    let cr3 = 0x1000u64;
+
+    let set_pte = |page: &mut [u8; 4096], idx: u64, val: u64| {
+        let off = (idx as usize & 0x1FF) * 8;
+        page[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+
+    let (va4k, bytes4k) = mapped_4k;
+    set_pte(&mut phys_pages[1], va4k >> 39, 0x2000 | 0x3);
+    set_pte(&mut phys_pages[2], va4k >> 30, 0x3000 | 0x3);
+    set_pte(&mut phys_pages[3], va4k >> 21, 0x4000 | 0x3);
+    set_pte(&mut phys_pages[4], va4k >> 12, 0x5000 | 0x3);
+    let copy_4k = bytes4k.len().min(4096);
+    phys_pages[5][..copy_4k].copy_from_slice(&bytes4k[..copy_4k]);
+
+    let mut runs = vec![(0u64, 6u64)];
+    if let Some((va2m, bytes2m)) = mapped_2m_va {
+        let large_base_page = 0x200u64;
+        let large_phys = large_base_page * PAGE_SIZE; // 0x20_0000 (2 MiB aligned)
+        set_pte(&mut phys_pages[1], va2m >> 39, 0x2000 | 0x3);
+        set_pte(&mut phys_pages[2], va2m >> 30, 0x3000 | 0x3);
+        set_pte(&mut phys_pages[3], va2m >> 21, large_phys | 0x83);
+        let needed_pages = bytes2m.len().div_ceil(4096).clamp(1, 512);
+        for p in 0..needed_pages {
+            let mut page = [0u8; 4096];
+            let start = p * 4096;
+            let take = (bytes2m.len() - start).min(4096);
+            page[..take].copy_from_slice(&bytes2m[start..start + take]);
+            phys_pages.push(page);
+        }
+        runs.push((large_base_page, needed_pages as u64));
+    }
+
+    let mut out = vec![0u8; KERNEL_HEADER_SIZE];
+    out[0..4].copy_from_slice(&PAGE_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&DU64_MAGIC.to_le_bytes());
+    out[0x08..0x0C].copy_from_slice(&15u32.to_le_bytes());
+    out[0x0C..0x10].copy_from_slice(&22631u32.to_le_bytes());
+    out[0x10..0x18].copy_from_slice(&cr3.to_le_bytes());
+    out[0x30..0x34].copy_from_slice(&0x8664u32.to_le_bytes());
+    out[0x34..0x38].copy_from_slice(&4u32.to_le_bytes());
+    out[0x38..0x3C].copy_from_slice(&bugcheck_code.to_le_bytes());
+    out[0x40..0x48].copy_from_slice(&crash_pc.to_le_bytes());
+    out[0x88..0x8C].copy_from_slice(&(runs.len() as u32).to_le_bytes());
+    let total_pages: u64 = runs.iter().map(|r| r.1).sum();
+    out[0x90..0x98].copy_from_slice(&total_pages.to_le_bytes());
+    for (idx, (base_page, count)) in runs.iter().enumerate() {
+        let off = 0x98 + idx * 16;
+        out[off..off + 8].copy_from_slice(&base_page.to_le_bytes());
+        out[off + 8..off + 16].copy_from_slice(&count.to_le_bytes());
+    }
+    let ctx = encode_synthetic_context(Architecture::X86_64, crash_pc, crash_sp);
+    out[0x320..0x320 + ctx.len()].copy_from_slice(&ctx);
+    out[0xF00..0xF04].copy_from_slice(&0xC000_0005u32.to_le_bytes());
+    out[0xF10..0xF18].copy_from_slice(&crash_pc.to_le_bytes());
+    out[0xF98..0xF9C].copy_from_slice(&1u32.to_le_bytes()); // Full dump
+
+    for page in &phys_pages {
+        out.extend_from_slice(page);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minidump_parses_threads_peb_teb_exception_and_layout() {
+        let teb_va = 0x0000_007F_0001_0000u64;
+        let peb_va = 0x0000_007F_0002_0000u64;
+        let code_va = 0x0000_7FF6_1000_1000u64;
+        // mov eax, 42; ret
+        let code = vec![0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+
+        let mut teb = vec![0u8; 0x80];
+        teb[0x60..0x68].copy_from_slice(&peb_va.to_le_bytes());
+
+        let mut peb = vec![0u8; 0x30];
+        peb[2] = 1; // BeingDebugged
+        peb[0x10..0x18].copy_from_slice(&0x0000_7FF6_1000_0000u64.to_le_bytes());
+
+        let dmp = build_synthetic_minidump(
+            Architecture::X86_64,
+            &[("C:\\Target\\app.exe", 0x0000_7FF6_1000_0000, 0x4000)],
+            &[
+                (101, teb_va, code_va, 0x0000_007F_0008_1000),
+                (102, 0, code_va + 5, 0x0000_007F_0009_1000),
+            ],
+            Some((101, 0xC000_0005, code_va)),
+            &[
+                (code_va, code.clone(), 0x20),
+                (teb_va, teb, 0x04),
+                (peb_va, peb, 0x04),
+            ],
+        );
+
+        let parsed = parse_crash_dump(&dmp).expect("valid synthetic minidump");
+        assert_eq!(parsed.kind, CrashDumpKind::Minidump);
+        assert_eq!(parsed.threads.len(), 2);
+        assert_eq!(parsed.threads[0].pc, code_va);
+        assert_eq!(parsed.exception.as_ref().unwrap().code, 0xC000_0005);
+        assert_eq!(parsed.peb_teb.len(), 1);
+        assert_eq!(parsed.peb_teb[0].being_debugged, Some(1));
+        assert_eq!(
+            parsed.read_virtual(&dmp, code_va, code.len()).unwrap(),
+            code
+        );
+
+        let (img, layout) = parsed.to_layout(&dmp);
+        assert!(!img.is_empty());
+        assert_eq!(layout.entry, Some(code_va));
+        assert!(layout.sections.iter().any(|s| s.executable));
+    }
+
+    #[test]
+    fn kernel_dump_translates_4k_and_2m_pages_and_rejects_corrupt_header() {
+        let va4k = 0xFFFF_F800_0100_0000u64;
+        let va2m = 0xFFFF_F800_0220_0000u64;
+        let code4k = [0x48u8, 0x89, 0xC8, 0xC3];
+        let mut data2m = vec![0u8; 8192];
+        data2m[0x1020..0x1024].copy_from_slice(b"KR2M");
+
+        let kdump = build_synthetic_kernel_dump_x64(
+            0x0000_00EF,
+            va4k,
+            0xFFFF_F800_0100_0800,
+            (va4k, &code4k),
+            Some((va2m, &data2m)),
+        );
+        let parsed = parse_crash_dump(&kdump).expect("valid kernel dump");
+        assert_eq!(parsed.kind, CrashDumpKind::KernelDumpFull);
+        assert_eq!(parsed.kernel.as_ref().unwrap().code, 0x0000_00EF);
+        assert_eq!(parsed.read_virtual(&kdump, va4k, 4).unwrap(), code4k);
+        assert_eq!(
+            parsed.read_virtual(&kdump, va2m + 0x1020, 4).unwrap(),
+            b"KR2M"
+        );
+
+        assert!(parse_crash_dump(b"BAD!").is_err());
+        let mut bad_mdmp = vec![0u8; 32];
+        bad_mdmp[0..4].copy_from_slice(&MDMP_MAGIC.to_le_bytes());
+        bad_mdmp[8..12].copy_from_slice(&99_999u32.to_le_bytes());
+        assert!(parse_crash_dump(&bad_mdmp).is_err());
+    }
+}

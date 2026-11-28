@@ -8,9 +8,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 use zeus_core::arch::{Architecture, Endian};
 use zeus_dynamic::{
-    BreakpointKind, CpuState, GdbRspClient, NativeProcessHandle, RegisterDesc, StackFrame,
-    decode_g_packet, eval_watch_expr, native_platform_info, parse_target_xml_registers,
-    unwind_backtrace,
+    BreakpointKind, CpuState, DumpDebugSession, GdbRspClient, NativeProcessHandle, QmpClient,
+    RegisterDesc, StackFrame, TimeTravelSession, WatchHistoryHit, decode_g_packet, eval_watch_expr,
+    native_platform_info, parse_target_xml_registers, unwind_backtrace,
 };
 
 enum GdbCmd {
@@ -118,6 +118,19 @@ pub(super) struct LiveDebuggerState {
     pub native_mem_write_hex: String,
     pub native_mem_dump: Option<(u64, Vec<u8>)>,
     pub native_status: Option<String>,
+    // M15: Offline Crash Dump, TTD & Hypervisor QMP
+    pub dump_path: String,
+    pub dump_session: Option<DumpDebugSession>,
+    pub dump_mem_addr: String,
+    pub dump_mem_preview: Option<(u64, Vec<u8>)>,
+    pub dump_status: Option<String>,
+    pub ttd_path: String,
+    pub ttd_session: Option<TimeTravelSession>,
+    pub ttd_watch_addr: String,
+    pub ttd_watch_hits: Vec<WatchHistoryHit>,
+    pub ttd_status: Option<String>,
+    pub qmp_addr: String,
+    pub qmp_status: Option<String>,
 }
 
 impl Default for LiveDebuggerState {
@@ -163,6 +176,18 @@ impl Default for LiveDebuggerState {
             native_mem_write_hex: String::new(),
             native_mem_dump: None,
             native_status: None,
+            dump_path: String::new(),
+            dump_session: None,
+            dump_mem_addr: "0x1000".into(),
+            dump_mem_preview: None,
+            dump_status: None,
+            ttd_path: String::new(),
+            ttd_session: None,
+            ttd_watch_addr: "0x500000".into(),
+            ttd_watch_hits: Vec::new(),
+            ttd_status: None,
+            qmp_addr: "127.0.0.1:4444".into(),
+            qmp_status: None,
         }
     }
 }
@@ -171,6 +196,7 @@ impl LiveDebuggerState {
     pub(super) fn active_pc(&self) -> Option<u64> {
         self.gdb_pc
             .or_else(|| self.native_regs.as_ref().map(|r| r.pc))
+            .or_else(|| self.ttd_session.as_ref().map(TimeTravelSession::current_pc))
     }
 
     pub(super) fn has_breakpoint_at(&self, addr: u64) -> bool {
@@ -1092,6 +1118,42 @@ impl Zeus {
                                     Err(e) => dbg.native_status = Some(e),
                                 }
                             }
+                            if ui.button("HW Exec").clicked()
+                                && let Some(h) = &mut dbg.native_handle
+                            {
+                                let target =
+                                    parse_hex_opt(&dbg.native_bp_input).unwrap_or(selected_addr);
+                                dbg.native_status = Some(
+                                    match h.set_hardware_breakpoint(
+                                        0,
+                                        target,
+                                        BreakpointKind::HardwareExec,
+                                        4,
+                                    ) {
+                                        Ok(()) => format!("Armed HW Exec BP0 at 0x{target:X}"),
+                                        Err(e) => e,
+                                    },
+                                );
+                            }
+                            if ui.button("Watch W").clicked()
+                                && let Some(h) = &mut dbg.native_handle
+                            {
+                                let target =
+                                    parse_hex_opt(&dbg.native_bp_input).unwrap_or(selected_addr);
+                                dbg.native_status = Some(
+                                    match h.set_hardware_breakpoint(
+                                        1,
+                                        target,
+                                        BreakpointKind::WatchWrite,
+                                        4,
+                                    ) {
+                                        Ok(()) => {
+                                            format!("Armed HW WatchWrite BP1 at 0x{target:X}")
+                                        }
+                                        Err(e) => e,
+                                    },
+                                );
+                            }
                         });
                         ui.horizontal(|ui| {
                             ui.label("Mem:");
@@ -1160,6 +1222,222 @@ impl Zeus {
                     }
                     if let Some((base, bytes)) = &dbg.native_mem_dump {
                         render_hex_preview(ui, *base, bytes);
+                    }
+                });
+
+                ui.separator();
+
+                egui::CollapsingHeader::new(
+                    RichText::new("Offline Crash Dump (.dmp / PAGEDU64)").strong(),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Dump:");
+                        ui.add(
+                            TextEdit::singleline(&mut dbg.dump_path)
+                                .desired_width(240.0)
+                                .hint_text("/path/to/crash.dmp"),
+                        );
+                        if ui.button("Open .dmp").clicked() {
+                            match zeus_core::read_bounded_file(std::path::Path::new(
+                                dbg.dump_path.trim(),
+                            ))
+                            .and_then(DumpDebugSession::open)
+                            {
+                                Ok(sess) => {
+                                    let d = sess.dump();
+                                    dbg.dump_status = Some(format!(
+                                        "{:?} ({}, {} modules, {} threads)",
+                                        d.kind,
+                                        d.architecture.label(),
+                                        d.modules.len(),
+                                        d.threads.len()
+                                    ));
+                                    dbg.dump_session = Some(sess);
+                                }
+                                Err(e) => dbg.dump_status = Some(e),
+                            }
+                        }
+                    });
+                    if let Some(msg) = &dbg.dump_status {
+                        small(ui, msg);
+                    }
+                    if let Some(sess) = &dbg.dump_session {
+                        let d = sess.dump();
+                        if let Some(exc) = &d.exception {
+                            mono(
+                                ui,
+                                format!(
+                                    "Exception 0x{:08X} @ 0x{:X} (TID {})",
+                                    exc.code, exc.address, exc.thread_id
+                                ),
+                                palette().accent,
+                            );
+                        }
+                        if let Some(kern) = &d.kernel {
+                            mono(
+                                ui,
+                                format!(
+                                    "BugCheck 0x{:08X} CR3=0x{:X}",
+                                    kern.code, kern.directory_table_base
+                                ),
+                                palette().accent,
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("VA:");
+                            ui.add(
+                                TextEdit::singleline(&mut dbg.dump_mem_addr).desired_width(130.0),
+                            );
+                            if ui.button("Read 64B").clicked()
+                                && let Some(va) = parse_hex_opt(&dbg.dump_mem_addr)
+                            {
+                                match sess.read_memory(va, 64) {
+                                    Ok(bytes) => dbg.dump_mem_preview = Some((va, bytes)),
+                                    Err(e) => dbg.dump_status = Some(e),
+                                }
+                            }
+                        });
+                        if let Some((base, bytes)) = &dbg.dump_mem_preview {
+                            render_hex_preview(ui, *base, bytes);
+                        }
+                    }
+                });
+
+                ui.separator();
+
+                egui::CollapsingHeader::new(
+                    RichText::new("Time-Travel Debugging (TTD / Intel PT / CoreSight)").strong(),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Trace:");
+                        ui.add(
+                            TextEdit::singleline(&mut dbg.ttd_path)
+                                .desired_width(220.0)
+                                .hint_text("/path/to/trace.hztt|.json"),
+                        );
+                        if ui.button("Load TTD").clicked() {
+                            match std::fs::read(dbg.ttd_path.trim())
+                                .map_err(|e| e.to_string())
+                                .and_then(|bytes| {
+                                    if bytes.starts_with(&zeus_dynamic::HZTT_MAGIC) {
+                                        zeus_dynamic::TtdTrace::decode_hztt(&bytes)
+                                    } else {
+                                        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+                                    }
+                                }) {
+                                Ok(trace) => {
+                                    dbg.ttd_status = Some(format!(
+                                        "Loaded TTD '{}' ({} events)",
+                                        trace.trace_id,
+                                        trace.events.len()
+                                    ));
+                                    dbg.ttd_session = Some(TimeTravelSession::new(trace));
+                                }
+                                Err(e) => dbg.ttd_status = Some(e),
+                            }
+                        }
+                    });
+                    if let Some(sess) = &mut dbg.ttd_session {
+                        let max_seq = sess.total_events();
+                        let mut seq = sess.current_seq();
+                        if max_seq > 0
+                            && ui
+                                .add(egui::Slider::new(&mut seq, 0..=max_seq).text("Seq"))
+                                .changed()
+                        {
+                            let _ = sess.seek(seq);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("◀◀ Rev-Cont").clicked() {
+                                let bps: Vec<u64> = dbg.gdb_breakpoints.iter().copied().collect();
+                                sess.reverse_continue(&bps);
+                            }
+                            if ui.button("◀ Rev-Step").clicked() {
+                                let _ = sess.reverse_step();
+                            }
+                            if ui.button("▶ Step").clicked() {
+                                let _ = sess.step_forward();
+                            }
+                            if ui.button("▶▶ Cont").clicked() {
+                                let bps: Vec<u64> = dbg.gdb_breakpoints.iter().copied().collect();
+                                sess.continue_forward(&bps);
+                            }
+                            if ui.button("Jump PC").clicked() {
+                                jump_to = Some(sess.current_pc());
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Watch VA:");
+                            ui.add(
+                                TextEdit::singleline(&mut dbg.ttd_watch_addr).desired_width(120.0),
+                            );
+                            if ui.button("Rev-Watch").clicked()
+                                && let Some(va) = parse_hex_opt(&dbg.ttd_watch_addr)
+                            {
+                                dbg.ttd_watch_hits = sess.watch_history(va, 4);
+                                match sess.reverse_watchpoint(va, 4) {
+                                    Ok(Some(hit)) => {
+                                        dbg.ttd_status = Some(format!(
+                                            "Rewound to write @ seq {} (PC 0x{:X})",
+                                            hit.seq, hit.pc
+                                        ));
+                                    }
+                                    Ok(None) => {
+                                        dbg.ttd_status = Some("No prior write to address.".into());
+                                    }
+                                    Err(e) => dbg.ttd_status = Some(e),
+                                }
+                            }
+                        });
+                        mono(
+                            ui,
+                            format!(
+                                "Seq {}/{}  PC=0x{:X}  ({} regs)",
+                                sess.current_seq(),
+                                sess.total_events(),
+                                sess.current_pc(),
+                                sess.registers().len()
+                            ),
+                            palette().soft,
+                        );
+                    }
+                    if let Some(msg) = &dbg.ttd_status {
+                        small(ui, msg);
+                    }
+                });
+
+                ui.separator();
+
+                egui::CollapsingHeader::new(
+                    RichText::new("Hypervisor QMP & Kernel Status").strong(),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("QMP:");
+                        ui.add(TextEdit::singleline(&mut dbg.qmp_addr).desired_width(150.0));
+                        if ui.button("Status").clicked() {
+                            dbg.qmp_status = Some(
+                                match QmpClient::connect(
+                                    dbg.qmp_addr.trim(),
+                                    Duration::from_secs(2),
+                                )
+                                .and_then(|mut c| c.query_status())
+                                {
+                                    Ok(st) => {
+                                        format!("VM status={} running={}", st.status, st.running)
+                                    }
+                                    Err(e) => e,
+                                },
+                            );
+                        }
+                    });
+                    if let Some(msg) = &dbg.qmp_status {
+                        small(ui, msg);
                     }
                 });
             });

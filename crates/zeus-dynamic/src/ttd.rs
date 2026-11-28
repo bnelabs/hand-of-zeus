@@ -1,0 +1,984 @@
+#![forbid(unsafe_code)]
+//! Pure-Rust, zero-`unsafe` Hardware Trace Decoders (Intel PT & ARM CoreSight ETMv4)
+//! and Deterministic Time-Travel Debugging (`HZTT` container, `reverse-step`, `reverse-continue`,
+//! memory/register history, and reverse watchpoint search).
+
+use crate::probe::{
+    DynamicFeedbackBundle, ProbeEventKind, ProbeEventRecord, aggregate_probe_feedback,
+};
+use crate::trace::{ExecutionTrace, TraceEvent, TraceSourceKind};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use zeus_analysis::analysis::Analysis;
+use zeus_core::arch::Architecture;
+
+/// Intel PT PSB 16-byte synchronization pattern (`0x02 0x82` repeated 8 times).
+pub const PT_PSB_PATTERN: [u8; 16] = [
+    0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82, 0x02, 0x82,
+];
+
+/// Decoded Intel Processor Trace (PT) packet.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PtPacket {
+    Pad,
+    Psb,
+    PsbEnd,
+    Overflow,
+    Cbr { ratio: u8 },
+    Tsc { tsc: u64 },
+    ModeExec { is_64bit: bool },
+    Tnt8 { taken: Vec<bool> },
+    Tnt64 { taken: Vec<bool> },
+    Tip { ip: u64 },
+    TipPge { ip: u64 },
+    TipPgd { ip: Option<u64> },
+    Fup { ip: u64 },
+}
+
+fn decode_pt_ip(
+    bytes: &[u8],
+    cursor: &mut usize,
+    ip_bytes: u8,
+    last_ip: &mut u64,
+) -> Result<Option<u64>, String> {
+    let take = match ip_bytes {
+        0 => return Ok(None),
+        1 => 2usize, // 16-bit update
+        2 => 4usize, // 32-bit update
+        3 => 6usize, // 48-bit sign-extended
+        4 => 6usize, // 48-bit zero-extended
+        6 => 8usize, // full 64-bit
+        other => return Err(format!("Unsupported Intel PT IPBytes encoding {other}")),
+    };
+    let slice = bytes
+        .get(*cursor..*cursor + take)
+        .ok_or("Truncated Intel PT IP payload")?;
+    *cursor += take;
+    let mut val = 0u64;
+    for (i, &b) in slice.iter().enumerate() {
+        val |= u64::from(b) << (i * 8);
+    }
+    let next = match ip_bytes {
+        1 => (*last_ip & !0xFFFF) | val,
+        2 => (*last_ip & !0xFFFF_FFFF) | val,
+        3 => {
+            if val & (1u64 << 47) != 0 {
+                val | 0xFFFF_0000_0000_0000
+            } else {
+                val
+            }
+        }
+        4 | 6 => val,
+        _ => val,
+    };
+    *last_ip = next;
+    Ok(Some(next))
+}
+
+fn unpack_tnt_bits(val: u64, bit_count: usize) -> Vec<bool> {
+    // TNT bits are encoded MSB-first below the highest set stop-bit.
+    let mut out = Vec::with_capacity(bit_count);
+    for shift in (0..bit_count).rev() {
+        out.push(((val >> shift) & 1) != 0);
+    }
+    out
+}
+
+/// Pure-Rust Intel Processor Trace (PT) packet stream decoder.
+pub fn decode_intel_pt(bytes: &[u8]) -> Result<Vec<PtPacket>, String> {
+    let mut packets = Vec::new();
+    let mut i = 0usize;
+    let mut last_ip = 0u64;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(&PT_PSB_PATTERN) {
+            packets.push(PtPacket::Psb);
+            i += 16;
+            continue;
+        }
+        let b0 = bytes[i];
+        if b0 == 0x00 {
+            packets.push(PtPacket::Pad);
+            i += 1;
+            continue;
+        }
+        if b0 == 0x02 && i + 1 < bytes.len() {
+            let b1 = bytes[i + 1];
+            match b1 {
+                0x23 => {
+                    packets.push(PtPacket::PsbEnd);
+                    i += 2;
+                    continue;
+                }
+                0xF3 => {
+                    packets.push(PtPacket::Overflow);
+                    i += 2;
+                    continue;
+                }
+                0x03 => {
+                    let ratio = *bytes.get(i + 2).ok_or("Truncated PT CBR packet")?;
+                    packets.push(PtPacket::Cbr { ratio });
+                    i += 4;
+                    continue;
+                }
+                0xA3 => {
+                    // Long TNT-64 (2B header + 6B payload)
+                    let raw = bytes
+                        .get(i + 2..i + 8)
+                        .ok_or("Truncated PT TNT-64 packet")?;
+                    let mut v = 0u64;
+                    for (k, &b) in raw.iter().enumerate() {
+                        v |= u64::from(b) << (k * 8);
+                    }
+                    if v > 1 {
+                        let msb = 63 - v.leading_zeros() as usize;
+                        packets.push(PtPacket::Tnt64 {
+                            taken: unpack_tnt_bits(v, msb),
+                        });
+                    }
+                    i += 8;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if b0 == 0x19 {
+            let raw = bytes.get(i + 1..i + 8).ok_or("Truncated PT TSC packet")?;
+            let mut tsc = 0u64;
+            for (k, &b) in raw.iter().enumerate() {
+                tsc |= u64::from(b) << (k * 8);
+            }
+            packets.push(PtPacket::Tsc { tsc });
+            i += 8;
+            continue;
+        }
+        if b0 == 0x99 {
+            let mode = *bytes.get(i + 1).ok_or("Truncated PT MODE packet")?;
+            packets.push(PtPacket::ModeExec {
+                is_64bit: (mode & 0x01) != 0,
+            });
+            i += 2;
+            continue;
+        }
+        // Short TNT-8: bit 0 is 0, non-zero byte (MSB stop-bit)
+        if (b0 & 1) == 0 && b0 != 0 {
+            let v = u64::from(b0 >> 1);
+            if v > 0 {
+                let msb = 63 - v.leading_zeros() as usize;
+                packets.push(PtPacket::Tnt8 {
+                    taken: unpack_tnt_bits(v, msb),
+                });
+            }
+            i += 1;
+            continue;
+        }
+        // TIP / TIP.PGE / TIP.PGD / FUP: low 5 bits identify packet, top 3 bits = IPBytes
+        let op = b0 & 0x1F;
+        let ip_bytes = b0 >> 5;
+        i += 1;
+        match op {
+            0x0D => {
+                let ip = decode_pt_ip(bytes, &mut i, ip_bytes, &mut last_ip)?.unwrap_or(last_ip);
+                packets.push(PtPacket::Tip { ip });
+            }
+            0x11 => {
+                let ip = decode_pt_ip(bytes, &mut i, ip_bytes, &mut last_ip)?.unwrap_or(last_ip);
+                packets.push(PtPacket::TipPge { ip });
+            }
+            0x01 => {
+                let ip = decode_pt_ip(bytes, &mut i, ip_bytes, &mut last_ip)?;
+                packets.push(PtPacket::TipPgd { ip });
+            }
+            0x1D => {
+                let ip = decode_pt_ip(bytes, &mut i, ip_bytes, &mut last_ip)?.unwrap_or(last_ip);
+                packets.push(PtPacket::Fup { ip });
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported Intel PT packet opcode 0x{other:02X} at offset {i}"
+                ));
+            }
+        }
+    }
+    Ok(packets)
+}
+
+/// Deterministic helper to encode an Intel PT sample stream (PSB + TIP.PGE + TNT + TIP + FUP + PSBEND).
+pub fn encode_intel_pt_sample(entry_pc: u64, branches: &[bool], indirect_target: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&PT_PSB_PATTERN);
+    out.extend_from_slice(&[0x02, 0x23]); // PSBEND
+    out.extend_from_slice(&[0x99, 0x01]); // MODE.Exec 64-bit
+    // TIP.PGE with full 64-bit IP (ip_bytes = 6 => (6 << 5) | 0x11 = 0xD1)
+    out.push(0xD1);
+    out.extend_from_slice(&entry_pc.to_le_bytes());
+
+    if !branches.is_empty() {
+        // Pack up to 6 bits per TNT-8
+        for chunk in branches.chunks(6) {
+            let mut val: u8 = 1 << chunk.len();
+            for (idx, &t) in chunk.iter().enumerate() {
+                if t {
+                    val |= 1 << (chunk.len() - 1 - idx);
+                }
+            }
+            out.push(val << 1);
+        }
+    }
+    if indirect_target != 0 {
+        // TIP with full 64-bit IP (ip_bytes = 6 => (6 << 5) | 0x0D = 0xCD)
+        out.push(0xCD);
+        out.extend_from_slice(&indirect_target.to_le_bytes());
+        // FUP ((6 << 5) | 0x1D = 0xDD)
+        out.push(0xDD);
+        out.extend_from_slice(&indirect_target.to_le_bytes());
+    }
+    out
+}
+
+/// Reconstruct an [`ExecutionTrace`] from Intel PT packets (using static CFG successors when `analysis` is provided).
+pub fn reconstruct_pt_trace(
+    packets: &[PtPacket],
+    analysis: Option<&Analysis>,
+    trace_id: &str,
+) -> ExecutionTrace {
+    let mut events = Vec::new();
+    let mut indirect_targets = Vec::new();
+    let mut cur_pc = 0u64;
+    let mut step = 0u64;
+
+    for pkt in packets {
+        match pkt {
+            PtPacket::TipPge { ip } | PtPacket::Fup { ip } => {
+                cur_pc = *ip;
+                step += 1;
+                events.push(TraceEvent {
+                    step,
+                    pc: cur_pc,
+                    op: "pt_sync".into(),
+                    ..Default::default()
+                });
+            }
+            PtPacket::Tip { ip } => {
+                let prev = cur_pc;
+                cur_pc = *ip;
+                step += 1;
+                if prev != 0 {
+                    indirect_targets.push((prev, cur_pc));
+                }
+                events.push(TraceEvent {
+                    step,
+                    pc: prev,
+                    op: "pt_tip".into(),
+                    branch_target: Some(cur_pc),
+                    branch_taken: Some(true),
+                    ..Default::default()
+                });
+            }
+            PtPacket::Tnt8 { taken } | PtPacket::Tnt64 { taken } => {
+                for &is_taken in taken {
+                    step += 1;
+                    let next_pc = analysis
+                        .filter(|an| an.layout.architecture == Architecture::X86_64)
+                        .and_then(|an| {
+                            an.instructions.iter().find(|i| {
+                                i.address > cur_pc && i.address <= cur_pc.saturating_add(0x1000)
+                            })
+                        })
+                        .map(|i| i.address)
+                        .unwrap_or_else(|| cur_pc.wrapping_add(if is_taken { 0x10 } else { 4 }));
+                    events.push(TraceEvent {
+                        step,
+                        pc: cur_pc,
+                        op: "pt_tnt".into(),
+                        branch_target: Some(next_pc),
+                        branch_taken: Some(is_taken),
+                        ..Default::default()
+                    });
+                    cur_pc = next_pc;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let function_addr = events.first().map(|e| e.pc).unwrap_or(0);
+    ExecutionTrace {
+        trace_id: trace_id.to_owned(),
+        architecture: Architecture::X86_64,
+        function_addr,
+        source: TraceSourceKind::JsonlImport,
+        input_regs: BTreeMap::new(),
+        return_value: 0,
+        total_steps: events.len(),
+        unlifted_steps: 0,
+        events,
+        indirect_targets,
+        recovered_strings: Vec::new(),
+    }
+}
+
+/// ARM CoreSight ETMv4 Synchronization pattern (`0x00` * 11 + `0x80`).
+pub const ETMV4_ASYNC_PATTERN: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80];
+
+/// Decoded ARM CoreSight ETMv4 packet.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Etmv4Packet {
+    ASync,
+    TraceInfo,
+    TraceOn,
+    Context { el: u8, is_64bit: bool },
+    Address64 { address: u64 },
+    Address32 { address: u32 },
+    Atom { executed: Vec<bool> },
+}
+
+/// Pure-Rust ARM CoreSight ETMv4 binary trace packet decoder.
+pub fn decode_coresight_etmv4(bytes: &[u8]) -> Result<Vec<Etmv4Packet>, String> {
+    let mut packets = Vec::new();
+    let mut i = 0usize;
+    let mut last_addr = 0u64;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(&ETMV4_ASYNC_PATTERN) {
+            packets.push(Etmv4Packet::ASync);
+            i += 12;
+            continue;
+        }
+        let b0 = bytes[i];
+        match b0 {
+            0x01 => {
+                // TraceInfo (header + info byte)
+                let info = *bytes.get(i + 1).ok_or("Truncated ETMv4 TraceInfo")?;
+                let mut skip = 2usize;
+                if (info & 0x01) != 0 {
+                    skip += 4; // optional spec/cycthresh
+                }
+                if i + skip > bytes.len() {
+                    return Err("Truncated ETMv4 TraceInfo payload".into());
+                }
+                packets.push(Etmv4Packet::TraceInfo);
+                i += skip;
+            }
+            0x04 => {
+                packets.push(Etmv4Packet::TraceOn);
+                i += 1;
+            }
+            0x80 | 0x81 => {
+                let ctx = *bytes.get(i + 1).ok_or("Truncated ETMv4 Context")?;
+                packets.push(Etmv4Packet::Context {
+                    el: ctx & 0x3,
+                    is_64bit: (ctx & 0x10) != 0,
+                });
+                i += 2;
+            }
+            0x90..=0x92 => {
+                // Exact Match Address
+                packets.push(Etmv4Packet::Address64 { address: last_addr });
+                i += 1;
+            }
+            0x95 | 0x96 => {
+                // Short Address (2 bytes LE low bits)
+                let slice = bytes
+                    .get(i + 1..i + 3)
+                    .ok_or("Truncated ETMv4 ShortAddress")?;
+                let low = u16::from_le_bytes(slice.try_into().unwrap());
+                last_addr = (last_addr & !0xFFFF) | u64::from(low);
+                packets.push(Etmv4Packet::Address64 { address: last_addr });
+                i += 3;
+            }
+            0x9A | 0x9B => {
+                // Long Address 32-bit (4 bytes LE)
+                let slice = bytes
+                    .get(i + 1..i + 5)
+                    .ok_or("Truncated ETMv4 LongAddress32")?;
+                let address = u32::from_le_bytes(slice.try_into().unwrap());
+                last_addr = u64::from(address);
+                packets.push(Etmv4Packet::Address32 { address });
+                i += 5;
+            }
+            0x9D | 0x9E => {
+                // Long Address 64-bit (8 bytes LE)
+                let slice = bytes
+                    .get(i + 1..i + 9)
+                    .ok_or("Truncated ETMv4 LongAddress64")?;
+                let address = u64::from_le_bytes(slice.try_into().unwrap());
+                last_addr = address;
+                packets.push(Etmv4Packet::Address64 { address });
+                i += 9;
+            }
+            // Atom Format 1 (0xF6..=0xF7): 1 atom (bit 0: 1=E, 0=N)
+            0xF6 | 0xF7 => {
+                packets.push(Etmv4Packet::Atom {
+                    executed: vec![(b0 & 1) != 0],
+                });
+                i += 1;
+            }
+            // Atom Format 2 (0xD8..=0xDB): 2 atoms
+            0xD8..=0xDB => {
+                packets.push(Etmv4Packet::Atom {
+                    executed: vec![(b0 & 1) != 0, (b0 & 2) != 0],
+                });
+                i += 1;
+            }
+            // Atom Format 3 (0xF8..=0xFF): 3 atoms
+            0xF8..=0xFF => {
+                packets.push(Etmv4Packet::Atom {
+                    executed: vec![(b0 & 1) != 0, (b0 & 2) != 0, (b0 & 4) != 0],
+                });
+                i += 1;
+            }
+            // Atom Format 6 (0xC0..=0xD4): N E-atoms followed by 1 N/E atom
+            0xC0..=0xD4 => {
+                let count = ((b0 & 0x1F) as usize) + 1;
+                let mut executed = vec![true; count];
+                if b0 >= 0xD0 {
+                    executed.push(false);
+                }
+                packets.push(Etmv4Packet::Atom { executed });
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported ETMv4 packet 0x{other:02X} at offset {i}"
+                ));
+            }
+        }
+    }
+    Ok(packets)
+}
+
+/// Encode a deterministic ARM CoreSight ETMv4 sample stream (`ASync + TraceInfo + TraceOn + Addr64 + Atoms`).
+pub fn encode_etmv4_sample(entry_pc: u64, atoms: &[bool], branch_target: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&ETMV4_ASYNC_PATTERN);
+    out.extend_from_slice(&[0x01, 0x00]); // TraceInfo
+    out.push(0x04); // TraceOn
+    out.extend_from_slice(&[0x81, 0x10]); // Context EL0 AArch64
+    out.push(0x9D);
+    out.extend_from_slice(&entry_pc.to_le_bytes());
+    for &e in atoms {
+        out.push(if e { 0xF7 } else { 0xF6 });
+    }
+    if branch_target != 0 {
+        out.push(0x9D);
+        out.extend_from_slice(&branch_target.to_le_bytes());
+    }
+    out
+}
+
+/// Reconstruct an [`ExecutionTrace`] from ARM CoreSight ETMv4 packets.
+pub fn reconstruct_etmv4_trace(packets: &[Etmv4Packet], trace_id: &str) -> ExecutionTrace {
+    let mut events = Vec::new();
+    let mut indirect_targets = Vec::new();
+    let mut cur_pc = 0u64;
+    let mut step = 0u64;
+
+    for pkt in packets {
+        match pkt {
+            Etmv4Packet::Address64 { address } => {
+                let prev = cur_pc;
+                cur_pc = *address;
+                step += 1;
+                if prev != 0 {
+                    indirect_targets.push((prev, cur_pc));
+                }
+                events.push(TraceEvent {
+                    step,
+                    pc: cur_pc,
+                    op: "etmv4_addr".into(),
+                    branch_target: if prev != 0 { Some(cur_pc) } else { None },
+                    ..Default::default()
+                });
+            }
+            Etmv4Packet::Address32 { address } => {
+                cur_pc = u64::from(*address);
+                step += 1;
+                events.push(TraceEvent {
+                    step,
+                    pc: cur_pc,
+                    op: "etmv4_addr32".into(),
+                    ..Default::default()
+                });
+            }
+            Etmv4Packet::Atom { executed } => {
+                for &ex in executed {
+                    step += 1;
+                    events.push(TraceEvent {
+                        step,
+                        pc: cur_pc,
+                        op: if ex { "etmv4_atom_e" } else { "etmv4_atom_n" }.into(),
+                        branch_taken: Some(ex),
+                        ..Default::default()
+                    });
+                    cur_pc = cur_pc.wrapping_add(4);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ExecutionTrace {
+        trace_id: trace_id.to_owned(),
+        architecture: Architecture::Arm64,
+        function_addr: events.first().map(|e| e.pc).unwrap_or(0),
+        source: TraceSourceKind::JsonlImport,
+        input_regs: BTreeMap::new(),
+        return_value: 0,
+        total_steps: events.len(),
+        unlifted_steps: 0,
+        events,
+        indirect_targets,
+        recovered_strings: Vec::new(),
+    }
+}
+
+pub const HZTT_MAGIC: [u8; 4] = *b"HZTT";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TtdMemWrite {
+    pub addr: u64,
+    pub old_bytes: Vec<u8>,
+    pub new_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TtdMemRead {
+    pub addr: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TtdStepEvent {
+    pub seq: u64,
+    pub tid: u64,
+    pub pc: u64,
+    #[serde(default)]
+    pub reg_deltas: BTreeMap<String, (u64, u64)>, // reg -> (old, new)
+    #[serde(default)]
+    pub mem_writes: Vec<TtdMemWrite>,
+    #[serde(default)]
+    pub mem_reads: Vec<TtdMemRead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indirect_target: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TtdTrace {
+    pub trace_id: String,
+    pub architecture: Architecture,
+    pub initial_regs: BTreeMap<String, u64>,
+    pub initial_memory: BTreeMap<u64, Vec<u8>>,
+    pub events: Vec<TtdStepEvent>,
+}
+
+impl TtdTrace {
+    pub fn encode_hztt(&self) -> Result<Vec<u8>, String> {
+        let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(8 + json.len());
+        out.extend_from_slice(&HZTT_MAGIC);
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&json);
+        Ok(out)
+    }
+
+    pub fn decode_hztt(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 8 || bytes[..4] != HZTT_MAGIC {
+            return Err("Invalid HZTT time-travel container magic.".into());
+        }
+        let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let payload = bytes
+            .get(8..8 + len)
+            .ok_or("Truncated HZTT time-travel payload.")?;
+        serde_json::from_slice(payload).map_err(|e| format!("Corrupt HZTT payload: {e}"))
+    }
+
+    pub fn from_execution_trace(trace: &ExecutionTrace) -> Self {
+        let mut prev_regs = trace.input_regs.clone();
+        let mut events = Vec::with_capacity(trace.events.len());
+        for (idx, ev) in trace.events.iter().enumerate() {
+            let mut reg_deltas = BTreeMap::new();
+            for (k, &new_v) in &ev.regs_snapshot {
+                let old_v = prev_regs.get(k).copied().unwrap_or(0);
+                if old_v != new_v || !prev_regs.contains_key(k) {
+                    reg_deltas.insert(k.clone(), (old_v, new_v));
+                    prev_regs.insert(k.clone(), new_v);
+                }
+            }
+            if let (Some(reg), Some(val)) = (&ev.dst_reg, ev.dst_val) {
+                let old_v = prev_regs.get(reg).copied().unwrap_or(0);
+                reg_deltas.insert(reg.clone(), (old_v, val));
+                prev_regs.insert(reg.clone(), val);
+            }
+            let mut mem_writes = Vec::new();
+            let mut mem_reads = Vec::new();
+            if let (Some(addr), Some(val)) = (ev.mem_addr, ev.mem_val) {
+                if ev.is_mem_write {
+                    mem_writes.push(TtdMemWrite {
+                        addr,
+                        old_bytes: vec![0; 8],
+                        new_bytes: val.to_le_bytes().to_vec(),
+                    });
+                } else {
+                    mem_reads.push(TtdMemRead {
+                        addr,
+                        bytes: val.to_le_bytes().to_vec(),
+                    });
+                }
+            }
+            events.push(TtdStepEvent {
+                seq: idx as u64,
+                tid: 1,
+                pc: ev.pc,
+                reg_deltas,
+                mem_writes,
+                mem_reads,
+                indirect_target: ev.branch_target.filter(|_| {
+                    ev.op.contains("tip")
+                        || ev.op.contains("ind")
+                        || trace.indirect_targets.iter().any(|&(s, _)| s == ev.pc)
+                }),
+                note: ev.insn_text.clone(),
+            });
+        }
+        Self {
+            trace_id: trace.trace_id.clone(),
+            architecture: trace.architecture,
+            initial_regs: trace.input_regs.clone(),
+            initial_memory: BTreeMap::new(),
+            events,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchHistoryHit {
+    pub seq: u64,
+    pub pc: u64,
+    pub addr: u64,
+    pub old_bytes: Vec<u8>,
+    pub new_bytes: Vec<u8>,
+}
+
+/// Deterministic Time-Travel Debugging session supporting forward/reverse step, continue,
+/// register/memory queries at any sequence point, and reverse watchpoint search.
+#[derive(Clone, Debug)]
+pub struct TimeTravelSession {
+    trace: TtdTrace,
+    cursor: usize, // points to the next unexecuted event (0..=events.len())
+    regs: BTreeMap<String, u64>,
+    memory: BTreeMap<u64, u8>,
+}
+
+impl TimeTravelSession {
+    pub fn new(trace: TtdTrace) -> Self {
+        let regs = trace.initial_regs.clone();
+        let mut memory = BTreeMap::new();
+        for (&base, bytes) in &trace.initial_memory {
+            for (off, &b) in bytes.iter().enumerate() {
+                memory.insert(base.wrapping_add(off as u64), b);
+            }
+        }
+        Self {
+            trace,
+            cursor: 0,
+            regs,
+            memory,
+        }
+    }
+
+    pub fn trace(&self) -> &TtdTrace {
+        &self.trace
+    }
+
+    pub fn current_seq(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn total_events(&self) -> usize {
+        self.trace.events.len()
+    }
+
+    pub fn current_pc(&self) -> u64 {
+        if self.cursor < self.trace.events.len() {
+            self.trace.events[self.cursor].pc
+        } else {
+            self.trace.events.last().map(|e| e.pc).unwrap_or(0)
+        }
+    }
+
+    pub fn registers(&self) -> &BTreeMap<String, u64> {
+        &self.regs
+    }
+
+    pub fn read_memory(&self, addr: u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|off| {
+                self.memory
+                    .get(&addr.wrapping_add(off as u64))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    /// Execute one event forward.
+    pub fn step_forward(&mut self) -> Result<usize, String> {
+        if self.cursor >= self.trace.events.len() {
+            return Err("Already at end of time-travel trace.".into());
+        }
+        let ev = &self.trace.events[self.cursor];
+        for (reg, &(_, new_val)) in &ev.reg_deltas {
+            self.regs.insert(reg.clone(), new_val);
+        }
+        for w in &ev.mem_writes {
+            for (off, &b) in w.new_bytes.iter().enumerate() {
+                self.memory.insert(w.addr.wrapping_add(off as u64), b);
+            }
+        }
+        self.cursor += 1;
+        Ok(self.cursor)
+    }
+
+    /// Rewind exactly one event backward, restoring previous registers & overwritten memory bytes.
+    pub fn reverse_step(&mut self) -> Result<usize, String> {
+        if self.cursor == 0 {
+            return Err("Already at start of time-travel trace (seq 0).".into());
+        }
+        self.cursor -= 1;
+        let ev = &self.trace.events[self.cursor];
+        for (reg, &(old_val, _)) in &ev.reg_deltas {
+            self.regs.insert(reg.clone(), old_val);
+        }
+        for w in ev.mem_writes.iter().rev() {
+            for (off, &b) in w.old_bytes.iter().enumerate() {
+                self.memory.insert(w.addr.wrapping_add(off as u64), b);
+            }
+        }
+        Ok(self.cursor)
+    }
+
+    pub fn seek(&mut self, target_seq: usize) -> Result<usize, String> {
+        if target_seq > self.trace.events.len() {
+            return Err(format!(
+                "Target sequence {target_seq} exceeds trace length {}.",
+                self.trace.events.len()
+            ));
+        }
+        while self.cursor < target_seq {
+            self.step_forward()?;
+        }
+        while self.cursor > target_seq {
+            self.reverse_step()?;
+        }
+        Ok(self.cursor)
+    }
+
+    pub fn continue_forward(&mut self, breakpoints: &[u64]) -> usize {
+        while self.cursor < self.trace.events.len() {
+            if self.step_forward().is_err() {
+                break;
+            }
+            if self.cursor < self.trace.events.len()
+                && breakpoints.contains(&self.trace.events[self.cursor].pc)
+            {
+                break;
+            }
+        }
+        self.cursor
+    }
+
+    pub fn reverse_continue(&mut self, breakpoints: &[u64]) -> usize {
+        while self.cursor > 0 {
+            if self.reverse_step().is_err() {
+                break;
+            }
+            if breakpoints.contains(&self.current_pc()) {
+                break;
+            }
+        }
+        self.cursor
+    }
+
+    /// Return every write touching `[addr, addr + size)` across the entire timeline.
+    pub fn watch_history(&self, addr: u64, size: u64) -> Vec<WatchHistoryHit> {
+        let end = addr.saturating_add(size.max(1));
+        let mut hits = Vec::new();
+        for ev in &self.trace.events {
+            for w in &ev.mem_writes {
+                let w_end = w.addr.saturating_add(w.new_bytes.len().max(1) as u64);
+                if w.addr < end && w_end > addr {
+                    hits.push(WatchHistoryHit {
+                        seq: ev.seq,
+                        pc: ev.pc,
+                        addr: w.addr,
+                        old_bytes: w.old_bytes.clone(),
+                        new_bytes: w.new_bytes.clone(),
+                    });
+                }
+            }
+        }
+        hits
+    }
+
+    /// Jump backward to the most recent write touching `[addr, addr + size)` before `current_seq`.
+    pub fn reverse_watchpoint(
+        &mut self,
+        addr: u64,
+        size: u64,
+    ) -> Result<Option<WatchHistoryHit>, String> {
+        let hits = self.watch_history(addr, size);
+        let target = hits.into_iter().rfind(|h| (h.seq as usize) < self.cursor);
+        if let Some(hit) = target {
+            self.seek(hit.seq as usize)?;
+            Ok(Some(hit))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Project recorded indirect branch targets and written printable strings into a [`DynamicFeedbackBundle`].
+    pub fn to_dynamic_feedback(&self, analysis: Option<&Analysis>) -> DynamicFeedbackBundle {
+        let mut recs = Vec::new();
+        for ev in &self.trace.events {
+            if let Some(target) = ev.indirect_target {
+                recs.push(ProbeEventRecord {
+                    event_kind: ProbeEventKind::IndirectCall,
+                    seq: ev.seq,
+                    timestamp_ns: 0,
+                    tid: ev.tid,
+                    hook_id: 0,
+                    pc: ev.pc,
+                    ret_addr: 0,
+                    indirect_target: target,
+                    ret_val: 0,
+                    args: [0; 8],
+                    payload: Vec::new(),
+                });
+            }
+            for w in &ev.mem_writes {
+                if w.new_bytes
+                    .iter()
+                    .filter(|&&b| (0x20..=0x7E).contains(&b))
+                    .count()
+                    >= 4
+                {
+                    recs.push(ProbeEventRecord {
+                        event_kind: ProbeEventKind::DecryptedBuffer,
+                        seq: ev.seq,
+                        timestamp_ns: 0,
+                        tid: ev.tid,
+                        hook_id: 0,
+                        pc: ev.pc,
+                        ret_addr: 0,
+                        indirect_target: 0,
+                        ret_val: 0,
+                        args: [0; 8],
+                        payload: w.new_bytes.clone(),
+                    });
+                }
+            }
+        }
+        aggregate_probe_feedback(&recs, analysis)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intel_pt_and_coresight_etmv4_decoders_and_time_travel_playback() {
+        let pt_raw = encode_intel_pt_sample(0x40_1000, &[true, false, true], 0x40_2200);
+        let pt_pkts = decode_intel_pt(&pt_raw).unwrap();
+        assert!(pt_pkts.iter().any(|p| matches!(p, PtPacket::Psb)));
+        assert!(
+            pt_pkts
+                .iter()
+                .any(|p| matches!(p, PtPacket::TipPge { ip: 0x40_1000 }))
+        );
+        assert!(
+            pt_pkts
+                .iter()
+                .any(|p| matches!(p, PtPacket::Tip { ip: 0x40_2200 }))
+        );
+        let pt_trace = reconstruct_pt_trace(&pt_pkts, None, "pt_1");
+        assert_eq!(pt_trace.indirect_targets, vec![(0x40_1024, 0x40_2200)]);
+
+        let etm_raw = encode_etmv4_sample(0x80_0000, &[true, true, false], 0x80_0400);
+        let etm_pkts = decode_coresight_etmv4(&etm_raw).unwrap();
+        assert!(etm_pkts.iter().any(|p| matches!(p, Etmv4Packet::ASync)));
+        let etm_trace = reconstruct_etmv4_trace(&etm_pkts, "etm_1");
+        assert!(etm_trace.events.len() >= 5);
+
+        // Time-travel reverse-step, reverse-continue, watchpoint history, and HZTT round-trip
+        let mut init_regs = BTreeMap::new();
+        init_regs.insert("rax".into(), 10);
+        let mut init_mem = BTreeMap::new();
+        init_mem.insert(0x50_0000u64, vec![0x11, 0x22, 0x33, 0x44]);
+
+        let ttd = TtdTrace {
+            trace_id: "ttd_demo".into(),
+            architecture: Architecture::X86_64,
+            initial_regs: init_regs,
+            initial_memory: init_mem,
+            events: vec![
+                TtdStepEvent {
+                    seq: 0,
+                    tid: 1,
+                    pc: 0x40_1000,
+                    reg_deltas: BTreeMap::from([("rax".into(), (10, 20))]),
+                    mem_writes: vec![],
+                    mem_reads: vec![],
+                    indirect_target: None,
+                    note: None,
+                },
+                TtdStepEvent {
+                    seq: 1,
+                    tid: 1,
+                    pc: 0x40_1004,
+                    reg_deltas: BTreeMap::new(),
+                    mem_writes: vec![TtdMemWrite {
+                        addr: 0x50_0000,
+                        old_bytes: vec![0x11, 0x22, 0x33, 0x44],
+                        new_bytes: b"ZEUS".to_vec(),
+                    }],
+                    mem_reads: vec![],
+                    indirect_target: Some(0x40_2000),
+                    note: None,
+                },
+                TtdStepEvent {
+                    seq: 2,
+                    tid: 1,
+                    pc: 0x40_1008,
+                    reg_deltas: BTreeMap::from([("rax".into(), (20, 99))]),
+                    mem_writes: vec![],
+                    mem_reads: vec![],
+                    indirect_target: None,
+                    note: None,
+                },
+            ],
+        };
+        let hztt = ttd.encode_hztt().unwrap();
+        let ttd2 = TtdTrace::decode_hztt(&hztt).unwrap();
+        assert_eq!(ttd, ttd2);
+
+        let mut sess = TimeTravelSession::new(ttd2);
+        assert_eq!(sess.continue_forward(&[]), 3);
+        assert_eq!(sess.registers().get("rax").copied(), Some(99));
+        assert_eq!(sess.read_memory(0x50_0000, 4), b"ZEUS");
+
+        // Reverse watchpoint jumps back to write at seq 1 and restores old memory bytes!
+        let hit = sess.reverse_watchpoint(0x50_0000, 4).unwrap().unwrap();
+        assert_eq!(hit.seq, 1);
+        assert_eq!(sess.read_memory(0x50_0000, 4), vec![0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(sess.registers().get("rax").copied(), Some(20));
+
+        // Reverse continue to breakpoint at 0x40_1000
+        assert_eq!(sess.reverse_continue(&[0x40_1000]), 0);
+        assert_eq!(sess.registers().get("rax").copied(), Some(10));
+    }
+}

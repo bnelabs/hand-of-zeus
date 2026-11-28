@@ -33,6 +33,9 @@ pub const WORKSPACE_STUBS_KEY: &str = "workspace_stub_redirects_v1";
 pub const WORKSPACE_BRIDGES_KEY: &str = "workspace_managed_bridges_v1";
 pub const WORKSPACE_TRACES_KEY: &str = "workspace_m14_traces_v1";
 pub const WORKSPACE_DEOBF_KEY: &str = "workspace_m14_deobf_v1";
+pub const WORKSPACE_DYNAMIC_FEEDBACK_KEY: &str = "workspace_m15_dynamic_v1";
+pub const WORKSPACE_DUMPS_KEY: &str = "workspace_m15_dumps_v1";
+pub const WORKSPACE_TTD_KEY: &str = "workspace_m15_ttd_v1";
 
 const DEFAULT_REBASE_START: u64 = 0x2_0000_0000;
 const REBASE_ALIGN: u64 = 0x1_0000;
@@ -83,6 +86,9 @@ pub struct Workspace {
     pub search_dirs: Vec<PathBuf>,
     pub m14_traces: Vec<serde_json::Value>,
     pub m14_deobf_overlays: BTreeMap<u64, serde_json::Value>,
+    pub m15_dynamic_feedback: serde_json::Value,
+    pub m15_dumps: Vec<serde_json::Value>,
+    pub m15_ttd_traces: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,6 +157,9 @@ impl Workspace {
             search_dirs: Vec::new(),
             m14_traces: Vec::new(),
             m14_deobf_overlays: BTreeMap::new(),
+            m15_dynamic_feedback: serde_json::Value::Null,
+            m15_dumps: Vec::new(),
+            m15_ttd_traces: Vec::new(),
         };
         ws.auto_register_managed_from_image(1, &name, &origin);
         ws.link_managed_native_bridges(&[]);
@@ -1939,6 +1948,20 @@ impl Workspace {
                 serde_json::to_string(&self.m14_deobf_overlays).map_err(|e| e.to_string())?;
             db.set_kv(WORKSPACE_DEOBF_KEY, Some(&deobf_json))?;
         }
+        if !self.m15_dynamic_feedback.is_null() {
+            let dyn_json =
+                serde_json::to_string(&self.m15_dynamic_feedback).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_DYNAMIC_FEEDBACK_KEY, Some(&dyn_json))?;
+        }
+        if !self.m15_dumps.is_empty() {
+            let dumps_json = serde_json::to_string(&self.m15_dumps).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_DUMPS_KEY, Some(&dumps_json))?;
+        }
+        if !self.m15_ttd_traces.is_empty() {
+            let ttd_json =
+                serde_json::to_string(&self.m15_ttd_traces).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_TTD_KEY, Some(&ttd_json))?;
+        }
         Ok(())
     }
 
@@ -2125,6 +2148,21 @@ impl Workspace {
             let overlays: BTreeMap<u64, serde_json::Value> = serde_json::from_str(&raw_deobf)
                 .map_err(|e| format!("Corrupt workspace M14 deobf overlays in .zeusdb: {e}"))?;
             self.m14_deobf_overlays = overlays;
+        }
+        if let Some(raw_dyn) = db.get_kv(WORKSPACE_DYNAMIC_FEEDBACK_KEY)? {
+            let dyn_val: serde_json::Value = serde_json::from_str(&raw_dyn)
+                .map_err(|e| format!("Corrupt workspace M15 dynamic feedback in .zeusdb: {e}"))?;
+            self.m15_dynamic_feedback = dyn_val;
+        }
+        if let Some(raw_dumps) = db.get_kv(WORKSPACE_DUMPS_KEY)? {
+            let dumps: Vec<serde_json::Value> = serde_json::from_str(&raw_dumps)
+                .map_err(|e| format!("Corrupt workspace M15 dumps in .zeusdb: {e}"))?;
+            self.m15_dumps = dumps;
+        }
+        if let Some(raw_ttd) = db.get_kv(WORKSPACE_TTD_KEY)? {
+            let ttd: Vec<serde_json::Value> = serde_json::from_str(&raw_ttd)
+                .map_err(|e| format!("Corrupt workspace M15 TTD traces in .zeusdb: {e}"))?;
+            self.m15_ttd_traces = ttd;
         }
         Ok(Some(manifest))
     }

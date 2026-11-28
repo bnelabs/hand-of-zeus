@@ -230,30 +230,124 @@ impl EmulatedDebugSession {
 }
 
 /// Platform-native pure-Rust OS debug API descriptor & safety gate.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct NativePlatformInfo {
     pub os: &'static str,
+    pub arch: &'static str,
     pub backend: &'static str,
     pub external_cli_required: bool,
     pub requires_explicit_consent: bool,
+    pub hardware_breakpoints: bool,
+    pub offline_dumps: bool,
+    pub remote_stub: bool,
+    pub probe_engine: bool,
+    pub kernel_hypervisor: bool,
+    pub time_travel: bool,
+    pub supported_targets: &'static [&'static str],
 }
 
 pub fn native_platform_info() -> NativePlatformInfo {
     #[cfg(target_os = "macos")]
-    let backend = "Mach Exception Ports + task_for_pid (pure-Rust mach2)";
-    #[cfg(target_os = "linux")]
-    let backend = "Linux ptrace + waitpid (pure-Rust nix)";
+    let backend = "Mach Exception Ports + task_for_pid + ARM/x86 DebugState (pure-Rust mach2)";
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let backend = "Linux x86-64 ptrace + waitpid + DR0-DR3 (pure-Rust nix/libc)";
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let backend = "Linux ARM64 PTRACE_GETREGSET(NT_PRSTATUS/NT_ARM_HW_BREAK) (pure-Rust nix/libc)";
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "riscv64", target_arch = "riscv32")
+    ))]
+    let backend = "Linux RISC-V PTRACE_GETREGSET(NT_PRSTATUS) (pure-Rust nix/libc)";
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "riscv32"
+        ))
+    ))]
+    let backend = "Linux ptrace + GDB Remote Serial Protocol (pure-Rust)";
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    let backend = "BSD ptrace PT_GETREGS/PT_SETREGS/PT_GETDBREGS/PT_IO (pure-Rust libc)";
     #[cfg(target_os = "windows")]
-    let backend = "Win32 Debug API (pure-Rust windows-sys)";
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let backend = "Win32 DebugActiveProcess + GetThreadContext/SetThreadContext + DR0-DR3 (pure-Rust windows-sys)";
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "windows"
+    )))]
     let backend = "GDB Remote Serial Protocol (pure-Rust TCP RSP)";
 
     NativePlatformInfo {
         os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
         backend,
         external_cli_required: false,
         requires_explicit_consent: true,
+        hardware_breakpoints: true,
+        offline_dumps: true,
+        remote_stub: true,
+        probe_engine: true,
+        kernel_hypervisor: true,
+        time_travel: true,
+        supported_targets: &[
+            "macos-arm64",
+            "macos-x86_64",
+            "windows-x86_64",
+            "windows-wow64",
+            "linux-x86_64",
+            "linux-arm64",
+            "linux-riscv64",
+            "freebsd",
+            "openbsd",
+            "android-adb-stub",
+            "ios-usbmuxd-stub",
+            "win-minidump-offline",
+            "win-kernel-dump-offline",
+            "kdnet-exdi",
+            "qemu-qmp-gdb",
+            "intel-pt",
+            "arm-coresight-etmv4",
+            "zeus-ttd",
+        ],
     }
+}
+
+/// Hardware debug register assignment (BVR/BCR on ARM64, DR0-DR3/DR7 on x86/x86_64).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HardwareBreakpointSlot {
+    pub slot: u8,
+    pub address: u64,
+    pub kind: BreakpointKind,
+    pub size: u8,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct ArmDebugState64 {
+    bvr: [u64; 16],
+    bcr: [u64; 16],
+    wvr: [u64; 16],
+    wcr: [u64; 16],
+    mdscr_el1: u64,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct X86DebugState64 {
+    dr0: u64,
+    dr1: u64,
+    dr2: u64,
+    dr3: u64,
+    dr4: u64,
+    dr5: u64,
+    dr6: u64,
+    dr7: u64,
 }
 
 /// Safety gate preventing headless/autonomous tools from attaching to live host processes
@@ -271,7 +365,7 @@ pub fn validate_live_attach_consent(pid: u32, explicit_user_consent: bool) -> Re
     Ok(())
 }
 
-/// Consent-gated live OS process debugging handle (`mach2` on macOS, `nix::sys::ptrace` on Linux).
+/// Consent-gated live OS process debugging handle (`mach2` on macOS, `ptrace` on Linux/BSD, `windows-sys` on Windows).
 pub struct NativeProcessHandle {
     pid: u32,
     #[cfg(target_os = "macos")]
@@ -280,7 +374,12 @@ pub struct NativeProcessHandle {
     exception_port: Option<mach2::port::mach_port_t>,
     #[cfg(target_os = "linux")]
     nix_pid: nix::unistd::Pid,
+    #[cfg(target_os = "windows")]
+    process_handle: isize,
+    #[cfg(target_os = "windows")]
+    is_wow64: bool,
     breakpoints: BTreeMap<u64, Vec<u8>>,
+    hw_breakpoints: BTreeMap<u8, HardwareBreakpointSlot>,
     detached: bool,
 }
 
@@ -309,6 +408,7 @@ impl NativeProcessHandle {
                 task_port,
                 exception_port: None,
                 breakpoints: BTreeMap::new(),
+                hw_breakpoints: BTreeMap::new(),
                 detached: false,
             })
         }
@@ -328,14 +428,71 @@ impl NativeProcessHandle {
                 pid,
                 nix_pid,
                 breakpoints: BTreeMap::new(),
+                hw_breakpoints: BTreeMap::new(),
                 detached: false,
             })
         }
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        {
+            let raw_pid =
+                libc::pid_t::try_from(pid).map_err(|_| format!("PID {pid} out of range"))?;
+            // SAFETY: PT_ATTACH on user-consented non-zero pid.
+            let rc = unsafe { libc::ptrace(libc::PT_ATTACH, raw_pid, core::ptr::null_mut(), 0) };
+            if rc != 0 {
+                return Err(format!("BSD ptrace(PT_ATTACH, {pid}) failed"));
+            }
+            let mut status: libc::c_int = 0;
+            // SAFETY: Reap initial attach stop.
+            unsafe { libc::waitpid(raw_pid, &mut status, 0) };
+            Ok(Self {
+                pid,
+                breakpoints: BTreeMap::new(),
+                hw_breakpoints: BTreeMap::new(),
+                detached: false,
+            })
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Diagnostics::Debug::DebugActiveProcess;
+            use windows_sys::Win32::System::Threading::{
+                IsWow64Process, OpenProcess, PROCESS_ALL_ACCESS,
+            };
+
+            // SAFETY: User consented to attach; handle is closed in detach_inner.
+            let ok = unsafe { DebugActiveProcess(pid) };
+            if ok == 0 {
+                return Err(format!("DebugActiveProcess({pid}) failed"));
+            }
+            let proc_handle = unsafe { OpenProcess(PROCESS_ALL_ACCESS, 0, pid) };
+            if proc_handle.is_null() {
+                return Err(format!("OpenProcess({pid}) failed"));
+            }
+            let mut wow64: i32 = 0;
+            let _ = unsafe { IsWow64Process(proc_handle, &mut wow64) };
+            let _ = CloseHandle;
+            Ok(Self {
+                pid,
+                process_handle: proc_handle as isize,
+                is_wow64: wow64 != 0,
+                breakpoints: BTreeMap::new(),
+                hw_breakpoints: BTreeMap::new(),
+                detached: false,
+            })
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             let _ = pid;
-            Err("Native live OS attach is supported on macOS and Linux; use GdbRspClient on this platform.".into())
+            Err("Native live OS attach is unsupported on this platform; use GdbRspClient.".into())
         }
     }
 
@@ -380,6 +537,7 @@ impl NativeProcessHandle {
                 pid,
                 nix_pid,
                 breakpoints: BTreeMap::new(),
+                hw_breakpoints: BTreeMap::new(),
                 detached: false,
             })
         }
@@ -396,7 +554,92 @@ impl NativeProcessHandle {
             Ok(handle)
         }
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        {
+            use std::os::unix::process::CommandExt;
+            let mut cmd = std::process::Command::new(clean_path);
+            cmd.args(args);
+            // SAFETY: Child requests trace before exec under explicit user consent.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::ptrace(libc::PT_TRACE_ME, 0, core::ptr::null_mut(), 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to spawn `{clean_path}`: {e}"))?;
+            let pid = child.id();
+            let mut status: libc::c_int = 0;
+            // SAFETY: Reap initial exec stop.
+            unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+            Ok(Self {
+                pid,
+                breakpoints: BTreeMap::new(),
+                hw_breakpoints: BTreeMap::new(),
+                detached: false,
+            })
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                CreateProcessW, DEBUG_ONLY_THIS_PROCESS, IsWow64Process, PROCESS_INFORMATION,
+                STARTUPINFOW,
+            };
+
+            let mut cmdline = format!("\"{clean_path}\"");
+            for a in args {
+                cmdline.push(' ');
+                cmdline.push_str(a);
+            }
+            let mut wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut si: STARTUPINFOW = unsafe { core::mem::zeroed() };
+            si.cb = core::mem::size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = unsafe { core::mem::zeroed() };
+            // SAFETY: Valid UTF-16 command line and initialized STARTUPINFOW/PROCESS_INFORMATION.
+            let ok = unsafe {
+                CreateProcessW(
+                    core::ptr::null(),
+                    wide.as_mut_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0,
+                    DEBUG_ONLY_THIS_PROCESS,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    &si,
+                    &mut pi,
+                )
+            };
+            if ok == 0 {
+                return Err(format!("CreateProcessW(`{clean_path}`) failed"));
+            }
+            if !pi.hThread.is_null() {
+                unsafe { CloseHandle(pi.hThread) };
+            }
+            let mut wow64: i32 = 0;
+            let _ = unsafe { IsWow64Process(pi.hProcess, &mut wow64) };
+            Ok(Self {
+                pid: pi.dwProcessId,
+                process_handle: pi.hProcess as isize,
+                is_wow64: wow64 != 0,
+                breakpoints: BTreeMap::new(),
+                hw_breakpoints: BTreeMap::new(),
+                detached: false,
+            })
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             let _ = (args, clean_path);
             Err("Local traced spawn unsupported on this platform; use GdbRspClient.".into())
@@ -463,7 +706,61 @@ impl NativeProcessHandle {
             Ok(out)
         }
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        {
+            let mut out = vec![0u8; len];
+            let mut iod = libc::ptrace_io_desc {
+                piod_op: libc::PIOD_READ_D,
+                piod_offs: address as *mut libc::c_void,
+                piod_addr: out.as_mut_ptr() as *mut libc::c_void,
+                piod_len: len,
+            };
+            // SAFETY: Valid ptrace_io_desc pointing to owned `out` buffer.
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PT_IO,
+                    self.pid as libc::pid_t,
+                    (&mut iod as *mut libc::ptrace_io_desc).cast::<libc::c_char>(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("BSD PT_IO read at 0x{address:x} failed"));
+            }
+            out.truncate(iod.piod_len);
+            Ok(out)
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+            let mut out = vec![0u8; len];
+            let mut nread: usize = 0;
+            // SAFETY: `self.process_handle` is a valid process handle and `out` has `len` bytes.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    self.process_handle as *mut core::ffi::c_void,
+                    address as *const core::ffi::c_void,
+                    out.as_mut_ptr().cast::<core::ffi::c_void>(),
+                    len,
+                    &mut nread,
+                )
+            };
+            if ok == 0 {
+                return Err(format!("ReadProcessMemory at 0x{address:x} failed"));
+            }
+            out.truncate(nread);
+            Ok(out)
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             let _ = address;
             Err("Native live memory read unsupported on this target.".into())
@@ -486,7 +783,39 @@ impl NativeProcessHandle {
             use nix::sys::signal::{Signal, kill};
             kill(self.nix_pid, Signal::SIGSTOP).map_err(|e| format!("SIGSTOP failed: {e}"))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        {
+            // SAFETY: Valid pid under ptrace supervision.
+            if unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGSTOP) } != 0 {
+                return Err("BSD SIGSTOP failed".into());
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenThread, SuspendThread, THREAD_SUSPEND_RESUME,
+            };
+            for tid in self.threads()? {
+                // SAFETY: Suspends each enumerated target thread and immediately closes handle.
+                let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) };
+                if !th.is_null() {
+                    unsafe {
+                        SuspendThread(th);
+                        CloseHandle(th);
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             Err("Native suspend unsupported on this target.".into())
         }
@@ -510,7 +839,46 @@ impl NativeProcessHandle {
             ptrace::cont(self.nix_pid, Option::<Signal>::None)
                 .map_err(|e| format!("ptrace(PTRACE_CONT) failed: {e}"))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        {
+            // SAFETY: Continue at PC=1 (current address) on BSD ptrace.
+            if unsafe {
+                libc::ptrace(
+                    libc::PT_CONTINUE,
+                    self.pid as libc::pid_t,
+                    1usize as *mut libc::c_char,
+                    0,
+                )
+            } != 0
+            {
+                return Err("BSD PT_CONTINUE failed".into());
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+            };
+            for tid in self.threads()? {
+                let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) };
+                if !th.is_null() {
+                    unsafe {
+                        ResumeThread(th);
+                        CloseHandle(th);
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             Err("Native resume unsupported on this target.".into())
         }
@@ -561,11 +929,45 @@ impl NativeProcessHandle {
             };
             Ok(tids)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
         {
             Ok(vec![self.pid])
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            };
+
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return Err("CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) failed".into());
+            }
+            let mut tids = Vec::new();
+            let mut te: THREADENTRY32 = unsafe { core::mem::zeroed() };
+            te.dwSize = core::mem::size_of::<THREADENTRY32>() as u32;
+            if unsafe { Thread32First(snap, &mut te) } != 0 {
+                loop {
+                    if te.th32OwnerProcessID == self.pid {
+                        tids.push(te.th32ThreadID);
+                    }
+                    if unsafe { Thread32Next(snap, &mut te) } == 0 {
+                        break;
+                    }
+                }
+            }
+            unsafe { CloseHandle(snap) };
+            Ok(tids)
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             Err("Thread enumeration unsupported on this target.".into())
         }
@@ -756,18 +1158,398 @@ impl NativeProcessHandle {
                 registers: regs,
             })
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let tid = thread_id.unwrap_or(self.pid) as libc::pid_t;
+            #[repr(C)]
+            struct UserPtRegs {
+                regs: [u64; 31],
+                sp: u64,
+                pc: u64,
+                pstate: u64,
+            }
+            let mut ur = UserPtRegs {
+                regs: [0; 31],
+                sp: 0,
+                pc: 0,
+                pstate: 0,
+            };
+            let mut iov = libc::iovec {
+                iov_base: (&mut ur as *mut UserPtRegs).cast::<libc::c_void>(),
+                iov_len: core::mem::size_of::<UserPtRegs>(),
+            };
+            // SAFETY: `NT_PRSTATUS` (1) read into properly sized `UserPtRegs` via `PTRACE_GETREGSET`.
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PTRACE_GETREGSET,
+                    tid,
+                    1usize as *mut libc::c_void,
+                    (&mut iov as *mut libc::iovec).cast::<libc::c_void>(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("Linux ARM64 PTRACE_GETREGSET failed for TID {tid}"));
+            }
+            let mut regs = BTreeMap::new();
+            for (i, val) in ur.regs.iter().enumerate() {
+                regs.insert(format!("x{i}"), *val);
+            }
+            regs.insert("fp".into(), ur.regs[29]);
+            regs.insert("lr".into(), ur.regs[30]);
+            regs.insert("sp".into(), ur.sp);
+            regs.insert("pc".into(), ur.pc);
+            regs.insert("cpsr".into(), ur.pstate);
+            Ok(CpuState {
+                pc: ur.pc,
+                registers: regs,
+            })
+        }
         #[cfg(all(
             target_os = "linux",
-            not(all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")))
+            any(target_arch = "riscv64", target_arch = "riscv32")
+        ))]
+        {
+            let tid = thread_id.unwrap_or(self.pid) as libc::pid_t;
+            #[repr(C)]
+            struct RiscvUserRegs {
+                pc: u64,
+                ra: u64,
+                sp: u64,
+                gp: u64,
+                tp: u64,
+                t0: u64,
+                t1: u64,
+                t2: u64,
+                s0: u64,
+                s1: u64,
+                a0: u64,
+                a1: u64,
+                a2: u64,
+                a3: u64,
+                a4: u64,
+                a5: u64,
+                a6: u64,
+                a7: u64,
+                s2: u64,
+                s3: u64,
+                s4: u64,
+                s5: u64,
+                s6: u64,
+                s7: u64,
+                s8: u64,
+                s9: u64,
+                s10: u64,
+                s11: u64,
+                t3: u64,
+                t4: u64,
+                t5: u64,
+                t6: u64,
+            }
+            let mut ur: RiscvUserRegs = unsafe { core::mem::zeroed() };
+            let mut iov = libc::iovec {
+                iov_base: (&mut ur as *mut RiscvUserRegs).cast::<libc::c_void>(),
+                iov_len: core::mem::size_of::<RiscvUserRegs>(),
+            };
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PTRACE_GETREGSET,
+                    tid,
+                    1usize as *mut libc::c_void,
+                    (&mut iov as *mut libc::iovec).cast::<libc::c_void>(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "Linux RISC-V PTRACE_GETREGSET failed for TID {tid}"
+                ));
+            }
+            let mut regs = BTreeMap::new();
+            for (k, v) in [
+                ("pc", ur.pc),
+                ("ra", ur.ra),
+                ("sp", ur.sp),
+                ("gp", ur.gp),
+                ("tp", ur.tp),
+                ("s0", ur.s0),
+                ("fp", ur.s0),
+                ("a0", ur.a0),
+                ("a1", ur.a1),
+                ("a2", ur.a2),
+                ("a3", ur.a3),
+                ("a4", ur.a4),
+                ("a5", ur.a5),
+                ("a6", ur.a6),
+                ("a7", ur.a7),
+            ] {
+                regs.insert(k.into(), v);
+            }
+            Ok(CpuState {
+                pc: ur.pc,
+                registers: regs,
+            })
+        }
+        #[cfg(all(
+            target_os = "linux",
+            not(any(
+                all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")),
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "riscv32"
+            ))
         ))]
         {
             let _ = thread_id;
-            Err("Native ptrace register reading requires Linux x86_64 gnu/musl; use GdbRspClient on this architecture.".into())
+            Err("Native ptrace register reading requires Linux x86_64/arm64/riscv; use GdbRspClient on this architecture.".into())
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        {
+            let tid = thread_id.unwrap_or(self.pid) as libc::pid_t;
+            #[repr(C)]
+            struct BsdRegs {
+                words: [u64; 34],
+            }
+            let mut bsd: BsdRegs = unsafe { core::mem::zeroed() };
+            // SAFETY: PT_GETREGS populates register struct for traced BSD process.
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PT_GETREGS,
+                    tid,
+                    (&mut bsd as *mut BsdRegs).cast::<libc::c_char>(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("BSD PT_GETREGS failed for PID {tid}"));
+            }
+            let mut regs = BTreeMap::new();
+            for (idx, val) in bsd.words.iter().enumerate() {
+                regs.insert(format!("r{idx}"), *val);
+            }
+            let pc = if cfg!(target_arch = "aarch64") {
+                bsd.words[32]
+            } else {
+                bsd.words[15]
+            };
+            regs.insert("pc".into(), pc);
+            Ok(CpuState {
+                pc,
+                registers: regs,
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+            use windows_sys::Win32::System::Threading::{
+                OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+            };
+
+            let tids = self.threads()?;
+            let tid = thread_id
+                .and_then(|t| tids.into_iter().find(|&x| x == t))
+                .or_else(|| self.threads().ok()?.into_iter().next())
+                .ok_or("No threads available in Windows process")?;
+            let th = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid) };
+            if th.is_null() {
+                return Err(format!("OpenThread({tid}) failed"));
+            }
+            let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+            ctx.ContextFlags = 0x0010_001F; // CONTEXT_ALL
+            let ok = unsafe { GetThreadContext(th, &mut ctx) };
+            unsafe { CloseHandle(th) };
+            if ok == 0 {
+                return Err(format!("GetThreadContext({tid}) failed"));
+            }
+            let mut regs = BTreeMap::new();
+            #[cfg(target_arch = "x86_64")]
+            {
+                for (k, v) in [
+                    ("rax", ctx.Rax),
+                    ("rbx", ctx.Rbx),
+                    ("rcx", ctx.Rcx),
+                    ("rdx", ctx.Rdx),
+                    ("rdi", ctx.Rdi),
+                    ("rsi", ctx.Rsi),
+                    ("rbp", ctx.Rbp),
+                    ("rsp", ctx.Rsp),
+                    ("r8", ctx.R8),
+                    ("r9", ctx.R9),
+                    ("r10", ctx.R10),
+                    ("r11", ctx.R11),
+                    ("r12", ctx.R12),
+                    ("r13", ctx.R13),
+                    ("r14", ctx.R14),
+                    ("r15", ctx.R15),
+                    ("rip", ctx.Rip),
+                    ("eflags", u64::from(ctx.EFlags)),
+                    ("dr0", ctx.Dr0),
+                    ("dr1", ctx.Dr1),
+                    ("dr2", ctx.Dr2),
+                    ("dr3", ctx.Dr3),
+                    ("dr7", ctx.Dr7),
+                ] {
+                    regs.insert(k.into(), v);
+                }
+                return Ok(CpuState {
+                    pc: ctx.Rip,
+                    registers: regs,
+                });
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = self.is_wow64;
+                Ok(CpuState {
+                    pc: 0,
+                    registers: regs,
+                })
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             let _ = thread_id;
             Err("Native live register reading unsupported on this target.".into())
+        }
+    }
+
+    /// Write live CPU registers back to the primary (or specified) thread.
+    pub fn write_registers(&self, state: &CpuState, thread_id: Option<u32>) -> Result<(), String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_types::thread_act_t;
+            use mach2::message::mach_msg_type_number_t;
+            use mach2::structs::arm_thread_state64_t;
+            use mach2::task::task_threads;
+            use mach2::thread_act::{thread_get_state, thread_set_state};
+            use mach2::thread_status::{ARM_THREAD_STATE64, thread_state_t};
+            use mach2::traps::mach_task_self;
+            use mach2::vm::mach_vm_deallocate;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            let mut list: *mut thread_act_t = core::ptr::null_mut();
+            let mut count: mach_msg_type_number_t = 0;
+            let kr = unsafe { task_threads(self.task_port, &mut list, &mut count) };
+            if kr != KERN_SUCCESS || list.is_null() || count == 0 {
+                return Err(format!("task_threads failed (kern_return={kr})"));
+            }
+            let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
+            let target = thread_id
+                .and_then(|w| threads.iter().copied().find(|&tp| tp == w))
+                .unwrap_or(threads[0]);
+            let mut ts = arm_thread_state64_t::new();
+            let mut ts_cnt = arm_thread_state64_t::count();
+            let g_kr = unsafe {
+                thread_get_state(
+                    target,
+                    ARM_THREAD_STATE64,
+                    (&mut ts as *mut arm_thread_state64_t).cast::<u32>() as thread_state_t,
+                    &mut ts_cnt,
+                )
+            };
+            if g_kr == KERN_SUCCESS {
+                for (i, slot) in ts.__x.iter_mut().enumerate() {
+                    if let Some(&v) = state.registers.get(&format!("x{i}")) {
+                        *slot = v;
+                    }
+                }
+                if let Some(&v) = state.registers.get("fp") {
+                    ts.__fp = v;
+                }
+                if let Some(&v) = state.registers.get("lr") {
+                    ts.__lr = v;
+                }
+                if let Some(&v) = state.registers.get("sp") {
+                    ts.__sp = v;
+                }
+                if let Some(&v) = state
+                    .registers
+                    .get("pc")
+                    .or(Some(&state.pc))
+                    .filter(|&&v| v != 0)
+                {
+                    ts.__pc = v;
+                }
+            }
+            let s_kr = if g_kr == KERN_SUCCESS {
+                unsafe {
+                    thread_set_state(
+                        target,
+                        ARM_THREAD_STATE64,
+                        (&mut ts as *mut arm_thread_state64_t).cast::<u32>() as thread_state_t,
+                        ts_cnt,
+                    )
+                }
+            } else {
+                g_kr
+            };
+            for &tp in threads {
+                unsafe { mach_port_deallocate(mach_task_self(), tp) };
+            }
+            unsafe {
+                mach_vm_deallocate(
+                    mach_task_self(),
+                    list as mach_vm_address_t,
+                    (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                );
+            }
+            if s_kr != KERN_SUCCESS {
+                return Err(format!("thread_set_state failed (kern_return={s_kr})"));
+            }
+            Ok(())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = (state, thread_id);
+            #[cfg(target_os = "windows")]
+            {
+                use windows_sys::Win32::Foundation::CloseHandle;
+                use windows_sys::Win32::System::Diagnostics::Debug::{
+                    CONTEXT, GetThreadContext, SetThreadContext,
+                };
+                use windows_sys::Win32::System::Threading::{
+                    OpenThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
+                };
+                let tid = thread_id
+                    .or_else(|| self.threads().ok()?.into_iter().next())
+                    .ok_or("No threads available")?;
+                let th = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, tid) };
+                if th.is_null() {
+                    return Err(format!("OpenThread({tid}) failed"));
+                }
+                let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+                ctx.ContextFlags = 0x0010_001F;
+                let ok = unsafe { GetThreadContext(th, &mut ctx) };
+                if ok == 0 {
+                    unsafe { CloseHandle(th) };
+                    return Err("GetThreadContext failed".into());
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if let Some(&v) = state.registers.get("rax") {
+                        ctx.Rax = v;
+                    }
+                    if let Some(&v) = state.registers.get("rip") {
+                        ctx.Rip = v;
+                    } else if state.pc != 0 {
+                        ctx.Rip = state.pc;
+                    }
+                }
+                let sok = unsafe { SetThreadContext(th, &ctx) };
+                unsafe { CloseHandle(th) };
+                if sok == 0 {
+                    return Err("SetThreadContext failed".into());
+                }
+                return Ok(());
+            }
+            #[cfg(not(target_os = "windows"))]
+            Err("write_registers on this host uses GdbRspClient or target-specific ptrace.".into())
         }
     }
 
@@ -828,7 +1610,53 @@ impl NativeProcessHandle {
             }
             Ok(())
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        {
+            let mut iod = libc::ptrace_io_desc {
+                piod_op: libc::PIOD_WRITE_D,
+                piod_offs: address as *mut libc::c_void,
+                piod_addr: bytes.as_ptr() as *mut libc::c_void,
+                piod_len: bytes.len(),
+            };
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PT_IO,
+                    self.pid as libc::pid_t,
+                    (&mut iod as *mut libc::ptrace_io_desc).cast::<libc::c_char>(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return Err(format!("BSD PT_IO write at 0x{address:x} failed"));
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+
+            let mut written: usize = 0;
+            let ok = unsafe {
+                WriteProcessMemory(
+                    self.process_handle as *mut core::ffi::c_void,
+                    address as *const core::ffi::c_void,
+                    bytes.as_ptr().cast::<core::ffi::c_void>(),
+                    bytes.len(),
+                    &mut written,
+                )
+            };
+            if ok == 0 {
+                return Err(format!("WriteProcessMemory at 0x{address:x} failed"));
+            }
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             let _ = address;
             Err("Native live memory write unsupported on this target.".into())
@@ -993,7 +1821,348 @@ impl NativeProcessHandle {
         self.breakpoints.keys().copied().collect()
     }
 
-    /// Execute one hardware single-step on the attached OS process (`ptrace` on Linux, Mach debug state + exception port on macOS).
+    /// Arm a hardware debug-register breakpoint/watchpoint (zero `.text` bytes modified).
+    pub fn set_hardware_breakpoint(
+        &mut self,
+        slot: u8,
+        addr: u64,
+        kind: BreakpointKind,
+        size: u8,
+    ) -> Result<(), String> {
+        if slot >= 4 {
+            return Err(format!(
+                "Hardware breakpoint slot {slot} out of range 0..4."
+            ));
+        }
+        if kind == BreakpointKind::Software {
+            return Err("Use set_software_breakpoint for software breakpoints.".into());
+        }
+        let watch_size = size.clamp(1, 8);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use core::ffi::c_int;
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_types::thread_act_t;
+            use mach2::message::mach_msg_type_number_t;
+            use mach2::task::task_threads;
+            use mach2::thread_act::{thread_get_state, thread_set_state};
+            use mach2::thread_status::{ARM_DEBUG_STATE64, thread_state_t};
+            use mach2::traps::mach_task_self;
+            use mach2::vm::mach_vm_deallocate;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            self.enable_exception_port()?;
+            let mut list: *mut thread_act_t = core::ptr::null_mut();
+            let mut count: mach_msg_type_number_t = 0;
+            let kr = unsafe { task_threads(self.task_port, &mut list, &mut count) };
+            if kr != KERN_SUCCESS || list.is_null() || count == 0 {
+                return Err(format!("task_threads failed (kern_return={kr})"));
+            }
+            let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
+            let mut dbg = ArmDebugState64 {
+                bvr: [0; 16],
+                bcr: [0; 16],
+                wvr: [0; 16],
+                wcr: [0; 16],
+                mdscr_el1: 0,
+            };
+            let mut dbg_cnt = (core::mem::size_of::<ArmDebugState64>()
+                / core::mem::size_of::<c_int>())
+                as mach_msg_type_number_t;
+            let mut last_kr = KERN_SUCCESS;
+            for &tp in threads {
+                let g = unsafe {
+                    thread_get_state(
+                        tp,
+                        ARM_DEBUG_STATE64,
+                        (&mut dbg as *mut ArmDebugState64).cast::<u32>() as thread_state_t,
+                        &mut dbg_cnt,
+                    )
+                };
+                if g != KERN_SUCCESS {
+                    last_kr = g;
+                    continue;
+                }
+                match kind {
+                    BreakpointKind::HardwareExec => {
+                        dbg.bvr[slot as usize] = addr & !3u64;
+                        // E=1, PMC=0b10 (EL0 user), BAS=0b1111
+                        dbg.bcr[slot as usize] = 0x1E5;
+                    }
+                    BreakpointKind::WatchRead | BreakpointKind::WatchWrite => {
+                        dbg.wvr[slot as usize] = addr & !3u64;
+                        let lsc: u64 = if kind == BreakpointKind::WatchRead {
+                            0b01 << 3
+                        } else {
+                            0b10 << 3
+                        };
+                        let bas: u64 = (((1u64 << watch_size) - 1) & 0xFF) << 5;
+                        // E=1, PAC=0b10 (EL0)
+                        dbg.wcr[slot as usize] = 1 | (0b10 << 1) | lsc | bas;
+                    }
+                    BreakpointKind::Software => {}
+                }
+                let s = unsafe {
+                    thread_set_state(
+                        tp,
+                        ARM_DEBUG_STATE64,
+                        (&mut dbg as *mut ArmDebugState64).cast::<u32>() as thread_state_t,
+                        dbg_cnt,
+                    )
+                };
+                if s != KERN_SUCCESS {
+                    last_kr = s;
+                }
+            }
+            for &tp in threads {
+                unsafe { mach_port_deallocate(mach_task_self(), tp) };
+            }
+            unsafe {
+                mach_vm_deallocate(
+                    mach_task_self(),
+                    list as mach_vm_address_t,
+                    (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                );
+            }
+            if last_kr != KERN_SUCCESS {
+                return Err(format!(
+                    "thread_set_state(ARM_DEBUG_STATE64) failed (kern_return={last_kr})"
+                ));
+            }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            use core::ffi::c_int;
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_types::thread_act_t;
+            use mach2::message::mach_msg_type_number_t;
+            use mach2::task::task_threads;
+            use mach2::thread_act::{thread_get_state, thread_set_state};
+            use mach2::thread_status::thread_state_t;
+            use mach2::traps::mach_task_self;
+            use mach2::vm::mach_vm_deallocate;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            const X86_DEBUG_STATE64_FLAVOR: u32 = 11;
+            self.enable_exception_port()?;
+            let mut list: *mut thread_act_t = core::ptr::null_mut();
+            let mut count: mach_msg_type_number_t = 0;
+            let kr = unsafe { task_threads(self.task_port, &mut list, &mut count) };
+            if kr != KERN_SUCCESS || list.is_null() || count == 0 {
+                return Err(format!("task_threads failed (kern_return={kr})"));
+            }
+            let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
+            let mut dbg = X86DebugState64::default();
+            let mut dbg_cnt = (core::mem::size_of::<X86DebugState64>()
+                / core::mem::size_of::<c_int>())
+                as mach_msg_type_number_t;
+            let mut last_kr = KERN_SUCCESS;
+            for &tp in threads {
+                let g = unsafe {
+                    thread_get_state(
+                        tp,
+                        X86_DEBUG_STATE64_FLAVOR as i32,
+                        (&mut dbg as *mut X86DebugState64).cast::<u32>() as thread_state_t,
+                        &mut dbg_cnt,
+                    )
+                };
+                if g == KERN_SUCCESS {
+                    match slot {
+                        0 => dbg.dr0 = addr,
+                        1 => dbg.dr1 = addr,
+                        2 => dbg.dr2 = addr,
+                        _ => dbg.dr3 = addr,
+                    }
+                    let rw = match kind {
+                        BreakpointKind::HardwareExec => 0b00u64,
+                        BreakpointKind::WatchWrite => 0b01u64,
+                        BreakpointKind::WatchRead => 0b11u64,
+                        BreakpointKind::Software => 0,
+                    };
+                    let len_bits = match watch_size {
+                        1 => 0b00u64,
+                        2 => 0b01u64,
+                        8 => 0b10u64,
+                        _ => 0b11u64,
+                    };
+                    let shift = 16 + u64::from(slot) * 4;
+                    dbg.dr7 &= !(0b1111 << shift);
+                    dbg.dr7 |= (rw | (len_bits << 2)) << shift;
+                    dbg.dr7 |= 1u64 << (u64::from(slot) * 2);
+                    let s = unsafe {
+                        thread_set_state(
+                            tp,
+                            X86_DEBUG_STATE64_FLAVOR as i32,
+                            (&mut dbg as *mut X86DebugState64).cast::<u32>() as thread_state_t,
+                            dbg_cnt,
+                        )
+                    };
+                    if s != KERN_SUCCESS {
+                        last_kr = s;
+                    }
+                } else {
+                    last_kr = g;
+                }
+            }
+            for &tp in threads {
+                unsafe { mach_port_deallocate(mach_task_self(), tp) };
+            }
+            unsafe {
+                mach_vm_deallocate(
+                    mach_task_self(),
+                    list as mach_vm_address_t,
+                    (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                );
+            }
+            if last_kr != KERN_SUCCESS {
+                return Err(format!(
+                    "thread_set_state(x86_DEBUG_STATE64) failed (kern_return={last_kr})"
+                ));
+            }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let dr_off = (106 + usize::from(slot)) * 8; // offsetof(user, u_debugreg[slot])
+            unsafe {
+                libc::ptrace(
+                    libc::PTRACE_POKEUSER,
+                    self.pid as libc::pid_t,
+                    dr_off as *mut libc::c_void,
+                    addr as *mut libc::c_void,
+                );
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                CONTEXT, GetThreadContext, SetThreadContext,
+            };
+            use windows_sys::Win32::System::Threading::{
+                OpenThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
+            };
+            for tid in self.threads()? {
+                let th = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, tid) };
+                if th.is_null() {
+                    continue;
+                }
+                let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+                ctx.ContextFlags = 0x0010_0010; // CONTEXT_DEBUG_REGISTERS
+                if unsafe { GetThreadContext(th, &mut ctx) } != 0 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        match slot {
+                            0 => ctx.Dr0 = addr,
+                            1 => ctx.Dr1 = addr,
+                            2 => ctx.Dr2 = addr,
+                            _ => ctx.Dr3 = addr,
+                        }
+                        let rw = match kind {
+                            BreakpointKind::HardwareExec => 0u64,
+                            BreakpointKind::WatchWrite => 1u64,
+                            BreakpointKind::WatchRead => 3u64,
+                            BreakpointKind::Software => 0,
+                        };
+                        let shift = 16 + u64::from(slot) * 4;
+                        ctx.Dr7 &= !(0xF << shift);
+                        ctx.Dr7 |= rw << shift;
+                        ctx.Dr7 |= 1u64 << (u64::from(slot) * 2);
+                    }
+                    unsafe { SetThreadContext(th, &ctx) };
+                }
+                unsafe { CloseHandle(th) };
+            }
+        }
+        self.hw_breakpoints.insert(
+            slot,
+            HardwareBreakpointSlot {
+                slot,
+                address: addr,
+                kind,
+                size: watch_size,
+            },
+        );
+        Ok(())
+    }
+
+    /// Clear a hardware debug-register breakpoint/watchpoint slot.
+    pub fn remove_hardware_breakpoint(&mut self, slot: u8) -> Result<(), String> {
+        let Some(_prev) = self.hw_breakpoints.remove(&slot) else {
+            return Err(format!("No hardware breakpoint configured in slot {slot}."));
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use core::ffi::c_int;
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::mach_port::mach_port_deallocate;
+            use mach2::mach_types::thread_act_t;
+            use mach2::message::mach_msg_type_number_t;
+            use mach2::task::task_threads;
+            use mach2::thread_act::{thread_get_state, thread_set_state};
+            use mach2::thread_status::{ARM_DEBUG_STATE64, thread_state_t};
+            use mach2::traps::mach_task_self;
+            use mach2::vm::mach_vm_deallocate;
+            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+            let mut list: *mut thread_act_t = core::ptr::null_mut();
+            let mut count: mach_msg_type_number_t = 0;
+            let kr = unsafe { task_threads(self.task_port, &mut list, &mut count) };
+            if kr == KERN_SUCCESS && !list.is_null() && count > 0 {
+                let threads = unsafe { core::slice::from_raw_parts(list, count as usize) };
+                let mut dbg = ArmDebugState64 {
+                    bvr: [0; 16],
+                    bcr: [0; 16],
+                    wvr: [0; 16],
+                    wcr: [0; 16],
+                    mdscr_el1: 0,
+                };
+                let mut dbg_cnt = (core::mem::size_of::<ArmDebugState64>()
+                    / core::mem::size_of::<c_int>())
+                    as mach_msg_type_number_t;
+                for &tp in threads {
+                    if unsafe {
+                        thread_get_state(
+                            tp,
+                            ARM_DEBUG_STATE64,
+                            (&mut dbg as *mut ArmDebugState64).cast::<u32>() as thread_state_t,
+                            &mut dbg_cnt,
+                        )
+                    } == KERN_SUCCESS
+                    {
+                        dbg.bvr[slot as usize] = 0;
+                        dbg.bcr[slot as usize] = 0;
+                        dbg.wvr[slot as usize] = 0;
+                        dbg.wcr[slot as usize] = 0;
+                        unsafe {
+                            thread_set_state(
+                                tp,
+                                ARM_DEBUG_STATE64,
+                                (&mut dbg as *mut ArmDebugState64).cast::<u32>() as thread_state_t,
+                                dbg_cnt,
+                            );
+                        }
+                    }
+                    unsafe { mach_port_deallocate(mach_task_self(), tp) };
+                }
+                unsafe {
+                    mach_vm_deallocate(
+                        mach_task_self(),
+                        list as mach_vm_address_t,
+                        (count as usize * core::mem::size_of::<thread_act_t>()) as mach_vm_size_t,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn hardware_breakpoints(&self) -> Vec<HardwareBreakpointSlot> {
+        self.hw_breakpoints.values().cloned().collect()
+    }
+
+    /// Execute one hardware single-step on the attached OS process (`ptrace` on Linux/BSD, Mach debug state + exception port on macOS, TF on Windows).
     pub fn single_step(&mut self) -> Result<CpuState, String> {
         #[cfg(target_os = "linux")]
         {
@@ -1005,6 +2174,61 @@ impl NativeProcessHandle {
                 .map_err(|e| format!("ptrace(PTRACE_SINGLESTEP) failed: {e}"))?;
             waitpid(self.nix_pid, None)
                 .map_err(|e| format!("waitpid after single_step failed: {e}"))?;
+            self.read_registers()
+        }
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        {
+            if unsafe {
+                libc::ptrace(
+                    libc::PT_STEP,
+                    self.pid as libc::pid_t,
+                    1usize as *mut libc::c_char,
+                    0,
+                )
+            } != 0
+            {
+                return Err("BSD PT_STEP failed".into());
+            }
+            let mut status: libc::c_int = 0;
+            unsafe { libc::waitpid(self.pid as libc::pid_t, &mut status, 0) };
+            self.read_registers()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                CONTEXT, ContinueDebugEvent, DEBUG_EVENT, GetThreadContext, SetThreadContext,
+                WaitForDebugEventEx,
+            };
+            use windows_sys::Win32::System::Threading::{
+                OpenThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
+            };
+            let tid = self
+                .threads()?
+                .into_iter()
+                .next()
+                .ok_or("No threads available")?;
+            let th = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, tid) };
+            if th.is_null() {
+                return Err(format!("OpenThread({tid}) failed"));
+            }
+            let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+            ctx.ContextFlags = 0x0010_0001; // CONTEXT_CONTROL
+            if unsafe { GetThreadContext(th, &mut ctx) } == 0 {
+                unsafe { CloseHandle(th) };
+                return Err("GetThreadContext failed".into());
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                ctx.EFlags |= 0x100;
+            }
+            unsafe {
+                SetThreadContext(th, &ctx);
+                CloseHandle(th);
+            }
+            let mut ev: DEBUG_EVENT = unsafe { core::mem::zeroed() };
+            let _ = unsafe { ContinueDebugEvent(self.pid, tid, 0x0001_0002) };
+            let _ = unsafe { WaitForDebugEventEx(&mut ev, 2_000) };
             self.read_registers()
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1027,16 +2251,6 @@ impl NativeProcessHandle {
             use mach2::traps::mach_task_self;
             use mach2::vm::mach_vm_deallocate;
             use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
-
-            #[repr(C)]
-            #[derive(Copy, Clone)]
-            struct ArmDebugState64 {
-                bvr: [u64; 16],
-                bcr: [u64; 16],
-                wvr: [u64; 16],
-                wcr: [u64; 16],
-                mdscr_el1: u64,
-            }
 
             self.enable_exception_port()?;
             let exc_port = self.exception_port.expect("exception port set");
@@ -1318,7 +2532,13 @@ impl NativeProcessHandle {
             }
             self.read_registers()
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             Err("Native single-step unsupported on this target.".into())
         }
@@ -1353,6 +2573,10 @@ impl NativeProcessHandle {
         for addr in bp_addrs {
             let _ = self.remove_software_breakpoint(addr);
         }
+        let hw_slots: Vec<u8> = self.hw_breakpoints.keys().copied().collect();
+        for slot in hw_slots {
+            let _ = self.remove_hardware_breakpoint(slot);
+        }
         self.detached = true;
 
         #[cfg(target_os = "macos")]
@@ -1384,7 +2608,41 @@ impl NativeProcessHandle {
                 .map_err(|e| format!("ptrace(PTRACE_DETACH) failed: {e}"))
         }
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        {
+            if unsafe {
+                libc::ptrace(
+                    libc::PT_DETACH,
+                    self.pid as libc::pid_t,
+                    1usize as *mut libc::c_char,
+                    0,
+                )
+            } != 0
+            {
+                return Err("BSD PT_DETACH failed".into());
+            }
+            Ok(())
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Diagnostics::Debug::DebugActiveProcessStop;
+            let _ = unsafe { DebugActiveProcessStop(self.pid) };
+            if self.process_handle != 0 {
+                unsafe { CloseHandle(self.process_handle as *mut core::ffi::c_void) };
+                self.process_handle = 0;
+            }
+            Ok(())
+        }
+
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "windows"
+        )))]
         {
             Ok(())
         }

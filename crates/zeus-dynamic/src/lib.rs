@@ -1,18 +1,26 @@
 //! Dynamic analysis, emulation, taint/interval reasoning, and pure-Rust live debugging.
 
 pub mod devirt;
+pub mod dump_session;
 pub mod emu;
 pub mod gdb_rsp;
+pub mod hypervisor;
 pub mod jni_probe;
+pub mod kdnet;
 pub mod native;
+pub mod probe;
+pub mod probe_runtime;
+pub mod remote_stub;
 pub mod taint;
 pub mod trace;
+pub mod ttd;
 pub mod unpack;
 
 pub use devirt::{
     DevirtResult, EquivalenceCheck, VmStructureReport, devirtualize_from_traces,
     devirtualize_from_traces_verified, explore_and_devirtualize,
 };
+pub use dump_session::DumpDebugSession;
 pub use emu::{
     EmuResult, EmuSnapshot, EmuStopReason, MAX_WINDOWS_MODULES, WindowsModule, ZirEmulator,
     emulate_analysis_function, emulate_analysis_function_with_loader,
@@ -24,10 +32,27 @@ pub use gdb_rsp::{
     GdbRspClient, RegisterDesc, StackFrame, StopReply, decode_g_packet, eval_watch_expr,
     parse_target_xml_registers, unwind_backtrace,
 };
+pub use hypervisor::{HypervisorDebugSession, QmpClient, QmpVmStatus};
 pub use jni_probe::{RecoveredJniMethod, recover_jni_register_natives, resolve_elf_ifunc_via_emu};
+pub use kdnet::{
+    ExdiKdNetAdapter, ExdiTarget, KdApiNumber, KdManipulateState, KdNetClient, KdNetKey,
+    aes256_gcm_decrypt, aes256_gcm_encrypt, decode_kdnet_packet, encode_kdnet_packet,
+};
 pub use native::{
-    EmulatedDebugSession, NativePlatformInfo, NativeProcessHandle, TraceOverlay,
-    native_platform_info, validate_live_attach_consent,
+    EmulatedDebugSession, HardwareBreakpointSlot, NativePlatformInfo, NativeProcessHandle,
+    TraceOverlay, native_platform_info, validate_live_attach_consent,
+};
+pub use probe::{
+    CompiledDetour, CompiledProbePlan, DynamicBufferObservation, DynamicFeedbackBundle,
+    DynamicFunctionObservation, DynamicIndirectObservation, HookKind, HookSpec, PROBE_RING_MAGIC,
+    ProbeEventKind, ProbeEventRecord, ProbeRingSnapshot, aggregate_probe_feedback,
+    assemble_arm64_detour, assemble_x86_64_detour, compile_probe_plan, compile_rhai_hook_script,
+    decode_probe_ring, encode_probe_ring, validate_wasm_hook_filter,
+};
+pub use remote_stub::{
+    StubProbeEvent, StubProbeInstall, StubTargetState, UsbmuxHeader, ZeusStubServer,
+    adb_forward_command, adb_send_command, decode_usbmuxd_packet, encode_adb_packet,
+    encode_usbmuxd_plist_packet, handle_stub_packet, parse_usbmuxd_result_code, read_adb_response,
 };
 pub use taint::{
     Interval, IntervalReport, OpaquePredicate, TaintReport, TaintSinkHit, TaintSinkKind,
@@ -36,6 +61,12 @@ pub use taint::{
 pub use trace::{
     ExecutionTrace, PersistedTraceOverlay, TraceEvent, TraceHotspotSummary, TraceSourceKind,
     analyze_trace_hotspots, import_jsonl_trace, import_pc_list_trace, record_function_trace,
+};
+pub use ttd::{
+    ETMV4_ASYNC_PATTERN, Etmv4Packet, HZTT_MAGIC, PT_PSB_PATTERN, PtPacket, TimeTravelSession,
+    TtdMemRead, TtdMemWrite, TtdStepEvent, TtdTrace, WatchHistoryHit, decode_coresight_etmv4,
+    decode_intel_pt, encode_etmv4_sample, encode_intel_pt_sample, reconstruct_etmv4_trace,
+    reconstruct_pt_trace,
 };
 pub use unpack::{
     MemoryTimelineSnapshot, UnpackConfig, UnpackResult, WxTransition, unpack_binary_via_emu,

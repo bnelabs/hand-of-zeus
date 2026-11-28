@@ -6690,6 +6690,7 @@ dependencies = [
  "tempfile",
  "zeus-agent",
  "zeus-core",
+ "zeus-dynamic",
  "zeus-ui",
 ]
 
@@ -6805,11 +6806,18 @@ dependencies = [
 name = "zeus-dynamic"
 version = "0.2.0"
 dependencies = [
+ "iced-x86",
+ "libc",
  "mach2",
  "nix",
+ "rhai",
  "roxmltree",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
+ "wasmi",
+ "wat",
+ "windows-sys 0.61.2",
  "zeus-analysis",
  "zeus-arch",
  "zeus-core",

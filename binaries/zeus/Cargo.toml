@@ -15,9 +15,15 @@ name = "zeus"
 path = "src/main.rs"
 required-features = ["desktop"]
 
+[[bin]]
+name = "zeus-stub"
+path = "src/bin/zeus-stub.rs"
+
 [dependencies]
+serde_json.workspace = true
 zeus-agent.workspace = true
 zeus-core.workspace = true
+zeus-dynamic.workspace = true
 zeus-ui = { workspace = true, optional = true }
 
 [dev-dependencies]

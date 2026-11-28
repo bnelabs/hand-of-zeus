@@ -128,6 +128,8 @@ struct Case {
     types: TypeLibrary,
     saved_types: Option<String>,
     patches: PatchLayer,
+    dump_session: Option<zeus_dynamic::DumpDebugSession>,
+    ttd_session: Option<zeus_dynamic::TimeTravelSession>,
 }
 
 struct Draft {
@@ -448,6 +450,45 @@ impl Session {
                 }
                 Ok(result)
             }
+            "zeus_debug_dump" => {
+                stage("inspect_crash_dump");
+                let args: suite_tools::DebugDumpArgs = inputs(arguments)?;
+                let mutates_ws = args.action == "mount";
+                let res =
+                    suite_tools::run_debug_dump(&mut case.workspace, &mut case.dump_session, args)?;
+                if mutates_ws {
+                    case.cached_code = None;
+                    case.cached_ssa.clear();
+                }
+                Ok(res)
+            }
+            "zeus_probe" => {
+                stage("dynamic_probe_instrumentation");
+                let args: suite_tools::ProbeArgs = inputs(arguments)?;
+                let mutates_fb = matches!(args.action.as_str(), "ingest_ring" | "apply_feedback");
+                let res = suite_tools::run_probe(&mut case.workspace, &mut case.document, args)?;
+                if mutates_fb {
+                    case.cached_code = None;
+                    case.cached_ssa.clear();
+                }
+                Ok(res)
+            }
+            "zeus_ttd" => {
+                stage("time_travel_debug");
+                let args: suite_tools::TtdArgs = inputs(arguments)?;
+                let mutates_fb = args.apply_feedback.unwrap_or(false);
+                let res = suite_tools::run_ttd(
+                    &mut case.workspace,
+                    &case.document,
+                    &mut case.ttd_session,
+                    args,
+                )?;
+                if mutates_fb {
+                    case.cached_code = None;
+                    case.cached_ssa.clear();
+                }
+                Ok(res)
+            }
             "zeus_banks" => {
                 inputs::<Empty>(arguments)?;
                 stage("list_memory_banks");
@@ -653,6 +694,11 @@ impl Case {
             Some(&mut document.analysis),
         );
         let _ = suite_tools::apply_jni_recovery(&mut workspace, Some(&mut document.analysis));
+        let ttd_session = workspace
+            .m15_ttd_traces
+            .last()
+            .and_then(|v| serde_json::from_value::<zeus_dynamic::TtdTrace>(v.clone()).ok())
+            .map(zeus_dynamic::TimeTravelSession::new);
         Ok(Self {
             document: Arc::new(document),
             workspace,
@@ -667,6 +713,8 @@ impl Case {
             types,
             saved_types,
             patches,
+            dump_session: None,
+            ttd_session,
         })
     }
 
@@ -826,7 +874,15 @@ impl Case {
                 args.deobfuscate.unwrap_or(false),
                 args.smt_solver.as_deref(),
             )?;
-            return suite_tools::render_decompile_ssa(&img.analysis, address, args, &result);
+            let mut rendered =
+                suite_tools::render_decompile_ssa(&img.analysis, address, args, &result)?;
+            suite_tools::apply_dynamic_feedback_to_decompile(
+                &self.workspace,
+                &img.analysis,
+                address,
+                &mut rendered,
+            );
+            return Ok(rendered);
         }
         let use_deobf = args.deobfuscate.unwrap_or(false) || args.smt_solver.is_some();
         if use_deobf {
@@ -846,25 +902,34 @@ impl Case {
                 args.deobfuscate.unwrap_or(false),
                 args.smt_solver.as_deref(),
             )?;
-            return suite_tools::render_decompile_ssa(
+            let mut rendered =
+                suite_tools::render_decompile_ssa(&self.document.analysis, address, args, &result)?;
+            suite_tools::apply_dynamic_feedback_to_decompile(
+                &self.workspace,
                 &self.document.analysis,
                 address,
-                args,
-                &result,
+                &mut rendered,
             );
+            return Ok(rendered);
         }
         let cacheable = args.type_pack.is_none();
         let entry = self.take_decompilation(address, args.type_pack.as_deref())?;
-        let rendered = suite_tools::render_decompile_ssa(
+        let mut rendered = suite_tools::render_decompile_ssa(
             &self.document.analysis,
             address,
             args,
             &entry.result,
+        )?;
+        suite_tools::apply_dynamic_feedback_to_decompile(
+            &self.workspace,
+            &self.document.analysis,
+            address,
+            &mut rendered,
         );
         if cacheable {
             self.cache_decompilation(entry);
         }
-        rendered
+        Ok(rendered)
     }
 
     fn decompile_ssa_batch(

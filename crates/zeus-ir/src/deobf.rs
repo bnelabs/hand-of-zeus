@@ -38,7 +38,7 @@ impl Default for DeobfConfig {
             enable_opaque: true,
             enable_unflatten: true,
             enable_indirect: true,
-            max_rounds: 4,
+            max_rounds: 6,
             mba: MbaConfig::default(),
             solver: SolverConfig::default(),
         }
@@ -82,6 +82,10 @@ pub fn deobfuscate_function(
 
     if func.blocks.is_empty() {
         return report;
+    }
+
+    if promote_local_stack_slots(func) {
+        report.notes.push("promoted_local_stack_slots".into());
     }
 
     if !func.is_ssa {
@@ -273,6 +277,235 @@ fn compact_unreachable_blocks(func: &mut ZirFunction) -> usize {
     removed
 }
 
+/// Materialize SSA values in `Space::Register` / `Space::Stack` that would otherwise be
+/// clobbered by another version of the same storage location when `version = 0` is stripped
+/// during SSA deconstruction (`eliminate_phis` lost-copy / overlapping live ranges).
+fn preserve_clobbered_ssa_versions(func: &mut ZirFunction) {
+    let mut next_synth_reg = 0u64;
+    for block in &func.blocks {
+        for insn in &block.insns {
+            for node in insn.inputs.iter().chain(insn.output.iter()) {
+                if node.space == Space::Register
+                    && let Some(n) = node
+                        .name
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("__ssa_tmp_"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                {
+                    next_synth_reg = next_synth_reg.max(n.saturating_add(1));
+                }
+            }
+        }
+    }
+    let mut alloc_synth_reg = |sz: u16| -> VarNode {
+        let id = next_synth_reg;
+        next_synth_reg += 1;
+        VarNode::reg(format!("__ssa_tmp_{id}"), sz)
+    };
+
+    let is_special_reg = |node: &VarNode| {
+        node.space == Space::Register
+            && node.name.as_deref().is_some_and(|n| {
+                matches!(
+                    n.to_ascii_lowercase().as_str(),
+                    "sp" | "rsp" | "esp" | "xzr" | "wzr" | "pc" | "rip" | "eip"
+                )
+            })
+    };
+
+    let is_stack_addr_operand = |insn: &ZirInsn, idx: usize, inp: &VarNode| {
+        idx == 0 && matches!(insn.op, Op::Load | Op::Store) && inp.space == Space::Stack
+    };
+
+    let mut base_versions: BTreeMap<(Space, u64), BTreeSet<u32>> = BTreeMap::new();
+    let mut def_locs: BTreeMap<SsaKey, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut def_sizes: BTreeMap<SsaKey, u16> = BTreeMap::new();
+    let mut read_locs: BTreeMap<SsaKey, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut livein_reads: BTreeMap<(Space, u64), VarNode> = BTreeMap::new();
+
+    for (bid, block) in func.blocks.iter().enumerate() {
+        for (iidx, insn) in block.insns.iter().enumerate() {
+            if insn.op == Op::Phi {
+                continue;
+            }
+            for (idx, inp) in insn.inputs.iter().enumerate() {
+                if inp.is_ssa_trackable()
+                    && inp.space != Space::Temp
+                    && !is_stack_addr_operand(insn, idx, inp)
+                    && !is_special_reg(inp)
+                {
+                    base_versions
+                        .entry(inp.base_key())
+                        .or_default()
+                        .insert(inp.version);
+                    if inp.version > 0 {
+                        read_locs.entry(ssa_key(inp)).or_default().push((bid, iidx));
+                    } else if inp.space == Space::Register {
+                        livein_reads
+                            .entry(inp.base_key())
+                            .and_modify(|cur| {
+                                if inp.size > cur.size {
+                                    cur.size = inp.size;
+                                }
+                            })
+                            .or_insert_with(|| inp.clone());
+                    }
+                }
+            }
+            if let Some(out) = &insn.output
+                && out.is_ssa_trackable()
+                && out.space != Space::Temp
+                && !is_special_reg(out)
+            {
+                base_versions
+                    .entry(out.base_key())
+                    .or_default()
+                    .insert(out.version);
+                if out.version > 0 {
+                    let k = ssa_key(out);
+                    def_locs.entry(k).or_default().push((bid, iidx));
+                    def_sizes
+                        .entry(k)
+                        .and_modify(|sz| *sz = (*sz).max(out.size))
+                        .or_insert(out.size);
+                }
+            }
+        }
+    }
+
+    let mut preserve_defs: BTreeMap<SsaKey, VarNode> = BTreeMap::new();
+    for (&k, reads) in &read_locs {
+        let (space, offset, version) = k;
+        let Some(versions) = base_versions.get(&(space, offset)) else {
+            continue;
+        };
+        if versions.len() < 2 {
+            continue;
+        }
+        let Some(defs_for_k) = def_locs.get(&k) else {
+            continue;
+        };
+        let needs_save = if defs_for_k.len() != 1 {
+            true
+        } else {
+            let (def_bid, def_idx) = defs_for_k[0];
+            reads.iter().any(|&(r_bid, r_idx)| {
+                if r_bid != def_bid || r_idx <= def_idx {
+                    return true;
+                }
+                func.blocks[def_bid].insns[def_idx + 1..r_idx]
+                    .iter()
+                    .any(|mid| {
+                        mid.output.as_ref().is_some_and(|mo| {
+                            mo.space == space && mo.offset == offset && mo.version != version
+                        })
+                    })
+            })
+        };
+        if needs_save {
+            let sz = def_sizes.get(&k).copied().unwrap_or(8);
+            preserve_defs.insert(k, alloc_synth_reg(sz));
+        }
+    }
+
+    let mut preserve_liveins: BTreeMap<(Space, u64), (VarNode, VarNode)> = BTreeMap::new();
+    for (base_key, reg_node) in livein_reads {
+        if base_versions
+            .get(&base_key)
+            .is_some_and(|vers| vers.iter().any(|&v| v > 0))
+        {
+            preserve_liveins.insert(base_key, (alloc_synth_reg(reg_node.size), reg_node));
+        }
+    }
+
+    if preserve_defs.is_empty() && preserve_liveins.is_empty() {
+        return;
+    }
+
+    // Rewrite inputs on existing instructions first.
+    for block in &mut func.blocks {
+        for insn in &mut block.insns {
+            if insn.op == Op::Phi {
+                continue;
+            }
+            for idx in 0..insn.inputs.len() {
+                if is_stack_addr_operand(insn, idx, &insn.inputs[idx]) {
+                    continue;
+                }
+                let inp = &mut insn.inputs[idx];
+                if !inp.is_ssa_trackable() || inp.space == Space::Temp || is_special_reg(inp) {
+                    continue;
+                }
+                if inp.version > 0 {
+                    if let Some(tmp) = preserve_defs.get(&ssa_key(inp)) {
+                        let sz = inp.size;
+                        *inp = tmp.clone();
+                        inp.size = sz;
+                    }
+                } else if inp.space == Space::Register
+                    && let Some((tmp, _)) = preserve_liveins.get(&inp.base_key())
+                {
+                    let sz = inp.size;
+                    *inp = tmp.clone();
+                    inp.size = sz;
+                }
+            }
+        }
+    }
+
+    // Materialize saves right after clobbered definitions.
+    if !preserve_defs.is_empty() {
+        for block in &mut func.blocks {
+            let old = std::mem::take(&mut block.insns);
+            let mut new_insns = Vec::with_capacity(old.len());
+            for insn in old {
+                let save_insn = if let Some(out) = &insn.output
+                    && out.version > 0
+                    && let Some(tmp) = preserve_defs.get(&ssa_key(out))
+                {
+                    Some(ZirInsn {
+                        address: insn.address,
+                        op: Op::Copy,
+                        output: Some(tmp.clone()),
+                        inputs: vec![out.clone()],
+                        note: Some("ssa_deconstruct_save".into()),
+                    })
+                } else {
+                    None
+                };
+                new_insns.push(insn);
+                if let Some(s) = save_insn {
+                    new_insns.push(s);
+                }
+            }
+            block.insns = new_insns;
+        }
+    }
+
+    // Snapshot clobbered live-in architectural registers at function entry.
+    if !preserve_liveins.is_empty()
+        && let Some(entry_blk) = func.blocks.get_mut(func.entry)
+    {
+        let entry_addr = entry_blk.start_address;
+        let insert_at = entry_blk
+            .insns
+            .iter()
+            .position(|i| i.op != Op::Phi)
+            .unwrap_or(entry_blk.insns.len());
+        let copies: Vec<ZirInsn> = preserve_liveins
+            .into_values()
+            .map(|(tmp, reg)| ZirInsn {
+                address: entry_addr,
+                op: Op::Copy,
+                output: Some(tmp),
+                inputs: vec![reg],
+                note: Some("ssa_deconstruct_livein".into()),
+            })
+            .collect();
+        entry_blk.insns.splice(insert_at..insert_at, copies);
+    }
+}
+
 fn rebuild_clean_ssa(func: &mut ZirFunction) {
     if func.is_ssa {
         eliminate_phis(func);
@@ -281,6 +514,15 @@ fn rebuild_clean_ssa(func: &mut ZirFunction) {
 
     // Ensure every defined Temp has a globally unique Temp ID before resetting SSA versions
     let mut next_temp = 0x5000_0000_u64;
+    for block in &func.blocks {
+        for insn in &block.insns {
+            for node in insn.inputs.iter().chain(insn.output.iter()) {
+                if node.space == Space::Temp {
+                    next_temp = next_temp.max(node.offset.saturating_add(1));
+                }
+            }
+        }
+    }
     let mut temp_remap: BTreeMap<SsaKey, u64> = BTreeMap::new();
     for block in &func.blocks {
         for insn in &block.insns {
@@ -296,6 +538,7 @@ fn rebuild_clean_ssa(func: &mut ZirFunction) {
             }
         }
     }
+    preserve_clobbered_ssa_versions(func);
     for block in &mut func.blocks {
         for insn in &mut block.insns {
             for node in insn.inputs.iter_mut().chain(insn.output.iter_mut()) {
@@ -317,12 +560,210 @@ fn rebuild_clean_ssa(func: &mut ZirFunction) {
     to_ssa(func);
 }
 
+/// Sound intra-function Mem2Reg for non-escaping callee local stack slots (`Space::Stack`, `off < 0` signed).
+/// Promotes stack-spilled `-O0` CFF state variables and opaque-predicate temporaries into SSA registers.
+fn promote_local_stack_slots(func: &mut ZirFunction) -> bool {
+    let mut stack_accesses: BTreeMap<u64, BTreeSet<u16>> = BTreeMap::new();
+    let mut escaped_slots: BTreeSet<u64> = BTreeSet::new();
+    let mut has_escaping_stack_addr = false;
+    let mut has_any_stack_load_or_store = false;
+
+    for block in &func.blocks {
+        for insn in &block.insns {
+            if insn.note.as_deref() == Some("addr_of")
+                && insn.inputs.iter().any(|n| n.space == Space::Stack)
+            {
+                has_escaping_stack_addr = true;
+            }
+            match insn.op {
+                Op::Load => {
+                    if let Some(addr) = insn.inputs.first()
+                        && addr.space == Space::Stack
+                    {
+                        has_any_stack_load_or_store = true;
+                        if let Some(out) = &insn.output {
+                            stack_accesses
+                                .entry(addr.offset)
+                                .or_default()
+                                .insert(out.size);
+                        }
+                    }
+                    for inp in insn.inputs.iter().skip(1) {
+                        if inp.space == Space::Stack {
+                            escaped_slots.insert(inp.offset);
+                            has_escaping_stack_addr = true;
+                        }
+                    }
+                    if let Some(out) = &insn.output
+                        && out.space == Space::Stack
+                    {
+                        escaped_slots.insert(out.offset);
+                    }
+                }
+                Op::Store => {
+                    if let (Some(addr), Some(val)) = (insn.inputs.first(), insn.inputs.get(1)) {
+                        if addr.space == Space::Stack {
+                            has_any_stack_load_or_store = true;
+                            stack_accesses
+                                .entry(addr.offset)
+                                .or_default()
+                                .insert(val.size);
+                        }
+                        if val.space == Space::Stack {
+                            escaped_slots.insert(val.offset);
+                            has_escaping_stack_addr = true;
+                        }
+                    }
+                    if let Some(out) = &insn.output
+                        && out.space == Space::Stack
+                    {
+                        escaped_slots.insert(out.offset);
+                    }
+                }
+                _ => {
+                    for node in insn.inputs.iter().chain(insn.output.iter()) {
+                        if node.space == Space::Stack {
+                            escaped_slots.insert(node.offset);
+                            has_escaping_stack_addr = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_any_stack_load_or_store || has_escaping_stack_addr || stack_accesses.is_empty() {
+        return false;
+    }
+
+    // Collect intervals for all stack slots to guard against partial sub-slot overlap aliasing.
+    let all_intervals: Vec<(i64, i64, u64)> = stack_accesses
+        .iter()
+        .filter_map(|(&off, sizes)| {
+            let max_sz = sizes.iter().copied().max().unwrap_or(0) as i64;
+            let start = off as i64;
+            Some((start, start.checked_add(max_sz)?, off))
+        })
+        .collect();
+
+    let mut promotable: BTreeMap<u64, u16> = BTreeMap::new();
+    for (&off, sizes) in &stack_accesses {
+        let off_signed = off as i64;
+        // Strictly local callee stack frame slots (< 0 relative to entry SP) and uniform single access width
+        if off_signed >= 0 || escaped_slots.contains(&off) || sizes.len() != 1 {
+            continue;
+        }
+        let sz = *sizes.iter().next().expect("size");
+        if !matches!(sz, 1 | 2 | 4 | 8) {
+            continue;
+        }
+        let Some(end_signed) = off_signed.checked_add(i64::from(sz)) else {
+            continue;
+        };
+        let overlaps_other = all_intervals
+            .iter()
+            .any(|&(s, e, other_off)| other_off != off && s < end_signed && off_signed < e);
+        if overlaps_other {
+            continue;
+        }
+        promotable.insert(off, sz);
+    }
+
+    if promotable.is_empty() {
+        return false;
+    }
+
+    if func.is_ssa {
+        eliminate_phis(func);
+        func.is_ssa = false;
+    }
+
+    // Rename existing Space::Temp occurrences unambiguously and map each promoted slot to ONE shared Temp ID.
+    let mut next_temp = 0x6000_0000_u64;
+    let mut temp_remap: BTreeMap<SsaKey, u64> = BTreeMap::new();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            for node in insn.inputs.iter().chain(insn.output.iter()) {
+                if node.space == Space::Temp {
+                    next_temp = next_temp.max(node.offset.saturating_add(1));
+                }
+            }
+        }
+    }
+    for block in &func.blocks {
+        for insn in &block.insns {
+            if let Some(out) = &insn.output
+                && out.space == Space::Temp
+                && out.version != 0
+            {
+                temp_remap.entry(ssa_key(out)).or_insert_with(|| {
+                    let id = next_temp;
+                    next_temp += 1;
+                    id
+                });
+            }
+        }
+    }
+
+    let mut slot_to_temp: BTreeMap<u64, VarNode> = BTreeMap::new();
+    for (&off, &sz) in &promotable {
+        slot_to_temp.insert(off, VarNode::stack(off as i64, sz));
+    }
+
+    preserve_clobbered_ssa_versions(func);
+
+    let mut changed = false;
+    for block in &mut func.blocks {
+        for insn in &mut block.insns {
+            for node in insn.inputs.iter_mut().chain(insn.output.iter_mut()) {
+                if node.space == Space::Temp
+                    && let Some(&mapped) = temp_remap.get(&ssa_key(node))
+                {
+                    node.offset = mapped;
+                    node.name = Some(format!("t{mapped}"));
+                }
+                if node.is_ssa_trackable() {
+                    node.version = 0;
+                }
+            }
+            match insn.op {
+                Op::Store if insn.inputs.len() >= 2 && insn.inputs[0].space == Space::Stack => {
+                    if let Some(slot_var) = slot_to_temp.get(&insn.inputs[0].offset) {
+                        let val = insn.inputs[1].clone();
+                        insn.op = Op::Copy;
+                        insn.output = Some(slot_var.clone());
+                        insn.inputs = vec![val];
+                        changed = true;
+                    }
+                }
+                Op::Load if !insn.inputs.is_empty() && insn.inputs[0].space == Space::Stack => {
+                    if let Some(slot_var) = slot_to_temp.get(&insn.inputs[0].offset) {
+                        insn.op = Op::Copy;
+                        insn.inputs = vec![slot_var.clone()];
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if changed {
+        rebuild_predecessors(func);
+        func.is_ssa = false;
+        to_ssa(func);
+        optimize(func);
+    }
+    changed
+}
+
 // ============================================================================
 // Pass 1: Proof-Checked Opaque Predicate Pruning (BCF)
 // ============================================================================
 
 struct DagLifter<'a> {
     defs: &'a BTreeMap<SsaKey, &'a ZirInsn>,
+    stack_vars: BTreeMap<u64, BvExpr>,
     vars: BTreeMap<SsaKey, usize>,
     next_var_id: usize,
 }
@@ -331,6 +772,7 @@ impl<'a> DagLifter<'a> {
     fn new(defs: &'a BTreeMap<SsaKey, &'a ZirInsn>) -> Self {
         Self {
             defs,
+            stack_vars: BTreeMap::new(),
             vars: BTreeMap::new(),
             next_var_id: 0,
         }
@@ -361,6 +803,25 @@ impl<'a> DagLifter<'a> {
             return self.var_for(node, w);
         };
         match (insn.op, insn.inputs.as_slice()) {
+            (Op::Load, [addr]) if addr.space == Space::Stack => {
+                if let Some(expr) = self.stack_vars.get(&addr.offset) {
+                    if expr.width() == w {
+                        expr.clone()
+                    } else if expr.width() < w {
+                        BvExpr::ZExt {
+                            expr: Box::new(expr.clone()),
+                            to_width: w,
+                        }
+                    } else {
+                        BvExpr::Trunc {
+                            expr: Box::new(expr.clone()),
+                            to_width: w,
+                        }
+                    }
+                } else {
+                    self.var_for(node, w)
+                }
+            }
             (Op::Copy, [a]) => self.lift_expr(a, w, depth + 1),
             (Op::ZExt, [a]) => {
                 let inner = self.lift_expr(a, w, depth + 1);
@@ -640,29 +1101,29 @@ fn prune_opaque_branches(
         .collect();
 
     let mut rewrites: Vec<(usize, usize)> = Vec::new(); // (block_id, surviving_succ_id)
+    let mut select_rewrites: Vec<(usize, usize, VarNode)> = Vec::new(); // (block_id, insn_idx, surviving_val)
     for bid in 0..func.blocks.len() {
         if dom.idom.get(bid).copied().flatten().is_none() {
             continue;
         }
         let block = &func.blocks[bid];
-        if block.successors.len() != 2 || block.successors[0] == block.successors[1] {
-            continue;
-        }
-        let Some(last) = block.insns.last() else {
-            continue;
-        };
-        if last.op != Op::CBranch || last.inputs.len() < 2 {
-            continue;
-        }
-        let fallthrough = block.successors[0];
-        let taken = block.successors[1];
-        let mut lifter = DagLifter::new(&defs);
-        let Some(pred) = lifter.lift_pred(&last.inputs[0], 0) else {
-            report.proofs_inconclusive_preserved += 1;
-            continue;
-        };
 
-        // Gather dominating path assumptions
+        let mut lifter = DagLifter::new(&defs);
+        for insn in &block.insns {
+            match insn.op {
+                Op::Store if insn.inputs.len() >= 2 && insn.inputs[0].space == Space::Stack => {
+                    let w = (insn.inputs[1].size.clamp(1, 8) as u8) * 8;
+                    let val_expr = lifter.lift_expr(&insn.inputs[1], w, 0);
+                    lifter.stack_vars.insert(insn.inputs[0].offset, val_expr);
+                }
+                Op::Store | Op::Call | Op::CallInd => {
+                    lifter.stack_vars.clear();
+                }
+                _ => {}
+            }
+        }
+
+        // Gather dominating path assumptions once per block
         let mut assumptions = Vec::new();
         let mut cur = bid;
         let mut depth_guard = 0usize;
@@ -693,6 +1154,41 @@ fn prune_opaque_branches(
             cur = idom;
         }
 
+        // Also fold opaque Op::Select (arm64 csel / x86 cmov) used by `-O2` BCF passes
+        for (iidx, insn) in block.insns.iter().enumerate() {
+            if insn.op == Op::Select
+                && insn.inputs.len() >= 3
+                && let Some(sel_pred) = lifter.lift_pred(&insn.inputs[0], 0)
+            {
+                let outcome = prove_predicate(&sel_pred, &assumptions, solver_cfg);
+                match outcome.result {
+                    ProofResult::ProvenTrue => {
+                        select_rewrites.push((bid, iidx, insn.inputs[1].clone()));
+                    }
+                    ProofResult::ProvenFalse => {
+                        select_rewrites.push((bid, iidx, insn.inputs[2].clone()));
+                    }
+                    ProofResult::Unknown => {}
+                }
+            }
+        }
+
+        if block.successors.len() != 2 || block.successors[0] == block.successors[1] {
+            continue;
+        }
+        let Some(last) = block.insns.last() else {
+            continue;
+        };
+        if last.op != Op::CBranch || last.inputs.len() < 2 {
+            continue;
+        }
+        let fallthrough = block.successors[0];
+        let taken = block.successors[1];
+        let Some(pred) = lifter.lift_pred(&last.inputs[0], 0) else {
+            report.proofs_inconclusive_preserved += 1;
+            continue;
+        };
+
         let outcome = prove_predicate(&pred, &assumptions, solver_cfg);
         match outcome.result {
             ProofResult::ProvenTrue => rewrites.push((bid, taken)),
@@ -703,10 +1199,21 @@ fn prune_opaque_branches(
         }
     }
 
-    if rewrites.is_empty() {
+    if rewrites.is_empty() && select_rewrites.is_empty() {
         return false;
     }
 
+    let select_changed = !select_rewrites.is_empty();
+    for (bid, iidx, chosen_val) in select_rewrites {
+        if let Some(insn) = func.blocks[bid].insns.get_mut(iidx) {
+            insn.op = Op::Copy;
+            insn.inputs = vec![chosen_val];
+            insn.note = Some("opaque_select_pruned".into());
+            report.opaque_branches_pruned += 1;
+        }
+    }
+
+    let had_branch_rewrites = !rewrites.is_empty();
     for (bid, chosen_succ) in rewrites {
         let old_succs = func.blocks[bid].successors.clone();
         let target_addr = func.blocks[chosen_succ].start_address;
@@ -723,9 +1230,11 @@ fn prune_opaque_branches(
         }
         report.opaque_branches_pruned += 1;
     }
-    rebuild_predecessors(func);
-    report.unreachable_blocks_removed += compact_unreachable_blocks(func);
-    true
+    if had_branch_rewrites {
+        rebuild_predecessors(func);
+        report.unreachable_blocks_removed += compact_unreachable_blocks(func);
+    }
+    had_branch_rewrites || select_changed
 }
 
 // ============================================================================
@@ -766,16 +1275,38 @@ fn unflatten_control_flow(
             (out.version != 0).then_some((ssa_key(out), i))
         })
         .collect();
+    let mut use_blocks: BTreeMap<SsaKey, BTreeSet<usize>> = BTreeMap::new();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            for inp in &insn.inputs {
+                if inp.version != 0 && inp.is_ssa_trackable() {
+                    use_blocks.entry(ssa_key(inp)).or_default().insert(block.id);
+                }
+            }
+        }
+    }
 
     // Candidate dispatcher headers: blocks with >= 2 predecessors where at least one predecessor
-    // is dominated by the candidate (loop header). Prefer register Phi state variables, then stack slots.
+    // is dominated by the candidate (loop header). Skip pure loop-latch/rejoin blocks whose
+    // single successor strictly dominates them (those feed into the real dispatcher header).
     let mut candidates: Vec<usize> = (0..func.blocks.len())
         .filter(|&bid| {
             let b = &func.blocks[bid];
-            b.predecessors.len() >= 2 && b.predecessors.iter().any(|&p| dom.dominates(bid, p))
+            let is_latch_to_dominating_header = b.successors.len() == 1
+                && b.successors[0] != bid
+                && dom.dominates(b.successors[0], bid)
+                && b.insns.iter().all(|i| {
+                    matches!(
+                        i.op,
+                        Op::Phi | Op::Nop | Op::Copy | Op::ZExt | Op::Trunc | Op::Branch
+                    )
+                });
+            !is_latch_to_dominating_header
+                && b.predecessors.len() >= 2
+                && b.predecessors.iter().any(|&p| dom.dominates(bid, p))
         })
         .collect();
-    // Deterministic order: non-entry first, larger fan-in first
+    // Deterministic order: non-entry first, largest fan-in first
     candidates.sort_by(|&a, &b| {
         let a_entry = usize::from(a == func.entry);
         let b_entry = usize::from(b == func.entry);
@@ -786,13 +1317,14 @@ fn unflatten_control_flow(
                     .predecessors
                     .len()
                     .cmp(&func.blocks[a].predecessors.len())
-                    .reverse()
             })
             .then_with(|| a.cmp(&b))
     });
 
     for disp_id in candidates {
-        if let Some(plan) = try_build_unflatten_plan(func, &dom, &defs, disp_id, read_ro_mem) {
+        if let Some(plan) =
+            try_build_unflatten_plan(func, &dom, &defs, &use_blocks, disp_id, read_ro_mem)
+        {
             apply_unflatten_plan(func, plan, report);
             return true;
         }
@@ -814,6 +1346,7 @@ fn try_build_unflatten_plan(
     func: &ZirFunction,
     dom: &DomTree,
     defs: &BTreeMap<SsaKey, &ZirInsn>,
+    use_blocks: &BTreeMap<SsaKey, BTreeSet<usize>>,
     disp_id: usize,
     read_ro_mem: Option<&dyn Fn(u64, usize) -> Option<Vec<u8>>>,
 ) -> Option<UnflattenPlan> {
@@ -822,16 +1355,18 @@ fn try_build_unflatten_plan(
     // 1. Any Phi node at `disp_id` (4 or 8 bytes) whose inputs come from constants or simple joins.
     // 2. Any Space::Stack Load in `disp_id`.
     let mut state_candidates: Vec<StateVarKind> = Vec::new();
-    for insn in &disp.insns {
-        if insn.op == Op::Phi
-            && let Some(out) = &insn.output
-            && matches!(out.size, 4 | 8)
-            && out.space != Space::Temp
-        {
-            state_candidates.push(StateVarKind::PhiVar {
-                key: out.base_key(),
-                phi_out: out.clone(),
-            });
+    for want_reg in [true, false] {
+        for insn in &disp.insns {
+            if insn.op == Op::Phi
+                && let Some(out) = &insn.output
+                && matches!(out.size, 4 | 8)
+                && (out.space != Space::Temp) == want_reg
+            {
+                state_candidates.push(StateVarKind::PhiVar {
+                    key: out.base_key(),
+                    phi_out: out.clone(),
+                });
+            }
         }
     }
     for insn in &disp.insns {
@@ -846,7 +1381,8 @@ fn try_build_unflatten_plan(
     }
 
     for state_var in state_candidates {
-        if let Some(plan) = attempt_with_state_var(func, dom, defs, disp_id, state_var, read_ro_mem)
+        if let Some(plan) =
+            attempt_with_state_var(func, dom, defs, use_blocks, disp_id, state_var, read_ro_mem)
         {
             return Some(plan);
         }
@@ -854,10 +1390,54 @@ fn try_build_unflatten_plan(
     None
 }
 
+fn backbone_has_live_out(
+    func: &ZirFunction,
+    backbone_blocks: &BTreeSet<usize>,
+    rejoin_block: Option<usize>,
+    disp_id: usize,
+    use_blocks: &BTreeMap<SsaKey, BTreeSet<usize>>,
+) -> bool {
+    for &bid in backbone_blocks {
+        let Some(block) = func.blocks.get(bid) else {
+            continue;
+        };
+        let is_rejoin_copy_bridge = Some(bid) == rejoin_block && block.successors == [disp_id];
+        for insn in &block.insns {
+            if insn.op == Op::Phi {
+                continue;
+            }
+            if is_rejoin_copy_bridge && matches!(insn.op, Op::Copy | Op::ZExt | Op::Trunc) {
+                continue;
+            }
+            let Some(out) = insn.output.as_ref() else {
+                continue;
+            };
+            if out.version == 0 || !out.is_ssa_trackable() {
+                continue;
+            }
+            let is_flag = out.space == Space::Register
+                && out
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| matches!(n, "nzcv" | "eflags" | "rflags" | "flags"));
+            if is_flag {
+                continue;
+            }
+            if let Some(users) = use_blocks.get(&ssa_key(out))
+                && users.iter().any(|u| !backbone_blocks.contains(u))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn attempt_with_state_var(
     func: &ZirFunction,
     dom: &DomTree,
     defs: &BTreeMap<SsaKey, &ZirInsn>,
+    use_blocks: &BTreeMap<SsaKey, BTreeSet<usize>>,
     disp_id: usize,
     state_var: StateVarKind,
     read_ro_mem: Option<&dyn Fn(u64, usize) -> Option<Vec<u8>>>,
@@ -872,7 +1452,14 @@ fn attempt_with_state_var(
         let pblock = &func.blocks[pred];
         // A rejoin block has >= 2 predecessors, jumps unconditionally to `disp_id`, and contains
         // only Phis/Nops/Copies/Branch (Clang -O2 often copies next-state reg into switch reg here).
+        // Guard: do not misclassify a case-merge block whose edge into `disp_id` already sets a direct state.
+        let pred_already_has_direct_state = match &state_var {
+            StateVarKind::PhiVar { key, .. } => find_phi_input(&func.blocks[disp_id], *key, pred)
+                .is_some_and(|inp| resolve_varnode_to_state(inp, defs).is_some()),
+            StateVarKind::StackSlot { .. } => false,
+        };
         let is_pure_rejoin = pred != disp_id
+            && !pred_already_has_direct_state
             && pblock.predecessors.len() >= 2
             && pblock.successors == [disp_id]
             && pblock.insns.iter().all(|i| {
@@ -951,14 +1538,26 @@ fn attempt_with_state_var(
                 }
             }
             transitions.push((fid, via_rejoin, Some(trans)));
-        } else if via_rejoin
+        } else if (via_rejoin || dom.dominates(disp_id, fid))
             && func.blocks[fid]
                 .insns
                 .last()
                 .is_some_and(|i| i.op == Op::CBranch)
         {
-            // Dispatcher default-cascade block ending in CBranch jumping into rejoin on dead default path
-            transitions.push((fid, true, None));
+            // Dispatcher default-cascade block ending in CBranch jumping into rejoin/disp on dead default path
+            transitions.push((fid, via_rejoin, None));
+        } else if dom.dominates(disp_id, fid)
+            && func.blocks[fid]
+                .insns
+                .iter()
+                .all(|i| matches!(i.op, Op::Nop | Op::Branch))
+            && func.blocks[fid]
+                .predecessors
+                .iter()
+                .all(|&p| dom.dominates(disp_id, p))
+        {
+            // Dead sw.default trampoline block forwarding back to rejoin_block or disp_id
+            transitions.push((fid, via_rejoin, None));
         } else {
             all_static = false;
             break;
@@ -966,17 +1565,15 @@ fn attempt_with_state_var(
     }
 
     if !all_static {
-        if rejoin_is_latch {
-            return None;
-        }
-        let plain_feeders: Vec<usize> = feeder_blocks.iter().map(|&(f, _)| f).collect();
         return attempt_relative_encoded_cff(
             func,
             dom,
             defs,
+            use_blocks,
             disp_id,
             rejoin_block,
-            &plain_feeders,
+            rejoin_is_latch,
+            &feeder_blocks,
             &state_var,
             read_ro_mem,
         );
@@ -995,6 +1592,7 @@ fn attempt_with_state_var(
             func,
             dom,
             defs,
+            use_blocks,
             disp_id,
             disp_id,
             rejoin_block,
@@ -1016,6 +1614,7 @@ fn attempt_with_state_var(
                 func,
                 dom,
                 defs,
+                use_blocks,
                 disp_id,
                 latch_id,
                 rejoin_block,
@@ -1031,16 +1630,29 @@ fn attempt_with_state_var(
         }
     }
 
-    if resolved_disp.is_empty() && resolved_rejoin.is_empty() {
+    if (resolved_disp.is_empty() && resolved_rejoin.is_empty())
+        || backbone_has_live_out(func, &backbone_blocks, rejoin_block, disp_id, use_blocks)
+    {
         return None;
     }
     let mut rewires = Vec::new();
     for (fid, via_rejoin, trans_opt) in transitions {
-        if backbone_blocks.contains(&fid) {
-            if func.blocks[fid]
+        let is_dead_default_trampoline = trans_opt.is_none()
+            && dom.dominates(disp_id, fid)
+            && func.blocks[fid]
                 .insns
-                .last()
-                .is_some_and(|i| i.op == Op::CBranch)
+                .iter()
+                .all(|i| matches!(i.op, Op::Nop | Op::Branch))
+            && func.blocks[fid]
+                .predecessors
+                .iter()
+                .all(|&p| dom.dominates(disp_id, p));
+        if backbone_blocks.contains(&fid) || is_dead_default_trampoline {
+            if is_dead_default_trampoline
+                || func.blocks[fid]
+                    .insns
+                    .last()
+                    .is_some_and(|i| i.op == Op::CBranch)
             {
                 continue;
             }
@@ -1180,6 +1792,7 @@ fn evaluate_dispatcher(
     func: &ZirFunction,
     dom: &DomTree,
     defs: &BTreeMap<SsaKey, &ZirInsn>,
+    use_blocks: &BTreeMap<SsaKey, BTreeSet<usize>>,
     disp_id: usize,
     eval_start: usize,
     rejoin_block: Option<usize>,
@@ -1216,10 +1829,13 @@ fn evaluate_dispatcher(
         }
         let block = &func.blocks[cur];
         // A non-start block is a dispatcher-routing block only if it has no side effects,
-        // does not jump back to `disp_id` / `rejoin_block`, does not define architectural
-        // non-temp/non-flag registers, and all its inputs evaluate from `env` + hoisted constants.
+        // does not jump back to `disp_id` / `rejoin_block`, does not assign architectural
+        // non-scratch registers or non-state stack slots, and all its inputs evaluate.
         if !dom.dominates(disp_id, cur)
             || !is_pure_dispatcher_block(
+                func,
+                dom,
+                use_blocks,
                 block,
                 disp_id,
                 rejoin_block,
@@ -1336,7 +1952,11 @@ fn evaluate_dispatcher(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_pure_dispatcher_block(
+    func: &ZirFunction,
+    dom: &DomTree,
+    use_blocks: &BTreeMap<SsaKey, BTreeSet<usize>>,
     block: &ZirBlock,
     disp_id: usize,
     rejoin_block: Option<usize>,
@@ -1370,7 +1990,11 @@ fn is_pure_dispatcher_block(
     if is_start {
         return true;
     }
-    // Check that it ends in a branch and doesn't assign non-dispatcher architectural registers
+    let is_cascade_cond_block = block
+        .insns
+        .last()
+        .is_some_and(|i| matches!(i.op, Op::CBranch | Op::BranchInd));
+    // Check that it ends in a branch and doesn't assign non-dispatcher architectural registers or local stack slots
     let writes_non_disp_reg = block.insns.iter().any(|i| {
         if matches!(
             i.op,
@@ -1379,17 +2003,54 @@ fn is_pure_dispatcher_block(
             return false;
         }
         if let Some(out) = &i.output
-            && out.space == Space::Register
+            && matches!(out.space, Space::Register | Space::Stack)
         {
             let is_state_reg = match state_var {
                 StateVarKind::PhiVar { key, .. } => out.base_key() == *key,
                 _ => false,
             };
-            let is_flag_reg = out
-                .name
-                .as_deref()
-                .is_some_and(|n| matches!(n, "nzcv" | "eflags" | "rflags" | "flags"));
-            return !is_state_reg && !is_flag_reg && !env.contains_key(&ssa_key(out));
+            let is_flag_reg = out.space == Space::Register
+                && out
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| matches!(n, "nzcv" | "eflags" | "rflags" | "flags"));
+            if is_state_reg || is_flag_reg || env.contains_key(&ssa_key(out)) {
+                return false;
+            }
+            // Reject any Space::Stack write outside state_var (real case body writing a local slot).
+            if out.space == Space::Stack {
+                return true;
+            }
+            // In `-O0` switch cascades, each compare block reloads/compares in scratch registers
+            // (`w8`, `w9`, ...). Allow Register writes on CBranch/BranchInd blocks ONLY when all
+            // SSA uses stay inside `block.id` or side-effect-free dispatch cascade blocks dominated by `disp_id`.
+            if is_cascade_cond_block && out.version != 0 {
+                let scratch_only = use_blocks.get(&ssa_key(out)).is_none_or(|users| {
+                    users.iter().all(|&u| {
+                        u == block.id
+                            || (u != disp_id
+                                && dom.dominates(disp_id, u)
+                                && func.blocks.get(u).is_some_and(|ub| {
+                                    ub.insns.last().is_some_and(|l| {
+                                        matches!(l.op, Op::CBranch | Op::BranchInd)
+                                    }) && !ub.insns.iter().any(|ins| {
+                                        matches!(
+                                            ins.op,
+                                            Op::Call
+                                                | Op::CallInd
+                                                | Op::Return
+                                                | Op::Store
+                                                | Op::Unimplemented
+                                        )
+                                    })
+                                }))
+                    })
+                });
+                if scratch_only {
+                    return false;
+                }
+            }
+            return true;
         }
         false
     });
@@ -1426,6 +2087,8 @@ fn resolve_disp_const_ssa(
             .wrapping_add(resolve_disp_const_ssa(b, defs, depth + 1)?),
         (Op::Sub, [a, b]) => resolve_disp_const_ssa(a, defs, depth + 1)?
             .wrapping_sub(resolve_disp_const_ssa(b, defs, depth + 1)?),
+        (Op::Mul, [a, b]) => resolve_disp_const_ssa(a, defs, depth + 1)?
+            .wrapping_mul(resolve_disp_const_ssa(b, defs, depth + 1)?),
         (Op::Or, [a, b]) => {
             resolve_disp_const_ssa(a, defs, depth + 1)?
                 | resolve_disp_const_ssa(b, defs, depth + 1)?
@@ -1678,26 +2341,49 @@ fn apply_unflatten_plan(func: &mut ZirFunction, plan: UnflattenPlan, report: &mu
                         .insns
                         .last()
                         .is_some_and(|i| matches!(i.op, Op::Branch | Op::CBranch | Op::BranchInd));
-                    if has_branch_term {
-                        let last = block.insns.last_mut().expect("terminator");
-                        last.op = Op::CBranch;
-                        last.inputs = vec![cond, VarNode::constant(t_addr, 8)];
-                        last.note = Some("cff_unflattened".into());
+                    if t_id == f_id {
+                        if has_branch_term {
+                            let last = block.insns.last_mut().expect("terminator");
+                            last.op = Op::Branch;
+                            last.inputs = vec![VarNode::constant(t_addr, 8)];
+                            last.note = Some("cff_unflattened".into());
+                        } else {
+                            let addr = block
+                                .insns
+                                .last()
+                                .map_or(block.start_address, |i| i.address);
+                            block.insns.push(ZirInsn {
+                                address: addr,
+                                op: Op::Branch,
+                                output: None,
+                                inputs: vec![VarNode::constant(t_addr, 8)],
+                                note: Some("cff_unflattened".into()),
+                            });
+                        }
+                        block.successors = vec![t_id];
+                        edges_recovered += 1;
                     } else {
-                        let addr = block
-                            .insns
-                            .last()
-                            .map_or(block.start_address, |i| i.address);
-                        block.insns.push(ZirInsn {
-                            address: addr,
-                            op: Op::CBranch,
-                            output: None,
-                            inputs: vec![cond, VarNode::constant(t_addr, 8)],
-                            note: Some("cff_unflattened".into()),
-                        });
+                        if has_branch_term {
+                            let last = block.insns.last_mut().expect("terminator");
+                            last.op = Op::CBranch;
+                            last.inputs = vec![cond, VarNode::constant(t_addr, 8)];
+                            last.note = Some("cff_unflattened".into());
+                        } else {
+                            let addr = block
+                                .insns
+                                .last()
+                                .map_or(block.start_address, |i| i.address);
+                            block.insns.push(ZirInsn {
+                                address: addr,
+                                op: Op::CBranch,
+                                output: None,
+                                inputs: vec![cond, VarNode::constant(t_addr, 8)],
+                                note: Some("cff_unflattened".into()),
+                            });
+                        }
+                        block.successors = vec![f_id, t_id];
+                        edges_recovered += 2;
                     }
-                    block.successors = vec![f_id, t_id];
-                    edges_recovered += 2;
                 }
             }
         }
@@ -1750,6 +2436,7 @@ fn resolve_indirect_branches(
         .collect();
 
     let mut updates: Vec<(usize, u64, usize)> = Vec::new();
+    let mut table_updates: Vec<(usize, Vec<usize>, Option<u64>)> = Vec::new();
     for block in &func.blocks {
         let Some(last) = block.insns.last() else {
             continue;
@@ -1764,10 +2451,31 @@ fn resolve_indirect_branches(
             && let Some(&dst_id) = addr_to_block.get(&target_addr)
         {
             updates.push((block.id, target_addr, dst_id));
+            continue;
+        }
+        if let Some(table_addrs) =
+            resolve_indexed_jump_table(func, block.id, target_var, &defs, read_ro_mem)
+        {
+            let mut dsts: Vec<usize> = Vec::new();
+            let mut valid = !table_addrs.is_empty();
+            for taddr in &table_addrs {
+                if let Some(&did) = addr_to_block.get(taddr) {
+                    if !dsts.contains(&did) {
+                        dsts.push(did);
+                    }
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && !dsts.is_empty() {
+                let single_addr = (dsts.len() == 1).then_some(table_addrs[0]);
+                table_updates.push((block.id, dsts, single_addr));
+            }
         }
     }
 
-    if updates.is_empty() {
+    if updates.is_empty() && table_updates.is_empty() {
         return false;
     }
 
@@ -1786,8 +2494,156 @@ fn resolve_indirect_branches(
         }
         report.indirect_targets_resolved += 1;
     }
+    for (bid, dsts, single_addr) in table_updates {
+        if let Some(single) = single_addr {
+            let old_succs = func.blocks[bid].successors.clone();
+            if let Some(last) = func.blocks[bid].insns.last_mut() {
+                last.op = Op::Branch;
+                last.inputs = vec![VarNode::constant(single, 8)];
+                last.note = Some("indirect_table_resolved".into());
+            }
+            func.blocks[bid].successors = dsts.clone();
+            for old_succ in old_succs {
+                if old_succ != dsts[0] {
+                    remove_phi_predecessor(func, old_succ, bid);
+                }
+            }
+            report.indirect_targets_resolved += 1;
+        } else if dsts != func.blocks[bid].successors {
+            report.indirect_targets_resolved += dsts.len();
+            func.blocks[bid].successors = dsts;
+        }
+    }
     rebuild_predecessors(func);
     true
+}
+
+fn find_index_upper_bound(func: &ZirFunction, bid: usize, idx_key: SsaKey) -> Option<usize> {
+    let mut blocks_to_check = vec![bid];
+    blocks_to_check.extend(func.blocks[bid].predecessors.iter().copied());
+    for check_id in blocks_to_check {
+        let Some(blk) = func.blocks.get(check_id) else {
+            continue;
+        };
+        for insn in &blk.insns {
+            match (insn.op, insn.inputs.as_slice()) {
+                (Op::ULt, [lhs, rhs])
+                    if ssa_key(lhs) == idx_key && rhs.space == Space::Constant =>
+                {
+                    let n = rhs.offset as usize;
+                    if (1..=32).contains(&n) {
+                        return Some(n);
+                    }
+                }
+                (Op::ULe, [lhs, rhs])
+                    if ssa_key(lhs) == idx_key && rhs.space == Space::Constant =>
+                {
+                    let n = (rhs.offset as usize).saturating_add(1);
+                    if (1..=32).contains(&n) {
+                        return Some(n);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn extract_table_load_pattern(
+    node: &VarNode,
+    defs: &BTreeMap<SsaKey, &ZirInsn>,
+    read_ro_mem: Option<&dyn Fn(u64, usize) -> Option<Vec<u8>>>,
+    depth: usize,
+) -> Option<(u64, u64, SsaKey, usize, bool)> {
+    // Returns (add_base, table_base, idx_key, stride_bytes, signed_entry)
+    if depth >= 12 {
+        return None;
+    }
+    let insn = defs.get(&ssa_key(node)).copied()?;
+    match (insn.op, insn.inputs.as_slice()) {
+        (Op::Add, [a, b]) => {
+            if let Some(c) = eval_const_addr_expr(a, defs, read_ro_mem, 0) {
+                let (ab, tb, ik, st, se) =
+                    extract_table_load_pattern(b, defs, read_ro_mem, depth + 1)?;
+                return Some((ab.wrapping_add(c), tb, ik, st, se));
+            }
+            if let Some(c) = eval_const_addr_expr(b, defs, read_ro_mem, 0) {
+                let (ab, tb, ik, st, se) =
+                    extract_table_load_pattern(a, defs, read_ro_mem, depth + 1)?;
+                return Some((ab.wrapping_add(c), tb, ik, st, se));
+            }
+            None
+        }
+        (Op::Copy | Op::ZExt | Op::Trunc, [a]) => {
+            extract_table_load_pattern(a, defs, read_ro_mem, depth + 1)
+        }
+        (Op::SExt, [a]) => {
+            let (ab, tb, ik, st, _) = extract_table_load_pattern(a, defs, read_ro_mem, depth + 1)?;
+            Some((ab, tb, ik, st, true))
+        }
+        (Op::Load, [addr_node]) => {
+            let addr_insn = defs.get(&ssa_key(addr_node)).copied()?;
+            let (lhs, rhs) = match (addr_insn.op, addr_insn.inputs.as_slice()) {
+                (Op::Add, [a, b]) => (a, b),
+                _ => return None,
+            };
+            let (tb, scaled) = if let Some(c) = eval_const_addr_expr(lhs, defs, read_ro_mem, 0) {
+                (c, rhs)
+            } else {
+                let c = eval_const_addr_expr(rhs, defs, read_ro_mem, 0)?;
+                (c, lhs)
+            };
+            let (idx_node, stride) = if let Some(s_insn) = defs.get(&ssa_key(scaled)).copied() {
+                match (s_insn.op, s_insn.inputs.as_slice()) {
+                    (Op::Shl, [i, sh]) if sh.space == Space::Constant && sh.offset <= 3 => {
+                        (i, 1usize << sh.offset)
+                    }
+                    (Op::Mul, [i, st]) if st.space == Space::Constant => {
+                        (i, st.offset.clamp(1, 8) as usize)
+                    }
+                    (Op::Copy | Op::ZExt | Op::SExt, [i]) => {
+                        (i, usize::from(node.size.clamp(1, 8)))
+                    }
+                    _ => (scaled, usize::from(node.size.clamp(1, 8))),
+                }
+            } else {
+                (scaled, usize::from(node.size.clamp(1, 8)))
+            };
+            let entry_bytes = usize::from(node.size.clamp(1, 8));
+            if stride != entry_bytes || !matches!(entry_bytes, 1 | 2 | 4 | 8) {
+                return None;
+            }
+            Some((0, tb, ssa_key(idx_node), entry_bytes, false))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_indexed_jump_table(
+    func: &ZirFunction,
+    bid: usize,
+    target_var: &VarNode,
+    defs: &BTreeMap<SsaKey, &ZirInsn>,
+    read_ro_mem: Option<&dyn Fn(u64, usize) -> Option<Vec<u8>>>,
+) -> Option<Vec<u64>> {
+    let reader = read_ro_mem?;
+    let (add_base, table_base, idx_key, stride, signed_entry) =
+        extract_table_load_pattern(target_var, defs, read_ro_mem, 0)?;
+    let bound = find_index_upper_bound(func, bid, idx_key)?;
+    let mut out = Vec::with_capacity(bound);
+    for i in 0..bound {
+        let addr = table_base.wrapping_add((i * stride) as u64);
+        let bytes = reader(addr, stride)?;
+        let raw = read_le_uint(&bytes);
+        let val = if signed_entry {
+            crate::smt::sign_extend_u64(raw, (stride * 8) as u8)
+        } else {
+            raw
+        };
+        out.push(add_base.wrapping_add(val));
+    }
+    Some(out)
 }
 
 fn eval_const_addr_expr(
@@ -1828,16 +2684,18 @@ fn eval_const_addr_expr(
     }
 }
 
-/// M14.5 Worklist BFS CFF unflatten solver for XOR-, additive-, and MBA-encoded relative state variables
-/// (e.g. `state = state ^ 0x1234`, `state = Select(cond, state ^ K1, state ^ K2)`).
+/// M14.8 Unified Worklist BFS CFF unflatten solver for XOR-, additive-, and MBA-encoded relative
+/// state variables — supports both regular dispatchers AND loop-rotated latch dispatchers (`rejoin_is_latch`).
 #[allow(clippy::too_many_arguments)]
 fn attempt_relative_encoded_cff(
     func: &ZirFunction,
     dom: &DomTree,
     defs: &BTreeMap<SsaKey, &ZirInsn>,
+    use_blocks: &BTreeMap<SsaKey, BTreeSet<usize>>,
     disp_id: usize,
     rejoin_block: Option<usize>,
-    feeder_blocks: &[usize],
+    rejoin_is_latch: bool,
+    feeder_blocks: &[(usize, bool)],
     state_var: &StateVarKind,
     read_ro_mem: Option<&dyn Fn(u64, usize) -> Option<Vec<u8>>>,
 ) -> Option<UnflattenPlan> {
@@ -1847,12 +2705,15 @@ fn attempt_relative_encoded_cff(
         backbone_blocks.insert(r);
     }
 
-    // Identify entry (non-loop) feeders that initialize state to a concrete constant
-    let mut worklist: VecDeque<(usize, u64)> = VecDeque::new();
-    let mut resolved_targets: BTreeMap<u64, usize> = BTreeMap::new();
+    // Separate entry (non-loop) feeders and evaluate their initial outgoing states
+    // Worklist entries: (eval_via_latch, state_value)
+    let mut worklist: VecDeque<(bool, u64)> = VecDeque::new();
+    let mut resolved_disp: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut resolved_rejoin: BTreeMap<u64, usize> = BTreeMap::new();
     let mut feeder_transitions: BTreeMap<usize, Vec<(u64, StateExitTransition)>> = BTreeMap::new();
+    let mut skipped_cascade_feeders: BTreeSet<usize> = BTreeSet::new();
 
-    for &fid in feeder_blocks {
+    for &(fid, via_rejoin) in feeder_blocks {
         if dom.dominates(disp_id, fid) {
             continue;
         }
@@ -1863,41 +2724,54 @@ fn attempt_relative_encoded_cff(
                 .entry(fid)
                 .or_default()
                 .push((0, trans.clone()));
+            let via_latch = via_rejoin && rejoin_is_latch;
             match trans {
-                StateExitTransition::Direct(sv) => worklist.push_back((fid, sv)),
+                StateExitTransition::Direct(sv) => worklist.push_back((via_latch, sv)),
                 StateExitTransition::CondSelect {
                     true_state,
                     false_state,
                     ..
                 } => {
-                    worklist.push_back((fid, true_state));
-                    worklist.push_back((fid, false_state));
+                    worklist.push_back((via_latch, true_state));
+                    worklist.push_back((via_latch, false_state));
                 }
             }
+        } else if via_rejoin
+            && func.blocks[fid]
+                .insns
+                .last()
+                .is_some_and(|i| i.op == Op::CBranch)
+        {
+            skipped_cascade_feeders.insert(fid);
         }
     }
     if worklist.is_empty() {
         return None;
     }
 
-    let mut visited_states = BTreeSet::new();
-    let mut target_to_incoming: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
+    let mut visited_states: BTreeSet<(bool, u64)> = BTreeSet::new();
     let mut steps = 0usize;
 
-    while let Some((_, sv)) = worklist.pop_front() {
-        if !visited_states.insert(sv) {
+    while let Some((via_latch, sv)) = worklist.pop_front() {
+        if !visited_states.insert((via_latch, sv)) {
             continue;
         }
         steps += 1;
-        if steps > 64 {
+        if steps > 96 {
             return None;
         }
+        let eval_start = if via_latch {
+            rejoin_block.unwrap_or(disp_id)
+        } else {
+            disp_id
+        };
         let (target_id, visited_bb) = evaluate_dispatcher(
             func,
             dom,
             defs,
+            use_blocks,
             disp_id,
-            disp_id,
+            eval_start,
             rejoin_block,
             state_var,
             sv,
@@ -1907,26 +2781,30 @@ fn attempt_relative_encoded_cff(
             return None;
         }
         backbone_blocks.extend(visited_bb);
-        resolved_targets.insert(sv, target_id);
-        target_to_incoming.entry(target_id).or_default().insert(sv);
+        if via_latch {
+            resolved_rejoin.insert(sv, target_id);
+        } else {
+            resolved_disp.insert(sv, target_id);
+        }
 
-        // If `target_id` (or its local post-case block returning to `disp_id`) is a feeder, compute next state!
-        let candidate_feeders: Vec<usize> = feeder_blocks
+        // Locate returning feeder blocks dominated by `target_id`
+        let candidate_feeders: Vec<(usize, bool)> = feeder_blocks
             .iter()
             .copied()
-            .filter(|&fid| {
-                dom.dominates(disp_id, fid)
+            .filter(|&(fid, _)| {
+                !skipped_cascade_feeders.contains(&fid)
+                    && dom.dominates(disp_id, fid)
                     && (fid == target_id
                         || (dom.dominates(target_id, fid) && func.blocks[fid].start_address != 0))
             })
             .collect();
 
-        for fid in candidate_feeders {
+        for (fid, f_via_rejoin) in candidate_feeders {
             if !dom.dominates(target_id, fid) && fid != target_id {
                 continue;
             }
             let Some(raw_node) =
-                find_raw_state_update_node(func, disp_id, rejoin_block, fid, state_var)
+                find_raw_state_update_node(func, disp_id, rejoin_block, fid, defs, state_var)
             else {
                 continue;
             };
@@ -1946,34 +2824,54 @@ fn attempt_relative_encoded_cff(
                 .entry(fid)
                 .or_default()
                 .push((sv, trans.clone()));
+            let next_via_latch = f_via_rejoin && rejoin_is_latch;
             match trans {
-                StateExitTransition::Direct(nsv) => worklist.push_back((fid, nsv)),
+                StateExitTransition::Direct(nsv) => worklist.push_back((next_via_latch, nsv)),
                 StateExitTransition::CondSelect {
                     true_state,
                     false_state,
                     ..
                 } => {
-                    worklist.push_back((fid, true_state));
-                    worklist.push_back((fid, false_state));
+                    worklist.push_back((next_via_latch, true_state));
+                    worklist.push_back((next_via_latch, false_state));
                 }
             }
         }
     }
 
-    if resolved_targets.is_empty() || feeder_transitions.is_empty() {
+    if (resolved_disp.is_empty() && resolved_rejoin.is_empty())
+        || feeder_transitions.is_empty()
+        || backbone_has_live_out(func, &backbone_blocks, rejoin_block, disp_id, use_blocks)
+    {
         return None;
     }
-    // Every returning/entry feeder that has transitions must yield identical resolved successor targets
+
     let mut rewires = Vec::new();
-    for &fid in feeder_blocks {
+    for &(fid, via_rejoin) in feeder_blocks {
+        if skipped_cascade_feeders.contains(&fid) {
+            continue;
+        }
         if backbone_blocks.contains(&fid) {
+            if func.blocks[fid]
+                .insns
+                .last()
+                .is_some_and(|i| i.op == Op::CBranch)
+            {
+                continue;
+            }
             return None;
         }
+        let via_latch = via_rejoin && rejoin_is_latch;
+        let map = if via_latch {
+            &resolved_rejoin
+        } else {
+            &resolved_disp
+        };
         let list = feeder_transitions.get(&fid)?;
         let (_, first_trans) = &list[0];
         let same_targets = list.iter().all(|(_, tr)| match (first_trans, tr) {
             (StateExitTransition::Direct(a), StateExitTransition::Direct(b)) => {
-                resolved_targets.get(a) == resolved_targets.get(b)
+                map.get(a).is_some() && map.get(a) == map.get(b)
             }
             (
                 StateExitTransition::CondSelect {
@@ -1988,21 +2886,21 @@ fn attempt_relative_encoded_cff(
                 },
             ) => {
                 ca == cb
-                    && resolved_targets.get(ta) == resolved_targets.get(tb)
-                    && resolved_targets.get(fa) == resolved_targets.get(fb)
+                    && map.get(ta).is_some()
+                    && map.get(fa).is_some()
+                    && map.get(ta) == map.get(tb)
+                    && map.get(fa) == map.get(fb)
             }
             _ => false,
         });
         if !same_targets {
             return None;
         }
-        rewires.push((
-            fid,
-            rejoin_block.is_some(),
-            first_trans.clone(),
-            resolved_targets.clone(),
-        ));
+        rewires.push((fid, via_rejoin, first_trans.clone(), map.clone()));
     }
+
+    let mut resolved_targets = resolved_disp;
+    resolved_targets.extend(resolved_rejoin);
 
     Some(UnflattenPlan {
         dispatcher_id: disp_id,
@@ -2019,6 +2917,7 @@ fn find_raw_state_update_node<'a>(
     disp_id: usize,
     rejoin_id: Option<usize>,
     feeder_id: usize,
+    defs: &BTreeMap<SsaKey, &'a ZirInsn>,
     state_var: &StateVarKind,
 ) -> Option<&'a VarNode> {
     match state_var {
@@ -2031,7 +2930,24 @@ fn find_raw_state_update_node<'a>(
             }
             find_phi_input(&func.blocks[target_block], *key, feeder_id).or_else(|| {
                 let r = rejoin_id?;
-                find_phi_input(&func.blocks[disp_id], *key, r)
+                if target_block != r {
+                    return None;
+                }
+                let disp_in = find_phi_input(&func.blocks[disp_id], *key, r)?;
+                if let Some(via_phi) =
+                    find_phi_input(&func.blocks[r], disp_in.base_key(), feeder_id)
+                {
+                    return Some(via_phi);
+                }
+                if let Some(def_insn) = defs.get(&ssa_key(disp_in)).copied()
+                    && matches!(def_insn.op, Op::Copy | Op::ZExt | Op::Trunc)
+                    && let Some(src) = def_insn.inputs.first()
+                    && let Some(via_copy) =
+                        find_phi_input(&func.blocks[r], src.base_key(), feeder_id)
+                {
+                    return Some(via_copy);
+                }
+                (disp_in.base_key() == *key).then_some(disp_in)
             })
         }
         StateVarKind::StackSlot { offset } => {
@@ -2062,8 +2978,16 @@ fn evaluate_relative_state_node(
 ) -> Option<StateExitTransition> {
     let mut env: BTreeMap<SsaKey, u64> = BTreeMap::new();
     match state_var {
-        StateVarKind::PhiVar { phi_out, .. } => {
+        StateVarKind::PhiVar { key, phi_out } => {
             env.insert(ssa_key(phi_out), incoming_state);
+            for insn in &func.blocks[case_block_id].insns {
+                if insn.op == Op::Phi
+                    && let Some(out) = &insn.output
+                    && out.base_key() == *key
+                {
+                    env.insert(ssa_key(out), incoming_state);
+                }
+            }
         }
         StateVarKind::StackSlot { offset } => {
             for b_id in [case_block_id, feeder_block_id] {
@@ -2082,8 +3006,28 @@ fn evaluate_relative_state_node(
         }
     }
 
-    // Forward-evaluate deterministic instructions in `case_block_id` (and `feeder_block_id` if distinct)
-    let mut eval_block = |bid: usize| {
+    // Walk short linear path from case_block_id to feeder_block_id (or evaluate case then feeder)
+    let mut path_blocks = vec![case_block_id];
+    let mut cur = case_block_id;
+    for _ in 0..4 {
+        if cur == feeder_block_id {
+            break;
+        }
+        if func.blocks[cur].successors.len() == 1 {
+            let next = func.blocks[cur].successors[0];
+            if !path_blocks.contains(&next) {
+                path_blocks.push(next);
+                cur = next;
+                continue;
+            }
+        }
+        break;
+    }
+    if cur != feeder_block_id && !path_blocks.contains(&feeder_block_id) {
+        path_blocks.push(feeder_block_id);
+    }
+
+    for bid in path_blocks {
         for insn in &func.blocks[bid].insns {
             if matches!(
                 insn.op,
@@ -2105,10 +3049,6 @@ fn evaluate_relative_state_node(
                 env.insert(ssa_key(out), val);
             }
         }
-    };
-    eval_block(case_block_id);
-    if feeder_block_id != case_block_id {
-        eval_block(feeder_block_id);
     }
 
     if let Some(sv) = eval_disp_node(raw_node, &env, defs) {
@@ -2974,5 +3914,1136 @@ mod tests {
         assert_eq!(func.blocks[after_a].start_address, 0x4040);
         let after_b = func.blocks[after_a].successors[0];
         assert_eq!(func.blocks[after_b].start_address, 0x4050);
+    }
+
+    #[test]
+    fn m14_8_promotes_stack_spilled_opaque_and_cff() {
+        // -O0 style: local stack slots (-16, -24, -32) hold x, y, and CFF state!
+        let x0 = VarNode::reg("x0", 8);
+        let x1 = VarNode::reg("x1", 8);
+        let st_slot = VarNode::stack(-16, 4);
+        let x_slot = VarNode::stack(-24, 8);
+        let y_slot = VarNode::stack(-32, 8);
+
+        let rx = VarNode::temp(1, 8);
+        let ry = VarNode::temp(2, 8);
+        let yy = VarNode::temp(3, 8);
+        let l1 = VarNode::temp(4, 8);
+        let l2 = VarNode::temp(5, 8);
+        let xx = VarNode::temp(6, 8);
+        let cmp_opq = VarNode::temp(7, 1);
+
+        let rs1 = VarNode::temp(8, 4);
+        let rs2 = VarNode::temp(9, 4);
+        let cmp1 = VarNode::temp(10, 1);
+        let cmp2 = VarNode::temp(11, 1);
+        let ret = VarNode::reg("x0", 8);
+
+        // 0: stack spill x0/x1 + state=0x10; if 7*y*y-1 == x*x (always false) -> dead(6) else disp(1)
+        // 1: rs1 = load(st_slot); if rs1 == 0x10 -> caseA(2) else disp2(3)
+        // 2: acc = 100; store(st_slot, 0x20) -> 1
+        // 3: rs2 = load(st_slot); if rs2 == 0x20 -> caseB(4) else exit(5)
+        // 4: acc = 200; store(st_slot, 0x30) -> 1
+        // 5: return 200
+        // 6: dead bogus block
+        let mut func = ZirFunction {
+            name: "o0_stack_cff_bcf".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x5000,
+                    predecessors: vec![],
+                    successors: vec![1, 6],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x5000,
+                            op: Op::Store,
+                            output: None,
+                            inputs: vec![x_slot.clone(), x0.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5004,
+                            op: Op::Store,
+                            output: None,
+                            inputs: vec![y_slot.clone(), x1],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5006,
+                            op: Op::ULt,
+                            output: Some(VarNode::temp(90, 1)),
+                            inputs: vec![VarNode::constant(1, 8), x0.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5007,
+                            op: Op::Select,
+                            output: Some(VarNode::temp(91, 4)),
+                            inputs: vec![
+                                VarNode::temp(90, 1),
+                                VarNode::constant(0x10, 4),
+                                VarNode::constant(0x20, 4),
+                            ],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5008,
+                            op: Op::Store,
+                            output: None,
+                            inputs: vec![st_slot.clone(), VarNode::temp(91, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x500c,
+                            op: Op::Load,
+                            output: Some(rx.clone()),
+                            inputs: vec![x_slot],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5010,
+                            op: Op::Load,
+                            output: Some(ry.clone()),
+                            inputs: vec![y_slot],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5014,
+                            op: Op::Mul,
+                            output: Some(yy.clone()),
+                            inputs: vec![ry.clone(), ry],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5018,
+                            op: Op::Mul,
+                            output: Some(l1.clone()),
+                            inputs: vec![VarNode::constant(7, 8), yy],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x501c,
+                            op: Op::Sub,
+                            output: Some(l2.clone()),
+                            inputs: vec![l1, VarNode::constant(1, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5020,
+                            op: Op::Mul,
+                            output: Some(xx.clone()),
+                            inputs: vec![rx.clone(), rx],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5024,
+                            op: Op::Eq,
+                            output: Some(cmp_opq.clone()),
+                            inputs: vec![l2, xx],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5028,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp_opq, VarNode::constant(0x5070, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x5030,
+                    predecessors: vec![0, 2, 4],
+                    successors: vec![3, 2],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x5030,
+                            op: Op::Load,
+                            output: Some(rs1.clone()),
+                            inputs: vec![st_slot.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5034,
+                            op: Op::Eq,
+                            output: Some(cmp1.clone()),
+                            inputs: vec![rs1, VarNode::constant(0x10, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5038,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp1, VarNode::constant(0x5040, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x5040,
+                    predecessors: vec![1],
+                    successors: vec![1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x5040,
+                            op: Op::ULt,
+                            output: Some(VarNode::temp(99, 1)),
+                            inputs: vec![VarNode::constant(5, 8), x0],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5042,
+                            op: Op::Select,
+                            output: Some(VarNode::temp(100, 4)),
+                            inputs: vec![
+                                VarNode::temp(99, 1),
+                                VarNode::constant(0x20, 4),
+                                VarNode::constant(0x30, 4),
+                            ],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5043,
+                            op: Op::Store,
+                            output: None,
+                            inputs: vec![st_slot.clone(), VarNode::temp(100, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5044,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x5030, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 3,
+                    start_address: 0x5050,
+                    predecessors: vec![1],
+                    successors: vec![5, 4],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x5050,
+                            op: Op::Load,
+                            output: Some(rs2.clone()),
+                            inputs: vec![st_slot.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5054,
+                            op: Op::Eq,
+                            output: Some(cmp2.clone()),
+                            inputs: vec![rs2.clone(), VarNode::constant(0x20, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5058,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp2, VarNode::constant(0x5060, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 4,
+                    start_address: 0x5060,
+                    predecessors: vec![3],
+                    successors: vec![1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x5060,
+                            op: Op::Store,
+                            output: None,
+                            inputs: vec![st_slot, VarNode::constant(0x30, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x5064,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x5030, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 5,
+                    start_address: 0x5068,
+                    predecessors: vec![3],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x5068,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![rs2],
+                        note: None,
+                    }],
+                },
+                ZirBlock {
+                    id: 6,
+                    start_address: 0x5070,
+                    predecessors: vec![0],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x5070,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![ret],
+                        note: None,
+                    }],
+                },
+            ],
+        };
+
+        let report = deobfuscate_function(&mut func, &DeobfConfig::default(), None);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n == "promoted_local_stack_slots"),
+            "{report:?}"
+        );
+        assert!(report.opaque_branches_pruned >= 1, "{report:?}");
+        assert!(report.cff_dispatchers_removed >= 1, "{report:?}");
+        assert!(func.blocks.iter().all(|b| b.start_address != 0x5070));
+        assert!(func.blocks.iter().all(|b| b.start_address != 0x5030));
+    }
+
+    #[test]
+    fn m14_8_unflattens_rotated_latch_relative_xor_cff() {
+        // Entry (0): state = 0x1357 -> Disp (1)
+        // Disp (1): if state == 0x246 -> Case2 (2) else Case1 (3)
+        // Case2 (2): acc = acc + 10; state = state ^ 0x9BD0 (-> 0x9999 exit) -> Latch (4)
+        // Case1 (3): acc = x0 + 5; state = Select(x0 > 5, state ^ 0x1111 (=0x0246), state ^ 0x8ACE (=0x9999)) -> Latch (4)
+        // Latch (4): if state != 0x9999 -> Disp (1) else Exit (5)
+        let st = VarNode::reg("w8", 4);
+        let acc = VarNode::reg("x9", 8);
+        let x0 = VarNode::reg("x0", 8);
+        let cmp1 = VarNode::temp(1, 1);
+        let cmp_gt = VarNode::temp(2, 1);
+        let cmp_latch = VarNode::temp(3, 1);
+
+        let mut func = ZirFunction {
+            name: "rot_rel_xor_cff".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x6000,
+                    predecessors: vec![],
+                    successors: vec![1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x6000,
+                            op: Op::Copy,
+                            output: Some(st.clone()),
+                            inputs: vec![VarNode::constant(0x1357, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6004,
+                            op: Op::Copy,
+                            output: Some(acc.clone()),
+                            inputs: vec![VarNode::constant(0, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6008,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x6010, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x6010,
+                    predecessors: vec![0, 4],
+                    successors: vec![3, 2],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x6010,
+                            op: Op::Eq,
+                            output: Some(cmp1.clone()),
+                            inputs: vec![st.clone(), VarNode::constant(0x0246, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6014,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp1, VarNode::constant(0x6020, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x6020,
+                    predecessors: vec![1],
+                    successors: vec![4],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x6020,
+                            op: Op::Add,
+                            output: Some(acc.clone()),
+                            inputs: vec![acc.clone(), VarNode::constant(10, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6024,
+                            op: Op::Xor,
+                            output: Some(st.clone()),
+                            inputs: vec![st.clone(), VarNode::constant(0x9BDF, 4)], // 0x0246 ^ 0x9BDF = 0x9999
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6028,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x6040, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 3,
+                    start_address: 0x6030,
+                    predecessors: vec![1],
+                    successors: vec![4],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x6030,
+                            op: Op::Add,
+                            output: Some(acc.clone()),
+                            inputs: vec![x0.clone(), VarNode::constant(5, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6032,
+                            op: Op::ULt,
+                            output: Some(cmp_gt.clone()),
+                            inputs: vec![VarNode::constant(5, 8), x0],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6034,
+                            op: Op::Xor,
+                            output: Some(VarNode::temp(10, 4)),
+                            inputs: vec![st.clone(), VarNode::constant(0x1111, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6036,
+                            op: Op::Xor,
+                            output: Some(VarNode::temp(11, 4)),
+                            inputs: vec![st.clone(), VarNode::constant(0x8ACE, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6038,
+                            op: Op::Select,
+                            output: Some(st.clone()),
+                            inputs: vec![cmp_gt, VarNode::temp(10, 4), VarNode::temp(11, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x603c,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x6040, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 4,
+                    start_address: 0x6040,
+                    predecessors: vec![2, 3],
+                    successors: vec![5, 1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x6040,
+                            op: Op::Ne,
+                            output: Some(cmp_latch.clone()),
+                            inputs: vec![st, VarNode::constant(0x9999, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x6044,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp_latch, VarNode::constant(0x6010, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 5,
+                    start_address: 0x6050,
+                    predecessors: vec![4],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x6050,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![acc],
+                        note: None,
+                    }],
+                },
+            ],
+        };
+        to_ssa(&mut func);
+        let report = deobfuscate_function(&mut func, &DeobfConfig::default(), None);
+        assert!(report.cff_dispatchers_removed >= 1, "{report:?}");
+        assert!(func.blocks.iter().all(|b| b.start_address != 0x6010));
+        assert!(func.blocks.iter().all(|b| b.start_address != 0x6040));
+    }
+
+    #[test]
+    fn o0_cascaded_dispatcher_with_scratch_reloads_and_cond_select_unflattens_cleanly() {
+        // Simulates Clang `-O0` ARM64 OLLVM CFF output:
+        // - entry promotes `local_4` = 0x10 and enters `disp` (0x7010)
+        // - `disp` copies `local_4` into `local_54`, checks `(v4 - 0x40) == 0` -> `case_40` (ret)
+        // - `disp_b` (0x7020) reloads `local_54` into scratch register `w8`, sets `w9 = 0x10`, checks
+        //   `w8 == w9` -> `case_10` (CondSelect(x0 > 0 ? 0x20 : 0x30) -> disp)
+        // - `disp_c` (0x7030) reloads `local_54` into `w8`, checks `== 0x20` -> `case_20` (acc + 5; state=0x40 -> disp),
+        //   else `case_30` (acc + 9; state=0x40 -> disp)
+        let local4 = VarNode::stack(-4, 4);
+        let local54 = VarNode::stack(-0x54, 4);
+        let arg0 = VarNode::reg("x0", 8);
+        let acc = VarNode::reg("x1", 8);
+        let w8 = VarNode::reg("w8", 4);
+        let w9 = VarNode::reg("w9", 4);
+        let cond10 = VarNode::temp(1, 1);
+        let cmp_a = VarNode::temp(2, 1);
+        let cmp_b = VarNode::temp(3, 1);
+        let cmp_c = VarNode::temp(4, 1);
+        let sel = VarNode::temp(5, 4);
+
+        let mut func = ZirFunction {
+            name: "o0_cascaded_cff".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![
+                // 0: entry -> disp
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x7000,
+                    predecessors: vec![],
+                    successors: vec![1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x7000,
+                            op: Op::Copy,
+                            output: Some(acc.clone()),
+                            inputs: vec![VarNode::constant(1, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7004,
+                            op: Op::Copy,
+                            output: Some(local4.clone()),
+                            inputs: vec![VarNode::constant(0x10, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7008,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x7010, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 1: disp (check == 0x40 -> block 7 exit, else -> block 2 disp_b)
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x7010,
+                    predecessors: vec![0, 4, 5, 6],
+                    successors: vec![2, 7],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x7010,
+                            op: Op::Copy,
+                            output: Some(local54.clone()),
+                            inputs: vec![local4.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7014,
+                            op: Op::Eq,
+                            output: Some(cmp_a.clone()),
+                            inputs: vec![local4.clone(), VarNode::constant(0x40, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7018,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp_a, VarNode::constant(0x7080, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 2: disp_b (reloads local54 into scratch reg w8, w9=0x10; == 0x10 -> block 4, else -> block 3)
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x7020,
+                    predecessors: vec![1],
+                    successors: vec![3, 4],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x7020,
+                            op: Op::Copy,
+                            output: Some(w8.clone()),
+                            inputs: vec![local54.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7022,
+                            op: Op::Copy,
+                            output: Some(w9.clone()),
+                            inputs: vec![VarNode::constant(0x10, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7024,
+                            op: Op::Sub,
+                            output: Some(w8.clone()),
+                            inputs: vec![w8.clone(), w9],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7026,
+                            op: Op::Eq,
+                            output: Some(cmp_b.clone()),
+                            inputs: vec![w8.clone(), VarNode::constant(0, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7028,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp_b, VarNode::constant(0x7050, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 3: disp_c (reloads local54 into w8, checks == 0x20 -> block 5, else block 6)
+                ZirBlock {
+                    id: 3,
+                    start_address: 0x7030,
+                    predecessors: vec![2],
+                    successors: vec![6, 5],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x7030,
+                            op: Op::Copy,
+                            output: Some(w8.clone()),
+                            inputs: vec![local54],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7034,
+                            op: Op::Eq,
+                            output: Some(cmp_c.clone()),
+                            inputs: vec![w8, VarNode::constant(0x20, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7038,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp_c, VarNode::constant(0x7060, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 4: case_10 (CondSelect only -> disp)
+                ZirBlock {
+                    id: 4,
+                    start_address: 0x7050,
+                    predecessors: vec![2],
+                    successors: vec![1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x7050,
+                            op: Op::ULt,
+                            output: Some(cond10.clone()),
+                            inputs: vec![VarNode::constant(0, 8), arg0],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7054,
+                            op: Op::Select,
+                            output: Some(sel.clone()),
+                            inputs: vec![
+                                cond10,
+                                VarNode::constant(0x20, 4),
+                                VarNode::constant(0x30, 4),
+                            ],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7058,
+                            op: Op::Copy,
+                            output: Some(local4.clone()),
+                            inputs: vec![sel],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x705c,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x7010, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 5: case_20
+                ZirBlock {
+                    id: 5,
+                    start_address: 0x7060,
+                    predecessors: vec![3],
+                    successors: vec![1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x7060,
+                            op: Op::Add,
+                            output: Some(acc.clone()),
+                            inputs: vec![acc.clone(), VarNode::constant(5, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7064,
+                            op: Op::Copy,
+                            output: Some(local4.clone()),
+                            inputs: vec![VarNode::constant(0x40, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7068,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x7010, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 6: case_30
+                ZirBlock {
+                    id: 6,
+                    start_address: 0x7070,
+                    predecessors: vec![3],
+                    successors: vec![1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x7070,
+                            op: Op::Add,
+                            output: Some(acc.clone()),
+                            inputs: vec![acc.clone(), VarNode::constant(9, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7074,
+                            op: Op::Copy,
+                            output: Some(local4),
+                            inputs: vec![VarNode::constant(0x40, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x7078,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x7010, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 7: exit
+                ZirBlock {
+                    id: 7,
+                    start_address: 0x7080,
+                    predecessors: vec![1],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x7080,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![acc],
+                        note: None,
+                    }],
+                },
+            ],
+        };
+        to_ssa(&mut func);
+        let report = deobfuscate_function(&mut func, &DeobfConfig::default(), None);
+        assert_eq!(report.cff_dispatchers_removed, 1, "{report:?}");
+        assert!(func.blocks.iter().all(|b| b.start_address != 0x7010));
+        assert!(func.blocks.iter().all(|b| b.start_address != 0x7020));
+        assert!(func.blocks.iter().all(|b| b.start_address != 0x7030));
+    }
+
+    #[test]
+    fn preserve_clobbered_ssa_versions_stops_lost_copy_in_cff_rejoin() {
+        // Reproduces `-O0` CFF where `case 0x1111` computes `x8 = x0 + 7; local_18 = x8`,
+        // then overwrites `w8 = Select(x0 & 1, 0x2222, 0x3333); local_1c = w8` before jumping to
+        // rejoin (`v0 = local_1c; v1 = local_18; local_1c = v0; local_18 = v1`) -> while dispatcher.
+        // Without `preserve_clobbered_ssa_versions`, copy-prop + `eliminate_phis` causes `local_18`
+        // to inherit `w8` (`0x2222`/`0x3333`) instead of `x0 + 7`.
+        let x0 = VarNode::reg("x0", 8);
+        let x8 = VarNode::reg("x8", 8);
+        let w8 = VarNode::reg("w8", 4);
+        let w9 = VarNode::reg("w9", 4);
+        let local18 = VarNode::stack(-0x18, 8);
+        let local1c = VarNode::stack(-0x1c, 4);
+        let cmp_loop = VarNode::temp(1, 1);
+        let cmp_1111 = VarNode::temp(2, 1);
+        let cmp_2222 = VarNode::temp(3, 1);
+        let cmp_and = VarNode::temp(4, 8);
+        let cond_nz = VarNode::temp(5, 1);
+        let sel = VarNode::temp(6, 4);
+
+        let mut func = ZirFunction {
+            name: "cff_lost_copy".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![
+                // 0: entry
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x8000,
+                    predecessors: vec![],
+                    successors: vec![1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x8000,
+                            op: Op::Copy,
+                            output: Some(local18.clone()),
+                            inputs: vec![VarNode::constant(0, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8004,
+                            op: Op::Copy,
+                            output: Some(local1c.clone()),
+                            inputs: vec![VarNode::constant(0x1111, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8008,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x8010, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 1: while (local_1c != 0x9999)
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x8010,
+                    predecessors: vec![0, 7],
+                    successors: vec![2, 8],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x8010,
+                            op: Op::Eq,
+                            output: Some(cmp_loop.clone()),
+                            inputs: vec![local1c.clone(), VarNode::constant(0x9999, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8014,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp_loop, VarNode::constant(0x8080, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 2: if (local_1c == 0x1111) -> 4 else 3
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x8020,
+                    predecessors: vec![1],
+                    successors: vec![3, 4],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x8020,
+                            op: Op::Copy,
+                            output: Some(w8.clone()),
+                            inputs: vec![local1c.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8024,
+                            op: Op::Eq,
+                            output: Some(cmp_1111.clone()),
+                            inputs: vec![w8.clone(), VarNode::constant(0x1111, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8028,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp_1111, VarNode::constant(0x8040, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 3: if (local_1c == 0x2222) -> 5 else 6
+                ZirBlock {
+                    id: 3,
+                    start_address: 0x8030,
+                    predecessors: vec![2],
+                    successors: vec![6, 5],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x8030,
+                            op: Op::Eq,
+                            output: Some(cmp_2222.clone()),
+                            inputs: vec![w8.clone(), VarNode::constant(0x2222, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8034,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp_2222, VarNode::constant(0x8050, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 4: case 0x1111 (`x8 = x0 + 7`, store, then clobber `w8` with `Select(..., 0x2222, 0x3333)`)
+                ZirBlock {
+                    id: 4,
+                    start_address: 0x8040,
+                    predecessors: vec![2],
+                    successors: vec![7],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x8040,
+                            op: Op::Add,
+                            output: Some(x8.clone()),
+                            inputs: vec![x0.clone(), VarNode::constant(7, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8044,
+                            op: Op::Copy,
+                            output: Some(local18.clone()),
+                            inputs: vec![x8.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8048,
+                            op: Op::And,
+                            output: Some(cmp_and.clone()),
+                            inputs: vec![x0, VarNode::constant(1, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x804c,
+                            op: Op::Ne,
+                            output: Some(cond_nz.clone()),
+                            inputs: vec![cmp_and, VarNode::constant(0, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8050,
+                            op: Op::Select,
+                            output: Some(sel.clone()),
+                            inputs: vec![
+                                cond_nz,
+                                VarNode::constant(0x2222, 4),
+                                VarNode::constant(0x3333, 4),
+                            ],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8054,
+                            op: Op::Copy,
+                            output: Some(w8.clone()),
+                            inputs: vec![sel],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8058,
+                            op: Op::Copy,
+                            output: Some(local1c.clone()),
+                            inputs: vec![w8],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x805c,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x8070, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 5: case 0x2222 (`acc = acc * 3`, state = 0x9999)
+                ZirBlock {
+                    id: 5,
+                    start_address: 0x8050,
+                    predecessors: vec![3],
+                    successors: vec![7],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x8050,
+                            op: Op::Mul,
+                            output: Some(x8.clone()),
+                            inputs: vec![local18.clone(), VarNode::constant(3, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8054,
+                            op: Op::Copy,
+                            output: Some(local18.clone()),
+                            inputs: vec![x8.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8058,
+                            op: Op::Copy,
+                            output: Some(local1c.clone()),
+                            inputs: vec![VarNode::constant(0x9999, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x805c,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x8070, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 6: case 0x3333 (`acc = acc + 11`, state = 0x9999)
+                ZirBlock {
+                    id: 6,
+                    start_address: 0x8060,
+                    predecessors: vec![3],
+                    successors: vec![7],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x8060,
+                            op: Op::Add,
+                            output: Some(x8.clone()),
+                            inputs: vec![local18.clone(), VarNode::constant(11, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8064,
+                            op: Op::Copy,
+                            output: Some(local18.clone()),
+                            inputs: vec![x8.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8068,
+                            op: Op::Copy,
+                            output: Some(local1c.clone()),
+                            inputs: vec![VarNode::constant(0x9999, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x806c,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x8070, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 7: rejoin block (`w9 = local_1c; x8 = local_18; local_1c = w9; local_18 = x8` -> while)
+                ZirBlock {
+                    id: 7,
+                    start_address: 0x8070,
+                    predecessors: vec![4, 5, 6],
+                    successors: vec![1],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x8070,
+                            op: Op::Copy,
+                            output: Some(w9.clone()),
+                            inputs: vec![local1c.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8074,
+                            op: Op::Copy,
+                            output: Some(x8),
+                            inputs: vec![local18.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x8078,
+                            op: Op::Copy,
+                            output: Some(local1c),
+                            inputs: vec![w9],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x807c,
+                            op: Op::Copy,
+                            output: Some(local18.clone()),
+                            inputs: vec![VarNode::reg("x8", 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x807e,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x8010, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                // 8: exit
+                ZirBlock {
+                    id: 8,
+                    start_address: 0x8080,
+                    predecessors: vec![1],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x8080,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![local18],
+                        note: None,
+                    }],
+                },
+            ],
+        };
+        to_ssa(&mut func);
+        optimize(&mut func);
+        let report = deobfuscate_function(&mut func, &DeobfConfig::default(), None);
+        assert_eq!(report.cff_dispatchers_removed, 1, "{report:?}");
+        // Verify that the `Add(..., 7)` from case 0x1111 survived (was NOT dead-code eliminated)!
+        let has_add_7 = func.blocks.iter().flat_map(|b| &b.insns).any(|i| {
+            i.op == Op::Add
+                && i.inputs
+                    .iter()
+                    .any(|n| n.space == Space::Constant && n.offset == 7)
+        });
+        assert!(has_add_7, "case 0x1111 `x0 + 7` was lost: {func:?}");
     }
 }

@@ -320,6 +320,14 @@ fn rename_block(
 pub fn eliminate_phis(func: &mut ZirFunction) {
     let orig_block_count = func.blocks.len();
     let mut temp_seq = 0x00F0_0000_u64;
+    let mut next_split_addr = func
+        .blocks
+        .iter()
+        .map(|b| b.start_address)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(0x1_0000)
+        .max(0xFFFF_0000_0000_0000);
 
     for bid in 0..orig_block_count {
         if !func.blocks[bid].insns.iter().any(|insn| insn.op == Op::Phi) {
@@ -341,6 +349,7 @@ pub fn eliminate_phis(func: &mut ZirFunction) {
             continue;
         }
 
+        let target_addr = func.blocks[bid].start_address;
         let preds = func.blocks[bid].predecessors.clone();
         for (pred_idx, &pred_id) in preds.iter().enumerate() {
             if pred_id >= func.blocks.len() {
@@ -349,7 +358,7 @@ pub fn eliminate_phis(func: &mut ZirFunction) {
             let copy_addr = func.blocks[pred_id]
                 .insns
                 .last()
-                .map_or(func.blocks[bid].start_address, |i| i.address);
+                .map_or(target_addr, |i| i.address);
 
             let mut pairs: Vec<(VarNode, VarNode)> = Vec::new();
             for (dst, inputs) in &phis {
@@ -363,17 +372,41 @@ pub fn eliminate_phis(func: &mut ZirFunction) {
                 continue;
             }
 
-            let emitted_copies = schedule_parallel_copies(&pairs, copy_addr, &mut temp_seq);
+            let mut emitted_copies = schedule_parallel_copies(&pairs, copy_addr, &mut temp_seq);
             let is_critical = func.blocks[pred_id].successors.len() > 1;
             if is_critical {
                 let split_id = func.blocks.len();
+                let split_addr = next_split_addr;
+                next_split_addr = next_split_addr.wrapping_add(0x10);
+                emitted_copies.push(ZirInsn {
+                    address: split_addr,
+                    op: Op::Branch,
+                    output: None,
+                    inputs: vec![VarNode::constant(target_addr, 8)],
+                    note: None,
+                });
                 func.blocks.push(ZirBlock {
                     id: split_id,
-                    start_address: copy_addr,
+                    start_address: split_addr,
                     insns: emitted_copies,
                     predecessors: vec![pred_id],
                     successors: vec![bid],
                 });
+                if let Some(term) = func.blocks[pred_id].insns.last_mut() {
+                    if term.op == Op::Branch
+                        && let Some(tgt) = term.inputs.first_mut()
+                        && tgt.space == Space::Constant
+                        && tgt.offset == target_addr
+                    {
+                        tgt.offset = split_addr;
+                    } else if term.op == Op::CBranch
+                        && let Some(tgt) = term.inputs.get_mut(1)
+                        && tgt.space == Space::Constant
+                        && tgt.offset == target_addr
+                    {
+                        tgt.offset = split_addr;
+                    }
+                }
                 for s in &mut func.blocks[pred_id].successors {
                     if *s == bid {
                         *s = split_id;

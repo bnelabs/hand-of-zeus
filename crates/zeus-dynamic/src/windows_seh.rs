@@ -174,6 +174,10 @@ impl WinMemoryMap {
         self.state.lock().expect("win memory lock").code_epoch
     }
 
+    pub(super) fn set_virtual_cursor(&self, addr: u64) {
+        self.state.lock().expect("win memory lock").virtual_cursor = addr;
+    }
+
     pub(super) fn mark_code_written(&self, address: u64, len: usize) {
         let first = address & !0xfff;
         let last = address.saturating_add(len.max(1) as u64 - 1) & !0xfff;
@@ -461,6 +465,12 @@ pub(super) enum Import {
     VirtualAlloc,
     VirtualProtect,
     VirtualFree,
+    LoadLibraryA,
+    LoadLibraryW,
+    GetModuleHandleA,
+    GetModuleHandleW,
+    GetProcAddress,
+    IsDebuggerPresent,
     SetErrorMode,
     CxxThrowException,
     RethrowExceptionPtr,
@@ -546,6 +556,12 @@ fn bind_import<'a>(
                     "VirtualAlloc" if kernel => Import::VirtualAlloc,
                     "VirtualProtect" if kernel => Import::VirtualProtect,
                     "VirtualFree" if kernel => Import::VirtualFree,
+                    "LoadLibraryA" if kernel => Import::LoadLibraryA,
+                    "LoadLibraryW" if kernel => Import::LoadLibraryW,
+                    "GetModuleHandleA" if kernel => Import::GetModuleHandleA,
+                    "GetModuleHandleW" if kernel => Import::GetModuleHandleW,
+                    "GetProcAddress" if kernel => Import::GetProcAddress,
+                    "IsDebuggerPresent" if kernel => Import::IsDebuggerPresent,
                     "SetErrorMode" if kernel => Import::SetErrorMode,
                     "ExitProcess" if kernel => Import::ExitProcess,
                     "_CxxThrowException"

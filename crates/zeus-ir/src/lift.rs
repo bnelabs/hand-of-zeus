@@ -3629,4 +3629,18 @@ mod tests {
         assert!(ops.contains(&Op::Store), "{ops:?}");
         assert!(ops.contains(&Op::Load), "{ops:?}");
     }
+
+    #[test]
+    fn x86_64_rol_and_ror_lift_without_unimplemented() {
+        let insns = [
+            mk_insn(0x1000, "rol", "r15d, 0x13", Flow::Linear),
+            mk_insn(0x1004, "ror", "rax, 0xd", Flow::Linear),
+        ];
+        let zir = lift_blocks("rotates", Architecture::X86_64, &[(0x1000, &insns, vec![])]);
+        let ops: Vec<_> = zir.blocks[0].insns.iter().map(|i| i.op).collect();
+        assert!(!ops.contains(&Op::Unimplemented), "{ops:?}");
+        assert!(ops.contains(&Op::Shl), "{ops:?}");
+        assert!(ops.contains(&Op::LShr), "{ops:?}");
+        assert!(ops.contains(&Op::Or), "{ops:?}");
+    }
 }

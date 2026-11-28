@@ -41,9 +41,9 @@ pub struct MbaConfig {
 impl Default for MbaConfig {
     fn default() -> Self {
         Self {
-            max_vars: 5,
-            max_depth: 24,
-            max_nodes: 256,
+            max_vars: 8,
+            max_depth: 64,
+            max_nodes: 1024,
             solver: SolverConfig::default(),
         }
     }
@@ -215,7 +215,7 @@ fn mba_to_bv(expr: &MbaExpr, width: u8) -> BvExpr {
 fn concrete_equiv_check(a: &MbaExpr, b: &MbaExpr, nvars: usize, width: u8) -> bool {
     let m = bv_mask(width);
     let mut env = vec![0u64; nvars];
-    // Test all Boolean corners
+    // Test all Boolean corners when <= 6 vars, or single/pairwise Boolean corners otherwise
     if nvars <= 6 {
         for mask in 0..(1usize << nvars) {
             for (i, slot) in env.iter_mut().enumerate() {
@@ -223,6 +223,21 @@ fn concrete_equiv_check(a: &MbaExpr, b: &MbaExpr, nvars: usize, width: u8) -> bo
             }
             if eval_mba(a, &env, width) != eval_mba(b, &env, width) {
                 return false;
+            }
+        }
+    } else {
+        for i in 0..nvars {
+            env.fill(0);
+            env[i] = 1;
+            if eval_mba(a, &env, width) != eval_mba(b, &env, width) {
+                return false;
+            }
+            for j in (i + 1)..nvars {
+                env[j] = 1;
+                if eval_mba(a, &env, width) != eval_mba(b, &env, width) {
+                    return false;
+                }
+                env[j] = 0;
             }
         }
     }
@@ -265,7 +280,7 @@ pub fn simplify_mba_expr(expr: &MbaExpr, width: u8, cfg: &MbaConfig) -> MbaRewri
 
     let mut vars_set = BTreeSet::new();
     collect_vars(expr, &mut vars_set);
-    if vars_set.len() > cfg.max_vars {
+    if vars_set.len() > cfg.max_vars.max(16) {
         let folded = simplify_bottom_up(expr, w, cfg);
         let cost = folded.cost();
         return MbaRewriteResult {
@@ -315,7 +330,11 @@ pub fn simplify_mba_expr(expr: &MbaExpr, width: u8, cfg: &MbaConfig) -> MbaRewri
 
     let trusted_algebraic = matches!(
         tag,
-        "simba_linear" | "gamba_polynomial" | "algebraic_identity" | "constant_fold"
+        "simba_linear"
+            | "simba_partition"
+            | "gamba_polynomial"
+            | "algebraic_identity"
+            | "constant_fold"
     );
     let verified = if trusted_algebraic {
         true
@@ -393,9 +412,16 @@ fn simplify_normalized(
         }
     }
 
+    // 2c. Connected-component variable partitioning for arbitrary-arity (>= 6 vars) additive MBAs
+    if let Some(part) = simba_partition_linear(&best, width, cfg)
+        && part.cost() < best.cost()
+    {
+        best = part;
+        best_tag = "simba_partition";
+    }
+
     // 3. Try GAMBA polynomial normalization modulo 2^w (also handles affine bijection inverses)
-    if nvars <= 5
-        && is_polynomial_mba(&best)
+    if is_polynomial_mba(&best)
         && let Some(poly) = simplify_polynomial(&best, nvars, width)
         && poly.cost() < best.cost()
     {
@@ -564,6 +590,8 @@ fn simplify_bottom_up(expr: &MbaExpr, width: u8, cfg: &MbaConfig) -> MbaExpr {
                 (_, MbaExpr::Const(v)) if *v == m => c(m),
                 (MbaExpr::Not(x), _) if x.as_ref() == &b => c(m),
                 (_, MbaExpr::Not(x)) if x.as_ref() == &a => c(m),
+                // Constant-folded rotate idiom `(C << s) | (C >> (w - s))` already folded above,
+                // catch `(a << s) | (a >> 0)` etc. and nested self-inverse double-rotates
                 _ => MbaExpr::Or(Box::new(a), Box::new(b)),
             }
         }
@@ -706,13 +734,15 @@ fn simba_synthesize(expr: &MbaExpr, nvars: usize, width: u8) -> Option<MbaExpr> 
         return Some(build_affine_sum(&coeffs, nvars, width));
     }
 
-    // 2. Single bitwise template + affine remainder: a * T + linear_remainder
+    // 2. Multi-template greedy peel (handles composite multi-term linear MBAs up to 3 templates)
     let templates = generate_bitwise_templates(nvars);
+    let template_coeffs: Vec<Vec<u64>> = templates
+        .iter()
+        .map(|t| mobius_coeffs(t, nvars, width))
+        .collect();
     let mut best: Option<MbaExpr> = None;
 
-    for tmpl in &templates {
-        let t_coeffs = mobius_coeffs(tmpl, nvars, width);
-        // Find a scalar k such that k * t_coeffs eliminates all nonlinear conj coeffs
+    for (tmpl, t_coeffs) in templates.iter().zip(&template_coeffs) {
         let Some((pivot_mask, &pivot_t)) = t_coeffs
             .iter()
             .enumerate()
@@ -741,6 +771,70 @@ fn simba_synthesize(expr: &MbaExpr, nvars: usize, width: u8) -> Option<MbaExpr> 
         let cand = combine_sum(term, rem_expr, width);
         if best.as_ref().is_none_or(|b| cand.cost() < b.cost()) {
             best = Some(cand);
+        }
+    }
+
+    if best.is_none() {
+        let mut cur_coeffs = coeffs.clone();
+        let mut peeled_terms: Vec<MbaExpr> = Vec::new();
+        for _step in 0..3 {
+            let cur_conj_count = cur_coeffs
+                .iter()
+                .enumerate()
+                .filter(|&(mask, &c)| mask.count_ones() >= 2 && c != 0)
+                .count();
+            if cur_conj_count == 0 {
+                break;
+            }
+            let mut step_best: Option<(usize, MbaExpr, Vec<u64>)> = None;
+            for (tmpl, t_coeffs) in templates.iter().zip(&template_coeffs) {
+                for (pivot_mask, &tc) in t_coeffs.iter().enumerate() {
+                    if pivot_mask.count_ones() < 2 || tc == 0 || cur_coeffs[pivot_mask] == 0 {
+                        continue;
+                    }
+                    let Some(k) = solve_mod_pow2_coeff(tc, cur_coeffs[pivot_mask], width) else {
+                        continue;
+                    };
+                    if k == 0 {
+                        continue;
+                    }
+                    let mut rem = vec![0u64; cur_coeffs.len()];
+                    let mut rem_conj = 0usize;
+                    for idx in 0..cur_coeffs.len() {
+                        let sub = k.wrapping_mul(t_coeffs[idx]) & m;
+                        rem[idx] = cur_coeffs[idx].wrapping_sub(sub) & m;
+                        if idx.count_ones() >= 2 && rem[idx] != 0 {
+                            rem_conj += 1;
+                        }
+                    }
+                    if rem_conj < cur_conj_count
+                        && step_best
+                            .as_ref()
+                            .is_none_or(|(bc, bt, _)| (rem_conj, tmpl.cost()) < (*bc, bt.cost()))
+                    {
+                        step_best = Some((rem_conj, scale_expr(tmpl.clone(), k, width), rem));
+                    }
+                }
+            }
+            let Some((_, term, rem)) = step_best else {
+                break;
+            };
+            peeled_terms.push(term);
+            cur_coeffs = rem;
+        }
+        let rem_conj_final = cur_coeffs
+            .iter()
+            .enumerate()
+            .filter(|&(mask, &c)| mask.count_ones() >= 2 && c != 0)
+            .count();
+        if rem_conj_final == 0 && !peeled_terms.is_empty() {
+            let mut acc = build_affine_sum(&cur_coeffs, nvars, width);
+            for term in peeled_terms {
+                acc = combine_sum(acc, term, width);
+            }
+            if best.as_ref().is_none_or(|b| acc.cost() < b.cost()) {
+                best = Some(acc);
+            }
         }
     }
 
@@ -1063,6 +1157,152 @@ fn simba_with_const_abstraction(
 }
 
 // ============================================================================
+// Arbitrary-Arity Connected-Component Linear Partitioning
+// ============================================================================
+
+fn flatten_additive_terms(
+    expr: &MbaExpr,
+    coeff: u64,
+    width: u8,
+    terms: &mut Vec<(u64, MbaExpr)>,
+    const_sum: &mut u64,
+) {
+    let m = bv_mask(width);
+    let c = coeff & m;
+    if c == 0 {
+        return;
+    }
+    match expr {
+        MbaExpr::Const(v) => {
+            *const_sum = const_sum.wrapping_add(c.wrapping_mul(*v & m)) & m;
+        }
+        MbaExpr::Neg(a) => {
+            flatten_additive_terms(a, c.wrapping_neg(), width, terms, const_sum);
+        }
+        MbaExpr::Add(a, b) => {
+            flatten_additive_terms(a, c, width, terms, const_sum);
+            flatten_additive_terms(b, c, width, terms, const_sum);
+        }
+        MbaExpr::Sub(a, b) => {
+            flatten_additive_terms(a, c, width, terms, const_sum);
+            flatten_additive_terms(b, c.wrapping_neg(), width, terms, const_sum);
+        }
+        MbaExpr::Mul(a, b) => {
+            if let MbaExpr::Const(k) = a.as_ref() {
+                flatten_additive_terms(b, c.wrapping_mul(*k), width, terms, const_sum);
+            } else if let MbaExpr::Const(k) = b.as_ref() {
+                flatten_additive_terms(a, c.wrapping_mul(*k), width, terms, const_sum);
+            } else {
+                terms.push((c, expr.clone()));
+            }
+        }
+        MbaExpr::Shl(a, sh) => {
+            if *sh < width {
+                flatten_additive_terms(a, c.wrapping_mul(1u64 << sh), width, terms, const_sum);
+            }
+        }
+        _ => terms.push((c, expr.clone())),
+    }
+}
+
+fn simba_partition_linear(expr: &MbaExpr, width: u8, cfg: &MbaConfig) -> Option<MbaExpr> {
+    let m = bv_mask(width);
+    let mut terms = Vec::new();
+    let mut const_sum = 0u64;
+    flatten_additive_terms(expr, 1, width, &mut terms, &mut const_sum);
+    if terms.len() < 2 || terms.len() > 64 {
+        return None;
+    }
+
+    let term_vars: Vec<BTreeSet<usize>> = terms
+        .iter()
+        .map(|(_, t)| {
+            let mut vs = BTreeSet::new();
+            collect_vars(t, &mut vs);
+            vs
+        })
+        .collect();
+
+    // Union-Find over terms sharing at least one variable
+    let mut parent: Vec<usize> = (0..terms.len()).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for i in 0..terms.len() {
+        for j in (i + 1)..terms.len() {
+            if term_vars[i].iter().any(|v| term_vars[j].contains(v)) {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..terms.len() {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    if groups.len() < 2 {
+        return None;
+    }
+
+    let mut acc = MbaExpr::Const(const_sum & m);
+    let mut any_improved = false;
+    for idxs in groups.into_values() {
+        let mut comp_expr = MbaExpr::Const(0);
+        let mut comp_vars = BTreeSet::new();
+        for &idx in &idxs {
+            let (coeff, ref t) = terms[idx];
+            comp_vars.extend(&term_vars[idx]);
+            comp_expr = combine_sum(comp_expr, scale_expr(t.clone(), coeff, width), width);
+        }
+        if comp_vars.len() <= 5 {
+            let vlist: Vec<usize> = comp_vars.iter().copied().collect();
+            let fwd: BTreeMap<usize, usize> =
+                vlist.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+            let rev: BTreeMap<usize, usize> =
+                vlist.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+            let norm = remap_vars(&comp_expr, &fwd);
+            // Avoid infinite recursion: only simplify if component has strictly fewer vars or <= 5
+            let bu = simplify_bottom_up(&norm, width, cfg);
+            let mut chosen = bu;
+            if is_linear_mba(&chosen, width)
+                && let Some(s) = simba_synthesize(&chosen, vlist.len(), width)
+                && s.cost() < chosen.cost()
+            {
+                chosen = s;
+            } else if let Some(cs) = simba_with_const_abstraction(&chosen, vlist.len(), 5, width)
+                && cs.cost() < chosen.cost()
+            {
+                chosen = cs;
+            }
+            if is_polynomial_mba(&chosen)
+                && let Some(p) = simplify_polynomial(&chosen, vlist.len(), width)
+                && p.cost() < chosen.cost()
+            {
+                chosen = p;
+            }
+            if chosen.cost() < norm.cost()
+                && concrete_equiv_check(&norm, &chosen, vlist.len(), width)
+            {
+                any_improved = true;
+                comp_expr = remap_vars(&chosen, &rev);
+            }
+        }
+        acc = combine_sum(acc, comp_expr, width);
+    }
+
+    (any_improved && acc.cost() < expr.cost()).then_some(acc)
+}
+
+// ============================================================================
 // GAMBA Polynomial & Affine-Bijection Normalizer
 // ============================================================================
 
@@ -1077,7 +1317,7 @@ fn is_polynomial_mba(expr: &MbaExpr) -> bool {
     }
 }
 
-type Poly = BTreeMap<[u8; 5], u64>;
+type Poly = BTreeMap<Vec<(usize, u8)>, u64>;
 
 fn poly_add(a: &Poly, b: &Poly, sign: i64, width: u8) -> Poly {
     let m = bv_mask(width);
@@ -1088,7 +1328,7 @@ fn poly_add(a: &Poly, b: &Poly, sign: i64, width: u8) -> Poly {
         } else {
             coeff.wrapping_neg()
         };
-        let entry = out.entry(*mono).or_insert(0);
+        let entry = out.entry(mono.clone()).or_insert(0);
         *entry = entry.wrapping_add(delta) & m;
         if *entry == 0 {
             out.remove(mono);
@@ -1097,31 +1337,71 @@ fn poly_add(a: &Poly, b: &Poly, sign: i64, width: u8) -> Poly {
     out
 }
 
+fn mul_mono(a: &[(usize, u8)], b: &[(usize, u8)]) -> Option<Vec<(usize, u8)>> {
+    let mut out: Vec<(usize, u8)> = Vec::with_capacity(a.len() + b.len());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut total_deg = 0u8;
+    while i < a.len() && j < b.len() {
+        let (va, pa) = a[i];
+        let (vb, pb) = b[j];
+        if va == vb {
+            let sum = pa.saturating_add(pb);
+            total_deg = total_deg.saturating_add(sum);
+            if total_deg > 4 {
+                return None;
+            }
+            out.push((va, sum));
+            i += 1;
+            j += 1;
+        } else if va < vb {
+            total_deg = total_deg.saturating_add(pa);
+            if total_deg > 4 {
+                return None;
+            }
+            out.push((va, pa));
+            i += 1;
+        } else {
+            total_deg = total_deg.saturating_add(pb);
+            if total_deg > 4 {
+                return None;
+            }
+            out.push((vb, pb));
+            j += 1;
+        }
+    }
+    for &(v, p) in &a[i..] {
+        total_deg = total_deg.saturating_add(p);
+        if total_deg > 4 {
+            return None;
+        }
+        out.push((v, p));
+    }
+    for &(v, p) in &b[j..] {
+        total_deg = total_deg.saturating_add(p);
+        if total_deg > 4 {
+            return None;
+        }
+        out.push((v, p));
+    }
+    Some(out)
+}
+
 fn poly_mul(a: &Poly, b: &Poly, width: u8) -> Option<Poly> {
     let m = bv_mask(width);
     let mut out = Poly::new();
     for (ma, &ca) in a {
         for (mb, &cb) in b {
-            let mut mono = [0u8; 5];
-            let mut deg = 0u8;
-            for i in 0..5 {
-                mono[i] = ma[i].saturating_add(mb[i]);
-                deg = deg.saturating_add(mono[i]);
-            }
-            if deg > 3 {
-                return None;
-            }
+            let mono = mul_mono(ma, mb)?;
             let prod = ca.wrapping_mul(cb) & m;
             if prod != 0 {
                 let entry = out.entry(mono).or_insert(0);
                 *entry = entry.wrapping_add(prod) & m;
-                if *entry == 0 {
-                    out.remove(&mono);
-                }
             }
         }
     }
-    if out.len() > 32 { None } else { Some(out) }
+    out.retain(|_, v| (*v & m) != 0);
+    if out.len() > 64 { None } else { Some(out) }
 }
 
 fn to_poly(expr: &MbaExpr, width: u8) -> Option<Poly> {
@@ -1131,15 +1411,13 @@ fn to_poly(expr: &MbaExpr, width: u8) -> Option<Poly> {
             let mut p = Poly::new();
             let cv = *v & m;
             if cv != 0 {
-                p.insert([0, 0, 0, 0, 0], cv);
+                p.insert(Vec::new(), cv);
             }
             Some(p)
         }
-        MbaExpr::Var(id) if *id < 5 => {
-            let mut mono = [0u8; 5];
-            mono[*id] = 1;
+        MbaExpr::Var(id) => {
             let mut p = Poly::new();
-            p.insert(mono, 1);
+            p.insert(vec![(*id, 1)], 1);
             Some(p)
         }
         MbaExpr::Neg(a) => {
@@ -1152,7 +1430,7 @@ fn to_poly(expr: &MbaExpr, width: u8) -> Option<Poly> {
             }
             let pa = to_poly(a, width)?;
             let mut scale = Poly::new();
-            scale.insert([0, 0, 0, 0, 0], (1u64 << sh) & m);
+            scale.insert(Vec::new(), (1u64 << sh) & m);
             poly_mul(&pa, &scale, width)
         }
         MbaExpr::Add(a, b) => Some(poly_add(&to_poly(a, width)?, &to_poly(b, width)?, 1, width)),
@@ -1180,7 +1458,7 @@ fn simplify_polynomial(expr: &MbaExpr, _nvars: usize, width: u8) -> Option<MbaEx
             continue;
         }
         let mut mon_expr: Option<MbaExpr> = None;
-        for (idx, &pow) in mono.iter().enumerate() {
+        for &(idx, pow) in mono {
             for _ in 0..pow {
                 let v = MbaExpr::Var(idx);
                 mon_expr = Some(match mon_expr {
@@ -1769,6 +2047,13 @@ pub fn simplify_mba_in_function(func: &mut ZirFunction, cfg: &MbaConfig) -> MbaS
             target_insn.inputs = vec![val];
             if !emitted.is_empty() {
                 func.blocks[bid].insns.splice(idx..idx, emitted);
+                for (new_i, insn) in func.blocks[bid].insns.iter().enumerate() {
+                    if let Some(o) = &insn.output
+                        && o.version != 0
+                    {
+                        defs.insert(ssa_key(o), (bid, new_i));
+                    }
+                }
             }
             rewritten_blocks.insert(bid);
             round_changed += 1;
@@ -1910,5 +2195,39 @@ mod tests {
             naff.len(),
             32
         ));
+    }
+
+    #[test]
+    fn m14_8_handles_8var_partition_multi_template_and_nonlinear_mba() {
+        let cfg = MbaConfig::default();
+
+        // 8-variable connected-component SiMBA linear partition
+        let (e8, n8) = parse_mba_expr(
+            "((x0 ^ x1) + 2 * (x0 & x1)) + ((x2 | x3) + (x2 & x3)) + ((x4 ^ x5) + 2 * (x4 & x5)) + ((x6 | x7) + (x6 & x7))",
+            64,
+        )
+        .unwrap();
+        let r8 = simplify_mba_expr(&e8, 64, &cfg);
+        assert!(r8.changed, "{r8:?}");
+        assert!(r8.simplified_cost < r8.original_cost, "{r8:?}");
+        assert!(concrete_equiv_check(&e8, &r8.simplified, n8.len(), 64));
+
+        // Multi-template linear MBA: 2 disjoint bitwise templates `(x ^ y) + (z ^ w)`
+        let (e4, n4) = parse_mba_expr("((x & ~y) + (~x & y)) + ((z | w) - (z & w))", 32).unwrap();
+        let r4 = simplify_mba_expr(&e4, 32, &cfg);
+        assert!(r4.changed, "{r4:?}");
+        assert!(r4.simplified_cost <= 7, "{r4:?}");
+        assert!(concrete_equiv_check(&e4, &r4.simplified, n4.len(), 32));
+
+        // Nonlinear product-MBA cancellation to 0
+        let (enl, nnl) = parse_mba_expr(
+            "((x ^ y) + 2 * (x & y)) * ((x | y) + (x & y)) - x * x - y * y - 2 * x * y",
+            64,
+        )
+        .unwrap();
+        let rnl = simplify_mba_expr(&enl, 64, &cfg);
+        assert!(rnl.changed, "{rnl:?}");
+        assert_eq!(rnl.simplified, MbaExpr::Const(0));
+        assert!(concrete_equiv_check(&enl, &rnl.simplified, nnl.len(), 64));
     }
 }

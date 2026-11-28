@@ -50,7 +50,7 @@ use zeus_ir::mba::{
     MbaConfig, format_mba_expr, parse_mba_expr, simplify_mba_expr, simplify_mba_in_function,
 };
 use zeus_ir::smt::{SolverConfig, parse_bv_predicates_shared, prove_predicate};
-use zeus_ir::{eliminate_phis, infer_entry_arity, optimize, to_ssa};
+use zeus_ir::{infer_entry_arity, optimize, to_ssa};
 use zeus_script::{DEFAULT_FUEL, WasmPlugin, ZeusScript};
 use zeus_types::pack::{self, PackTarget};
 use zeus_types::{
@@ -3785,7 +3785,6 @@ pub(crate) fn run_deobf(
                 };
                 deobfuscate_function(&mut deobf_zir, &cfg, Some(&read_ro));
                 optimize(&mut deobf_zir);
-                eliminate_phis(&mut deobf_zir);
 
                 let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
                 let emu_budget = args.max_steps.unwrap_or(50_000).clamp(1, 200_000);
@@ -4175,7 +4174,7 @@ pub(crate) fn run_deobf(
             let cfg = UnpackConfig {
                 start_address: resolved_addr,
                 stop_address,
-                max_steps: args.max_steps.unwrap_or(150_000).clamp(1, 500_000),
+                max_steps: args.max_steps.unwrap_or(500_000).clamp(1, 20_000_000),
                 registers: parse_reg_map(&args.regs)?,
                 api_stubs,
                 resolver_va: None,

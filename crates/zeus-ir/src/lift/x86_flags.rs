@@ -150,6 +150,143 @@ pub(super) fn lift_writer(
         }
         return true;
     }
+    if matches!(mnemonic, "rol" | "ror") && !operands.is_empty() && operands.len() <= 2 {
+        let dst_str = operands[0];
+        let memory = dst_str.contains('[');
+        let first = parse_atom(arch, dst_str);
+        let raw_count = operands
+            .get(1)
+            .map(|op_s| parse_atom(arch, op_s))
+            .unwrap_or_else(|| VarNode::constant(1, 1));
+        let size = if memory {
+            mem_operand_bytes(dst_str, word_bytes(arch))
+        } else {
+            first.size
+        };
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return false;
+        }
+        let bits = u64::from(size) * 8;
+        let ptr_opt = if memory {
+            let (base, _) = mem_expr_ir(
+                arch,
+                address,
+                seq,
+                dst_str,
+                instruction.data_target,
+                frame,
+                out,
+            );
+            let loaded = next_temp(address, seq, size);
+            out.push(ZirInsn {
+                address,
+                op: Op::Load,
+                output: Some(loaded.clone()),
+                inputs: vec![base.clone()],
+                note: None,
+            });
+            Some((base, loaded))
+        } else {
+            None
+        };
+        let lhs = ptr_opt
+            .as_ref()
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| first.clone());
+        let dst = if ptr_opt.is_some() {
+            next_temp(address, seq, size)
+        } else {
+            first
+        };
+
+        let is_const_zero =
+            raw_count.space == Space::Constant && (raw_count.offset & (bits - 1)) == 0;
+        if is_const_zero {
+            return true;
+        }
+
+        let (sh_left, sh_right) = if raw_count.space == Space::Constant {
+            let c = raw_count.offset & (bits - 1);
+            let inv = (bits - c) & (bits - 1);
+            let (l, r) = if mnemonic == "rol" {
+                (c, inv)
+            } else {
+                (inv, c)
+            };
+            (VarNode::constant(l, size), VarNode::constant(r, size))
+        } else {
+            let c = next_temp(address, seq, size);
+            out.push(ZirInsn {
+                address,
+                op: Op::And,
+                output: Some(c.clone()),
+                inputs: vec![raw_count, VarNode::constant(bits - 1, size)],
+                note: None,
+            });
+            let inv = next_temp(address, seq, size);
+            out.push(ZirInsn {
+                address,
+                op: Op::Sub,
+                output: Some(inv.clone()),
+                inputs: vec![VarNode::constant(bits, size), c.clone()],
+                note: None,
+            });
+            let inv_masked = next_temp(address, seq, size);
+            out.push(ZirInsn {
+                address,
+                op: Op::And,
+                output: Some(inv_masked.clone()),
+                inputs: vec![inv, VarNode::constant(bits - 1, size)],
+                note: None,
+            });
+            if mnemonic == "rol" {
+                (c, inv_masked)
+            } else {
+                (inv_masked, c)
+            }
+        };
+
+        let hi = next_temp(address, seq, size);
+        out.push(ZirInsn {
+            address,
+            op: Op::Shl,
+            output: Some(hi.clone()),
+            inputs: vec![lhs.clone(), sh_left],
+            note: None,
+        });
+        let lo = next_temp(address, seq, size);
+        out.push(ZirInsn {
+            address,
+            op: Op::LShr,
+            output: Some(lo.clone()),
+            inputs: vec![lhs, sh_right],
+            note: None,
+        });
+        out.push(ZirInsn {
+            address,
+            op: Op::Or,
+            output: Some(dst.clone()),
+            inputs: vec![hi, lo],
+            note: None,
+        });
+        out.push(ZirInsn {
+            address,
+            op: Op::X86Flags(Flag::Unknown),
+            output: Some(flags()),
+            inputs: vec![],
+            note: None,
+        });
+        if let Some((ptr, _)) = ptr_opt {
+            out.push(ZirInsn {
+                address,
+                op: Op::Store,
+                output: None,
+                inputs: vec![ptr, dst],
+                note: None,
+            });
+        }
+        return true;
+    }
     let (kind, op, writes) = match instruction.mnemonic.as_str() {
         "cmp" => (Flag::Subtract, Op::Sub, false),
         "test" => (Flag::And, Op::And, false),

@@ -390,6 +390,14 @@ pub struct ZirEmulator {
     pub recorded_unpack_imports: Vec<zeus_formats::rebuild::RecoveredImport>,
     pub include_stack_strings: bool,
     wx_executed_written: BTreeSet<u64>,
+    synthetic_ro_ram: BTreeMap<u64, u8>,
+    synthetic_win_modules: BTreeMap<String, u64>,
+    synthetic_win_exports: BTreeMap<u64, (String, String)>,
+    synthetic_win_models: BTreeMap<u64, windows_seh::Import>,
+    next_synth_module_base: u64,
+    next_synth_export_va: u64,
+    ssa_mode: bool,
+    ssa_values: BTreeMap<(Space, u64, u32), u64>,
 }
 
 fn stack_register(arch: Architecture) -> &'static str {
@@ -480,6 +488,14 @@ impl ZirEmulator {
             recorded_unpack_imports: Vec::new(),
             include_stack_strings: false,
             wx_executed_written: BTreeSet::new(),
+            synthetic_ro_ram: BTreeMap::new(),
+            synthetic_win_modules: BTreeMap::new(),
+            synthetic_win_exports: BTreeMap::new(),
+            synthetic_win_models: BTreeMap::new(),
+            next_synth_module_base: 0x7FF8_0040_0000,
+            next_synth_export_va: 0x7FF9_0000_0000,
+            ssa_mode: false,
+            ssa_values: BTreeMap::new(),
         }
     }
 
@@ -646,8 +662,18 @@ impl ZirEmulator {
         }
     }
 
+    fn seed_synthetic_ro(&mut self, address: u64, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            self.synthetic_ro_ram
+                .insert(address.wrapping_add(i as u64), b);
+        }
+    }
+
     pub fn read_byte(&self, address: u64) -> u8 {
         if let Some(&b) = self.ram_overlay.get(&address) {
+            return b;
+        }
+        if let Some(&b) = self.synthetic_ro_ram.get(&address) {
             return b;
         }
         if let Some(space) = &self.backing
@@ -841,37 +867,49 @@ impl ZirEmulator {
     }
 
     fn try_read_var(&mut self, node: &VarNode) -> Result<u64, EmuStopReason> {
-        match node.space {
-            Space::Stack => {
-                let addr = self.stack_address(node.offset);
-                self.check_win_access(addr, usize::from(node.size), windows_seh::WinAccess::Read)?;
+        if !(self.ssa_mode && node.space == Space::Stack && node.version > 0) {
+            match node.space {
+                Space::Stack => {
+                    let addr = self.stack_address(node.offset);
+                    self.check_win_access(
+                        addr,
+                        usize::from(node.size),
+                        windows_seh::WinAccess::Read,
+                    )?;
+                }
+                Space::Ram => {
+                    self.check_win_access(
+                        node.offset,
+                        usize::from(node.size),
+                        windows_seh::WinAccess::Read,
+                    )?;
+                }
+                _ => {}
             }
-            Space::Ram => {
-                self.check_win_access(
-                    node.offset,
-                    usize::from(node.size),
-                    windows_seh::WinAccess::Read,
-                )?;
-            }
-            _ => {}
         }
         Ok(self.read_var(node))
     }
 
     fn try_write_var(&mut self, node: &VarNode, value: u64) -> Result<(), EmuStopReason> {
-        match node.space {
-            Space::Stack => {
-                let addr = self.stack_address(node.offset);
-                self.check_win_access(addr, usize::from(node.size), windows_seh::WinAccess::Write)?;
+        if !(self.ssa_mode && node.space == Space::Stack && node.version > 0) {
+            match node.space {
+                Space::Stack => {
+                    let addr = self.stack_address(node.offset);
+                    self.check_win_access(
+                        addr,
+                        usize::from(node.size),
+                        windows_seh::WinAccess::Write,
+                    )?;
+                }
+                Space::Ram => {
+                    self.check_win_access(
+                        node.offset,
+                        usize::from(node.size),
+                        windows_seh::WinAccess::Write,
+                    )?;
+                }
+                _ => {}
             }
-            Space::Ram => {
-                self.check_win_access(
-                    node.offset,
-                    usize::from(node.size),
-                    windows_seh::WinAccess::Write,
-                )?;
-            }
-            _ => {}
         }
         self.write_var(node, value);
         Ok(())
@@ -953,6 +991,15 @@ impl ZirEmulator {
     }
 
     fn read_var(&self, node: &VarNode) -> u64 {
+        if self.ssa_mode
+            && node.is_ssa_trackable()
+            && node.version > 0
+            && let Some(&val) = self
+                .ssa_values
+                .get(&(node.space, node.offset, node.version))
+        {
+            return mask_size(val, node.size);
+        }
         let raw = match node.space {
             Space::Constant => node.offset,
             Space::Temp => self.temps.get(&node.offset).copied().unwrap_or(0),
@@ -979,6 +1026,10 @@ impl ZirEmulator {
 
     fn write_var(&mut self, node: &VarNode, value: u64) {
         let masked = mask_size(value, node.size);
+        if self.ssa_mode && node.is_ssa_trackable() && node.version > 0 {
+            self.ssa_values
+                .insert((node.space, node.offset, node.version), masked);
+        }
         match node.space {
             Space::Constant => {}
             Space::Temp => {
@@ -1024,6 +1075,16 @@ impl ZirEmulator {
     }
 
     fn resolve_address(&self, node: &VarNode) -> u64 {
+        if self.ssa_mode
+            && node.space != Space::Stack
+            && node.is_ssa_trackable()
+            && node.version > 0
+            && let Some(&val) = self
+                .ssa_values
+                .get(&(node.space, node.offset, node.version))
+        {
+            return val;
+        }
         match node.space {
             Space::Constant | Space::Ram => node.offset,
             Space::Stack => self.stack_address(node.offset),
@@ -1508,7 +1569,7 @@ impl ZirEmulator {
         }
         self.cpu.pc = insn.address;
         self.step_count += 1;
-        if self.trace.len() < 50_000 {
+        if !self.track_wx_unpack && self.trace.len() < 50_000 {
             self.trace.push(TraceStep {
                 step: self.step_count,
                 address: insn.address,
@@ -1927,10 +1988,30 @@ impl ZirEmulator {
         StepControl::Next
     }
 
+    fn resolve_block_phis(&mut self, block: &zeus_ir::ZirBlock, prev_block: usize) {
+        let Some(pred_idx) = block.predecessors.iter().position(|&p| p == prev_block) else {
+            return;
+        };
+        let mut updates: Vec<(VarNode, u64)> = Vec::new();
+        for insn in &block.insns {
+            if insn.op != Op::Phi {
+                continue;
+            }
+            if let (Some(out), Some(inp)) = (&insn.output, insn.inputs.get(pred_idx)) {
+                updates.push((out.clone(), self.read_var(inp)));
+            }
+        }
+        for (out, val) in updates {
+            self.write_var(&out, val);
+        }
+    }
+
     /// Execute `func` starting at its entry block until return, breakpoint, or step limit.
     pub fn run_function(&mut self, func: &ZirFunction) -> EmuResult {
         self.exception_events.clear();
         self.exception_events_truncated = false;
+        self.ssa_mode = func.is_ssa;
+        self.ssa_values.clear();
         if func.blocks.is_empty() {
             return self.finish(EmuStopReason::Halted(
                 "Function has no basic blocks.".into(),
@@ -1942,6 +2023,7 @@ impl ZirEmulator {
             .iter()
             .map(|b| (b.start_address, b.id))
             .collect();
+        let mut prev_block_id: Option<usize> = None;
         let mut block_id = func.entry;
         let mut insn_idx = 0usize;
 
@@ -1952,8 +2034,16 @@ impl ZirEmulator {
             let Some(block) = func.blocks.get(block_id) else {
                 break EmuStopReason::Halted(format!("Invalid block id {block_id}"));
             };
+            if insn_idx == 0
+                && let Some(prev) = prev_block_id
+                && block.insns.iter().any(|i| i.op == Op::Phi)
+            {
+                self.resolve_block_phis(block, prev);
+                prev_block_id = None;
+            }
             if insn_idx >= block.insns.len() {
                 if let Some(&next) = block.successors.first() {
+                    prev_block_id = Some(block_id);
                     block_id = next;
                     insn_idx = 0;
                     continue;
@@ -1969,6 +2059,7 @@ impl ZirEmulator {
             match self.exec_insn(func, block_id, insn, &addr_to_block) {
                 StepControl::Next => insn_idx += 1,
                 StepControl::JumpBlock(next) => {
+                    prev_block_id = Some(block_id);
                     block_id = next;
                     insn_idx = 0;
                 }
@@ -2191,7 +2282,34 @@ impl ZirEmulator {
                 )
             })
             .collect();
+        if self.track_wx_unpack
+            && analysis.layout.format == "PE"
+            && analysis.layout.architecture == Architecture::X86_64
+        {
+            self.seed_synthetic_win64_peb(analysis);
+        }
         let runtime = windows_seh::Runtime::for_workspace_images(analysis, modules, extra, self);
+        if self.track_wx_unpack
+            && analysis.layout.format == "PE"
+            && analysis.layout.architecture == Architecture::X86_64
+            && let Some(rt) = runtime.as_ref()
+        {
+            let pe_end = analysis
+                .layout
+                .sections
+                .iter()
+                .map(|s| s.address.saturating_add(s.size))
+                .max()
+                .unwrap_or_else(|| {
+                    analysis
+                        .layout
+                        .image_base
+                        .unwrap_or(0x1_4000_0000)
+                        .saturating_add(0x1_0000)
+                });
+            rt.memory
+                .set_virtual_cursor(pe_end.next_multiple_of(0x1_0000));
+        }
         let posix = runtime
             .is_none()
             .then(|| posix_runtime::PosixRuntime::for_images(analysis, extra, self))
@@ -3282,8 +3400,47 @@ impl ZirEmulator {
                     }
                     let mut target = resolved_target;
                     let resume_pc = cur_func.return_pcs.get(&insn.address).copied();
+                    let effective_win_import = windows
+                        .and_then(|rt| rt.import(target))
+                        .or_else(|| self.synthetic_win_models.get(&target).copied())
+                        .or_else(|| {
+                            if let Some((lib, sym)) =
+                                self.synthetic_win_exports.get(&target).cloned()
+                            {
+                                if self.track_wx_unpack {
+                                    self.recorded_unpack_imports.push(
+                                        zeus_formats::rebuild::RecoveredImport {
+                                            slot_va: self.cpu.pc,
+                                            thunk_va: Some(target),
+                                            library: lib,
+                                            symbol: sym,
+                                            resolved_va: target,
+                                        },
+                                    );
+                                }
+                                Some(windows_seh::Import::External)
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(import) = effective_win_import {
+                        let root_base = windows
+                            .and_then(|rt| rt.root.layout.image_base)
+                            .unwrap_or(0x1_4000_0000);
+                        if let Some(ret_val) = self.eval_synthetic_loader_api(import, root_base) {
+                            self.invalidate_flags();
+                            if let Some(out) = &insn.output {
+                                self.write_var(out, ret_val);
+                            } else {
+                                self.set_reg("rax", ret_val);
+                            }
+                            last_insn_addr = None;
+                            insn_idx += 1;
+                            continue;
+                        }
+                    }
                     if let Some(runtime) = windows
-                        && let Some(import) = runtime.import(target)
+                        && let Some(import) = effective_win_import
                     {
                         let write_ret = |emu: &mut Self, value| {
                             if let Some(out) = &insn.output {
@@ -3299,7 +3456,13 @@ impl ZirEmulator {
                             windows_seh::Import::Unmodeled => {
                                 break runtime.unmodeled_import(target);
                             }
-                            windows_seh::Import::External => {
+                            windows_seh::Import::External
+                            | windows_seh::Import::LoadLibraryA
+                            | windows_seh::Import::LoadLibraryW
+                            | windows_seh::Import::GetModuleHandleA
+                            | windows_seh::Import::GetModuleHandleW
+                            | windows_seh::Import::GetProcAddress
+                            | windows_seh::Import::IsDebuggerPresent => {
                                 self.invalidate_flags();
                                 write_ret(self, 0);
                                 last_insn_addr = None;
@@ -4574,9 +4737,53 @@ impl ZirEmulator {
                             self.set_reg(self.return_register_name(), value);
                             break EmuStopReason::Returned(value);
                         }
+                        // Also dispatch synthetic Win64 loader/export stubs reached via tail jump
+                        let effective_tail_import = windows
+                            .and_then(|rt| rt.import(target))
+                            .or_else(|| self.synthetic_win_models.get(&target).copied())
+                            .or_else(|| {
+                                if let Some((lib, sym)) =
+                                    self.synthetic_win_exports.get(&target).cloned()
+                                {
+                                    if self.track_wx_unpack {
+                                        self.recorded_unpack_imports.push(
+                                            zeus_formats::rebuild::RecoveredImport {
+                                                slot_va: self.cpu.pc,
+                                                thunk_va: Some(target),
+                                                library: lib,
+                                                symbol: sym,
+                                                resolved_va: target,
+                                            },
+                                        );
+                                    }
+                                    Some(windows_seh::Import::External)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(imp) = effective_tail_import {
+                            let root_base = windows
+                                .and_then(|rt| rt.root.layout.image_base)
+                                .unwrap_or(0x1_4000_0000);
+                            if let Some(value) = self.eval_synthetic_loader_api(imp, root_base) {
+                                self.invalidate_flags();
+                                if let Some(frame) = call_stack.pop() {
+                                    match resume(self, frame, &mut call_stack, &mut funcs, value) {
+                                        Ok(next) => {
+                                            last_insn_addr = None;
+                                            (cur_func_addr, block_id, insn_idx) = next;
+                                        }
+                                        Err(reason) => break reason,
+                                    };
+                                    continue;
+                                }
+                                self.set_reg("rax", value);
+                                break EmuStopReason::Returned(value);
+                            }
+                        }
                         // This noreturn API can be reached by a tail transfer through the IAT.
                         if let Some(runtime) = windows {
-                            match runtime.import(target) {
+                            match effective_tail_import {
                                 Some(windows_seh::Import::ExitProcess) => {
                                     break EmuStopReason::Exited(self.get_reg("rcx") as u32);
                                 }
@@ -5436,6 +5643,318 @@ impl ZirEmulator {
 
     pub fn ram_overlay_snapshot(&self) -> BTreeMap<u64, u8> {
         self.ram_overlay.clone()
+    }
+
+    pub fn synthetic_win_exports_snapshot(&self) -> BTreeMap<u64, (String, String)> {
+        self.synthetic_win_exports.clone()
+    }
+
+    fn read_utf16le_cstring(&self, address: u64, max_chars: usize) -> String {
+        let mut units = Vec::new();
+        for i in 0..max_chars {
+            let addr = address.wrapping_add((i * 2) as u64);
+            let lo = self.read_byte(addr);
+            let hi = self.read_byte(addr.wrapping_add(1));
+            let u = u16::from_le_bytes([lo, hi]);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    fn alloc_synthetic_win_export(&mut self, library: &str, symbol: &str) -> u64 {
+        let lib_lower = library.to_ascii_lowercase();
+        if let Some((&existing_va, _)) = self
+            .synthetic_win_exports
+            .iter()
+            .find(|(_, (l, s))| l.eq_ignore_ascii_case(&lib_lower) && s == symbol)
+        {
+            return existing_va;
+        }
+        let va = self.next_synth_export_va;
+        self.next_synth_export_va = self.next_synth_export_va.wrapping_add(0x10);
+        self.synthetic_ro_ram.insert(va, 0xC3); // ret
+        self.synthetic_win_exports
+            .insert(va, (lib_lower.clone(), symbol.to_owned()));
+        if matches!(lib_lower.as_str(), "kernel32.dll" | "kernelbase.dll") {
+            let model = match symbol {
+                "VirtualAlloc" => Some(windows_seh::Import::VirtualAlloc),
+                "VirtualProtect" => Some(windows_seh::Import::VirtualProtect),
+                "VirtualFree" => Some(windows_seh::Import::VirtualFree),
+                "LoadLibraryA" => Some(windows_seh::Import::LoadLibraryA),
+                "LoadLibraryW" => Some(windows_seh::Import::LoadLibraryW),
+                "GetModuleHandleA" => Some(windows_seh::Import::GetModuleHandleA),
+                "GetModuleHandleW" => Some(windows_seh::Import::GetModuleHandleW),
+                "GetProcAddress" => Some(windows_seh::Import::GetProcAddress),
+                "IsDebuggerPresent" => Some(windows_seh::Import::IsDebuggerPresent),
+                "ExitProcess" => Some(windows_seh::Import::ExitProcess),
+                _ => None,
+            };
+            if let Some(m) = model {
+                self.synthetic_win_models.insert(va, m);
+            }
+        }
+        va
+    }
+
+    fn eval_synthetic_loader_api(
+        &mut self,
+        import: windows_seh::Import,
+        root_base: u64,
+    ) -> Option<u64> {
+        match import {
+            windows_seh::Import::IsDebuggerPresent => Some(0),
+            windows_seh::Import::LoadLibraryA | windows_seh::Import::GetModuleHandleA => {
+                let ptr = self.get_reg("rcx");
+                if ptr == 0 {
+                    return Some(if root_base != 0 {
+                        root_base
+                    } else {
+                        0x1_4000_0000
+                    });
+                }
+                let raw = self.read_cstring(ptr, 260).to_ascii_lowercase();
+                if raw.is_empty() {
+                    return Some(0);
+                }
+                let key = if raw.ends_with(".dll") {
+                    raw
+                } else {
+                    format!("{raw}.dll")
+                };
+                if let Some(&base) = self.synthetic_win_modules.get(&key) {
+                    return Some(base);
+                }
+                let base = self.next_synth_module_base;
+                self.next_synth_module_base = self.next_synth_module_base.wrapping_add(0x10_0000);
+                self.synthetic_win_modules.insert(key, base);
+                Some(base)
+            }
+            windows_seh::Import::LoadLibraryW | windows_seh::Import::GetModuleHandleW => {
+                let ptr = self.get_reg("rcx");
+                if ptr == 0 {
+                    return Some(if root_base != 0 {
+                        root_base
+                    } else {
+                        0x1_4000_0000
+                    });
+                }
+                let raw = self.read_utf16le_cstring(ptr, 260).to_ascii_lowercase();
+                if raw.is_empty() {
+                    return Some(0);
+                }
+                let key = if raw.ends_with(".dll") {
+                    raw
+                } else {
+                    format!("{raw}.dll")
+                };
+                if let Some(&base) = self.synthetic_win_modules.get(&key) {
+                    return Some(base);
+                }
+                let base = self.next_synth_module_base;
+                self.next_synth_module_base = self.next_synth_module_base.wrapping_add(0x10_0000);
+                self.synthetic_win_modules.insert(key, base);
+                Some(base)
+            }
+            windows_seh::Import::GetProcAddress => {
+                let hmod = self.get_reg("rcx");
+                let proc_arg = self.get_reg("rdx");
+                let lib = self
+                    .synthetic_win_modules
+                    .iter()
+                    .find_map(|(name, &base)| (base == hmod).then_some(name.clone()))
+                    .unwrap_or_else(|| "unknown.dll".to_owned());
+                let sym = if proc_arg < 0x10000 {
+                    format!("Ordinal_{proc_arg}")
+                } else {
+                    self.read_cstring(proc_arg, 256)
+                };
+                if sym.is_empty() {
+                    return Some(0);
+                }
+                Some(self.alloc_synthetic_win_export(&lib, &sym))
+            }
+            _ => None,
+        }
+    }
+
+    /// Seed an in-memory Win64 `TEB -> PEB -> PEB_LDR_DATA -> InMemoryOrderModuleList`
+    /// together with a valid synthetic `kernel32.dll` PE32+ export directory so importless
+    /// packers performing PEB walking + export hashing resolve Win64 APIs cleanly.
+    fn seed_synthetic_win64_peb(&mut self, analysis: &Analysis) {
+        let mut teb = self.get_reg("gs_base");
+        if teb == 0 {
+            teb = 0x7FF7_0000_0000;
+            self.set_reg("gs_base", teb);
+        }
+        let peb = 0x7FF7_0000_1000_u64;
+        let ldr = 0x7FF7_0000_1200_u64;
+        let ldr_exe = 0x7FF7_0000_1300_u64;
+        let ldr_k32 = 0x7FF7_0000_1400_u64;
+        let str_exe = 0x7FF7_0000_1500_u64;
+        let str_k32 = 0x7FF7_0000_1580_u64;
+        let k32_base = 0x7FF8_0010_0000_u64;
+
+        let teb_lo = teb & !0xFFF;
+        let teb_hi = teb.saturating_add(0x200).next_multiple_of(0x1000);
+        self.win_extra_rw.push(teb_lo..teb_hi);
+        self.win_extra_rw.push(peb..peb + 0x2000);
+        self.win_extra_rw.push(k32_base..k32_base + 0x2000);
+
+        let image_base = analysis.layout.image_base.unwrap_or(0x1_4000_0000);
+        let entry_va = analysis.layout.entry.unwrap_or(image_base);
+        let image_size = analysis
+            .layout
+            .sections
+            .iter()
+            .map(|s| s.address.saturating_add(s.size).saturating_sub(image_base))
+            .max()
+            .unwrap_or(0x1_0000) as u32;
+
+        // TEB self-pointer [+0x30] and PEB pointer [+0x60] (leaving +0x58 TLS vector slot untouched)
+        self.seed_synthetic_ro(teb.wrapping_add(0x30), &teb.to_le_bytes());
+        self.seed_synthetic_ro(teb.wrapping_add(0x60), &peb.to_le_bytes());
+
+        // PEB fields: BeingDebugged(+0x02)=0, ImageBaseAddress(+0x10), Ldr(+0x18), NtGlobalFlag(+0xBC)=0
+        self.seed_synthetic_ro(peb.wrapping_add(0x02), &[0]);
+        self.seed_synthetic_ro(peb.wrapping_add(0x10), &image_base.to_le_bytes());
+        self.seed_synthetic_ro(peb.wrapping_add(0x18), &ldr.to_le_bytes());
+        self.seed_synthetic_ro(peb.wrapping_add(0xBC), &0u32.to_le_bytes());
+
+        // UTF-16LE DLL names
+        let write_u16_str = |emu: &mut Self, va: u64, s: &str| -> u16 {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            for (idx, u) in units.iter().enumerate() {
+                emu.seed_synthetic_ro(va.wrapping_add((idx * 2) as u64), &u.to_le_bytes());
+            }
+            emu.seed_synthetic_ro(
+                va.wrapping_add((units.len() * 2) as u64),
+                &0u16.to_le_bytes(),
+            );
+            (units.len() * 2) as u16
+        };
+        let exe_len = write_u16_str(self, str_exe, "app.exe");
+        let k32_len = write_u16_str(self, str_k32, "KERNEL32.DLL");
+
+        // PEB_LDR_DATA heads
+        self.seed_synthetic_ro(ldr.wrapping_add(0x10), &ldr_exe.to_le_bytes()); // InLoadOrder.Flink
+        self.seed_synthetic_ro(ldr.wrapping_add(0x18), &ldr_k32.to_le_bytes());
+        self.seed_synthetic_ro(
+            ldr.wrapping_add(0x20),
+            &ldr_exe.wrapping_add(0x10).to_le_bytes(),
+        ); // InMemoryOrder.Flink
+        self.seed_synthetic_ro(
+            ldr.wrapping_add(0x28),
+            &ldr_k32.wrapping_add(0x10).to_le_bytes(),
+        );
+        self.seed_synthetic_ro(
+            ldr.wrapping_add(0x30),
+            &ldr_k32.wrapping_add(0x20).to_le_bytes(),
+        ); // InInitOrder.Flink
+        self.seed_synthetic_ro(
+            ldr.wrapping_add(0x38),
+            &ldr_k32.wrapping_add(0x20).to_le_bytes(),
+        );
+
+        // Entry 0: exe
+        self.seed_synthetic_ro(ldr_exe, &ldr_k32.to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x08, &ldr.wrapping_add(0x10).to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x10, &ldr_k32.wrapping_add(0x10).to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x18, &ldr.wrapping_add(0x20).to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x30, &image_base.to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x38, &entry_va.to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x40, &image_size.to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x48, &exe_len.to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x4A, &(exe_len + 2).to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x50, &str_exe.to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x58, &exe_len.to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x5A, &(exe_len + 2).to_le_bytes());
+        self.seed_synthetic_ro(ldr_exe + 0x60, &str_exe.to_le_bytes());
+
+        // Entry 1: KERNEL32.DLL
+        self.seed_synthetic_ro(ldr_k32, &ldr.wrapping_add(0x10).to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x08, &ldr_exe.to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x10, &ldr.wrapping_add(0x20).to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x18, &ldr_exe.wrapping_add(0x10).to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x20, &ldr.wrapping_add(0x30).to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x28, &ldr.wrapping_add(0x30).to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x30, &k32_base.to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x38, &k32_base.wrapping_add(0x1000).to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x40, &0x2000u32.to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x48, &k32_len.to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x4A, &(k32_len + 2).to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x50, &str_k32.to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x58, &k32_len.to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x5A, &(k32_len + 2).to_le_bytes());
+        self.seed_synthetic_ro(ldr_k32 + 0x60, &str_k32.to_le_bytes());
+
+        // Register module bases
+        self.synthetic_win_modules
+            .insert("kernel32.dll".into(), k32_base);
+        self.synthetic_win_modules
+            .insert("kernelbase.dll".into(), k32_base);
+        self.synthetic_win_modules
+            .insert("ntdll.dll".into(), 0x7FF8_0020_0000);
+        self.synthetic_win_modules
+            .insert("user32.dll".into(), 0x7FF8_0030_0000);
+
+        // Build minimal valid PE32+ image for KERNEL32.DLL at `k32_base` with sorted exports
+        let mut k32 = vec![0u8; 0x2000];
+        k32[0..2].copy_from_slice(b"MZ");
+        k32[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        k32[0x80..0x84].copy_from_slice(b"PE\0\0");
+        k32[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        k32[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        k32[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = 0x98usize;
+        k32[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        k32[opt + 24..opt + 32].copy_from_slice(&k32_base.to_le_bytes());
+        k32[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        k32[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        // DataDirectory[0] = Export Directory at RVA 0x200, size 0x600
+        k32[opt + 112..opt + 116].copy_from_slice(&0x200u32.to_le_bytes());
+        k32[opt + 116..opt + 120].copy_from_slice(&0x600u32.to_le_bytes());
+
+        let exports_list: [(&str, windows_seh::Import); 10] = [
+            ("ExitProcess", windows_seh::Import::ExitProcess),
+            ("GetModuleHandleA", windows_seh::Import::GetModuleHandleA),
+            ("GetModuleHandleW", windows_seh::Import::GetModuleHandleW),
+            ("GetProcAddress", windows_seh::Import::GetProcAddress),
+            ("IsDebuggerPresent", windows_seh::Import::IsDebuggerPresent),
+            ("LoadLibraryA", windows_seh::Import::LoadLibraryA),
+            ("LoadLibraryW", windows_seh::Import::LoadLibraryW),
+            ("VirtualAlloc", windows_seh::Import::VirtualAlloc),
+            ("VirtualFree", windows_seh::Import::VirtualFree),
+            ("VirtualProtect", windows_seh::Import::VirtualProtect),
+        ];
+        let count = exports_list.len() as u32;
+        k32[0x210..0x214].copy_from_slice(&1u32.to_le_bytes()); // Base
+        k32[0x214..0x218].copy_from_slice(&count.to_le_bytes()); // NumberOfFunctions
+        k32[0x218..0x21C].copy_from_slice(&count.to_le_bytes()); // NumberOfNames
+        k32[0x21C..0x220].copy_from_slice(&0x240u32.to_le_bytes()); // AddressOfFunctions
+        k32[0x220..0x224].copy_from_slice(&0x280u32.to_le_bytes()); // AddressOfNames
+        k32[0x224..0x228].copy_from_slice(&0x2C0u32.to_le_bytes()); // AddressOfNameOrdinals
+
+        let mut str_cursor = 0x300usize;
+        for (idx, &(name, model)) in exports_list.iter().enumerate() {
+            let fn_rva = (0x800 + idx * 0x10) as u32;
+            k32[0x240 + idx * 4..0x240 + (idx + 1) * 4].copy_from_slice(&fn_rva.to_le_bytes());
+            k32[0x280 + idx * 4..0x280 + (idx + 1) * 4]
+                .copy_from_slice(&(str_cursor as u32).to_le_bytes());
+            k32[0x2C0 + idx * 2..0x2C0 + (idx + 1) * 2]
+                .copy_from_slice(&(idx as u16).to_le_bytes());
+            let nb = name.as_bytes();
+            k32[str_cursor..str_cursor + nb.len()].copy_from_slice(nb);
+            str_cursor += nb.len() + 1;
+            k32[fn_rva as usize] = 0xC3; // ret
+            let stub_va = k32_base + u64::from(fn_rva);
+            self.synthetic_win_exports
+                .insert(stub_va, ("kernel32.dll".into(), name.into()));
+            self.synthetic_win_models.insert(stub_va, model);
+        }
+        self.seed_synthetic_ro(k32_base, &k32);
     }
 
     pub(crate) fn read_int_for_shadow(&self, address: u64, size: u16) -> u64 {
@@ -6684,5 +7203,119 @@ mod tests {
             .expect("emulate sse2_splat");
         assert_eq!(res.unlifted_steps, 0);
         assert_eq!(res.return_value, 0x5a5a_5a5a_5a5a_5a5a);
+    }
+
+    #[test]
+    fn ssa_mode_preserves_distinct_register_versions_across_clobbers() {
+        let mut x9_v1 = VarNode::reg("x9", 8);
+        x9_v1.version = 1;
+        let mut x9_v2 = VarNode::reg("x9", 8);
+        x9_v2.version = 2;
+        let mut func = zeus_ir::ir::ZirFunction {
+            name: "ssa_ver".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: true,
+            blocks: vec![zeus_ir::ir::ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Copy,
+                        output: Some(x9_v1.clone()),
+                        inputs: vec![VarNode::constant(99, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1004,
+                        op: Op::Copy,
+                        output: Some(x9_v2),
+                        inputs: vec![VarNode::constant(0, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1008,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![x9_v1],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+        let mut emu = ZirEmulator::new(Architecture::Arm64, Endian::Little);
+        let res = emu.run_function(&func);
+        assert_eq!(res.return_value, 99);
+        func.is_ssa = false;
+    }
+
+    #[test]
+    fn m14_8_real_llvm23_arm64_o2_ollvm_deobf_is_sound_and_unflattened() {
+        let words: [u32; 88] = [
+            0xd10083ff, 0x52868348, 0x72aeb068, 0x52800169, 0xca09000a, 0x8a090009, 0x8b090549,
+            0xf9000be9, 0x92400409, 0x52826aea, 0x72a48d0a, 0x529386cb, 0x72a8dceb, 0x52858a2c,
+            0x72a407ac, 0x5288848d, 0x72aafb4d, 0x529386ee, 0x72a8dcee, 0x529289cf, 0x72a6222f,
+            0x52800270, 0xca100031, 0x52826ae2, 0x72a48d02, 0x14000009, 0xf9400be2, 0xca010043,
+            0x8a010042, 0x8b020462, 0x8b020442, 0xf90007e2, 0x52868342, 0x72aeb062, 0xb9001fe2,
+            0x2a0203e2, 0x6b0b005f, 0x5400010d, 0x6b0e005f, 0x54000220, 0x6b0d005f, 0x54fffe20,
+            0x6b08005f, 0x54ffff21, 0x14000018, 0x6b0c005f, 0x54000200, 0x6b0a005f, 0x54000220,
+            0x6b0f005f, 0x54fffe41, 0xf9400be2, 0x8b020842, 0xca110043, 0x8a110042, 0x14000005,
+            0xf9400be2, 0xca010042, 0xca100043, 0x8a100042, 0x8b020462, 0x17ffffe2, 0xf240001f,
+            0x1a8d01c2, 0x17ffffe2, 0xf100013f, 0x1a8c01e2, 0x17ffffdf, 0xf94007e8, 0xd2400809,
+            0xca09010a, 0x8a090109, 0x8b090549, 0x5280052a, 0xca0a0108, 0xf27f003f, 0x9a890108,
+            0x9b017c29, 0xaa2903ea, 0x8b090d49, 0x9b007c0a, 0x5297ddeb, 0x72b75a0b, 0xca0b010b,
+            0xeb0a013f, 0x9a8b1100, 0x910083ff, 0xd65f03c0,
+        ];
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut raw = zeus_core::arch::Layout::new("Raw", Architecture::Arm64, Endian::Little, 64);
+        raw.slice = 0..code.len();
+        raw.entry = Some(0x1_0000_0328);
+        raw.sections.push(zeus_core::arch::Section {
+            group: "TEXT".into(),
+            name: ".text".into(),
+            address: 0x1_0000_0328,
+            size: code.len() as u64,
+            offset: 0,
+            file_size: code.len(),
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        let mut analysis = Analysis::with_layout(Arc::from(code.as_slice()), raw, &mut |_| {});
+        assert!(analysis.define_code(0x1_0000_0328, 128, Some("ollvm_fn".into())));
+        let orig = crate::lift_analysis_function(&analysis, 0x1_0000_0328).unwrap();
+        let mut deobf = orig.clone();
+        zeus_ir::to_ssa(&mut deobf);
+        zeus_ir::optimize(&mut deobf);
+        let rep = zeus_ir::deobf::deobfuscate_function(
+            &mut deobf,
+            &zeus_ir::deobf::DeobfConfig::default(),
+            None,
+        );
+        zeus_ir::optimize(&mut deobf);
+        assert!(rep.mba_rewrites >= 1, "{rep:?}");
+        assert!(rep.opaque_branches_pruned >= 1, "{rep:?}");
+        assert!(rep.cff_dispatchers_removed >= 1, "{rep:?}");
+
+        for (a, b, exp) in [(8, 5, 92), (9, 2, 80), (14, 3, 54), (7, 0, 31)] {
+            let mut emu_orig = ZirEmulator::new(Architecture::Arm64, Endian::Little);
+            emu_orig.set_reg("x0", a);
+            emu_orig.set_reg("x1", b);
+            let r_orig = emu_orig.run_function(&orig);
+
+            let mut emu_deobf = ZirEmulator::new(Architecture::Arm64, Endian::Little);
+            emu_deobf.set_reg("x0", a);
+            emu_deobf.set_reg("x1", b);
+            let r_deobf = emu_deobf.run_function(&deobf);
+
+            assert_eq!(r_orig.return_value, exp, "orig ({a}, {b})");
+            assert_eq!(r_deobf.return_value, exp, "deobf ({a}, {b})");
+        }
     }
 }

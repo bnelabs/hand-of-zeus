@@ -89,13 +89,13 @@ pub fn unpack_binary_via_emu(
         .ok_or("No entry point or start_address available for unpacking.")?;
 
     let max_steps = if cfg.max_steps == 0 {
-        150_000
+        500_000
     } else {
-        cfg.max_steps.clamp(1, 500_000)
+        cfg.max_steps.clamp(1, 20_000_000)
     };
     let stop_addr_opt = cfg.stop_address;
     let api_stubs = cfg.api_stubs.clone();
-    let (emu_res, (wx_transitions, snapshots, mut recorded_imports, overlay)) =
+    let (emu_res, (wx_transitions, snapshots, mut recorded_imports, overlay, synth_exports)) =
         emulate_analysis_with_hooks(
             analysis,
             entry,
@@ -132,9 +132,42 @@ pub fn unpack_binary_via_emu(
                 let snaps = std::mem::take(&mut e.memory_snapshots);
                 let imps = std::mem::take(&mut e.recorded_unpack_imports);
                 let ram = e.ram_overlay_snapshot();
-                (wx, snaps, imps, ram)
+                let exports = e.synthetic_win_exports_snapshot();
+                (wx, snaps, imps, ram, exports)
             },
         )?;
+
+    // Scylla-style automatic IAT pointer scan across written memory overlay:
+    // recover dynamically resolved imports (`GetProcAddress` / PEB-walk pointers stored into IAT slots).
+    if !synth_exports.is_empty() {
+        for &va in overlay.keys() {
+            if va % 8 != 0 {
+                continue;
+            }
+            let mut buf = [0u8; 8];
+            let mut complete = true;
+            for (i, b) in buf.iter_mut().enumerate() {
+                if let Some(&v) = overlay.get(&va.wrapping_add(i as u64)) {
+                    *b = v;
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                let ptr = u64::from_le_bytes(buf);
+                if let Some((lib, sym)) = synth_exports.get(&ptr) {
+                    recorded_imports.push(RecoveredImport {
+                        slot_va: va,
+                        thunk_va: None,
+                        library: lib.clone(),
+                        symbol: sym.clone(),
+                        resolved_va: ptr,
+                    });
+                }
+            }
+        }
+    }
 
     // Deduplicate recovered imports by (library, symbol, slot_va)
     let mut seen_imps = std::collections::BTreeSet::new();
@@ -198,6 +231,17 @@ pub fn unpack_binary_via_emu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeus_core::arch::{Architecture, Endian};
+
+    fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
 
     #[test]
     fn unpack_types_and_config_defaults() {
@@ -217,5 +261,159 @@ mod tests {
         assert_eq!(shannon_entropy(&[]), 0.0);
         assert_eq!(shannon_entropy(&[0x41; 16]), 0.0);
         assert!(shannon_entropy(&(0u8..=255).collect::<Vec<_>>()) > 7.99);
+    }
+
+    #[test]
+    fn win64_peb_walk_and_scylla_recovers_imports_without_api_stubs() {
+        // Minimal PE32+ image with zero static imports:
+        // .text at RVA 0x1000 (file 0x200..0x400), .data at RVA 0x2000 (file 0x400..0x600).
+        let mut pe = vec![0u8; 0x800];
+        pe[0..2].copy_from_slice(b"MZ");
+        write_u32_le(&mut pe, 0x3c, 0x80);
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        write_u16_le(&mut pe, 0x84, 0x8664); // AMD64
+        write_u16_le(&mut pe, 0x86, 2); // 2 sections
+        write_u16_le(&mut pe, 0x94, 0xf0);
+        write_u16_le(&mut pe, 0x96, 0x22);
+
+        let opt = 0x98;
+        write_u16_le(&mut pe, opt, 0x20b); // PE32+
+        write_u32_le(&mut pe, opt + 16, 0x1000); // AddressOfEntryPoint
+        write_u64_le(&mut pe, opt + 24, 0x1_4000_0000); // ImageBase
+        write_u32_le(&mut pe, opt + 32, 0x1000); // SectionAlignment
+        write_u32_le(&mut pe, opt + 36, 0x200); // FileAlignment
+        write_u32_le(&mut pe, opt + 56, 0x3000); // SizeOfImage
+        write_u32_le(&mut pe, opt + 60, 0x400); // SizeOfHeaders (headroom for .unpack + .idata2)
+        write_u32_le(&mut pe, opt + 108, 16);
+
+        let sh = opt + 0xf0;
+        pe[sh..sh + 8].copy_from_slice(b".text\0\0\0");
+        write_u32_le(&mut pe, sh + 8, 0x200);
+        write_u32_le(&mut pe, sh + 12, 0x1000);
+        write_u32_le(&mut pe, sh + 16, 0x200);
+        write_u32_le(&mut pe, sh + 20, 0x400);
+        write_u32_le(&mut pe, sh + 36, 0x6000_0020); // RX code
+
+        let sh2 = sh + 40;
+        pe[sh2..sh2 + 8].copy_from_slice(b".data\0\0\0");
+        write_u32_le(&mut pe, sh2 + 8, 0x200);
+        write_u32_le(&mut pe, sh2 + 12, 0x2000);
+        write_u32_le(&mut pe, sh2 + 16, 0x200);
+        write_u32_le(&mut pe, sh2 + 20, 0x600);
+        write_u32_le(&mut pe, sh2 + 36, 0xC000_0040); // RW data
+
+        // Strings in .data (VA 0x1_4000_2000, 0x1_4000_2020)
+        pe[0x600..0x60b].copy_from_slice(b"user32.dll\0");
+        pe[0x620..0x62c].copy_from_slice(b"MessageBoxA\0");
+
+        // .text stub:
+        //  1) Check PEB.BeingDebugged == 0 (gs:[0x60])
+        //  2) Walk Ldr->InMemoryOrderModuleList -> KERNEL32.DLL base & export dir:
+        //     index 3 = GetProcAddress, index 5 = LoadLibraryA, index 7 = VirtualAlloc
+        //  3) Call VirtualAlloc(0, 0x1000, 0x3000, 0x40), copy `mov eax, 42; ret`
+        //  4) Call LoadLibraryA("user32.dll"), GetProcAddress(hmod, "MessageBoxA"), write to [0x1_4000_2100]
+        //  5) Jump to unpacked OEP in VirtualAlloc buffer.
+        #[rustfmt::skip]
+        let stub: Vec<u8> = vec![
+            0x48, 0x83, 0xEC, 0x28,                         // sub rsp, 0x28
+            0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, // mov rax, gs:[0x60]
+            0x0F, 0xB6, 0x48, 0x02,                         // movzx ecx, byte ptr [rax+2]
+            0x85, 0xC9,                                     // test ecx, ecx
+            0x74, 0x03,                                     // jz +3
+            0x31, 0xC0, 0xC3,                               // xor eax, eax; ret
+            0x48, 0x8B, 0x48, 0x18,                         // mov rcx, [rax+0x18] (Ldr)
+            0x48, 0x8B, 0x49, 0x20,                         // mov rcx, [rcx+0x20] (InMemoryOrderModuleList)
+            0x48, 0x8B, 0x09,                               // mov rcx, [rcx] (KERNEL32 entry)
+            0x48, 0x8B, 0x59, 0x20,                         // mov rbx, [rcx+0x20] (DllBase)
+            0x8B, 0x43, 0x3C,                               // mov eax, [rbx+0x3C] (e_lfanew)
+            0x8B, 0x84, 0x03, 0x88, 0x00, 0x00, 0x00,       // mov eax, [rbx+rax+0x88] (ExportRva)
+            0x8B, 0x54, 0x03, 0x1C,                         // mov edx, [rbx+rax+0x1C] (AddrOfFuncs)
+            0x48, 0x01, 0xDA,                               // add rdx, rbx
+            0x44, 0x8B, 0x62, 0x0C,                         // mov r12d, [rdx+12] (GetProcAddress)
+            0x49, 0x01, 0xDC,                               // add r12, rbx
+            0x44, 0x8B, 0x6A, 0x14,                         // mov r13d, [rdx+20] (LoadLibraryA)
+            0x49, 0x01, 0xDD,                               // add r13, rbx
+            0x44, 0x8B, 0x72, 0x1C,                         // mov r14d, [rdx+28] (VirtualAlloc)
+            0x49, 0x01, 0xDE,                               // add r14, rbx
+            // VirtualAlloc(0, 0x1000, 0x3000, 0x40)
+            0x31, 0xC9,                                     // xor ecx, ecx
+            0xBA, 0x00, 0x10, 0x00, 0x00,                   // mov edx, 0x1000
+            0x41, 0xB8, 0x00, 0x30, 0x00, 0x00,             // mov r8d, 0x3000
+            0x41, 0xB9, 0x40, 0x00, 0x00, 0x00,             // mov r9d, 0x40
+            0x41, 0xFF, 0xD6,                               // call r14
+            0x49, 0x89, 0xC7,                               // mov r15, rax (oep_buf)
+            // write `mov eax, 42; ret` (B8 2A 00 00 00 C3) into [r15]
+            0x49, 0xC7, 0x07, 0xB8, 0x2A, 0x00, 0x00,       // mov dword ptr [r15], 0x00002AB8
+            0x41, 0xC6, 0x47, 0x04, 0x00,                   // mov byte ptr [r15+4], 0x00
+            0x41, 0xC6, 0x47, 0x05, 0xC3,                   // mov byte ptr [r15+5], 0xC3
+            // LoadLibraryA(0x1_4000_2000 "user32.dll")
+            0x48, 0xB9, 0x00, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, // mov rcx, 0x140002000
+            0x41, 0xFF, 0xD5,                               // call r13
+            // GetProcAddress(rax, 0x1_4000_2020 "MessageBoxA")
+            0x48, 0x89, 0xC1,                               // mov rcx, rax
+            0x48, 0xBA, 0x20, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, // mov rdx, 0x140002020
+            0x41, 0xFF, 0xD4,                               // call r12
+            // Store resolved IAT pointer at [0x1_4000_2100]
+            0x48, 0xB9, 0x00, 0x21, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, // mov rcx, 0x140002100
+            0x48, 0x89, 0x01,                               // mov [rcx], rax
+            0x48, 0x83, 0xC4, 0x28,                         // add rsp, 0x28
+            0x41, 0xFF, 0xE7,                               // jmp r15
+        ];
+        pe[0x400..0x400 + stub.len()].copy_from_slice(&stub);
+
+        let src = zeus_core::ByteSource::from(Arc::<[u8]>::from(pe.as_slice()));
+        let layout = zeus_formats::binary::parse(&src, None, None).expect("parse minimal Win64 PE");
+        assert_eq!(layout.architecture, Architecture::X86_64);
+        assert_eq!(layout.endian, Endian::Little);
+
+        let analysis = Analysis::with_layout(
+            Arc::<[u8]>::from(pe.as_slice()),
+            layout.clone(),
+            &mut |_| {},
+        );
+        let cfg = UnpackConfig {
+            max_steps: 20_000,
+            ..Default::default()
+        };
+        let unpacked = unpack_binary_via_emu(&analysis, &cfg).expect("unpack PEB-walk PE64");
+        assert_eq!(
+            unpacked.unlifted_steps, 0,
+            "stop={:?}",
+            unpacked.stop_reason
+        );
+        assert_eq!(unpacked.return_value, 42);
+        assert_eq!(unpacked.wx_transitions.len(), 1);
+        assert!(
+            unpacked.oep >= 0x1_4000_3000,
+            "oep in VirtualAlloc buf: {:#x}",
+            unpacked.oep
+        );
+        assert!(
+            unpacked
+                .recovered_imports
+                .iter()
+                .any(|imp| imp.library == "user32.dll"
+                    && imp.symbol == "MessageBoxA"
+                    && imp.slot_va == 0x1_4000_2100),
+            "expected Scylla-recovered MessageBoxA import, got: {:?}",
+            unpacked.recovered_imports
+        );
+
+        let (rebuilt, report) = zeus_formats::rebuild::rebuild_unpacked_binary(
+            &pe,
+            &layout,
+            &unpacked.memory_overlay,
+            unpacked.oep,
+            &unpacked.recovered_imports,
+        )
+        .expect("rebuild PE64 after VirtualAlloc + Scylla unpack");
+        assert!(report.section_appended);
+        assert_eq!(report.imports_rebuilt, 1);
+        assert!(report.checksum_updated);
+        let src2 = zeus_core::ByteSource::from(Arc::<[u8]>::from(rebuilt.as_slice()));
+        let layout2 =
+            zeus_formats::binary::parse(&src2, None, None).expect("re-parse rebuilt PE64");
+        assert_eq!(layout2.entry, Some(unpacked.oep));
+        assert!(layout2.libraries.iter().any(|l| l == "user32.dll"));
     }
 }

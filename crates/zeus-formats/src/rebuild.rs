@@ -141,6 +141,58 @@ fn patch_overlay_into_sections(
     (patched, unmapped)
 }
 
+/// Split unmapped overlay writes into contiguous clusters (`gap <= 64 KiB`) and pick the
+/// unpack payload cluster containing `oep` (or the largest non-stack cluster within 8 MiB),
+/// so stack/scratch writes near `0x7FFF_...` do not inflate `span` past the 8 MiB safety cap.
+fn select_unpack_cluster(
+    unmapped: &BTreeMap<u64, u8>,
+    oep: u64,
+) -> Option<(u64, u64, BTreeMap<u64, u8>)> {
+    const MAX_GAP: u64 = 0x1_0000;
+    const MAX_SPAN: usize = 8 * 1024 * 1024;
+    let mut clusters: Vec<(u64, u64, usize)> = Vec::new();
+    for &va in unmapped.keys() {
+        match clusters.last_mut() {
+            Some((_start, end, count)) if va.saturating_sub(*end) <= MAX_GAP => {
+                *end = va;
+                *count += 1;
+            }
+            _ => clusters.push((va, va, 1)),
+        }
+    }
+    let chosen = clusters
+        .iter()
+        .copied()
+        .find(|&(start, end, _)| {
+            oep >= (start & !0xFFF)
+                && oep <= end
+                && (end.saturating_sub(start).saturating_add(1) as usize) <= MAX_SPAN
+        })
+        .or_else(|| {
+            clusters
+                .iter()
+                .copied()
+                .filter(|&(start, end, _)| {
+                    start < 0x7000_0000_0000
+                        && (end.saturating_sub(start).saturating_add(1) as usize) <= MAX_SPAN
+                })
+                .max_by_key(|&(_, _, count)| count)
+        })
+        .or_else(|| {
+            clusters
+                .into_iter()
+                .filter(|&(start, end, _)| {
+                    (end.saturating_sub(start).saturating_add(1) as usize) <= MAX_SPAN
+                })
+                .max_by_key(|&(_, _, count)| count)
+        })?;
+    let mut slice = BTreeMap::new();
+    for (&va, &byte) in unmapped.range(chosen.0..=chosen.1) {
+        slice.insert(va, byte);
+    }
+    Some((chosen.0, chosen.1, slice))
+}
+
 // ============================================================================
 // ELF64 Rebuilder
 // ============================================================================
@@ -226,9 +278,9 @@ fn rebuild_elf64(
     // append a clean page-aligned PT_LOAD and relocate the phdr table to EOF.
     let mut section_appended = false;
     let needs_extra_load = !unmapped.is_empty() || !oep_in_pt_load;
-    if needs_extra_load && !unmapped.is_empty() {
-        let min_va = *unmapped.keys().next().unwrap();
-        let max_va = *unmapped.keys().next_back().unwrap();
+    if needs_extra_load
+        && let Some((min_va, max_va, unpack_bytes)) = select_unpack_cluster(&unmapped, oep)
+    {
         let span = max_va.saturating_sub(min_va).saturating_add(1);
         if span <= 8 * 1024 * 1024 {
             let page_va = min_va & !0xFFF;
@@ -236,7 +288,7 @@ fn rebuild_elf64(
             let va_delta = (min_va - page_va) as usize;
             let payload_len = (va_delta + span as usize).next_multiple_of(0x1000);
             out.resize(page_off + payload_len, 0);
-            for (&va, &byte) in &unmapped {
+            for (&va, &byte) in &unpack_bytes {
                 let off = page_off + (va - page_va) as usize;
                 if off < out.len() {
                     out[off] = byte;
@@ -377,16 +429,16 @@ fn rebuild_pe64(
     let mut section_appended = false;
     let mut next_rva = (max_end_rva as usize).next_multiple_of(sec_align);
     let mut cur_sec_count = section_count;
+    let mut final_oep_rva = oep_rva;
 
-    // Append `.unpacked` section if there are unmapped overlay bytes (e.g. VirtualAlloc buffer)
-    if !unmapped.is_empty() {
-        let min_va = *unmapped.keys().next().unwrap();
-        let max_va = *unmapped.keys().next_back().unwrap();
+    // Append `.unpack` section if there are unmapped overlay bytes (e.g. VirtualAlloc buffer)
+    if let Some((min_va, max_va, unpack_bytes)) = select_unpack_cluster(&unmapped, oep) {
         let span = max_va.saturating_sub(min_va).saturating_add(1) as usize;
         if span <= 8 * 1024 * 1024 && sec_table_off + (cur_sec_count + 1) * 40 <= size_of_headers {
             let page_va = min_va & !0xFFF;
             let rva = page_va.saturating_sub(image_base);
-            let target_rva = if rva as usize >= next_rva {
+            let target_rva = if (rva as usize) >= next_rva && rva < (next_rva as u64) + 0x1000_0000
+            {
                 (rva as usize).next_multiple_of(sec_align)
             } else {
                 next_rva
@@ -394,12 +446,15 @@ fn rebuild_pe64(
             let raw_off = out.len().next_multiple_of(file_align);
             let payload_len = ((min_va - page_va) as usize + span).next_multiple_of(file_align);
             out.resize(raw_off + payload_len, 0);
-            for (&va, &byte) in &unmapped {
+            for (&va, &byte) in &unpack_bytes {
                 let off = raw_off + (va - page_va) as usize;
                 if off < out.len() {
                     out[off] = byte;
                     bytes_patched += 1;
                 }
+            }
+            if oep >= page_va && oep <= max_va {
+                final_oep_rva = (target_rva as u64) + (oep - page_va);
             }
             let sh = sec_table_off + cur_sec_count * 40;
             out[sh..sh + 8].copy_from_slice(b".unpack\0");
@@ -507,7 +562,12 @@ fn rebuild_pe64(
 
     // Update NumberOfSections, AddressOfEntryPoint, SizeOfImage, and PE CheckSum
     write_u16(&mut out, pe_off + 6, cur_sec_count as u16, Endian::Little);
-    write_u32(&mut out, opt_off + 16, oep_rva as u32, Endian::Little);
+    write_u32(
+        &mut out,
+        opt_off + 16,
+        u32::try_from(final_oep_rva).unwrap_or(oep_rva as u32),
+        Endian::Little,
+    );
     write_u32(&mut out, opt_off + 56, next_rva as u32, Endian::Little);
     let checksum_updated = update_pe_checksum(&mut out);
 
@@ -746,5 +806,62 @@ mod tests {
         let layout2 = parse(&src2, None, None).expect("re-parse rebuilt PE64");
         assert_eq!(layout2.entry, Some(0x1_4000_1080));
         assert!(layout2.libraries.iter().any(|l| l == "kernel32.dll"));
+    }
+
+    #[test]
+    fn rebuilds_pe64_unpack_cluster_ignores_distant_stack_writes() {
+        // Same minimal PE32+, but with unpack payload in unmapped VA 0x1_4001_0000 and
+        // unrelated stack writes around 0x7FFF_F000 (span >> 8 MiB overall).
+        let mut pe = vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(b"MZ");
+        write_u32(&mut pe, 0x3c, 0x80, Endian::Little);
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        write_u16(&mut pe, 0x84, 0x8664, Endian::Little);
+        write_u16(&mut pe, 0x86, 1, Endian::Little);
+        write_u16(&mut pe, 0x94, 0xf0, Endian::Little);
+        write_u16(&mut pe, 0x96, 0x22, Endian::Little);
+        let opt = 0x98;
+        write_u16(&mut pe, opt, 0x20b, Endian::Little);
+        write_u32(&mut pe, opt + 16, 0x1000, Endian::Little);
+        write_u64(&mut pe, opt + 24, 0x1_4000_0000, Endian::Little);
+        write_u32(&mut pe, opt + 32, 0x1000, Endian::Little);
+        write_u32(&mut pe, opt + 36, 0x200, Endian::Little);
+        write_u32(&mut pe, opt + 56, 0x2000, Endian::Little);
+        write_u32(&mut pe, opt + 60, 0x400, Endian::Little);
+        write_u32(&mut pe, opt + 108, 16, Endian::Little);
+        let sh = opt + 0xf0;
+        pe[sh..sh + 8].copy_from_slice(b".text\0\0\0");
+        write_u32(&mut pe, sh + 8, 0x200, Endian::Little);
+        write_u32(&mut pe, sh + 12, 0x1000, Endian::Little);
+        write_u32(&mut pe, sh + 16, 0x200, Endian::Little);
+        write_u32(&mut pe, sh + 20, 0x200, Endian::Little);
+        write_u32(&mut pe, sh + 36, 0x6000_0020, Endian::Little);
+
+        let src = ByteSource::from(std::sync::Arc::<[u8]>::from(pe.as_slice()));
+        let layout = parse(&src, None, None).expect("parse minimal PE64");
+
+        let mut overlay = BTreeMap::new();
+        // Distant stack scratch bytes
+        for off in 0..16u64 {
+            overlay.insert(0x7FFF_F000 + off, 0xAA);
+        }
+        // Unpacked VirtualAlloc OEP code at 0x1_4001_0000 (`mov eax, 99; ret`)
+        let code = [0xB8, 0x63, 0x00, 0x00, 0x00, 0xC3];
+        for (i, &b) in code.iter().enumerate() {
+            overlay.insert(0x1_4001_0000 + i as u64, b);
+        }
+
+        let (rebuilt, report) = rebuild_unpacked_binary(&pe, &layout, &overlay, 0x1_4001_0000, &[])
+            .expect("rebuild PE64 with distant stack overlay");
+        assert!(report.section_appended);
+        let src2 = ByteSource::from(std::sync::Arc::<[u8]>::from(rebuilt.as_slice()));
+        let layout2 = parse(&src2, None, None).expect("re-parse rebuilt PE64");
+        assert_eq!(layout2.entry, Some(0x1_4001_0000));
+        let unpack_sec = layout2
+            .sections
+            .iter()
+            .find(|s| s.name == ".unpack")
+            .expect(".unpack section present");
+        assert!(unpack_sec.contains_file_address(0x1_4001_0000));
     }
 }

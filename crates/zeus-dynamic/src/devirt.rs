@@ -59,6 +59,7 @@ pub struct DevirtResult {
 #[derive(Clone, Debug)]
 struct BranchPoint {
     pc: u64,
+    vpc_val: Option<u64>,
     cond: VarNode,
     taken: bool,
     emitted_idx: usize,
@@ -215,9 +216,16 @@ pub fn devirtualize_from_traces_verified(
     };
 
     let func = lift_analysis_function(analysis, function_addr)?;
+    let vpc_reg = vm_structure.vpc_register.as_deref();
     let mut sliced_traces = Vec::with_capacity(traces.len());
     for trace in traces {
-        sliced_traces.push(shadow_slice_trace(analysis, &func, trace, &tainted_regs)?);
+        sliced_traces.push(shadow_slice_trace(
+            analysis,
+            &func,
+            trace,
+            &tainted_regs,
+            vpc_reg,
+        )?);
     }
 
     devirtualize_from_slices(
@@ -240,10 +248,6 @@ fn devirtualize_from_slices(
 ) -> Result<DevirtResult, String> {
     let arch = analysis.layout.architecture;
     let raw_total: usize = sliced_traces.iter().map(|s| s.raw_steps).sum();
-    let mut devirt_zir = merge_sliced_traces(&func.name, arch, sliced_traces);
-    to_ssa(&mut devirt_zir);
-    optimize(&mut devirt_zir);
-
     let reader = |addr: u64, len: usize| -> Option<Vec<u8>> {
         let sec = analysis.layout.section(addr)?;
         if sec.writable {
@@ -255,8 +259,30 @@ fn devirtualize_from_slices(
             .get(off..off.saturating_add(len))
             .map(|s| s.to_vec())
     };
-    let deobf_report = deobfuscate_function(&mut devirt_zir, deobf_cfg, Some(&reader));
-    optimize(&mut devirt_zir);
+
+    let mut chosen_zir: Option<(ZirFunction, DeobfReport)> = None;
+    if let Some(mut loop_zir) = try_build_virtual_loop_cfg(&func.name, arch, sliced_traces) {
+        to_ssa(&mut loop_zir);
+        optimize(&mut loop_zir);
+        let loop_report = deobfuscate_function(&mut loop_zir, deobf_cfg, Some(&reader));
+        optimize(&mut loop_zir);
+        let (_, matched_all) =
+            verify_devirt_equivalence(analysis, func, &loop_zir, sliced_traces, &[]);
+        if matched_all {
+            chosen_zir = Some((loop_zir, loop_report));
+        }
+    }
+
+    let (devirt_zir, deobf_report) = if let Some(pair) = chosen_zir {
+        pair
+    } else {
+        let mut dag_zir = merge_sliced_traces(&func.name, arch, sliced_traces);
+        to_ssa(&mut dag_zir);
+        optimize(&mut dag_zir);
+        let rep = deobfuscate_function(&mut dag_zir, deobf_cfg, Some(&reader));
+        optimize(&mut dag_zir);
+        (dag_zir, rep)
+    };
 
     let surviving = devirt_zir.instruction_count();
     vm_structure.surviving_slice_insns = surviving;
@@ -423,7 +449,7 @@ pub fn explore_and_devirtualize(
 
         let tid = format!("concolic_0x{function_addr:X}_{eval_count}");
         let (trace, _) = record_function_trace(analysis, function_addr, &tid, &regs, &[], 50_000)?;
-        let sliced = shadow_slice_trace(analysis, &func, &trace, &tainted_regs)?;
+        let sliced = shadow_slice_trace(analysis, &func, &trace, &tainted_regs, None)?;
         let sig: Vec<(u64, bool)> = sliced.branches.iter().map(|b| (b.pc, b.taken)).collect();
         if !seen_sigs.insert(sig) {
             continue;
@@ -432,23 +458,35 @@ pub fn explore_and_devirtualize(
         // Lift path branch conditions to SMT and synthesize inputs to flip each branch
         let mut lifter = SliceSmtLifter::new(&sliced.insns, arch);
         let mut prefix: Vec<BvPred> = Vec::new();
+        let mut consec_same_branch = 0usize;
+        let mut prev_branch_key: Option<(u64, bool)> = None;
         for bp in &sliced.branches {
+            let key = (bp.pc, bp.taken);
+            if prev_branch_key == Some(key) {
+                consec_same_branch += 1;
+            } else {
+                consec_same_branch = 1;
+                prev_branch_key = Some(key);
+            }
             let Some(cond_pred) = lifter.lift_pred(&bp.cond, 0) else {
                 continue;
             };
-            let flip_pred = if bp.taken {
-                BvPred::Not(Box::new(cond_pred.clone()))
-            } else {
-                cond_pred.clone()
-            };
-            if let Some(model) = find_model(&flip_pred, &prefix, &deobf_cfg.solver) {
-                let mut next_regs = sliced.input_regs.clone();
-                for (id, val) in model {
-                    if let Some(reg_name) = lifter.id_to_reg.get(&id) {
-                        next_regs.insert(reg_name.clone(), val);
+            // Avoid wasting concolic budget unrolling > 3 iterations of the exact same loop branch
+            if consec_same_branch <= 3 {
+                let flip_pred = if bp.taken {
+                    BvPred::Not(Box::new(cond_pred.clone()))
+                } else {
+                    cond_pred.clone()
+                };
+                if let Some(model) = find_model(&flip_pred, &prefix, &deobf_cfg.solver) {
+                    let mut next_regs = sliced.input_regs.clone();
+                    for (id, val) in model {
+                        if let Some(reg_name) = lifter.id_to_reg.get(&id) {
+                            next_regs.insert(reg_name.clone(), val);
+                        }
                     }
+                    worklist.push_back(canonicalize_map(&next_regs));
                 }
-                worklist.push_back(canonicalize_map(&next_regs));
             }
             let taken_pred = if bp.taken {
                 cond_pred
@@ -499,12 +537,14 @@ fn ret_reg_for_arch(arch: Architecture) -> &'static str {
 }
 
 /// Shadow-execute `func` along concrete `trace`, performing forward taint,
-/// VM stack store-to-load forwarding, immutable bytecode constant folding, and backward slicing.
+/// VM stack store-to-load forwarding, symbolic-address forwarding, immutable bytecode
+/// constant folding, and backward slicing.
 fn shadow_slice_trace(
     analysis: &Analysis,
     func: &ZirFunction,
     trace: &ExecutionTrace,
     tainted_regs: &[String],
+    vpc_reg: Option<&str>,
 ) -> Result<SlicedTrace, String> {
     let arch = analysis.layout.architecture;
     let endian = analysis.layout.endian;
@@ -546,6 +586,8 @@ fn shadow_slice_trace(
     let mut sym_temps: BTreeMap<u64, (VarNode, bool)> = BTreeMap::new();
     // Keyed by concrete byte address -> (SSA VarNode, size_bytes, tainted)
     let mut sym_mem: BTreeMap<u64, (VarNode, u16, bool)> = BTreeMap::new();
+    // Keyed by symbolic address VarNode -> (value VarNode, size_bytes) when no unknown stores intervene
+    let mut sym_addr_mem: BTreeMap<VarNode, (VarNode, u16)> = BTreeMap::new();
     let mut next_temp_id = 0x1000_u64;
     let mut emitted: Vec<ZirInsn> = Vec::new();
     let mut branches: Vec<BranchPoint> = Vec::new();
@@ -680,6 +722,11 @@ fn shadow_slice_trace(
                         let kend = k.saturating_add(u64::from(*ksz));
                         kend <= c_addr || k >= end
                     });
+                    if addr_tainted {
+                        sym_addr_mem.insert(sym_inputs[0].0.clone(), (val_node.clone(), sz));
+                    } else {
+                        sym_addr_mem.clear();
+                    }
                     if !val_tainted {
                         let cval = dbg_sess.emulator().read_int_for_shadow(c_addr, sz);
                         val_node = VarNode::constant(cval, sz);
@@ -719,6 +766,12 @@ fn shadow_slice_trace(
                             t
                         };
                         bind_sym_out(arch, &mut sym_regs, &mut sym_temps, out, (adapted, true));
+                    } else if addr_tainted
+                        && let Some((sym_val, stored_sz)) =
+                            sym_addr_mem.get(&sym_inputs[0].0).cloned()
+                        && stored_sz == out.size
+                    {
+                        bind_sym_out(arch, &mut sym_regs, &mut sym_temps, out, (sym_val, true));
                     } else if addr_tainted {
                         next_temp_id += 1;
                         let dst = VarNode::temp(next_temp_id, out.size);
@@ -767,8 +820,10 @@ fn shadow_slice_trace(
                     resolve_concrete_cond(&insn.inputs[0], &pre_cpu, &temp_shadow, arch);
                 let taken = cond_concrete != 0;
                 if cond_tainted {
+                    let vpc_val = vpc_reg.and_then(|r| pre_cpu.registers.get(r).copied());
                     branches.push(BranchPoint {
                         pc: insn.address,
+                        vpc_val,
                         cond: cond_var,
                         taken,
                         emitted_idx: emitted.len(),
@@ -804,8 +859,10 @@ fn shadow_slice_trace(
                 let cond_concrete =
                     resolve_concrete_cond(&insn.inputs[0], &pre_cpu, &temp_shadow, arch);
                 let taken = cond_concrete != 0;
+                let vpc_val = vpc_reg.and_then(|r| pre_cpu.registers.get(r).copied());
                 branches.push(BranchPoint {
                     pc: insn.address,
+                    vpc_val,
                     cond: sym_inputs[0].0.clone(),
                     taken,
                     emitted_idx: emitted.len(),
@@ -1217,6 +1274,559 @@ fn eval_concrete_temp(
         _ => return None,
     };
     Some(val & mask)
+}
+
+/// Attempt to fold repeated VM loop iterations into a genuine cyclic guarded `do-while`
+/// `ZirFunction` CFG with named loop-carried state Phi registers (`__vm_loop_*`).
+fn try_build_virtual_loop_cfg(
+    name: &str,
+    arch: Architecture,
+    traces: &[SlicedTrace],
+) -> Option<ZirFunction> {
+    let main_trace = traces.iter().max_by_key(|t| t.branches.len())?;
+    if main_trace.branches.len() < 3 {
+        return None;
+    }
+
+    // Locate a contiguous repeating loop header `(pc, vpc_val)` with >= 2 continue iterations + 1 exit
+    let mut best_run: Option<(usize, usize, bool)> = None;
+    let brs = &main_trace.branches;
+    let mut i = 0usize;
+    while i < brs.len() {
+        let key_pc = brs[i].pc;
+        let key_vpc = brs[i].vpc_val;
+        let cont_taken = brs[i].taken;
+        let mut j = i + 1;
+        while j < brs.len()
+            && brs[j].pc == key_pc
+            && brs[j].vpc_val == key_vpc
+            && brs[j].taken == cont_taken
+        {
+            j += 1;
+        }
+        if j < brs.len()
+            && brs[j].pc == key_pc
+            && brs[j].vpc_val == key_vpc
+            && brs[j].taken != cont_taken
+        {
+            let run_len = (j - i) + 1;
+            if run_len >= 3 && best_run.as_ref().is_none_or(|&(_, blen, _)| run_len > blen) {
+                best_run = Some((i, run_len, cont_taken));
+            }
+            i = j + 1;
+        } else {
+            i = j;
+        }
+    }
+    let (start_b, run_len, cont_taken) = best_run?;
+    let exit_b = start_b + run_len - 1;
+    let total_iters = run_len - 1;
+
+    for peel in [0usize, 1usize] {
+        if peel >= total_iters || (total_iters - peel) < 2 {
+            continue;
+        }
+        let hdr_b = start_b + peel;
+        let num_matched = total_iters - peel;
+        let slices: Vec<&[ZirInsn]> = (0..num_matched)
+            .map(|m| {
+                let s = brs[hdr_b + m].emitted_idx;
+                let e = brs[hdr_b + m + 1].emitted_idx;
+                &main_trace.insns[s..e]
+            })
+            .collect();
+        let body_len = slices[0].len();
+        if body_len == 0 || slices.iter().any(|sl| sl.len() != body_len) {
+            continue;
+        }
+
+        let mut op_match = true;
+        for sl in &slices[1..] {
+            for (a, b) in slices[0].iter().zip(sl.iter()) {
+                if a.op != b.op
+                    || a.inputs.len() != b.inputs.len()
+                    || a.output.is_some() != b.output.is_some()
+                {
+                    op_match = false;
+                    break;
+                }
+            }
+            if !op_match {
+                break;
+            }
+        }
+        if !op_match {
+            continue;
+        }
+
+        let iter_def_maps: Vec<BTreeMap<u64, usize>> = slices
+            .iter()
+            .map(|sl| {
+                let mut map = BTreeMap::new();
+                for (p, insn) in sl.iter().enumerate() {
+                    if let Some(out) = &insn.output
+                        && out.space == Space::Temp
+                    {
+                        map.insert(out.offset, p);
+                    }
+                }
+                map
+            })
+            .collect();
+
+        #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+        enum StateDesc {
+            Carried {
+                init: VarNode,
+                step_pos: usize,
+                size: u16,
+            },
+            Induction {
+                init: u64,
+                step: u64,
+                size: u16,
+            },
+        }
+
+        let mut next_synth_temp = 0x9000_0000_u64;
+        for insn in &main_trace.insns {
+            if let Some(out) = &insn.output
+                && out.space == Space::Temp
+            {
+                next_synth_temp = next_synth_temp.max(out.offset.saturating_add(1));
+            }
+        }
+
+        let mut next_loop_reg = 0usize;
+        let mut alloc_loop_reg = |size: u16| -> VarNode {
+            let id = next_loop_reg;
+            next_loop_reg += 1;
+            VarNode::reg(format!("__vm_loop_{id}"), size)
+        };
+
+        let mut state_map: BTreeMap<StateDesc, VarNode> = BTreeMap::new();
+        let mut body_template: Vec<ZirInsn> = Vec::with_capacity(body_len);
+        let mut local_temps: Vec<VarNode> = Vec::with_capacity(body_len);
+        for insn in slices[0] {
+            if let Some(out) = &insn.output {
+                next_synth_temp += 1;
+                local_temps.push(VarNode::temp(next_synth_temp, out.size));
+            } else {
+                local_temps.push(VarNode::constant(0, 1));
+            }
+        }
+
+        let mut valid_loop = true;
+        for p in 0..body_len {
+            let i0 = &slices[0][p];
+            let mut new_inputs = Vec::with_capacity(i0.inputs.len());
+            for arg_idx in 0..i0.inputs.len() {
+                let v0 = &slices[0][p].inputs[arg_idx];
+                let v1 = &slices[1][p].inputs[arg_idx];
+
+                // Case A: identical across ALL matched iterations -> loop-invariant!
+                if slices.iter().all(|sl| sl[p].inputs[arg_idx] == *v0)
+                    && !(v0.space == Space::Temp && iter_def_maps[0].contains_key(&v0.offset))
+                {
+                    new_inputs.push(v0.clone());
+                    continue;
+                }
+
+                // Case B: intra-iteration temp defined at same `def_p < p` in every slice
+                if v0.space == Space::Temp
+                    && let Some(&def_p) = iter_def_maps[0].get(&v0.offset)
+                    && def_p < p
+                    && (1..slices.len()).all(|m| {
+                        slices[m][p].inputs[arg_idx].space == Space::Temp
+                            && iter_def_maps[m].get(&slices[m][p].inputs[arg_idx].offset)
+                                == Some(&def_p)
+                    })
+                {
+                    new_inputs.push(local_temps[def_p].clone());
+                    continue;
+                }
+
+                // Case C: loop-carried value from previous iteration's instruction `step_pos`!
+                if v1.space == Space::Temp
+                    && let Some(&step_pos) = iter_def_maps[0].get(&v1.offset)
+                    && (1..slices.len()).all(|m| {
+                        slices[m][p].inputs[arg_idx].space == Space::Temp
+                            && iter_def_maps[m - 1].get(&slices[m][p].inputs[arg_idx].offset)
+                                == Some(&step_pos)
+                    })
+                    && !(v0.space == Space::Temp && iter_def_maps[0].contains_key(&v0.offset))
+                {
+                    let desc = StateDesc::Carried {
+                        init: v0.clone(),
+                        step_pos,
+                        size: v0.size,
+                    };
+                    let lvar = state_map
+                        .entry(desc)
+                        .or_insert_with(|| alloc_loop_reg(v0.size));
+                    new_inputs.push(lvar.clone());
+                    continue;
+                }
+
+                // Case D: linearly stepping concrete induction variable (Const(c0), Const(c1), ...)
+                if v0.space == Space::Constant && v1.space == Space::Constant {
+                    let c0 = v0.offset;
+                    let c1 = v1.offset;
+                    let step = c1.wrapping_sub(c0);
+                    let linear_ok = step != 0
+                        && (2..slices.len()).all(|m| {
+                            let vm = &slices[m][p].inputs[arg_idx];
+                            vm.space == Space::Constant
+                                && vm.offset == c0.wrapping_add(step.wrapping_mul(m as u64))
+                        });
+                    if linear_ok {
+                        let desc = StateDesc::Induction {
+                            init: c0,
+                            step,
+                            size: v0.size,
+                        };
+                        let lvar = state_map
+                            .entry(desc)
+                            .or_insert_with(|| alloc_loop_reg(v0.size));
+                        new_inputs.push(lvar.clone());
+                        continue;
+                    }
+                }
+
+                valid_loop = false;
+                break;
+            }
+            if !valid_loop {
+                break;
+            }
+            body_template.push(ZirInsn {
+                address: i0.address,
+                op: i0.op,
+                output: i0.output.as_ref().map(|_| local_temps[p].clone()),
+                inputs: new_inputs,
+                note: i0.note.clone(),
+            });
+        }
+        if !valid_loop || state_map.is_empty() {
+            continue;
+        }
+
+        // Locate the canonical condition temp computed inside `slices[m]` for `br[hdr_b + m + 1].cond`
+        let cond_pos = if brs[hdr_b + 1].cond.space == Space::Temp {
+            iter_def_maps[0].get(&brs[hdr_b + 1].cond.offset).copied()
+        } else {
+            None
+        };
+        let Some(cond_idx) = cond_pos else {
+            continue;
+        };
+        let cond_consistent = (1..slices.len()).all(|m| {
+            let bc = &brs[hdr_b + m + 1].cond;
+            bc.space == Space::Temp && iter_def_maps[m].get(&bc.offset) == Some(&cond_idx)
+        });
+        if !cond_consistent {
+            continue;
+        }
+        let cond_var = local_temps[cond_idx].clone();
+
+        // Check return value & post_insns: remap `last_slice` outputs via `loop_var`
+        let last_def_map = &iter_def_maps[slices.len() - 1];
+        let mut last_temp_to_lvar: BTreeMap<u64, VarNode> = BTreeMap::new();
+        for (desc, lvar) in &state_map {
+            if let StateDesc::Carried { step_pos, .. } = desc
+                && let Some(out) = &slices[slices.len() - 1][*step_pos].output
+                && out.space == Space::Temp
+            {
+                last_temp_to_lvar.insert(out.offset, lvar.clone());
+            }
+        }
+        let post_start = brs[exit_b].emitted_idx;
+        let remap_post_var = |v: &VarNode| -> Option<VarNode> {
+            if v.space == Space::Temp && last_def_map.contains_key(&v.offset) {
+                last_temp_to_lvar.get(&v.offset).cloned()
+            } else {
+                Some(v.clone())
+            }
+        };
+        let mut remapped_post: Vec<ZirInsn> = Vec::new();
+        let mut post_ok = true;
+        for insn in &main_trace.insns[post_start..] {
+            let mut ni = insn.clone();
+            for inp in &mut ni.inputs {
+                if let Some(rv) = remap_post_var(inp) {
+                    *inp = rv;
+                } else {
+                    post_ok = false;
+                    break;
+                }
+            }
+            if !post_ok {
+                break;
+            }
+            remapped_post.push(ni);
+        }
+        let Some(remapped_ret) = remap_post_var(&main_trace.ret_var) else {
+            continue;
+        };
+        if !post_ok {
+            continue;
+        }
+
+        // Guarded do-while CFG:
+        //   pre (checks br[start_b]) -> [if peel>0: prolog (iter_0, checks br[hdr_b]) | early]
+        //     -> loop_body (runs full body_template, updates state vars, checks cond_var back to body or exit)
+        //     -> loop_exit (remapped_post + Copy ret + Return)
+        let mut blocks: Vec<ZirBlock> = Vec::new();
+        let mut pre_insns = main_trace.insns[..brs[start_b].emitted_idx].to_vec();
+        let ret_reg = VarNode::reg(ret_reg_for_arch(arch), main_trace.ret_var.size);
+
+        let prolog_addr = 0x10_0100_u64;
+        let early_addr = 0x10_0200_u64;
+        let body_addr = 0x10_0400_u64;
+        let exit_addr = 0x10_0500_u64;
+
+        let emit_state_init = |insns: &mut Vec<ZirInsn>, addr: u64| {
+            for (desc, lvar) in &state_map {
+                let init_node = match desc {
+                    StateDesc::Carried { init, .. } => init.clone(),
+                    StateDesc::Induction { init, size, .. } => VarNode::constant(*init, *size),
+                };
+                insns.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(lvar.clone()),
+                    inputs: vec![init_node],
+                    note: None,
+                });
+            }
+        };
+
+        let body_id: usize;
+        let exit_id: usize;
+        if peel > 0 {
+            let early_trace = traces.iter().find(|t| {
+                t.branches
+                    .get(start_b)
+                    .is_some_and(|b| b.taken != cont_taken)
+            });
+            let early_insns_tail = early_trace
+                .map(|et| et.insns[et.branches[start_b].emitted_idx..].to_vec())
+                .unwrap_or_default();
+            let early_ret = early_trace
+                .map(|et| et.ret_var.clone())
+                .unwrap_or_else(|| VarNode::constant(0, main_trace.ret_var.size));
+
+            let pre_id = 0usize;
+            let prolog_id = 1usize;
+            let early_id = 2usize;
+            body_id = 3usize;
+            exit_id = 4usize;
+
+            pre_insns.push(ZirInsn {
+                address: brs[start_b].pc,
+                op: Op::CBranch,
+                output: None,
+                inputs: vec![
+                    brs[start_b].cond.clone(),
+                    VarNode::constant(if cont_taken { prolog_addr } else { early_addr }, 8),
+                ],
+                note: Some("devirt_loop_guard".into()),
+            });
+            blocks.push(ZirBlock {
+                id: pre_id,
+                start_address: 0x10_0000,
+                insns: pre_insns,
+                predecessors: Vec::new(),
+                successors: if cont_taken {
+                    vec![early_id, prolog_id]
+                } else {
+                    vec![prolog_id, early_id]
+                },
+            });
+
+            let mut prolog_insns =
+                main_trace.insns[brs[start_b].emitted_idx..brs[hdr_b].emitted_idx].to_vec();
+            emit_state_init(&mut prolog_insns, prolog_addr);
+            prolog_insns.push(ZirInsn {
+                address: brs[hdr_b].pc,
+                op: Op::CBranch,
+                output: None,
+                inputs: vec![
+                    brs[hdr_b].cond.clone(),
+                    VarNode::constant(if cont_taken { body_addr } else { exit_addr }, 8),
+                ],
+                note: Some("devirt_loop_prolog_guard".into()),
+            });
+            blocks.push(ZirBlock {
+                id: prolog_id,
+                start_address: prolog_addr,
+                insns: prolog_insns,
+                predecessors: vec![pre_id],
+                successors: if cont_taken {
+                    vec![exit_id, body_id]
+                } else {
+                    vec![body_id, exit_id]
+                },
+            });
+
+            let mut early_body = early_insns_tail;
+            if early_ret != ret_reg {
+                early_body.push(ZirInsn {
+                    address: early_addr,
+                    op: Op::Copy,
+                    output: Some(ret_reg.clone()),
+                    inputs: vec![early_ret],
+                    note: None,
+                });
+            }
+            early_body.push(ZirInsn {
+                address: early_addr,
+                op: Op::Return,
+                output: None,
+                inputs: vec![ret_reg.clone()],
+                note: None,
+            });
+            blocks.push(ZirBlock {
+                id: early_id,
+                start_address: early_addr,
+                insns: early_body,
+                predecessors: vec![pre_id],
+                successors: Vec::new(),
+            });
+        } else {
+            let pre_id = 0usize;
+            body_id = 1usize;
+            exit_id = 2usize;
+
+            emit_state_init(&mut pre_insns, 0x10_0000);
+            pre_insns.push(ZirInsn {
+                address: brs[start_b].pc,
+                op: Op::CBranch,
+                output: None,
+                inputs: vec![
+                    brs[start_b].cond.clone(),
+                    VarNode::constant(if cont_taken { body_addr } else { exit_addr }, 8),
+                ],
+                note: Some("devirt_loop_guard".into()),
+            });
+            blocks.push(ZirBlock {
+                id: pre_id,
+                start_address: 0x10_0000,
+                insns: pre_insns,
+                predecessors: Vec::new(),
+                successors: if cont_taken {
+                    vec![exit_id, body_id]
+                } else {
+                    vec![body_id, exit_id]
+                },
+            });
+        }
+
+        // Guarded do-while body block: executes `body_template` (which also computes `cond_var`),
+        // updates `__vm_loop_*` registers, then branches back to `body_addr` on `cont_taken`!
+        let mut body_insns: Vec<ZirInsn> = body_template;
+        let mut staged_updates: Vec<(VarNode, VarNode)> = Vec::new();
+        for (desc, lvar) in &state_map {
+            let next_val = match desc {
+                StateDesc::Carried { step_pos, .. } => local_temps[*step_pos].clone(),
+                StateDesc::Induction { step, size, .. } => {
+                    next_synth_temp += 1;
+                    let iv_next = VarNode::temp(next_synth_temp, *size);
+                    body_insns.push(ZirInsn {
+                        address: body_addr,
+                        op: Op::Add,
+                        output: Some(iv_next.clone()),
+                        inputs: vec![lvar.clone(), VarNode::constant(*step, *size)],
+                        note: None,
+                    });
+                    iv_next
+                }
+            };
+            next_synth_temp += 1;
+            let stage = VarNode::temp(next_synth_temp, lvar.size);
+            body_insns.push(ZirInsn {
+                address: body_addr,
+                op: Op::Copy,
+                output: Some(stage.clone()),
+                inputs: vec![next_val],
+                note: None,
+            });
+            staged_updates.push((lvar.clone(), stage));
+        }
+        for (lvar, stage) in staged_updates {
+            body_insns.push(ZirInsn {
+                address: body_addr,
+                op: Op::Copy,
+                output: Some(lvar),
+                inputs: vec![stage],
+                note: None,
+            });
+        }
+        body_insns.push(ZirInsn {
+            address: body_addr,
+            op: Op::CBranch,
+            output: None,
+            inputs: vec![
+                cond_var.clone(),
+                VarNode::constant(if cont_taken { body_addr } else { exit_addr }, 8),
+            ],
+            note: Some("devirt_loop_backedge".into()),
+        });
+        blocks.push(ZirBlock {
+            id: body_id,
+            start_address: body_addr,
+            insns: body_insns,
+            predecessors: if peel > 0 {
+                vec![1, body_id]
+            } else {
+                vec![0, body_id]
+            },
+            successors: if cont_taken {
+                vec![exit_id, body_id]
+            } else {
+                vec![body_id, exit_id]
+            },
+        });
+
+        // Exit block (receives both guarded fallthrough and loop exit)
+        if remapped_ret != ret_reg {
+            remapped_post.push(ZirInsn {
+                address: exit_addr,
+                op: Op::Copy,
+                output: Some(ret_reg.clone()),
+                inputs: vec![remapped_ret],
+                note: None,
+            });
+        }
+        remapped_post.push(ZirInsn {
+            address: exit_addr,
+            op: Op::Return,
+            output: None,
+            inputs: vec![ret_reg],
+            note: None,
+        });
+        blocks.push(ZirBlock {
+            id: exit_id,
+            start_address: exit_addr,
+            insns: remapped_post,
+            predecessors: if peel > 0 {
+                vec![1, body_id]
+            } else {
+                vec![0, body_id]
+            },
+            successors: Vec::new(),
+        });
+
+        return Some(ZirFunction {
+            name: format!("{name}_devirt"),
+            architecture: arch,
+            entry: 0,
+            blocks,
+            is_ssa: false,
+        });
+    }
+
+    None
 }
 
 /// Merge multiple sliced traces into a structured multi-path `ZirFunction` CFG.
@@ -1711,5 +2321,106 @@ mod tests {
         assert_eq!(report.unique_handlers, vec![0x401100, 0x401200]);
         assert_eq!(report.handler_count, 3);
         assert_eq!(report.total_trace_steps, 5);
+    }
+
+    #[test]
+    fn m14_8_devirtualizes_looping_vm_trace_into_cyclic_cfg() {
+        // Synthetic VM loop trace matching `sum = 0; for (i = 0; i < n; i++) sum = sum ^ (a + i)`
+        // Trace 1 (n=3): 3 iterations + exit
+        // Trace 2 (n=0): immediate exit returning 0
+        let n_reg = VarNode::reg("x1", 8);
+        let a_reg = VarNode::reg("x0", 8);
+
+        let build_trace = |n: u64, a: u64, tid: &str| -> SlicedTrace {
+            let mut insns = Vec::new();
+            let mut branches = Vec::new();
+            let mut sum_var = VarNode::constant(0, 8);
+            let mut sum_val = 0u64;
+            let mut next_t = 0x2000_u64;
+            for iter in 0..=n {
+                next_t += 1;
+                let cond = VarNode::temp(next_t, 1);
+                insns.push(ZirInsn {
+                    address: 0x10_1000,
+                    op: Op::ULt,
+                    output: Some(cond.clone()),
+                    inputs: vec![VarNode::constant(iter, 8), n_reg.clone()],
+                    note: None,
+                });
+                let taken = iter < n;
+                branches.push(BranchPoint {
+                    pc: 0x10_1004,
+                    vpc_val: Some(0x10),
+                    cond,
+                    taken,
+                    emitted_idx: insns.len(),
+                });
+                if !taken {
+                    break;
+                }
+                next_t += 1;
+                let add_t = VarNode::temp(next_t, 8);
+                insns.push(ZirInsn {
+                    address: 0x10_1010,
+                    op: Op::Add,
+                    output: Some(add_t.clone()),
+                    inputs: vec![a_reg.clone(), VarNode::constant(iter, 8)],
+                    note: None,
+                });
+                next_t += 1;
+                let next_sum = VarNode::temp(next_t, 8);
+                insns.push(ZirInsn {
+                    address: 0x10_1014,
+                    op: Op::Xor,
+                    output: Some(next_sum.clone()),
+                    inputs: vec![sum_var, add_t],
+                    note: None,
+                });
+                sum_val ^= a.wrapping_add(iter);
+                sum_var = next_sum;
+            }
+            let mut input_regs = BTreeMap::new();
+            input_regs.insert("x0".into(), a);
+            input_regs.insert("x1".into(), n);
+            SlicedTrace {
+                trace_id: tid.into(),
+                input_regs,
+                original_return: sum_val,
+                insns,
+                branches,
+                ret_var: sum_var,
+                raw_steps: 100,
+            }
+        };
+
+        let tr0 = build_trace(0, 5, "t0");
+        let tr3 = build_trace(3, 5, "t3");
+        let mut loop_zir = try_build_virtual_loop_cfg("loop_vm", Architecture::Arm64, &[tr0, tr3])
+            .expect("should recover cyclic loop CFG");
+        // Must contain an actual back-edge!
+        assert!(
+            loop_zir
+                .blocks
+                .iter()
+                .any(|b| b.successors.iter().any(|&s| s <= b.id)),
+            "{loop_zir:#?}"
+        );
+        to_ssa(&mut loop_zir);
+        optimize(&mut loop_zir);
+
+        // Execute synthesized loop CFG directly in ZirEmulator across unseen trip counts n = 0, 1, 7, 15, 25!
+        for (a, n) in [(5u64, 0u64), (5, 1), (9, 7), (42, 15), (0x123, 25)] {
+            let mut expected = 0u64;
+            for i in 0..n {
+                expected ^= a.wrapping_add(i);
+            }
+            let mut emu = ZirEmulator::new(Architecture::Arm64, zeus_core::arch::Endian::Little)
+                .with_max_steps(50_000);
+            emu.set_reg("x0", a);
+            emu.set_reg("x1", n);
+            let res = emu.run_function(&loop_zir);
+            assert_eq!(res.stop_reason, EmuStopReason::Returned(expected));
+            assert_eq!(res.return_value, expected);
+        }
     }
 }

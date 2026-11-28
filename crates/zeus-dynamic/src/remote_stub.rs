@@ -2,6 +2,7 @@
 //! Pure-Rust, zero-`unsafe` remote debugging daemon (`zeus-stub`) and mobile transport codecs
 //! (Android `adb` smart-socket port forwarding & Apple `usbmuxd` USB framing).
 
+use crate::BreakpointKind;
 use crate::gdb_rsp::{checksum, decode_packet, encode_packet, hex_decode, hex_encode};
 use crate::native::{NativeModuleInfo, NativeProcessHandle};
 use crate::probe::decode_probe_ring;
@@ -315,7 +316,7 @@ impl StubTargetState {
 pub fn handle_stub_packet(state: &mut StubTargetState, payload: &str) -> (String, bool) {
     if payload.starts_with("qSupported") {
         return (
-            "PacketSize=4000;QStartNoAckMode+;qXfer:features:read+;swbreak+;hwbreak+;zeus-probe+"
+            "PacketSize=20000;QStartNoAckMode+;qXfer:features:read+;swbreak+;hwbreak+;vContSupported+;zeus-probe+"
                 .into(),
             false,
         );
@@ -570,6 +571,9 @@ impl ZeusStubServer {
             "x86_64"
         };
         let mut state = StubTargetState::demo(arch, 0, Vec::new());
+        let (full_xml, pc_off) = live_target_xml(arch);
+        state.target_xml = full_xml;
+        state.pc_offset = pc_off;
         if let Ok(tids) = handle.threads() {
             state.threads = tids.into_iter().map(u64::from).collect();
             if let Some(&first) = state.threads.first() {
@@ -702,15 +706,54 @@ fn serve_stub_client(
     let _ = checksum(b"");
 }
 
-fn pack_live_stub_registers(arch: &str, regs: &BTreeMap<String, u64>, pc: u64) -> Vec<u8> {
-    let names: [&str; 4] = if arch == "arm64" {
-        ["x0", "x1", "sp", "pc"]
+fn live_reg_names(arch: &str) -> Vec<String> {
+    if arch.eq_ignore_ascii_case("arm64") {
+        let mut names: Vec<String> = (0..=30).map(|i| format!("x{i}")).collect();
+        names.push("sp".into());
+        names.push("pc".into());
+        names.push("cpsr".into());
+        names
     } else {
-        ["rax", "rbx", "rsp", "rip"]
+        vec![
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11",
+            "r12", "r13", "r14", "r15", "rip", "eflags",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+}
+
+fn live_target_xml(arch: &str) -> (String, usize) {
+    let names = live_reg_names(arch);
+    let (xml_arch, feature, pc_name) = if arch.eq_ignore_ascii_case("arm64") {
+        ("aarch64", "org.gnu.gdb.aarch64.core", "pc")
+    } else {
+        ("i386:x86-64", "org.gnu.gdb.i386.core", "rip")
     };
-    let mut out = Vec::with_capacity(32);
-    for (idx, name) in names.into_iter().enumerate() {
-        let val = if idx == 3 {
+    let pc_idx = names.iter().position(|n| n == pc_name).unwrap_or(0);
+    let regs_xml: String = names
+        .iter()
+        .map(|n| format!("<reg name=\"{n}\" bitsize=\"64\"/>"))
+        .collect();
+    (
+        format!(
+            "<target version=\"1.0\"><architecture>{xml_arch}</architecture><feature name=\"{feature}\">{regs_xml}</feature></target>"
+        ),
+        pc_idx * 8,
+    )
+}
+
+fn pack_live_stub_registers(arch: &str, regs: &BTreeMap<String, u64>, pc: u64) -> Vec<u8> {
+    let names = live_reg_names(arch);
+    let pc_name = if arch.eq_ignore_ascii_case("arm64") {
+        "pc"
+    } else {
+        "rip"
+    };
+    let mut out = Vec::with_capacity(names.len() * 8);
+    for name in &names {
+        let val = if name == pc_name {
             regs.get(name).copied().unwrap_or(pc)
         } else {
             regs.get(name).copied().unwrap_or(0)
@@ -725,8 +768,25 @@ fn handle_live_stub_packet(
     state: &mut StubTargetState,
     payload: &str,
 ) -> (String, bool) {
+    if let Some(tid_hex) = payload
+        .strip_prefix("Hg")
+        .or_else(|| payload.strip_prefix("Hc"))
+    {
+        if let Ok(tid) = i64::from_str_radix(tid_hex, 16)
+            && tid > 0
+        {
+            state.selected_thread = tid as u64;
+            if let Ok(regs) = proc_handle.read_registers_for_thread(u32::try_from(tid).ok()) {
+                state.registers = pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
+            }
+        }
+        return ("OK".into(), false);
+    }
     if payload == "g" {
-        if let Ok(regs) = proc_handle.read_registers() {
+        let tid = u32::try_from(state.selected_thread)
+            .ok()
+            .filter(|&t| t != 0);
+        if let Ok(regs) = proc_handle.read_registers_for_thread(tid) {
             state.registers = pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
         }
         return (hex_encode(&state.registers), false);
@@ -760,25 +820,83 @@ fn handle_live_stub_packet(
             Err(_) => ("E05".into(), false),
         };
     }
-    if let Some(rest) = payload.strip_prefix("Z0,")
-        && let Some((addr_s, _)) = rest.split_once(',')
-        && let Ok(addr) = u64::from_str_radix(addr_s, 16)
-    {
-        return match proc_handle.set_software_breakpoint(addr) {
-            Ok(()) => ("OK".into(), false),
-            Err(_) => ("E05".into(), false),
-        };
+    if let Some(rest) = payload.strip_prefix('Z') {
+        let parts: Vec<&str> = rest.split(',').collect();
+        if parts.len() >= 2
+            && let (Ok(tp), Ok(addr)) = (parts[0].parse::<u8>(), u64::from_str_radix(parts[1], 16))
+        {
+            if tp == 0 {
+                return match proc_handle.set_software_breakpoint(addr) {
+                    Ok(()) => ("OK".into(), false),
+                    Err(_) => ("E05".into(), false),
+                };
+            }
+            if (1..=4).contains(&tp) {
+                let kind = match tp {
+                    2 => BreakpointKind::WatchWrite,
+                    3 | 4 => BreakpointKind::WatchRead,
+                    _ => BreakpointKind::HardwareExec,
+                };
+                let sz = parts
+                    .get(2)
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    .unwrap_or(4)
+                    .max(1);
+                let used: Vec<u8> = state
+                    .breakpoints
+                    .iter()
+                    .filter(|(bt, _, _)| (1..=4).contains(bt))
+                    .map(|(_, _, sl)| *sl)
+                    .collect();
+                let Some(slot) = (0u8..4).find(|s| !used.contains(s)) else {
+                    return ("E0E".into(), false);
+                };
+                return match proc_handle.set_hardware_breakpoint(slot, addr, kind, sz) {
+                    Ok(()) => {
+                        state.breakpoints.push((tp, addr, slot));
+                        ("OK".into(), false)
+                    }
+                    Err(_) => ("E05".into(), false),
+                };
+            }
+        }
+        return ("E01".into(), false);
     }
-    if let Some(rest) = payload.strip_prefix("z0,")
-        && let Some((addr_s, _)) = rest.split_once(',')
-        && let Ok(addr) = u64::from_str_radix(addr_s, 16)
-    {
-        return match proc_handle.remove_software_breakpoint(addr) {
-            Ok(()) => ("OK".into(), false),
-            Err(_) => ("E05".into(), false),
-        };
+    if let Some(rest) = payload.strip_prefix('z') {
+        let parts: Vec<&str> = rest.split(',').collect();
+        if parts.len() >= 2
+            && let (Ok(tp), Ok(addr)) = (parts[0].parse::<u8>(), u64::from_str_radix(parts[1], 16))
+        {
+            if tp == 0 {
+                return match proc_handle.remove_software_breakpoint(addr) {
+                    Ok(()) => ("OK".into(), false),
+                    Err(_) => ("E05".into(), false),
+                };
+            }
+            if (1..=4).contains(&tp) {
+                if let Some(pos) = state
+                    .breakpoints
+                    .iter()
+                    .position(|&(bt, a, _)| bt == tp && a == addr)
+                {
+                    let slot = state.breakpoints[pos].2;
+                    return match proc_handle.remove_hardware_breakpoint(slot) {
+                        Ok(()) => {
+                            state.breakpoints.remove(pos);
+                            ("OK".into(), false)
+                        }
+                        Err(_) => ("E05".into(), false),
+                    };
+                }
+                return ("OK".into(), false);
+            }
+        }
+        return ("E01".into(), false);
     }
-    if payload == "s" {
+    if payload == "vCont?" {
+        return ("vCont;c;C;s;S".into(), false);
+    }
+    if payload == "s" || payload.starts_with("vCont;s") {
         return match proc_handle.single_step() {
             Ok(regs) => {
                 state.registers = pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
@@ -787,9 +905,34 @@ fn handle_live_stub_packet(
             Err(_) => ("E05".into(), false),
         };
     }
-    if payload == "c" {
+    if payload == "c" || payload.starts_with("vCont;c") {
         return match proc_handle.resume() {
             Ok(()) => ("S05".into(), false),
+            Err(_) => ("E05".into(), false),
+        };
+    }
+    if payload == "qZeus.RecordTtd" || payload.starts_with("qZeus.RecordTtd:") {
+        let steps = payload
+            .split_once(':')
+            .and_then(|(_, s)| s.trim().parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(1, 512);
+        return match proc_handle.record_ttd_steps(steps, &[], "live-stub-ttd") {
+            Ok(trace) => {
+                if let Some(last) = trace.events.last() {
+                    let mut regs_map = trace.initial_regs.clone();
+                    for ev in &trace.events {
+                        for (k, &(_, new_v)) in &ev.reg_deltas {
+                            regs_map.insert(k.clone(), new_v);
+                        }
+                    }
+                    state.registers = pack_live_stub_registers(&state.arch, &regs_map, last.pc);
+                }
+                match serde_json::to_string(&trace) {
+                    Ok(j) => (j, false),
+                    Err(_) => ("E05".into(), false),
+                }
+            }
             Err(_) => ("E05".into(), false),
         };
     }

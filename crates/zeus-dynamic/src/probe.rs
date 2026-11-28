@@ -852,6 +852,7 @@ const PROBE_RUNTIME_C_SRC: &str = r##"/* zeus-probe live in-process runtime (C11
 #include <mach/mach_vm.h>
 #if defined(__aarch64__)
 #include <mach/arm/thread_status.h>
+#include <pthread/introspection.h>
 #endif
 #endif
 
@@ -908,6 +909,16 @@ static struct sigaction g_prev_sigtrap;
 static void (*g_jit_prot_fn)(int) = NULL;
 #if defined(__APPLE__) && defined(__aarch64__)
 static uint8_t g_next_hw_slot = 0;
+#define ZEUS_TLS_RET_DEPTH 64U
+typedef struct {
+    uint32_t hook_id;
+    int8_t hw_slot;
+    uint64_t orig_lr;
+} zeus_tls_ret_frame_t;
+static _Thread_local zeus_tls_ret_frame_t g_tls_ret_stack[ZEUS_TLS_RET_DEPTH];
+static _Thread_local uint32_t g_tls_ret_sp = 0;
+static _Thread_local uint32_t g_tls_disabled_mask = 0;
+static pthread_introspection_hook_t g_prev_pthread_hook = NULL;
 #endif
 
 static uint64_t zeus_now_ns(void) {
@@ -999,7 +1010,7 @@ static size_t zeus_safe_cstr(uintptr_t ptr, char *out, size_t max_len) {
 static void zeus_on_hook(uint32_t hook_id, uint64_t *regs) {
     if (hook_id >= g_num_hooks) return;
     zeus_hook_t *h = &g_hooks[hook_id];
-    h->hit_count++;
+    __atomic_fetch_add(&h->hit_count, 1ULL, __ATOMIC_RELAXED);
     uint64_t args[8] = {0};
     int cnt = h->args_capture > 8 ? 8 : h->args_capture;
     for (int i = 0; i < cnt; i++) {
@@ -1106,19 +1117,38 @@ static void zeus_arm64_apply_hw_state(void) {
     for (size_t i = 0; i < g_num_hooks; i++) {
         if (g_hooks[i].mode_stealth && g_hooks[i].hw_slot >= 0 && g_hooks[i].hw_slot < ZEUS_MAX_HW && g_hooks[i].active) {
             int s = g_hooks[i].hw_slot;
-            dbg.__bvr[s] = (uint64_t)g_hooks[i].target_va;
-            dbg.__bcr[s] = 0x1E5U;
+            if ((g_tls_disabled_mask & (1U << (uint32_t)s)) == 0U) {
+                dbg.__bvr[s] = (uint64_t)g_hooks[i].target_va;
+                dbg.__bcr[s] = 0x1E5U;
+            }
         }
     }
     thread_set_state(mach_thread_self(), ARM_DEBUG_STATE64, (thread_state_t)&dbg, ARM_DEBUG_STATE64_COUNT);
+}
+static void zeus_pthread_introspection_hook(unsigned int event, pthread_t thread, void *addr, size_t size) {
+    if (g_prev_pthread_hook) g_prev_pthread_hook(event, thread, addr, size);
+    if (event == PTHREAD_INTROSPECTION_THREAD_START && g_next_hw_slot > 0) {
+        g_tls_disabled_mask = 0;
+        g_tls_ret_sp = 0;
+        zeus_arm64_apply_hw_state();
+    }
 }
 static uint64_t zeus_on_stealth_return(uint32_t hook_id, uint64_t ret_val) {
     uint64_t args[8] = {0};
     uint64_t orig_lr = 0;
     if (hook_id < g_num_hooks) {
         zeus_hook_t *h = &g_hooks[hook_id];
-        orig_lr = h->saved_lr;
-        h->active = 1;
+        while (g_tls_ret_sp > 0U) {
+            g_tls_ret_sp--;
+            zeus_tls_ret_frame_t frame = g_tls_ret_stack[g_tls_ret_sp];
+            if (frame.hw_slot >= 0 && frame.hw_slot < ZEUS_MAX_HW) {
+                g_tls_disabled_mask &= ~(1U << (uint32_t)frame.hw_slot);
+            }
+            if (frame.hook_id == hook_id) {
+                orig_lr = frame.orig_lr;
+                break;
+            }
+        }
         zeus_write_event(2 /* FunctionExit */, hook_id, h->target_va, orig_lr, ret_val, args, "stealth_ret", 11);
         zeus_arm64_apply_hw_state();
     }
@@ -1329,12 +1359,17 @@ static void zeus_trap_handler(int sig, siginfo_t *info, void *uctx) {
     if (sig == SIGTRAP) {
         for (size_t i = 0; i < g_num_hooks; i++) {
             zeus_hook_t *h = &g_hooks[i];
-            if (h->mode_stealth && h->hw_slot >= 0 && h->target_va == pc) {
-                h->active = 0;
+            if (h->mode_stealth && h->hw_slot >= 0 && h->hw_slot < ZEUS_MAX_HW && h->active &&
+                (g_tls_disabled_mask & (1U << (uint32_t)h->hw_slot)) == 0U &&
+                h->target_va == pc) {
+                g_tls_disabled_mask |= (1U << (uint32_t)h->hw_slot);
                 zeus_arm64_apply_hw_state();
                 zeus_on_hook(h->id, regs);
-                if (h->ret_stub_va != 0) {
-                    h->saved_lr = uc->uc_mcontext->__ss.__lr;
+                if (h->ret_stub_va != 0 && g_tls_ret_sp < ZEUS_TLS_RET_DEPTH) {
+                    g_tls_ret_stack[g_tls_ret_sp].hook_id = h->id;
+                    g_tls_ret_stack[g_tls_ret_sp].hw_slot = h->hw_slot;
+                    g_tls_ret_stack[g_tls_ret_sp].orig_lr = uc->uc_mcontext->__ss.__lr;
+                    g_tls_ret_sp++;
                     uc->uc_mcontext->__ss.__lr = (uint64_t)h->ret_stub_va;
                 }
                 return;
@@ -1376,6 +1411,51 @@ static void zeus_trap_handler(int sig, siginfo_t *info, void *uctx) {
 }
 
 static uintptr_t zeus_resolve_target(const char *spec) {
+#ifdef __APPLE__
+    if (strncmp(spec, "objc:", 5) == 0) {
+        const char *rest = spec + 5;
+        const char *sep = strchr(rest, ':');
+        if (sep && sep > rest && sep[1] != '\0') {
+            int is_class_method = 0;
+            size_t cls_len = (size_t)(sep - rest);
+            if (rest[0] == '+' || rest[0] == '-') {
+                is_class_method = (rest[0] == '+');
+                rest++;
+                cls_len--;
+            }
+            char cls_name[128];
+            if (cls_len > 0 && cls_len < sizeof(cls_name)) {
+                memcpy(cls_name, rest, cls_len);
+                cls_name[cls_len] = '\0';
+                const char *sel_name = sep + 1;
+                typedef void *(*fn_objc_getClass)(const char *);
+                typedef void *(*fn_sel_registerName)(const char *);
+                typedef void *(*fn_getMethod)(void *, void *);
+                typedef void *(*fn_getImpl)(void *);
+                fn_objc_getClass p_getClass = (fn_objc_getClass)dlsym(RTLD_DEFAULT, "objc_getClass");
+                fn_sel_registerName p_selReg = (fn_sel_registerName)dlsym(RTLD_DEFAULT, "sel_registerName");
+                fn_getMethod p_instM = (fn_getMethod)dlsym(RTLD_DEFAULT, "class_getInstanceMethod");
+                fn_getMethod p_clsM = (fn_getMethod)dlsym(RTLD_DEFAULT, "class_getClassMethod");
+                fn_getImpl p_getImpl = (fn_getImpl)dlsym(RTLD_DEFAULT, "method_getImplementation");
+                if (p_getClass && p_selReg && p_getImpl) {
+                    void *cls = p_getClass(cls_name);
+                    void *sel = p_selReg(sel_name);
+                    if (cls && sel) {
+                        void *m = NULL;
+                        if (is_class_method && p_clsM) m = p_clsM(cls, sel);
+                        else if (p_instM) m = p_instM(cls, sel);
+                        if (!m && !is_class_method && p_clsM) m = p_clsM(cls, sel);
+                        if (m) {
+                            void *imp = p_getImpl(m);
+                            if (imp) return (uintptr_t)imp;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+#endif
     if (spec[0] == '0' && (spec[1] == 'x' || spec[1] == 'X')) {
         uint64_t raw = strtoull(spec, NULL, 16);
         if (g_static_base != 0 && raw >= g_static_base) {
@@ -1437,13 +1517,19 @@ static void zeus_probe_init(void) {
         h->deref_arg0_str = 1;
         h->mode_stealth = (uint8_t)default_stealth;
 
-        char *colon = strchr(tok, ':');
-        if (colon) { *colon = '\0'; h->args_capture = (uint8_t)atoi(colon + 1); }
         char *at = strchr(tok, '@');
         if (at) {
             *at = '\0';
             if (strcmp(at + 1, "stealth") == 0) h->mode_stealth = 1;
             else if (strcmp(at + 1, "inline") == 0) h->mode_stealth = 0;
+        }
+        char *rcolon = strrchr(tok, ':');
+        if (rcolon && rcolon[1] != '\0') {
+            int all_digits = 1;
+            for (const char *d = rcolon + 1; *d; d++) {
+                if (*d < '0' || *d > '9') { all_digits = 0; break; }
+            }
+            if (all_digits) { *rcolon = '\0'; h->args_capture = (uint8_t)atoi(rcolon + 1); }
         }
         strncpy(h->name, tok, sizeof(h->name) - 1);
         h->target_va = zeus_resolve_target(h->name);
@@ -1479,6 +1565,7 @@ static void zeus_probe_init(void) {
         tok = strtok_r(NULL, ",", &saveptr);
     }
 #if defined(__APPLE__) && defined(__aarch64__)
+    g_prev_pthread_hook = pthread_introspection_hook_install(zeus_pthread_introspection_hook);
     if (g_next_hw_slot > 0) zeus_arm64_apply_hw_state();
 #endif
 }

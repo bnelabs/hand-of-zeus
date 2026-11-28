@@ -29,6 +29,31 @@ const SBOX: [u8; 256] = [
 
 const RCON: [u8; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
 
+const fn build_inv_sbox() -> [u8; 256] {
+    let mut inv = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        inv[SBOX[i] as usize] = i as u8;
+        i += 1;
+    }
+    inv
+}
+
+const INV_SBOX: [u8; 256] = build_inv_sbox();
+
+#[inline]
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut res = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            res ^= a;
+        }
+        a = xtime(a);
+        b >>= 1;
+    }
+    res
+}
+
 fn aes256_expand_key(key: &[u8; 32]) -> [[u8; 16]; 15] {
     let mut w = [[0u8; 4]; 60];
     for (i, slot) in w[..8].iter_mut().enumerate() {
@@ -108,6 +133,140 @@ fn aes256_encrypt_block(rk: &[[u8; 16]; 15], input: &[u8; 16]) -> [u8; 16] {
         }
     }
     s
+}
+
+fn aes256_decrypt_block(rk: &[[u8; 16]; 15], input: &[u8; 16]) -> [u8; 16] {
+    let mut s = *input;
+    for (b, k) in s.iter_mut().zip(rk[14].iter()) {
+        *b ^= k;
+    }
+    for round in (0..=13).rev() {
+        // InvShiftRows (column-major state)
+        let t = s;
+        s[1] = t[13];
+        s[5] = t[1];
+        s[9] = t[5];
+        s[13] = t[9];
+        s[2] = t[10];
+        s[6] = t[14];
+        s[10] = t[2];
+        s[14] = t[6];
+        s[3] = t[7];
+        s[7] = t[11];
+        s[11] = t[15];
+        s[15] = t[3];
+
+        for b in &mut s {
+            *b = INV_SBOX[*b as usize];
+        }
+        for (b, k) in s.iter_mut().zip(rk[round].iter()) {
+            *b ^= k;
+        }
+        if round > 0 {
+            for col in 0..4 {
+                let i = col * 4;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+                s[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+                s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+                s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+            }
+        }
+    }
+    s
+}
+
+/// Pure-Rust AES-256-CBC encryption with PKCS#7 padding.
+pub fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    let rk = aes256_expand_key(key);
+    let pad_len = 16 - (plaintext.len() % 16);
+    let mut padded = Vec::with_capacity(plaintext.len() + pad_len);
+    padded.extend_from_slice(plaintext);
+    padded.resize(plaintext.len() + pad_len, pad_len as u8);
+
+    let mut out = Vec::with_capacity(padded.len());
+    let mut prev = *iv;
+    for &blk in padded.as_chunks::<16>().0 {
+        let mut xored = blk;
+        for (x, p) in xored.iter_mut().zip(prev.iter()) {
+            *x ^= *p;
+        }
+        let ct = aes256_encrypt_block(&rk, &xored);
+        out.extend_from_slice(&ct);
+        prev = ct;
+    }
+    out
+}
+
+/// Pure-Rust AES-256-CBC decryption with strict PKCS#7 unpadding.
+pub fn aes256_cbc_decrypt(
+    key: &[u8; 32],
+    iv: &[u8; 16],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+        return Err("AES-256-CBC ciphertext length must be a non-zero multiple of 16 bytes".into());
+    }
+    let rk = aes256_expand_key(key);
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut prev = *iv;
+    for &blk in ciphertext.as_chunks::<16>().0 {
+        let mut pt = aes256_decrypt_block(&rk, &blk);
+        for (b, p) in pt.iter_mut().zip(prev.iter()) {
+            *b ^= *p;
+        }
+        out.extend_from_slice(&pt);
+        prev = blk;
+    }
+    let pad_len = *out.last().unwrap_or(&0) as usize;
+    if pad_len == 0 || pad_len > 16 || pad_len > out.len() {
+        return Err("Invalid PKCS#7 padding in AES-256-CBC plaintext".into());
+    }
+    let pad_start = out.len() - pad_len;
+    let mut bad = 0u8;
+    for &b in &out[pad_start..] {
+        bad |= b ^ (pad_len as u8);
+    }
+    if bad != 0 {
+        return Err("Corrupt PKCS#7 padding bytes in AES-256-CBC plaintext".into());
+    }
+    out.truncate(pad_start);
+    Ok(out)
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 across one or more message slices.
+pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut k0 = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k0[..32].copy_from_slice(&digest);
+    } else {
+        k0[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5Cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k0[i];
+        opad[i] ^= k0[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    for p in parts {
+        inner.update(p);
+    }
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer.finalize());
+    out
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    hmac_sha256_parts(key, &[data])
 }
 
 fn gf128_mul(x: u128, y: u128) -> u128 {
@@ -260,6 +419,8 @@ pub const KDNET_V2_MAGIC: u32 = 0x5444_4E4B; // "KNDT"
 pub const KDNET_VERSION: u16 = 2;
 pub const KDNET_V2_HEADER_LEN: usize = 11;
 pub const KDNET_V2_MANIPULATE_LEN: usize = 56;
+pub const KDNET_PACKET_TYPE_DATA: u8 = 0;
+pub const KDNET_PACKET_TYPE_CONTROL: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[repr(u16)]
@@ -445,6 +606,77 @@ pub fn decode_kdnet_v2_packet(
     Ok((seq_no, packet_type, direction, body))
 }
 
+/// Encode, AES-256-CBC encrypt, and HMAC-SHA256 authenticate a Microsoft KDNet (`KNDT` 11-byte header +
+/// 16-byte IV + 8-byte extended header + 56-byte `DbgKdManipulateState64` + 16-byte HMAC-SHA256) packet.
+pub fn encode_kdnet_ms_cbc_packet(
+    key: &KdNetKey,
+    seq_no: u32,
+    packet_type: u8,
+    direction: u8,
+    iv: &[u8; 16],
+    body: &KdManipulateState,
+) -> Vec<u8> {
+    let mut header = [0u8; KDNET_V2_HEADER_LEN];
+    header[0..4].copy_from_slice(&KDNET_V2_MAGIC.to_le_bytes());
+    header[4] = KDNET_VERSION as u8;
+    header[5] = packet_type;
+    header[6] = direction;
+    header[7..11].copy_from_slice(&seq_no.to_le_bytes());
+
+    let body_bytes = body.encode_v2();
+    let mut plain = Vec::with_capacity(8 + body_bytes.len());
+    plain.extend_from_slice(&2u16.to_le_bytes()); // extended version
+    plain.extend_from_slice(&0u16.to_le_bytes()); // flags
+    plain.extend_from_slice(&(body_bytes.len() as u32).to_le_bytes());
+    plain.extend_from_slice(&body_bytes);
+
+    let ct = aes256_cbc_encrypt(&key.raw, iv, &plain);
+    let mac = hmac_sha256_parts(&key.raw, &[&header, iv, &ct]);
+
+    let mut pkt = Vec::with_capacity(KDNET_V2_HEADER_LEN + 16 + ct.len() + 16);
+    pkt.extend_from_slice(&header);
+    pkt.extend_from_slice(iv);
+    pkt.extend_from_slice(&ct);
+    pkt.extend_from_slice(&mac[..16]);
+    pkt
+}
+
+/// Verify HMAC-SHA256 tag (constant-time) and decrypt a Microsoft KDNet AES-256-CBC packet.
+pub fn decode_kdnet_ms_cbc_packet(
+    key: &KdNetKey,
+    raw: &[u8],
+) -> Result<(u32, u8, u8, KdManipulateState), String> {
+    if raw.len() < KDNET_V2_HEADER_LEN + 16 + 16 + 16 {
+        return Err("KDNet MS-CBC packet shorter than minimum 59 bytes".into());
+    }
+    if u32::from_le_bytes(raw[0..4].try_into().unwrap()) != KDNET_V2_MAGIC {
+        return Err("Invalid KDNet KNDT magic".into());
+    }
+    let mac_off = raw.len() - 16;
+    let expected_mac = hmac_sha256_parts(&key.raw, &[&raw[..mac_off]]);
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= expected_mac[i] ^ raw[mac_off + i];
+    }
+    if diff != 0 {
+        return Err("KDNet MS-CBC HMAC-SHA256 authentication failed".into());
+    }
+    let packet_type = raw[5];
+    let direction = raw[6];
+    let seq_no = u32::from_le_bytes(raw[7..11].try_into().unwrap());
+    let iv: [u8; 16] = raw[11..27].try_into().unwrap();
+    let plain = aes256_cbc_decrypt(&key.raw, &iv, &raw[27..mac_off])?;
+    if plain.len() < 8 {
+        return Err("Truncated KDNet MS-CBC extended header".into());
+    }
+    let body_len = u32::from_le_bytes(plain[4..8].try_into().unwrap()) as usize;
+    let body_slice = plain
+        .get(8..8 + body_len)
+        .ok_or("Corrupt KDNet MS-CBC extended body length")?;
+    let body = KdManipulateState::decode_v2(body_slice)?;
+    Ok((seq_no, packet_type, direction, body))
+}
+
 /// Encode & AES-256-GCM encrypt a KDNet UDP packet.
 pub fn encode_kdnet_packet(
     key: &KdNetKey,
@@ -499,6 +731,7 @@ pub struct KdNetClient {
     key: KdNetKey,
     next_seq: u32,
     protocol_v2: bool,
+    protocol_ms_cbc: bool,
 }
 
 impl KdNetClient {
@@ -514,6 +747,7 @@ impl KdNetClient {
             key,
             next_seq: 1,
             protocol_v2: false,
+            protocol_ms_cbc: false,
         })
     }
 
@@ -528,7 +762,48 @@ impl KdNetClient {
         Ok(client)
     }
 
+    /// Connect using Microsoft KDNet AES-256-CBC + HMAC-SHA256 framing and complete control resync handshake.
+    pub fn connect_ms_cbc(
+        remote: SocketAddr,
+        key: KdNetKey,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut client = Self::connect(remote, key, timeout)?;
+        client.protocol_ms_cbc = true;
+        let resync = KdManipulateState {
+            api: KdApiNumber::GetVersion,
+            processor: 0,
+            target_address: 0,
+            byte_count: 0,
+            status: 0,
+            data: b"KDNET_RESYNC".to_vec(),
+        };
+        let iv = [0xA5u8; 16];
+        let pkt =
+            encode_kdnet_ms_cbc_packet(&client.key, 0, KDNET_PACKET_TYPE_CONTROL, 0, &iv, &resync);
+        client
+            .socket
+            .send_to(&pkt, client.remote)
+            .map_err(|e| format!("KDNet MS-CBC resync send_to failed: {e}"))?;
+        let mut buf = vec![0u8; 16_384];
+        let (n, _) = client
+            .socket
+            .recv_from(&mut buf)
+            .map_err(|e| format!("KDNet MS-CBC resync recv_from failed: {e}"))?;
+        let (_, pkt_type, _, _) = decode_kdnet_ms_cbc_packet(&client.key, &buf[..n])?;
+        if pkt_type != KDNET_PACKET_TYPE_CONTROL {
+            return Err(format!(
+                "Expected KDNet control resync ACK, got packet_type={pkt_type}"
+            ));
+        }
+        client.next_seq = 1;
+        Ok(client)
+    }
+
     pub fn exchange(&mut self, req: &KdManipulateState) -> Result<KdManipulateState, String> {
+        if self.protocol_ms_cbc {
+            return self.exchange_ms_cbc(req);
+        }
         if self.protocol_v2 {
             return self.exchange_v2(req);
         }
@@ -544,6 +819,28 @@ impl KdNetClient {
             .recv_from(&mut buf)
             .map_err(|e| format!("KDNet recv_from failed: {e}"))?;
         let (_, _, body) = decode_kdnet_packet(&self.key, &buf[..n])?;
+        Ok(body)
+    }
+
+    pub fn exchange_ms_cbc(
+        &mut self,
+        req: &KdManipulateState,
+    ) -> Result<KdManipulateState, String> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let mut iv = [0u8; 16];
+        iv[0..4].copy_from_slice(&seq.to_le_bytes());
+        iv[4..8].copy_from_slice(&0x4B44_4E54u32.to_le_bytes());
+        let pkt = encode_kdnet_ms_cbc_packet(&self.key, seq, KDNET_PACKET_TYPE_DATA, 0, &iv, req);
+        self.socket
+            .send_to(&pkt, self.remote)
+            .map_err(|e| format!("KDNet MS-CBC send_to failed: {e}"))?;
+        let mut buf = vec![0u8; 16_384];
+        let (n, _) = self
+            .socket
+            .recv_from(&mut buf)
+            .map_err(|e| format!("KDNet MS-CBC recv_from failed: {e}"))?;
+        let (_, _, _, body) = decode_kdnet_ms_cbc_packet(&self.key, &buf[..n])?;
         Ok(body)
     }
 
@@ -729,5 +1026,49 @@ mod tests {
         assert_eq!(v2_dec, req);
         v2_wire[KDNET_V2_HEADER_LEN + 4] ^= 0x40;
         assert!(decode_kdnet_v2_packet(&ms_key, &v2_wire).is_err());
+
+        // NIST SP 800-38A F.2.5/F.2.6 AES-256-CBC (first block) + HMAC-SHA256 RFC 4231 Test Case 2
+        let cbc_key: [u8; 32] = [
+            0x60, 0x3d, 0xeb, 0x10, 0x15, 0xca, 0x71, 0xbe, 0x2b, 0x73, 0xae, 0xf0, 0x85, 0x7d,
+            0x77, 0x81, 0x1f, 0x35, 0x2c, 0x07, 0x3b, 0x61, 0x08, 0xd7, 0x2d, 0x98, 0x10, 0xa3,
+            0x09, 0x14, 0xdf, 0xf4,
+        ];
+        let cbc_iv: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let cbc_pt: [u8; 16] = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93,
+            0x17, 0x2a,
+        ];
+        let cbc_ct = aes256_cbc_encrypt(&cbc_key, &cbc_iv, &cbc_pt);
+        assert_eq!(
+            &cbc_ct[..16],
+            &[
+                0xf5, 0x8c, 0x4c, 0x04, 0xd6, 0xe5, 0xf1, 0xba, 0x77, 0x9e, 0xab, 0xfb, 0x5f, 0x7b,
+                0xfb, 0xd6
+            ]
+        );
+        assert_eq!(
+            aes256_cbc_decrypt(&cbc_key, &cbc_iv, &cbc_ct).unwrap(),
+            cbc_pt
+        );
+
+        assert_eq!(
+            hmac_sha256(b"Jefe", b"what do ya want for nothing?"),
+            [
+                0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+                0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+                0x64, 0xec, 0x38, 0x43
+            ]
+        );
+
+        let mut ms_cbc =
+            encode_kdnet_ms_cbc_packet(&ms_key, 12, KDNET_PACKET_TYPE_DATA, 0, &cbc_iv, &req);
+        let (s_no, p_type, d, dec_ms) = decode_kdnet_ms_cbc_packet(&ms_key, &ms_cbc).unwrap();
+        assert_eq!((s_no, p_type, d), (12, KDNET_PACKET_TYPE_DATA, 0));
+        assert_eq!(dec_ms, req);
+        ms_cbc[20] ^= 0x01;
+        assert!(decode_kdnet_ms_cbc_packet(&ms_key, &ms_cbc).is_err());
     }
 }

@@ -944,12 +944,13 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_debug_dump",
-            "Inspect, read virtual/physical memory, recover PEB/TEB/threads, deobfuscate KDBG, backtrace, and mount Windows Minidump (.dmp) and Kernel Crash Dump (PAGEDU64 / FDMPDUMP) files offline.",
+            "Inspect, read virtual/physical memory (including explicit CR3 per-process translation), walk kernel PsLoadedModuleList/PsActiveProcessHead objects, recover PEB/TEB/threads, deobfuscate KDBG, backtrace, and mount Windows Minidump (.dmp) and Kernel Crash Dump (PAGEDU64 / FDMPDUMP) files offline.",
             json!({
-                "action": {"enum": ["inspect", "mount", "read_memory", "threads", "backtrace", "peb_teb", "kdbg_deobfuscate"]},
+                "action": {"enum": ["inspect", "mount", "read_memory", "threads", "backtrace", "peb_teb", "kdbg_deobfuscate", "kernel_objects"]},
                 "path": {"type": "string"},
                 "thread_id": {"type": "integer", "minimum": 0},
                 "address": {"type": "string"},
+                "cr3": {"type": "string"},
                 "length": {"type": "integer", "minimum": 1, "maximum": 65536},
                 "ki_wait_never": {"type": "string"},
                 "ki_wait_always": {"type": "string"}
@@ -978,19 +979,23 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "install_hook": {"type": "object", "additionalProperties": true},
                 "drain": {"type": "boolean", "default": false},
                 "query_modules": {"type": "boolean", "default": false},
-                "ingest_shm_path": {"type": "string"}
+                "ingest_shm_path": {"type": "string"},
+                "record_ttd_steps": {"type": "integer", "minimum": 1, "maximum": 512},
+                "read_registers": {"type": "boolean", "default": false}
             }),
             &["action"],
             false,
         ),
         tool(
             "zeus_ttd",
-            "Decode Intel PT, Linux perf.data (PERFILE2) AUX, and ARM CoreSight ETMv4 traces, run deterministic Time-Travel Debugging (step, reverse_step, continue, reverse_continue, seek, watch_history), and control QEMU QMP (TCP/unix) / Windows KDNet-EXDI (v1/ms_v2) targets.",
+            "Decode Intel PT, Linux perf.data (PERFILE2, including per-CPU demux + sideband) AUX, ARM CoreSight ETMv4, and live ZEUSPRB1 probe rings into deterministic Time-Travel Debugging sessions (step, reverse_step, continue, reverse_continue, seek, watch_history), and control QEMU QMP / Windows KDNet-EXDI (v1/ms_v2/ms_cbc) targets.",
             json!({
-                "action": {"enum": ["decode_pt", "decode_coresight", "decode_perf_data", "load", "step", "reverse_step", "continue", "reverse_continue", "seek", "watch_history", "query_state", "hypervisor_qmp", "kdnet_probe"]},
+                "action": {"enum": ["decode_pt", "decode_coresight", "decode_perf_data", "from_probe_ring", "load", "step", "reverse_step", "continue", "reverse_continue", "seek", "watch_history", "query_state", "hypervisor_qmp", "kdnet_probe"]},
                 "path": {"type": "string"},
                 "output_path": {"type": "string"},
                 "aux_format": {"type": "string"},
+                "cpu": {"type": "integer", "minimum": 0},
+                "arch": {"type": "string"},
                 "hex": {"type": "string"},
                 "trace": {"type": "object", "additionalProperties": true},
                 "trace_id": {"type": "string"},

@@ -2778,6 +2778,104 @@ impl NativeProcessHandle {
         ))
     }
 
+    /// Record up to `max_steps` live hardware single-step events (`single_step()`) with per-step
+    /// register deltas and watched memory write diffs into a lossless [`crate::ttd::TtdTrace`].
+    pub fn record_ttd_steps(
+        &mut self,
+        max_steps: usize,
+        watch_ranges: &[(u64, usize)],
+        trace_id: &str,
+    ) -> Result<crate::ttd::TtdTrace, String> {
+        let max_steps = max_steps.min(2048);
+        let init_state = self.read_registers()?;
+        let arch = if cfg!(target_arch = "aarch64") {
+            Architecture::Arm64
+        } else if cfg!(target_arch = "x86_64") {
+            Architecture::X86_64
+        } else {
+            Architecture::X86
+        };
+        let initial_regs = init_state.registers.clone();
+        let mut initial_memory = BTreeMap::new();
+        let mut prev_mem: Vec<(u64, Vec<u8>)> = Vec::with_capacity(watch_ranges.len());
+        for &(addr, len) in watch_ranges {
+            let cap_len = len.min(4096);
+            if cap_len > 0
+                && let Ok(bytes) = self.read_memory(addr, cap_len)
+            {
+                initial_memory.insert(addr, bytes.clone());
+                prev_mem.push((addr, bytes));
+            }
+        }
+
+        let mut prev_regs = initial_regs.clone();
+        let mut events = Vec::with_capacity(max_steps);
+        let tid = self
+            .threads()
+            .ok()
+            .and_then(|t| t.first().copied())
+            .unwrap_or(self.pid);
+
+        for seq in 0..max_steps {
+            let next_state = match self.single_step() {
+                Ok(st) => st,
+                Err(_) if seq > 0 => break,
+                Err(e) => return Err(e),
+            };
+            let mut reg_deltas = BTreeMap::new();
+            for (k, &new_v) in &next_state.registers {
+                let old_v = prev_regs.get(k).copied().unwrap_or(0);
+                if old_v != new_v || !prev_regs.contains_key(k) {
+                    reg_deltas.insert(k.clone(), (old_v, new_v));
+                    prev_regs.insert(k.clone(), new_v);
+                }
+            }
+            let pc_reg = if matches!(arch, Architecture::Arm64 | Architecture::Arm) {
+                "pc"
+            } else {
+                "rip"
+            };
+            if prev_regs.get(pc_reg).copied() != Some(next_state.pc) {
+                let old_pc = prev_regs.get(pc_reg).copied().unwrap_or(0);
+                reg_deltas.insert(pc_reg.to_string(), (old_pc, next_state.pc));
+                prev_regs.insert(pc_reg.to_string(), next_state.pc);
+            }
+
+            let mut mem_writes = Vec::new();
+            for (addr, old_bytes) in &mut prev_mem {
+                if let Ok(new_bytes) = self.read_memory(*addr, old_bytes.len())
+                    && new_bytes != *old_bytes
+                {
+                    mem_writes.push(crate::ttd::TtdMemWrite {
+                        addr: *addr,
+                        old_bytes: old_bytes.clone(),
+                        new_bytes: new_bytes.clone(),
+                    });
+                    *old_bytes = new_bytes;
+                }
+            }
+
+            events.push(crate::ttd::TtdStepEvent {
+                seq: seq as u64,
+                tid: u64::from(tid),
+                pc: next_state.pc,
+                reg_deltas,
+                mem_writes,
+                mem_reads: Vec::new(),
+                indirect_target: None,
+                note: Some("hw_single_step".into()),
+            });
+        }
+
+        Ok(crate::ttd::TtdTrace {
+            trace_id: trace_id.to_owned(),
+            architecture: arch,
+            initial_regs,
+            initial_memory,
+            events,
+        })
+    }
+
     fn detach_inner(&mut self) -> Result<(), String> {
         if self.detached {
             return Ok(());

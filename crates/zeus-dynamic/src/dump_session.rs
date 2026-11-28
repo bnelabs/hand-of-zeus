@@ -58,6 +58,20 @@ impl DumpDebugSession {
         self.dump.read_virtual(&self.bytes, va, len)
     }
 
+    pub fn read_memory_with_cr3(&self, cr3: u64, va: u64, len: usize) -> Result<Vec<u8>, String> {
+        self.dump.read_virtual_with_cr3(&self.bytes, cr3, va, len)
+    }
+
+    pub fn kernel_modules(&self) -> Result<Vec<zeus_formats::minidump::KernelModuleEntry>, String> {
+        self.dump.walk_kernel_modules(&self.bytes)
+    }
+
+    pub fn kernel_processes(
+        &self,
+    ) -> Result<Vec<zeus_formats::minidump::KernelProcessEntry>, String> {
+        self.dump.walk_kernel_processes(&self.bytes, None)
+    }
+
     pub fn backtrace(
         &self,
         tid: Option<u32>,

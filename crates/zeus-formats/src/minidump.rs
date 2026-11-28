@@ -914,6 +914,46 @@ pub fn encode_kdbg(
     Ok(out)
 }
 
+/// Kernel driver/module entry recovered from `PsLoadedModuleList` (`_KLDR_DATA_TABLE_ENTRY`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KernelModuleEntry {
+    pub entry_va: u64,
+    pub dll_base: u64,
+    pub entry_point: u64,
+    pub size_of_image: u32,
+    pub base_name: String,
+    pub full_name: String,
+}
+
+/// Active kernel process recovered from `PsActiveProcessHead` (`_EPROCESS`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KernelProcessEntry {
+    pub eprocess_va: u64,
+    pub pid: u64,
+    pub directory_table_base: u64,
+    pub image_file_name: String,
+}
+
+/// Configurable `_KPROCESS`/`_EPROCESS` field offsets (defaults match Win10/11 x64).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KernelProcessOffsets {
+    pub directory_table_base: u64,
+    pub unique_process_id: u64,
+    pub active_process_links: u64,
+    pub image_file_name: u64,
+}
+
+impl Default for KernelProcessOffsets {
+    fn default() -> Self {
+        Self {
+            directory_table_base: 0x28,
+            unique_process_id: 0x440,
+            active_process_links: 0x448,
+            image_file_name: 0x5A8,
+        }
+    }
+}
+
 impl CrashDump {
     fn populate_peb_teb(&mut self, data: &[u8]) {
         let is_64 = self.architecture.bits() == 64;
@@ -1113,6 +1153,146 @@ impl CrashDump {
         Some(phys_page | (va & 0xFFF))
     }
 
+    /// Read virtual memory using an explicit x86-64 `CR3` / `DirectoryTableBase` (enables per-process VM reads).
+    pub fn read_virtual_with_cr3(
+        &self,
+        data: &[u8],
+        cr3: u64,
+        va: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, String> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if len > MAX_READ_BYTES {
+            return Err("Virtual memory read exceeds 16 MiB bound.".into());
+        }
+        if self.physical_runs.is_empty() && self.bitmap.is_none() {
+            return Err("CR3 virtual translation requires a physical/kernel crash dump.".into());
+        }
+        let mut out = Vec::with_capacity(len);
+        let mut cur = va;
+        while out.len() < len {
+            let phys = self
+                .translate_va_x64(data, cr3, cur)
+                .ok_or_else(|| format!("Unmapped address 0x{cur:X} under CR3 0x{cr3:X}"))?;
+            let page_rem = (PAGE_SIZE - (cur % PAGE_SIZE)) as usize;
+            let take = page_rem.min(len - out.len());
+            let chunk = self.read_physical(data, phys, take)?;
+            out.extend_from_slice(&chunk);
+            cur = cur.saturating_add(take as u64);
+        }
+        Ok(out)
+    }
+
+    /// Walk `PsLoadedModuleList` (`_KLDR_DATA_TABLE_ENTRY` circular list) inside a kernel dump.
+    pub fn walk_kernel_modules(&self, data: &[u8]) -> Result<Vec<KernelModuleEntry>, String> {
+        let head = self
+            .kdbg
+            .as_ref()
+            .map(|k| k.ps_loaded_module_list)
+            .filter(|&v| v != 0)
+            .or_else(|| {
+                self.kernel
+                    .as_ref()
+                    .map(|k| k.ps_loaded_module_list)
+                    .filter(|&v| v != 0)
+            })
+            .ok_or("Kernel dump has no PsLoadedModuleList pointer")?;
+        let head_buf = self.read_virtual(data, head, 8)?;
+        let mut cur = le_u64(&head_buf, 0).unwrap_or(0);
+        let mut seen = Vec::new();
+        let mut modules = Vec::new();
+        for _ in 0..512 {
+            if cur == 0 || cur == head || seen.contains(&cur) {
+                break;
+            }
+            seen.push(cur);
+            let Ok(entry) = self.read_virtual(data, cur, 0x68) else {
+                break;
+            };
+            let next = le_u64(&entry, 0x00).unwrap_or(0);
+            let dll_base = le_u64(&entry, 0x30).unwrap_or(0);
+            let entry_point = le_u64(&entry, 0x38).unwrap_or(0);
+            let size_of_image = le_u32(&entry, 0x40).unwrap_or(0);
+            let full_name =
+                read_unicode_string_from_va(self, data, cur + 0x48, true).unwrap_or_default();
+            let base_name =
+                read_unicode_string_from_va(self, data, cur + 0x58, true).unwrap_or_default();
+            modules.push(KernelModuleEntry {
+                entry_va: cur,
+                dll_base,
+                entry_point,
+                size_of_image,
+                base_name,
+                full_name,
+            });
+            cur = next;
+        }
+        Ok(modules)
+    }
+
+    /// Walk `PsActiveProcessHead` (`_EPROCESS.ActiveProcessLinks`) inside a kernel dump.
+    pub fn walk_kernel_processes(
+        &self,
+        data: &[u8],
+        offsets: Option<KernelProcessOffsets>,
+    ) -> Result<Vec<KernelProcessEntry>, String> {
+        let off = offsets.unwrap_or_default();
+        let head = self
+            .kdbg
+            .as_ref()
+            .map(|k| k.ps_active_process_head)
+            .filter(|&v| v != 0)
+            .or_else(|| {
+                self.kernel
+                    .as_ref()
+                    .map(|k| k.ps_active_process_head)
+                    .filter(|&v| v != 0)
+            })
+            .ok_or("Kernel dump has no PsActiveProcessHead pointer")?;
+        let head_buf = self.read_virtual(data, head, 8)?;
+        let mut cur = le_u64(&head_buf, 0).unwrap_or(0);
+        let mut seen = Vec::new();
+        let mut processes = Vec::new();
+        for _ in 0..512 {
+            if cur == 0 || cur == head || seen.contains(&cur) {
+                break;
+            }
+            seen.push(cur);
+            let eprocess_va = cur.saturating_sub(off.active_process_links);
+            let cr3 = self
+                .read_virtual(data, eprocess_va + off.directory_table_base, 8)
+                .ok()
+                .and_then(|b| le_u64(&b, 0))
+                .unwrap_or(0);
+            let pid = self
+                .read_virtual(data, eprocess_va + off.unique_process_id, 8)
+                .ok()
+                .and_then(|b| le_u64(&b, 0))
+                .unwrap_or(0);
+            let name_bytes = self
+                .read_virtual(data, eprocess_va + off.image_file_name, 15)
+                .unwrap_or_default();
+            let end = name_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_bytes.len());
+            let image_file_name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
+            processes.push(KernelProcessEntry {
+                eprocess_va,
+                pid,
+                directory_table_base: cr3,
+                image_file_name,
+            });
+            let Ok(link_buf) = self.read_virtual(data, cur, 8) else {
+                break;
+            };
+            cur = le_u64(&link_buf, 0).unwrap_or(0);
+        }
+        Ok(processes)
+    }
+
     /// Read virtual memory from either a Minidump (`memory_ranges`) or a Kernel Dump (`CR3` translation).
     pub fn read_virtual(&self, data: &[u8], va: u64, len: usize) -> Result<Vec<u8>, String> {
         if len == 0 {
@@ -1122,19 +1302,7 @@ impl CrashDump {
             return Err("Virtual memory read exceeds 16 MiB bound.".into());
         }
         if let Some(kernel) = &self.kernel {
-            let mut out = Vec::with_capacity(len);
-            let mut cur = va;
-            while out.len() < len {
-                let phys = self
-                    .translate_va_x64(data, kernel.directory_table_base, cur)
-                    .ok_or_else(|| format!("Unmapped kernel/virtual address 0x{cur:X}"))?;
-                let page_rem = (PAGE_SIZE - (cur % PAGE_SIZE)) as usize;
-                let take = page_rem.min(len - out.len());
-                let chunk = self.read_physical(data, phys, take)?;
-                out.extend_from_slice(&chunk);
-                cur = cur.saturating_add(take as u64);
-            }
-            return Ok(out);
+            return self.read_virtual_with_cr3(data, kernel.directory_table_base, va, len);
         }
 
         let mut out = Vec::with_capacity(len);
@@ -1712,6 +1880,160 @@ pub fn build_synthetic_bitmap_kernel_dump_x64(
     out
 }
 
+/// Build a full x86-64 `PAGEDU64` kernel dump with `PsLoadedModuleList`, `PsActiveProcessHead`
+/// (System PID=4 + target user process with its own CR3 `0x6000`), and a user-mode secret page.
+pub fn build_synthetic_kernel_dump_with_objects_x64(
+    user_pid: u64,
+    user_proc_name: &str,
+    user_secret_va: u64,
+    user_secret_bytes: &[u8],
+) -> (Vec<u8>, u64) {
+    let kbase = 0xFFFF_F800_1000_0000u64;
+    let code_va = 0xFFFF_F800_1000_1000u64;
+    let obj_va = 0xFFFF_F800_1000_2000u64; // mapped onto PFN 5 (kernel data page)
+    let kernel_cr3 = 0x1000u64; // PFN 1
+    let user_cr3 = 0x6000u64; // PFN 6
+
+    // 12 physical pages: PFN 0 zero, 1..4 kernel PT (covers kbase + code_va + obj_va), 5 obj_va,
+    // 6..9 user PT (mapped only under user_cr3 for user_secret_va), 10 user_secret_va, 11 spare.
+    let mut pages = vec![vec![0u8; PAGE_SIZE as usize]; 12];
+    let set_pte = |page: &mut [u8], idx: u64, val: u64| {
+        let off = ((idx & 0x1FF) * 8) as usize;
+        page[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    // Kernel page tables (PFN 1->2->3->4 -> code PFN 11, obj PFN 5)
+    set_pte(&mut pages[1], code_va >> 39, 0x2003);
+    set_pte(&mut pages[2], code_va >> 30, 0x3003);
+    set_pte(&mut pages[3], code_va >> 21, 0x4003);
+    set_pte(&mut pages[4], code_va >> 12, (11 * PAGE_SIZE) | 0x3);
+    set_pte(&mut pages[4], obj_va >> 12, (5 * PAGE_SIZE) | 0x3);
+    pages[11][0..4].copy_from_slice(&[0x48, 0x89, 0xC8, 0xC3]);
+
+    // User process page tables (PFN 6->7->8->9 -> PFN 10)
+    set_pte(&mut pages[6], user_secret_va >> 39, 0x7003);
+    set_pte(&mut pages[7], user_secret_va >> 30, 0x8003);
+    set_pte(&mut pages[8], user_secret_va >> 21, 0x9003);
+    set_pte(&mut pages[9], user_secret_va >> 12, (10 * PAGE_SIZE) | 0x3);
+    let take = user_secret_bytes.len().min(PAGE_SIZE as usize);
+    pages[10][..take].copy_from_slice(&user_secret_bytes[..take]);
+
+    // Populate kernel objects inside PFN 5 (`obj_va` = 0xFFFF_F800_1000_2000):
+    // +0x000: PsLoadedModuleList sentinel LIST_ENTRY (16B)
+    // +0x010: PsActiveProcessHead sentinel LIST_ENTRY (16B)
+    // +0x100: KLDR_DATA_TABLE_ENTRY #1 ("ntoskrnl.exe"), +0x180 strings
+    // +0x200: KLDR_DATA_TABLE_ENTRY #2 ("hvix64.sys"), +0x280 strings
+    // +0x400: _EPROCESS #1 (System, PID 4, CR3=0x1000), ActiveProcessLinks @ +0x448 => obj_va+0x848
+    // Actually keep within 4KB: use offsets relative to obj_va:
+    // _EPROCESS #1 base = obj_va + 0x300 (spans 0x300..0x8C0); _EPROCESS #2 base = obj_va + 0x900 (spans 0x900..0xEC0)
+    let ps_mod_head = obj_va;
+    let ps_proc_head = obj_va + 0x10;
+    let mod1 = obj_va + 0x100;
+    let mod2 = obj_va + 0x200;
+    let proc1 = obj_va + 0x300;
+    let proc2 = obj_va + 0x900;
+    let off = KernelProcessOffsets::default();
+
+    let w_u64 = |pg: &mut [u8], rel: u64, v: u64| {
+        pg[rel as usize..(rel + 8) as usize].copy_from_slice(&v.to_le_bytes());
+    };
+    let w_u32 = |pg: &mut [u8], rel: u64, v: u32| {
+        pg[rel as usize..(rel + 4) as usize].copy_from_slice(&v.to_le_bytes());
+    };
+    let w_unicode = |pg: &mut [u8], struct_rel: u64, str_rel: u64, text: &str| {
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        let blen = (u16s.len() * 2) as u16;
+        pg[struct_rel as usize..struct_rel as usize + 2].copy_from_slice(&blen.to_le_bytes());
+        pg[struct_rel as usize + 2..struct_rel as usize + 4].copy_from_slice(&blen.to_le_bytes());
+        let va = obj_va + str_rel;
+        pg[struct_rel as usize + 8..struct_rel as usize + 16].copy_from_slice(&va.to_le_bytes());
+        for (idx, u) in u16s.into_iter().enumerate() {
+            let p = str_rel as usize + idx * 2;
+            pg[p..p + 2].copy_from_slice(&u.to_le_bytes());
+        }
+    };
+
+    // Module list: head <-> mod1 <-> mod2 <-> head
+    w_u64(&mut pages[5], 0x00, mod1);
+    w_u64(&mut pages[5], 0x08, mod2);
+    w_u64(&mut pages[5], 0x100, mod2);
+    w_u64(&mut pages[5], 0x108, ps_mod_head);
+    w_u64(&mut pages[5], 0x130, kbase);
+    w_u64(&mut pages[5], 0x138, kbase + 0x1000);
+    w_u32(&mut pages[5], 0x140, 0x10_0000);
+    w_unicode(
+        &mut pages[5],
+        0x148,
+        0x170,
+        "\\SystemRoot\\system32\\ntoskrnl.exe",
+    );
+    w_unicode(&mut pages[5], 0x158, 0x1C0, "ntoskrnl.exe");
+
+    w_u64(&mut pages[5], 0x200, ps_mod_head);
+    w_u64(&mut pages[5], 0x208, mod1);
+    w_u64(&mut pages[5], 0x230, kbase + 0x20_0000);
+    w_u64(&mut pages[5], 0x238, kbase + 0x20_1000);
+    w_u32(&mut pages[5], 0x240, 0x4_0000);
+    w_unicode(
+        &mut pages[5],
+        0x248,
+        0x270,
+        "\\SystemRoot\\system32\\ci.dll",
+    );
+    w_unicode(&mut pages[5], 0x258, 0x2C0, "ci.dll");
+
+    // Process list: head <-> proc1.ActiveProcessLinks <-> proc2.ActiveProcessLinks <-> head
+    let link1 = proc1 + off.active_process_links;
+    let link2 = proc2 + off.active_process_links;
+    w_u64(&mut pages[5], 0x10, link1);
+    w_u64(&mut pages[5], 0x18, link2);
+
+    w_u64(&mut pages[5], 0x300 + off.directory_table_base, kernel_cr3);
+    w_u64(&mut pages[5], 0x300 + off.unique_process_id, 4);
+    w_u64(&mut pages[5], 0x300 + off.active_process_links, link2);
+    let sys_name = b"System";
+    pages[5][(0x300 + off.image_file_name) as usize
+        ..(0x300 + off.image_file_name) as usize + sys_name.len()]
+        .copy_from_slice(sys_name);
+
+    w_u64(&mut pages[5], 0x900 + off.directory_table_base, user_cr3);
+    w_u64(&mut pages[5], 0x900 + off.unique_process_id, user_pid);
+    w_u64(
+        &mut pages[5],
+        0x900 + off.active_process_links,
+        ps_proc_head,
+    );
+    let nb = user_proc_name.as_bytes();
+    let nlen = nb.len().min(14);
+    pages[5][(0x900 + off.image_file_name) as usize..(0x900 + off.image_file_name) as usize + nlen]
+        .copy_from_slice(&nb[..nlen]);
+
+    let mut out = vec![0u8; KERNEL_HEADER_SIZE];
+    out[0..4].copy_from_slice(&PAGE_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&DU64_MAGIC.to_le_bytes());
+    out[0x08..0x0C].copy_from_slice(&15u32.to_le_bytes());
+    out[0x0C..0x10].copy_from_slice(&26100u32.to_le_bytes());
+    out[0x10..0x18].copy_from_slice(&kernel_cr3.to_le_bytes());
+    out[0x18..0x20].copy_from_slice(&0u64.to_le_bytes()); // MmPfnDatabase
+    out[0x20..0x28].copy_from_slice(&ps_mod_head.to_le_bytes());
+    out[0x28..0x30].copy_from_slice(&ps_proc_head.to_le_bytes());
+    out[0x30..0x34].copy_from_slice(&0x8664u32.to_le_bytes());
+    out[0x34..0x38].copy_from_slice(&4u32.to_le_bytes());
+    out[0x38..0x3C].copy_from_slice(&0xDEADu32.to_le_bytes());
+    out[0x40..0x48].copy_from_slice(&code_va.to_le_bytes());
+    out[0x60..0x64].copy_from_slice(&0u32.to_le_bytes());
+    out[0x88..0x8C].copy_from_slice(&1u32.to_le_bytes()); // PhysicalMemoryBlock.NumberOfRuns
+    out[0x90..0x98].copy_from_slice(&12u64.to_le_bytes()); // PhysicalMemoryBlock.NumberOfPages
+    out[0x98..0xA0].copy_from_slice(&0u64.to_le_bytes()); // run[0].BasePage
+    out[0xA0..0xA8].copy_from_slice(&12u64.to_le_bytes()); // run[0].PageCount
+    out[0xF98..0xF9C].copy_from_slice(&1u32.to_le_bytes()); // Full kernel dump
+    let ctx = encode_synthetic_context(Architecture::X86_64, code_va, 0xFFFF_F800_1000_F000);
+    out[0x320..0x320 + ctx.len()].copy_from_slice(&ctx);
+    for page in &pages {
+        out.extend_from_slice(page);
+    }
+    (out, user_cr3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1831,5 +2153,41 @@ mod tests {
         assert_eq!(kdbg.owner_tag, KDBG_OWNER_TAG);
         assert_eq!(kdbg.kern_base, kern_base);
         assert_eq!(kdbg.ps_loaded_module_list, ps_mods);
+    }
+
+    #[test]
+    fn kernel_dump_walks_modules_processes_and_reads_user_cr3() {
+        let user_va = 0x0000_0200_0040_1000u64;
+        let secret = b"CROSS_CR3_VAULT_KEY_99";
+        let (kdump, user_cr3) =
+            build_synthetic_kernel_dump_with_objects_x64(1337, "vault.exe", user_va, secret);
+        let parsed = parse_crash_dump(&kdump).expect("valid object kernel dump");
+
+        let kmods = parsed.walk_kernel_modules(&kdump).unwrap();
+        assert_eq!(kmods.len(), 2);
+        assert_eq!(kmods[0].base_name, "ntoskrnl.exe");
+        assert_eq!(kmods[1].base_name, "ci.dll");
+
+        let kprocs = parsed.walk_kernel_processes(&kdump, None).unwrap();
+        assert_eq!(kprocs.len(), 2);
+        assert_eq!(kprocs[0].pid, 4);
+        assert_eq!(kprocs[0].image_file_name, "System");
+        assert_eq!(kprocs[1].pid, 1337);
+        assert_eq!(kprocs[1].image_file_name, "vault.exe");
+        assert_eq!(kprocs[1].directory_table_base, user_cr3);
+
+        // User VA is unmapped under kernel CR3, but translates cleanly under user process CR3.
+        assert!(parsed.read_virtual(&kdump, user_va, secret.len()).is_err());
+        assert_eq!(
+            parsed
+                .read_virtual_with_cr3(
+                    &kdump,
+                    kprocs[1].directory_table_base,
+                    user_va,
+                    secret.len()
+                )
+                .unwrap(),
+            secret
+        );
     }
 }

@@ -27,8 +27,15 @@ pub enum PtPacket {
     PsbEnd,
     Overflow,
     Cbr { ratio: u8 },
+    Cyc { value: u64 },
     Tsc { tsc: u64 },
+    Mtc { ctc: u8 },
+    Tma { ctc: u16, fast_counter: u16 },
+    Pip { cr3: u64, non_root: bool },
+    Vmcs { pointer: u64 },
     ModeExec { is_64bit: bool },
+    ModeTsx { in_tx: bool, tx_abort: bool },
+    Ptw { payload: u64, fup_on_ptw: bool },
     Tnt8 { taken: Vec<bool> },
     Tnt64 { taken: Vec<bool> },
     Tip { ip: u64 },
@@ -123,6 +130,37 @@ pub fn decode_intel_pt(bytes: &[u8]) -> Result<Vec<PtPacket>, String> {
                     i += 4;
                     continue;
                 }
+                0x43 => {
+                    let raw = bytes.get(i + 2..i + 8).ok_or("Truncated PT PIP packet")?;
+                    let mut v = 0u64;
+                    for (k, &b) in raw.iter().enumerate() {
+                        v |= u64::from(b) << (k * 8);
+                    }
+                    packets.push(PtPacket::Pip {
+                        non_root: (v & 1) != 0,
+                        cr3: (v & !1u64) << 4,
+                    });
+                    i += 8;
+                    continue;
+                }
+                0x73 => {
+                    let raw = bytes.get(i + 2..i + 7).ok_or("Truncated PT TMA packet")?;
+                    let ctc = u16::from_le_bytes([raw[0], raw[1]]);
+                    let fast_counter = u16::from_le_bytes([raw[3], raw[4]]) & 0x01FF;
+                    packets.push(PtPacket::Tma { ctc, fast_counter });
+                    i += 7;
+                    continue;
+                }
+                0xC8 => {
+                    let raw = bytes.get(i + 2..i + 7).ok_or("Truncated PT VMCS packet")?;
+                    let mut v = 0u64;
+                    for (k, &b) in raw.iter().enumerate() {
+                        v |= u64::from(b) << (k * 8);
+                    }
+                    packets.push(PtPacket::Vmcs { pointer: v << 12 });
+                    i += 7;
+                    continue;
+                }
                 0xA3 => {
                     // Long TNT-64 (2B header + 6B payload)
                     let raw = bytes
@@ -141,8 +179,56 @@ pub fn decode_intel_pt(bytes: &[u8]) -> Result<Vec<PtPacket>, String> {
                     i += 8;
                     continue;
                 }
+                other if (other & 0x1F) == 0x12 => {
+                    let len_code = (other >> 5) & 0x03;
+                    let pay_bytes = match len_code {
+                        0 => 4usize,
+                        1 => 8usize,
+                        _ => {
+                            return Err(format!(
+                                "Unsupported PT PTW payload length code {len_code}"
+                            ));
+                        }
+                    };
+                    let raw = bytes
+                        .get(i + 2..i + 2 + pay_bytes)
+                        .ok_or("Truncated PT PTW packet")?;
+                    let mut payload = 0u64;
+                    for (k, &b) in raw.iter().enumerate() {
+                        payload |= u64::from(b) << (k * 8);
+                    }
+                    packets.push(PtPacket::Ptw {
+                        payload,
+                        fup_on_ptw: (other & 0x80) != 0,
+                    });
+                    i += 2 + pay_bytes;
+                    continue;
+                }
                 _ => {}
             }
+        }
+        if (b0 & 0x03) == 0x03 {
+            let mut value = u64::from(b0 >> 3);
+            let mut exp = (b0 & 0x04) != 0;
+            let mut shift = 5u32;
+            i += 1;
+            while exp {
+                let ext = *bytes.get(i).ok_or("Truncated PT CYC packet")?;
+                i += 1;
+                if shift < 64 {
+                    value |= u64::from(ext >> 1) << shift;
+                }
+                shift += 7;
+                exp = (ext & 1) != 0;
+            }
+            packets.push(PtPacket::Cyc { value });
+            continue;
+        }
+        if b0 == 0x59 {
+            let ctc = *bytes.get(i + 1).ok_or("Truncated PT MTC packet")?;
+            packets.push(PtPacket::Mtc { ctc });
+            i += 2;
+            continue;
         }
         if b0 == 0x19 {
             let raw = bytes.get(i + 1..i + 8).ok_or("Truncated PT TSC packet")?;
@@ -156,9 +242,16 @@ pub fn decode_intel_pt(bytes: &[u8]) -> Result<Vec<PtPacket>, String> {
         }
         if b0 == 0x99 {
             let mode = *bytes.get(i + 1).ok_or("Truncated PT MODE packet")?;
-            packets.push(PtPacket::ModeExec {
-                is_64bit: (mode & 0x01) != 0,
-            });
+            if (mode & 0xE0) == 0x20 {
+                packets.push(PtPacket::ModeTsx {
+                    in_tx: (mode & 0x01) != 0,
+                    tx_abort: (mode & 0x02) != 0,
+                });
+            } else {
+                packets.push(PtPacket::ModeExec {
+                    is_64bit: (mode & 0x01) != 0,
+                });
+            }
             i += 2;
             continue;
         }
@@ -465,17 +558,51 @@ pub struct PerfAuxChunk {
     pub size: usize,
 }
 
-/// Parsed Linux `perf.data` (`PERFILE2`) container with `MMAP`/`MMAP2` + extracted AUX bytes.
+/// Sideband process/context-switch event parsed from Linux `perf.data`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PerfSidebandEvent {
+    Fork {
+        pid: u32,
+        ppid: u32,
+        tid: u32,
+        ptid: u32,
+        time: u64,
+    },
+    Exit {
+        pid: u32,
+        ppid: u32,
+        tid: u32,
+        ptid: u32,
+        time: u64,
+    },
+    ContextSwitch {
+        is_out: bool,
+        next_prev_pid: Option<u32>,
+        next_prev_tid: Option<u32>,
+    },
+}
+
+/// Parsed Linux `perf.data` (`PERFILE2`) container with `MMAP`/`MMAP2`, sideband events, and per-CPU AUX bytes.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PerfDataAux {
     pub mmaps: Vec<PerfMmapRecord>,
     pub aux_chunks: Vec<PerfAuxChunk>,
     pub aux_bytes: Vec<u8>,
+    #[serde(default)]
+    pub aux_by_cpu: BTreeMap<u32, Vec<u8>>,
+    #[serde(default)]
+    pub sideband_events: Vec<PerfSidebandEvent>,
 }
 
 const PERF_RECORD_MMAP: u32 = 1;
+const PERF_RECORD_EXIT: u32 = 4;
+const PERF_RECORD_FORK: u32 = 7;
 const PERF_RECORD_MMAP2: u32 = 10;
 const PERF_RECORD_AUXTRACE: u32 = 11;
+const PERF_RECORD_SWITCH: u32 = 14;
+const PERF_RECORD_SWITCH_CPU_WIDE: u32 = 15;
+const PERF_RECORD_MISC_SWITCH_OUT: u16 = 0x2000;
 
 fn read_cstr_lossy(slice: &[u8]) -> String {
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
@@ -499,6 +626,7 @@ pub fn parse_perf_data_aux(bytes: &[u8]) -> Result<PerfDataAux, String> {
     let mut cursor = data_offset;
     while cursor + 8 <= data_end {
         let rec_type = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+        let rec_misc = u16::from_le_bytes(bytes[cursor + 4..cursor + 6].try_into().unwrap());
         let rec_size =
             u16::from_le_bytes(bytes[cursor + 6..cursor + 8].try_into().unwrap()) as usize;
         if rec_size < 8 || cursor + rec_size > data_end {
@@ -518,6 +646,24 @@ pub fn parse_perf_data_aux(bytes: &[u8]) -> Result<PerfDataAux, String> {
                     filename: read_cstr_lossy(&body[40..]),
                 });
             }
+            PERF_RECORD_FORK if rec_size >= 32 => {
+                out.sideband_events.push(PerfSidebandEvent::Fork {
+                    pid: u32::from_le_bytes(body[8..12].try_into().unwrap()),
+                    ppid: u32::from_le_bytes(body[12..16].try_into().unwrap()),
+                    tid: u32::from_le_bytes(body[16..20].try_into().unwrap()),
+                    ptid: u32::from_le_bytes(body[20..24].try_into().unwrap()),
+                    time: u64::from_le_bytes(body[24..32].try_into().unwrap()),
+                });
+            }
+            PERF_RECORD_EXIT if rec_size >= 32 => {
+                out.sideband_events.push(PerfSidebandEvent::Exit {
+                    pid: u32::from_le_bytes(body[8..12].try_into().unwrap()),
+                    ppid: u32::from_le_bytes(body[12..16].try_into().unwrap()),
+                    tid: u32::from_le_bytes(body[16..20].try_into().unwrap()),
+                    ptid: u32::from_le_bytes(body[20..24].try_into().unwrap()),
+                    time: u64::from_le_bytes(body[24..32].try_into().unwrap()),
+                });
+            }
             PERF_RECORD_MMAP2 if rec_size > 72 => {
                 out.mmaps.push(PerfMmapRecord {
                     pid: u32::from_le_bytes(body[8..12].try_into().unwrap()),
@@ -528,21 +674,41 @@ pub fn parse_perf_data_aux(bytes: &[u8]) -> Result<PerfDataAux, String> {
                     filename: read_cstr_lossy(&body[72..]),
                 });
             }
+            PERF_RECORD_SWITCH => {
+                out.sideband_events.push(PerfSidebandEvent::ContextSwitch {
+                    is_out: (rec_misc & PERF_RECORD_MISC_SWITCH_OUT) != 0,
+                    next_prev_pid: None,
+                    next_prev_tid: None,
+                });
+            }
+            PERF_RECORD_SWITCH_CPU_WIDE if rec_size >= 16 => {
+                out.sideband_events.push(PerfSidebandEvent::ContextSwitch {
+                    is_out: (rec_misc & PERF_RECORD_MISC_SWITCH_OUT) != 0,
+                    next_prev_pid: Some(u32::from_le_bytes(body[8..12].try_into().unwrap())),
+                    next_prev_tid: Some(u32::from_le_bytes(body[12..16].try_into().unwrap())),
+                });
+            }
             PERF_RECORD_AUXTRACE if rec_size >= 48 => {
                 let aux_size = u64::from_le_bytes(body[8..16].try_into().unwrap()) as usize;
                 let aux_end = cursor
                     .checked_add(aux_size)
                     .filter(|&end| end <= data_end)
                     .ok_or("perf.data PERF_RECORD_AUXTRACE payload exceeds data section")?;
+                let cpu = u32::from_le_bytes(body[40..44].try_into().unwrap());
                 out.aux_chunks.push(PerfAuxChunk {
                     offset: u64::from_le_bytes(body[16..24].try_into().unwrap()),
                     reference: u64::from_le_bytes(body[24..32].try_into().unwrap()),
                     idx: u32::from_le_bytes(body[32..36].try_into().unwrap()),
                     tid: u32::from_le_bytes(body[36..40].try_into().unwrap()),
-                    cpu: u32::from_le_bytes(body[40..44].try_into().unwrap()),
+                    cpu,
                     size: aux_size,
                 });
-                out.aux_bytes.extend_from_slice(&bytes[cursor..aux_end]);
+                let chunk_slice = &bytes[cursor..aux_end];
+                out.aux_bytes.extend_from_slice(chunk_slice);
+                out.aux_by_cpu
+                    .entry(cpu)
+                    .or_default()
+                    .extend_from_slice(chunk_slice);
                 cursor = aux_end;
             }
             _ => {}
@@ -592,6 +758,116 @@ pub fn build_synthetic_perf_data(mmaps: &[PerfMmapRecord], aux_bytes: &[u8]) -> 
     out[16..24].copy_from_slice(&128u64.to_le_bytes()); // attr size
     out[40..48].copy_from_slice(&104u64.to_le_bytes()); // data offset
     out[48..56].copy_from_slice(&(data_sec.len() as u64).to_le_bytes()); // data size
+    out.extend_from_slice(&data_sec);
+    out
+}
+
+/// Build a multi-CPU Linux `perf.data` (`PERFILE2`) container with `MMAP2`, `FORK`/`EXIT`/`SWITCH`
+/// sideband records, and per-CPU `PERF_RECORD_AUXTRACE` slices `(cpu, tid, aux_bytes)`.
+pub fn build_synthetic_perf_data_multicpu(
+    mmaps: &[PerfMmapRecord],
+    aux_by_cpu: &[(u32, u32, &[u8])],
+    sideband: &[PerfSidebandEvent],
+) -> Vec<u8> {
+    let mut data_sec = Vec::new();
+    for m in mmaps {
+        let mut name = m.filename.as_bytes().to_vec();
+        name.push(0);
+        while !name.len().is_multiple_of(8) {
+            name.push(0);
+        }
+        let rec_size = (72 + name.len()) as u16;
+        data_sec.extend_from_slice(&PERF_RECORD_MMAP2.to_le_bytes());
+        data_sec.extend_from_slice(&2u16.to_le_bytes());
+        data_sec.extend_from_slice(&rec_size.to_le_bytes());
+        data_sec.extend_from_slice(&m.pid.to_le_bytes());
+        data_sec.extend_from_slice(&m.tid.to_le_bytes());
+        data_sec.extend_from_slice(&m.addr.to_le_bytes());
+        data_sec.extend_from_slice(&m.len.to_le_bytes());
+        data_sec.extend_from_slice(&m.pgoff.to_le_bytes());
+        data_sec.extend_from_slice(&[0u8; 32]);
+        data_sec.extend_from_slice(&name);
+    }
+
+    for ev in sideband {
+        match ev {
+            PerfSidebandEvent::Fork {
+                pid,
+                ppid,
+                tid,
+                ptid,
+                time,
+            } => {
+                data_sec.extend_from_slice(&PERF_RECORD_FORK.to_le_bytes());
+                data_sec.extend_from_slice(&0u16.to_le_bytes());
+                data_sec.extend_from_slice(&32u16.to_le_bytes());
+                data_sec.extend_from_slice(&pid.to_le_bytes());
+                data_sec.extend_from_slice(&ppid.to_le_bytes());
+                data_sec.extend_from_slice(&tid.to_le_bytes());
+                data_sec.extend_from_slice(&ptid.to_le_bytes());
+                data_sec.extend_from_slice(&time.to_le_bytes());
+            }
+            PerfSidebandEvent::Exit {
+                pid,
+                ppid,
+                tid,
+                ptid,
+                time,
+            } => {
+                data_sec.extend_from_slice(&PERF_RECORD_EXIT.to_le_bytes());
+                data_sec.extend_from_slice(&0u16.to_le_bytes());
+                data_sec.extend_from_slice(&32u16.to_le_bytes());
+                data_sec.extend_from_slice(&pid.to_le_bytes());
+                data_sec.extend_from_slice(&ppid.to_le_bytes());
+                data_sec.extend_from_slice(&tid.to_le_bytes());
+                data_sec.extend_from_slice(&ptid.to_le_bytes());
+                data_sec.extend_from_slice(&time.to_le_bytes());
+            }
+            PerfSidebandEvent::ContextSwitch {
+                is_out,
+                next_prev_pid,
+                next_prev_tid,
+            } => {
+                let misc = if *is_out {
+                    PERF_RECORD_MISC_SWITCH_OUT
+                } else {
+                    0
+                };
+                if let (Some(p), Some(t)) = (next_prev_pid, next_prev_tid) {
+                    data_sec.extend_from_slice(&PERF_RECORD_SWITCH_CPU_WIDE.to_le_bytes());
+                    data_sec.extend_from_slice(&misc.to_le_bytes());
+                    data_sec.extend_from_slice(&16u16.to_le_bytes());
+                    data_sec.extend_from_slice(&p.to_le_bytes());
+                    data_sec.extend_from_slice(&t.to_le_bytes());
+                } else {
+                    data_sec.extend_from_slice(&PERF_RECORD_SWITCH.to_le_bytes());
+                    data_sec.extend_from_slice(&misc.to_le_bytes());
+                    data_sec.extend_from_slice(&8u16.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    for (idx, &(cpu, tid, slice)) in aux_by_cpu.iter().enumerate() {
+        data_sec.extend_from_slice(&PERF_RECORD_AUXTRACE.to_le_bytes());
+        data_sec.extend_from_slice(&0u16.to_le_bytes());
+        data_sec.extend_from_slice(&48u16.to_le_bytes());
+        data_sec.extend_from_slice(&(slice.len() as u64).to_le_bytes());
+        data_sec.extend_from_slice(&0u64.to_le_bytes());
+        data_sec.extend_from_slice(&((idx as u64) + 1).to_le_bytes());
+        data_sec.extend_from_slice(&(idx as u32).to_le_bytes());
+        data_sec.extend_from_slice(&tid.to_le_bytes());
+        data_sec.extend_from_slice(&cpu.to_le_bytes());
+        data_sec.extend_from_slice(&0u32.to_le_bytes());
+        data_sec.extend_from_slice(slice);
+    }
+
+    let mut out = vec![0u8; 104];
+    out[0..8].copy_from_slice(b"PERFILE2");
+    out[8..16].copy_from_slice(&104u64.to_le_bytes());
+    out[16..24].copy_from_slice(&128u64.to_le_bytes());
+    out[40..48].copy_from_slice(&104u64.to_le_bytes());
+    out[48..56].copy_from_slice(&(data_sec.len() as u64).to_le_bytes());
     out.extend_from_slice(&data_sec);
     out
 }
@@ -1055,6 +1331,116 @@ impl TtdTrace {
             events,
         }
     }
+
+    /// Build a [`TtdTrace`] time-travel timeline from captured `zeus-probe` `ZEUSPRB1` ring events.
+    pub fn from_probe_events(
+        events: &[crate::probe::ProbeEventRecord],
+        architecture: Architecture,
+        trace_id: &str,
+    ) -> Self {
+        use crate::probe::ProbeEventKind;
+        let is_arm = matches!(architecture, Architecture::Arm64 | Architecture::Arm);
+        let arg_names: [&str; 8] = if is_arm {
+            ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
+        } else {
+            ["rdi", "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11"]
+        };
+        let ret_reg = if is_arm { "x0" } else { "rax" };
+        let pc_reg = if is_arm { "pc" } else { "rip" };
+        let mut last_regs_by_tid: BTreeMap<u64, BTreeMap<String, u64>> = BTreeMap::new();
+        let mut ttd_events = Vec::with_capacity(events.len());
+        let mut initial_regs = BTreeMap::new();
+
+        for (idx, ev) in events.iter().enumerate() {
+            let tid = if ev.tid == 0 { 1 } else { ev.tid };
+            let prev_regs = last_regs_by_tid.entry(tid).or_default();
+            let mut reg_deltas = BTreeMap::new();
+
+            let old_pc = prev_regs.get(pc_reg).copied().unwrap_or(0);
+            if old_pc != ev.pc || !prev_regs.contains_key(pc_reg) {
+                reg_deltas.insert(pc_reg.to_string(), (old_pc, ev.pc));
+                prev_regs.insert(pc_reg.to_string(), ev.pc);
+            }
+
+            match ev.event_kind {
+                ProbeEventKind::Enter | ProbeEventKind::IndirectCall | ProbeEventKind::Syscall => {
+                    for (slot, name) in arg_names.iter().enumerate() {
+                        let new_v = ev.args[slot];
+                        let old_v = prev_regs.get(*name).copied().unwrap_or(0);
+                        if old_v != new_v || (idx == 0 && new_v != 0) {
+                            reg_deltas.insert((*name).to_string(), (old_v, new_v));
+                            prev_regs.insert((*name).to_string(), new_v);
+                        }
+                    }
+                }
+                ProbeEventKind::Leave => {
+                    let old_v = prev_regs.get(ret_reg).copied().unwrap_or(0);
+                    reg_deltas.insert(ret_reg.to_string(), (old_v, ev.ret_val));
+                    prev_regs.insert(ret_reg.to_string(), ev.ret_val);
+                }
+                ProbeEventKind::HeapAlloc | ProbeEventKind::DecryptedBuffer => {
+                    let old_v = prev_regs.get(ret_reg).copied().unwrap_or(0);
+                    if ev.ret_val != 0 {
+                        reg_deltas.insert(ret_reg.to_string(), (old_v, ev.ret_val));
+                        prev_regs.insert(ret_reg.to_string(), ev.ret_val);
+                    }
+                }
+            }
+
+            if idx == 0 {
+                initial_regs.insert(pc_reg.to_string(), ev.pc);
+            }
+
+            let note = if !ev.payload.is_empty() {
+                Some(String::from_utf8_lossy(&ev.payload).into_owned())
+            } else {
+                Some(format!("{:?} hook_id={}", ev.event_kind, ev.hook_id))
+            };
+
+            let mut mem_reads = Vec::new();
+            let mut mem_writes = Vec::new();
+            if matches!(ev.event_kind, ProbeEventKind::DecryptedBuffer) && !ev.payload.is_empty() {
+                let addr = if ev.ret_val != 0 {
+                    ev.ret_val
+                } else {
+                    ev.args[0]
+                };
+                mem_writes.push(TtdMemWrite {
+                    addr,
+                    old_bytes: vec![0; ev.payload.len()],
+                    new_bytes: ev.payload.clone(),
+                });
+            } else if !ev.payload.is_empty() && ev.args[0] >= 0x10000 {
+                mem_reads.push(TtdMemRead {
+                    addr: ev.args[0],
+                    bytes: ev.payload.clone(),
+                });
+            }
+
+            ttd_events.push(TtdStepEvent {
+                seq: idx as u64,
+                tid,
+                pc: ev.pc,
+                reg_deltas,
+                mem_writes,
+                mem_reads,
+                indirect_target: if ev.indirect_target != 0 {
+                    Some(ev.indirect_target)
+                } else {
+                    None
+                },
+                note,
+            });
+        }
+
+        Self {
+            trace_id: trace_id.to_owned(),
+            architecture,
+            initial_regs,
+            initial_memory: BTreeMap::new(),
+            events: ttd_events,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1436,5 +1822,127 @@ mod tests {
         assert_eq!(parsed.mmaps.len(), 1);
         assert_eq!(parsed.mmaps[0].filename, "/tmp/victim");
         assert_eq!(parsed.aux_bytes, pt_sample);
+    }
+
+    #[test]
+    fn intel_pt_sdm_packets_multicpu_perf_and_probe_to_ttd() {
+        // CYC (0x03 | (0x15<<3) | exp=0 => 0xAB), MTC (0x59, 0x2A), TMA (0x02, 0x73, ctc=0x0102, 0, fc=0x0155),
+        // PIP (0x02, 0x43, raw=(0x1234_5000>>4)|1), VMCS (0x02, 0xC8, 0xABCD_0000>>12),
+        // MODE.TSX (0x99, 0x21), PTW 4B with FUP (0x02, 0x92, 0xDEAD_BEEF)
+        let mut pt = Vec::new();
+        pt.push(0x03 | (0x15 << 3)); // CYC value=0x15
+        pt.extend_from_slice(&[0x59, 0x2A]); // MTC ctc=0x2A
+        pt.extend_from_slice(&[0x02, 0x73, 0x02, 0x01, 0x00, 0x55, 0x01]); // TMA
+        let pip_raw = (0x0000_0012_3456_0000u64 >> 4) | 1;
+        pt.extend_from_slice(&[0x02, 0x43]);
+        pt.extend_from_slice(&pip_raw.to_le_bytes()[..6]);
+        let vmcs_raw = 0x0000_ABCD_EF00_0000u64 >> 12;
+        pt.extend_from_slice(&[0x02, 0xC8]);
+        pt.extend_from_slice(&vmcs_raw.to_le_bytes()[..5]);
+        pt.extend_from_slice(&[0x99, 0x21]); // MODE.TSX in_tx=true, tx_abort=false
+        pt.extend_from_slice(&[0x02, 0x92]);
+        pt.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+        let pkts = decode_intel_pt(&pt).unwrap();
+        assert_eq!(
+            pkts,
+            vec![
+                PtPacket::Cyc { value: 0x15 },
+                PtPacket::Mtc { ctc: 0x2A },
+                PtPacket::Tma {
+                    ctc: 0x0102,
+                    fast_counter: 0x0155
+                },
+                PtPacket::Pip {
+                    cr3: 0x0000_0012_3456_0000,
+                    non_root: true
+                },
+                PtPacket::Vmcs {
+                    pointer: 0x0000_ABCD_EF00_0000
+                },
+                PtPacket::ModeTsx {
+                    in_tx: true,
+                    tx_abort: false
+                },
+                PtPacket::Ptw {
+                    payload: 0xDEAD_BEEF,
+                    fup_on_ptw: true
+                },
+            ]
+        );
+
+        let pt_cpu0 = encode_intel_pt_sample(0x40_1000, &[true], 0);
+        let pt_cpu1 = encode_intel_pt_sample(0x40_2000, &[false], 0x40_3000);
+        let multi = build_synthetic_perf_data_multicpu(
+            &[PerfMmapRecord {
+                pid: 100,
+                tid: 101,
+                addr: 0x40_0000,
+                len: 0x20_000,
+                pgoff: 0,
+                filename: "/tmp/app".into(),
+            }],
+            &[(0, 101, &pt_cpu0), (1, 102, &pt_cpu1)],
+            &[
+                PerfSidebandEvent::Fork {
+                    pid: 100,
+                    ppid: 1,
+                    tid: 102,
+                    ptid: 101,
+                    time: 9000,
+                },
+                PerfSidebandEvent::ContextSwitch {
+                    is_out: true,
+                    next_prev_pid: Some(200),
+                    next_prev_tid: Some(201),
+                },
+            ],
+        );
+        let parsed = parse_perf_data_aux(&multi).unwrap();
+        assert_eq!(
+            parsed.aux_by_cpu.get(&0).map(Vec::as_slice),
+            Some(pt_cpu0.as_slice())
+        );
+        assert_eq!(
+            parsed.aux_by_cpu.get(&1).map(Vec::as_slice),
+            Some(pt_cpu1.as_slice())
+        );
+        assert_eq!(parsed.sideband_events.len(), 2);
+
+        let probe_events = vec![
+            crate::probe::ProbeEventRecord {
+                event_kind: crate::probe::ProbeEventKind::Enter,
+                seq: 1,
+                timestamp_ns: 10,
+                tid: 77,
+                hook_id: 0,
+                pc: 0x0001_0000_4000,
+                ret_addr: 0x0001_0000_1000,
+                indirect_target: 0,
+                ret_val: 0,
+                args: [11, 22, 0, 0, 0, 0, 0, 0],
+                payload: b"hook:fn_a".to_vec(),
+            },
+            crate::probe::ProbeEventRecord {
+                event_kind: crate::probe::ProbeEventKind::Leave,
+                seq: 2,
+                timestamp_ns: 20,
+                tid: 77,
+                hook_id: 0,
+                pc: 0x0001_0000_4000,
+                ret_addr: 0x0001_0000_1000,
+                indirect_target: 0,
+                ret_val: 99,
+                args: [0; 8],
+                payload: b"stealth_ret".to_vec(),
+            },
+        ];
+        let ttd = TtdTrace::from_probe_events(&probe_events, Architecture::Arm64, "probe-ttd");
+        let mut sess = TimeTravelSession::new(ttd);
+        assert_eq!(sess.continue_forward(&[]), 2);
+        assert_eq!(sess.registers().get("x0").copied(), Some(99));
+        sess.reverse_step().unwrap();
+        assert_eq!(sess.registers().get("x0").copied(), Some(11));
+        assert_eq!(sess.registers().get("x1").copied(), Some(22));
     }
 }

@@ -3,6 +3,8 @@
 //! (Android `adb` smart-socket port forwarding & Apple `usbmuxd` USB framing).
 
 use crate::gdb_rsp::{checksum, decode_packet, encode_packet, hex_decode, hex_encode};
+use crate::native::{NativeModuleInfo, NativeProcessHandle};
+use crate::probe::decode_probe_ring;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
@@ -223,6 +225,7 @@ pub struct StubTargetState {
     pub breakpoints: Vec<(u8, u64, u8)>,
     pub installed_probes: Vec<StubProbeInstall>,
     pub probe_events: VecDeque<StubProbeEvent>,
+    pub modules: Vec<NativeModuleInfo>,
     pub step_stride: u64,
     pub pc_offset: usize,
 }
@@ -257,6 +260,7 @@ impl StubTargetState {
             breakpoints: Vec::new(),
             installed_probes: Vec::new(),
             probe_events: VecDeque::new(),
+            modules: Vec::new(),
             step_stride: 4,
             pc_offset,
         }
@@ -445,10 +449,38 @@ pub fn handle_stub_packet(state: &mut StubTargetState, payload: &str) -> (String
             "version": env!("CARGO_PKG_VERSION"),
             "arch": state.arch,
             "threads": state.threads.len(),
+            "modules": state.modules.len(),
             "installed_probes": state.installed_probes.len(),
             "queued_events": state.probe_events.len(),
         });
         return (info.to_string(), false);
+    }
+    if payload == "qZeus.Modules" {
+        let json = serde_json::to_string(&state.modules).unwrap_or_else(|_| "[]".into());
+        return (json, false);
+    }
+    if let Some(shm_path) = payload.strip_prefix("qZeus.ProbeIngest:") {
+        let raw = match std::fs::read(shm_path.trim()) {
+            Ok(b) => b,
+            Err(e) => return (format!("E_IO:{e}"), false),
+        };
+        let snap = match decode_probe_ring(&raw) {
+            Ok(s) => s,
+            Err(e) => return (format!("E_RING:{e}"), false),
+        };
+        let mut count = 0usize;
+        for ev in snap.events {
+            state.probe_events.push_back(StubProbeEvent {
+                hook_id: ev.hook_id,
+                pc: ev.pc,
+                indirect_target: (ev.indirect_target != 0).then_some(ev.indirect_target),
+                args: ev.args.to_vec(),
+                ret_val: (ev.ret_val != 0).then_some(ev.ret_val),
+                note: String::from_utf8_lossy(&ev.payload).into_owned(),
+            });
+            count += 1;
+        }
+        return (format!("OK:{count}"), false);
     }
     if let Some(json_str) = payload.strip_prefix("qZeus.ProbeInstall:") {
         return match serde_json::from_str::<StubProbeInstall>(json_str) {
@@ -520,6 +552,60 @@ impl ZeusStubServer {
             addr,
             stop,
             handle: Some(handle),
+        })
+    }
+
+    /// Spawn a live-process RSP + `zeus-probe` bridge attached to a consent-gated [`NativeProcessHandle`].
+    pub fn spawn_live(bind_addr: &str, handle: NativeProcessHandle) -> Result<Self, String> {
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|e| format!("zeus-stub live bind {bind_addr} failed: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr failed: {e}"))?;
+        let _ = listener.set_nonblocking(true);
+
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        let mut state = StubTargetState::demo(arch, 0, Vec::new());
+        if let Ok(tids) = handle.threads() {
+            state.threads = tids.into_iter().map(u64::from).collect();
+            if let Some(&first) = state.threads.first() {
+                state.selected_thread = first;
+            }
+        }
+        if let Ok(mods) = handle.enumerate_modules() {
+            state.modules = mods;
+        }
+        if let Ok(regs) = handle.read_registers() {
+            state.registers = pack_live_stub_registers(arch, &regs.registers, regs.pc);
+        }
+
+        let live = Arc::new(Mutex::new((handle, state)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let thread_handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let ctx = Arc::clone(&live);
+                        let stop_conn = Arc::clone(&stop_bg);
+                        std::thread::spawn(move || serve_live_stub_client(stream, ctx, stop_conn));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            stop,
+            handle: Some(thread_handle),
         })
     }
 
@@ -614,6 +700,181 @@ fn serve_stub_client(
         }
     }
     let _ = checksum(b"");
+}
+
+fn pack_live_stub_registers(arch: &str, regs: &BTreeMap<String, u64>, pc: u64) -> Vec<u8> {
+    let names: [&str; 4] = if arch == "arm64" {
+        ["x0", "x1", "sp", "pc"]
+    } else {
+        ["rax", "rbx", "rsp", "rip"]
+    };
+    let mut out = Vec::with_capacity(32);
+    for (idx, name) in names.into_iter().enumerate() {
+        let val = if idx == 3 {
+            regs.get(name).copied().unwrap_or(pc)
+        } else {
+            regs.get(name).copied().unwrap_or(0)
+        };
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    out
+}
+
+fn handle_live_stub_packet(
+    proc_handle: &mut NativeProcessHandle,
+    state: &mut StubTargetState,
+    payload: &str,
+) -> (String, bool) {
+    if payload == "g" {
+        if let Ok(regs) = proc_handle.read_registers() {
+            state.registers = pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
+        }
+        return (hex_encode(&state.registers), false);
+    }
+    if payload == "qfThreadInfo" {
+        if let Ok(tids) = proc_handle.threads() {
+            state.threads = tids.into_iter().map(u64::from).collect();
+        }
+        let ids: Vec<String> = state.threads.iter().map(|t| format!("{t:x}")).collect();
+        return (format!("m{}", ids.join(",")), false);
+    }
+    if let Some(rest) = payload.strip_prefix('m')
+        && let Some((addr_s, len_s)) = rest.split_once(',')
+        && let (Ok(addr), Ok(len)) = (
+            u64::from_str_radix(addr_s, 16),
+            usize::from_str_radix(len_s, 16),
+        )
+    {
+        return match proc_handle.read_memory(addr, len.min(65536)) {
+            Ok(bytes) => (hex_encode(&bytes), false),
+            Err(_) => ("E05".into(), false),
+        };
+    }
+    if let Some(rest) = payload.strip_prefix('M')
+        && let Some((hdr, data_hex)) = rest.split_once(':')
+        && let Some((addr_s, _)) = hdr.split_once(',')
+        && let (Ok(addr), Ok(bytes)) = (u64::from_str_radix(addr_s, 16), hex_decode(data_hex))
+    {
+        return match proc_handle.write_memory(addr, &bytes) {
+            Ok(()) => ("OK".into(), false),
+            Err(_) => ("E05".into(), false),
+        };
+    }
+    if let Some(rest) = payload.strip_prefix("Z0,")
+        && let Some((addr_s, _)) = rest.split_once(',')
+        && let Ok(addr) = u64::from_str_radix(addr_s, 16)
+    {
+        return match proc_handle.set_software_breakpoint(addr) {
+            Ok(()) => ("OK".into(), false),
+            Err(_) => ("E05".into(), false),
+        };
+    }
+    if let Some(rest) = payload.strip_prefix("z0,")
+        && let Some((addr_s, _)) = rest.split_once(',')
+        && let Ok(addr) = u64::from_str_radix(addr_s, 16)
+    {
+        return match proc_handle.remove_software_breakpoint(addr) {
+            Ok(()) => ("OK".into(), false),
+            Err(_) => ("E05".into(), false),
+        };
+    }
+    if payload == "s" {
+        return match proc_handle.single_step() {
+            Ok(regs) => {
+                state.registers = pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
+                ("S05".into(), false)
+            }
+            Err(_) => ("E05".into(), false),
+        };
+    }
+    if payload == "c" {
+        return match proc_handle.resume() {
+            Ok(()) => ("S05".into(), false),
+            Err(_) => ("E05".into(), false),
+        };
+    }
+    if payload == "qZeus.Modules"
+        && let Ok(mods) = proc_handle.enumerate_modules()
+    {
+        state.modules = mods;
+    }
+    handle_stub_packet(state, payload)
+}
+
+fn serve_live_stub_client(
+    mut stream: TcpStream,
+    live: Arc<Mutex<(NativeProcessHandle, StubTargetState)>>,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut no_ack = false;
+    while !stop.load(Ordering::Relaxed) {
+        let mut b = [0u8; 1];
+        match stream.read_exact(&mut b) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+        if b[0] == 0x03 {
+            let pkt = encode_packet("S02");
+            let _ = stream.write_all(&pkt);
+            let _ = stream.flush();
+            continue;
+        }
+        if b[0] != b'$' {
+            continue;
+        }
+        let mut raw = vec![b'$'];
+        loop {
+            if stream.read_exact(&mut b).is_err() {
+                return;
+            }
+            raw.push(b[0]);
+            if b[0] == b'#' || raw.len() > 2 * 1024 * 1024 {
+                break;
+            }
+        }
+        if raw.last().copied() != Some(b'#') {
+            return;
+        }
+        let mut csum = [0u8; 2];
+        if stream.read_exact(&mut csum).is_err() {
+            return;
+        }
+        raw.extend_from_slice(&csum);
+        let Ok(payload) = decode_packet(&raw) else {
+            if !no_ack {
+                let _ = stream.write_all(b"-");
+            }
+            continue;
+        };
+        if !no_ack {
+            let _ = stream.write_all(b"+");
+        }
+        let (reply, should_close) = {
+            let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
+            let (ref mut proc_handle, ref mut state) = *guard;
+            handle_live_stub_packet(proc_handle, state, &payload)
+        };
+        if payload == "QStartNoAckMode" && reply == "OK" {
+            no_ack = true;
+        }
+        let pkt = encode_packet(&reply);
+        if stream.write_all(&pkt).is_err() {
+            break;
+        }
+        let _ = stream.flush();
+        if should_close {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]

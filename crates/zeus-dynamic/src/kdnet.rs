@@ -237,10 +237,29 @@ impl KdNetKey {
         raw.copy_from_slice(&digest);
         Ok(Self { raw })
     }
+
+    /// Parse Microsoft's native WinDbg `-k net:...,key=w.x.y.z` 256-bit key directly
+    /// from four base-36 `u64` segments stored little-endian across bytes `0..32`.
+    pub fn from_microsoft_base36(spec: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = spec.trim().split('.').collect();
+        if parts.len() != 4 {
+            return Err("KDNet key must have 4 dot-separated base-36 segments (w.x.y.z).".into());
+        }
+        let mut raw = [0u8; 32];
+        for (idx, p) in parts.into_iter().enumerate() {
+            let val = u64::from_str_radix(p, 36)
+                .map_err(|e| format!("Invalid base-36 KDNet key segment '{p}': {e}"))?;
+            raw[idx * 8..(idx + 1) * 8].copy_from_slice(&val.to_le_bytes());
+        }
+        Ok(Self { raw })
+    }
 }
 
 pub const KDNET_MAGIC: u32 = 0x5444_4B32; // "2KDT"
+pub const KDNET_V2_MAGIC: u32 = 0x5444_4E4B; // "KNDT"
 pub const KDNET_VERSION: u16 = 2;
+pub const KDNET_V2_HEADER_LEN: usize = 11;
+pub const KDNET_V2_MANIPULATE_LEN: usize = 56;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[repr(u16)]
@@ -317,6 +336,113 @@ impl KdManipulateState {
             data,
         })
     }
+
+    /// Encode using the 56-byte WDK `DBGKD_MANIPULATE_STATE64` wire layout.
+    pub fn encode_v2(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(KDNET_V2_MANIPULATE_LEN + self.data.len());
+        out.extend_from_slice(&u32::from(self.api as u16).to_le_bytes());
+        out.extend_from_slice(&6u16.to_le_bytes()); // ProcessorLevel (x64)
+        out.extend_from_slice(&self.processor.to_le_bytes());
+        out.extend_from_slice(&self.status.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // ReturnStatus padding / WaitStateChange pad
+        out.extend_from_slice(&self.target_address.to_le_bytes());
+        out.extend_from_slice(&self.byte_count.to_le_bytes());
+        out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[0u8; 24]); // Remainder of 56-byte union
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    /// Decode a 56-byte WDK `DBGKD_MANIPULATE_STATE64` payload.
+    pub fn decode_v2(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() < KDNET_V2_MANIPULATE_LEN {
+            return Err("KDNet v2 DbgKdManipulateState64 shorter than 56 bytes".into());
+        }
+        let api_u32 = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let api = KdApiNumber::from_u16((api_u32 & 0xFFFF) as u16)?;
+        let processor = u16::from_le_bytes(raw[6..8].try_into().unwrap());
+        let status = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let target_address = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let byte_count = u32::from_le_bytes(raw[24..28].try_into().unwrap());
+        let data_len = u32::from_le_bytes(raw[28..32].try_into().unwrap()) as usize;
+        let data = raw
+            .get(KDNET_V2_MANIPULATE_LEN..KDNET_V2_MANIPULATE_LEN.saturating_add(data_len))
+            .ok_or("KDNet v2 manipulate payload truncated")?
+            .to_vec();
+        Ok(Self {
+            api,
+            processor,
+            target_address,
+            byte_count,
+            status,
+            data,
+        })
+    }
+}
+
+/// Encode & AES-256-GCM encrypt a Microsoft KDNet v2 (`KNDT` 11-byte header + 56-byte body) packet.
+pub fn encode_kdnet_v2_packet(
+    key: &KdNetKey,
+    seq_no: u32,
+    packet_type: u8,
+    direction: u8,
+    body: &KdManipulateState,
+) -> Vec<u8> {
+    let mut header = [0u8; KDNET_V2_HEADER_LEN];
+    header[0..4].copy_from_slice(&KDNET_V2_MAGIC.to_le_bytes());
+    header[4] = KDNET_VERSION as u8;
+    header[5] = packet_type;
+    header[6] = direction;
+    header[7..11].copy_from_slice(&seq_no.to_le_bytes());
+
+    let mut nonce = [0u8; 12];
+    nonce[0..4].copy_from_slice(&seq_no.to_le_bytes());
+    nonce[4] = direction;
+    nonce[5] = packet_type;
+    nonce[6] = header[4];
+
+    let pt = body.encode_v2();
+    let (ct, tag) = aes256_gcm_encrypt(&key.raw, &nonce, &header, &pt);
+    let mut pkt = Vec::with_capacity(KDNET_V2_HEADER_LEN + ct.len() + 16);
+    pkt.extend_from_slice(&header);
+    pkt.extend_from_slice(&ct);
+    pkt.extend_from_slice(&tag);
+    pkt
+}
+
+/// Verify AES-256-GCM tag and decode a Microsoft KDNet v2 (`KNDT` 11-byte header) packet.
+pub fn decode_kdnet_v2_packet(
+    key: &KdNetKey,
+    raw: &[u8],
+) -> Result<(u32, u8, u8, KdManipulateState), String> {
+    if raw.len() < KDNET_V2_HEADER_LEN + KDNET_V2_MANIPULATE_LEN + 16 {
+        return Err("KDNet v2 packet shorter than minimum 83 bytes".into());
+    }
+    if u32::from_le_bytes(raw[0..4].try_into().unwrap()) != KDNET_V2_MAGIC {
+        return Err("Invalid KDNet v2 KNDT magic".into());
+    }
+    let version = raw[4];
+    let packet_type = raw[5];
+    let direction = raw[6];
+    let seq_no = u32::from_le_bytes(raw[7..11].try_into().unwrap());
+
+    let mut nonce = [0u8; 12];
+    nonce[0..4].copy_from_slice(&seq_no.to_le_bytes());
+    nonce[4] = direction;
+    nonce[5] = packet_type;
+    nonce[6] = version;
+
+    let ct_end = raw.len() - 16;
+    let tag: [u8; 16] = raw[ct_end..].try_into().unwrap();
+    let pt = aes256_gcm_decrypt(
+        &key.raw,
+        &nonce,
+        &raw[..KDNET_V2_HEADER_LEN],
+        &raw[KDNET_V2_HEADER_LEN..ct_end],
+        &tag,
+    )?;
+    let body = KdManipulateState::decode_v2(&pt)?;
+    Ok((seq_no, packet_type, direction, body))
 }
 
 /// Encode & AES-256-GCM encrypt a KDNet UDP packet.
@@ -372,6 +498,7 @@ pub struct KdNetClient {
     remote: SocketAddr,
     key: KdNetKey,
     next_seq: u32,
+    protocol_v2: bool,
 }
 
 impl KdNetClient {
@@ -386,10 +513,25 @@ impl KdNetClient {
             remote,
             key,
             next_seq: 1,
+            protocol_v2: false,
         })
     }
 
+    /// Connect using Microsoft KDNet v2 (`KNDT` 11-byte header + 56-byte `DbgKdManipulateState64`).
+    pub fn connect_v2(
+        remote: SocketAddr,
+        key: KdNetKey,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut client = Self::connect(remote, key, timeout)?;
+        client.protocol_v2 = true;
+        Ok(client)
+    }
+
     pub fn exchange(&mut self, req: &KdManipulateState) -> Result<KdManipulateState, String> {
+        if self.protocol_v2 {
+            return self.exchange_v2(req);
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let pkt = encode_kdnet_packet(&self.key, seq, 0, req);
@@ -402,6 +544,22 @@ impl KdNetClient {
             .recv_from(&mut buf)
             .map_err(|e| format!("KDNet recv_from failed: {e}"))?;
         let (_, _, body) = decode_kdnet_packet(&self.key, &buf[..n])?;
+        Ok(body)
+    }
+
+    pub fn exchange_v2(&mut self, req: &KdManipulateState) -> Result<KdManipulateState, String> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let pkt = encode_kdnet_v2_packet(&self.key, seq, 0, 0, req);
+        self.socket
+            .send_to(&pkt, self.remote)
+            .map_err(|e| format!("KDNet v2 send_to failed: {e}"))?;
+        let mut buf = vec![0u8; 16_384];
+        let (n, _) = self
+            .socket
+            .recv_from(&mut buf)
+            .map_err(|e| format!("KDNet v2 recv_from failed: {e}"))?;
+        let (_, _, _, body) = decode_kdnet_v2_packet(&self.key, &buf[..n])?;
         Ok(body)
     }
 }
@@ -557,5 +715,19 @@ mod tests {
         assert_eq!(dec, req);
         wire[30] ^= 0xFF;
         assert!(decode_kdnet_packet(&kd_key, &wire).is_err());
+
+        // Microsoft KDNet v2 (11-byte header + 56-byte DbgKdManipulateState64)
+        let ms_key = KdNetKey::from_microsoft_base36("1a2b.3c4d.5e6f.7g8h").unwrap();
+        assert_eq!(
+            &ms_key.raw[0..8],
+            &u64::from_str_radix("1a2b", 36).unwrap().to_le_bytes()
+        );
+        let mut v2_wire = encode_kdnet_v2_packet(&ms_key, 42, 0, 1, &req);
+        assert_eq!(&v2_wire[0..4], b"KNDT");
+        let (v2_seq, v2_type, v2_dir, v2_dec) = decode_kdnet_v2_packet(&ms_key, &v2_wire).unwrap();
+        assert_eq!((v2_seq, v2_type, v2_dir), (42, 0, 1));
+        assert_eq!(v2_dec, req);
+        v2_wire[KDNET_V2_HEADER_LEN + 4] ^= 0x40;
+        assert!(decode_kdnet_v2_packet(&ms_key, &v2_wire).is_err());
     }
 }

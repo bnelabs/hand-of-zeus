@@ -87,6 +87,16 @@ impl DumpDebugSession {
         ))
     }
 
+    /// Deobfuscate `KDDEBUGGER_DATA64` (`KDBG`) from a Windows kernel crash dump.
+    pub fn deobfuscate_kdbg(
+        &mut self,
+        ki_wait_never: u64,
+        ki_wait_always: u64,
+    ) -> Result<zeus_formats::minidump::KdbgInfo, String> {
+        self.dump
+            .deobfuscate_kdbg(&self.bytes, ki_wait_never, ki_wait_always)
+    }
+
     /// Project the dump's mapped code & data regions into a live [`Analysis`] ready for decompilation & mounting.
     pub fn build_analysis(&self) -> Result<Analysis, String> {
         let (image, layout) = self.dump.to_layout(&self.bytes);

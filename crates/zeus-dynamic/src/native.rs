@@ -246,6 +246,16 @@ pub struct NativePlatformInfo {
     pub supported_targets: &'static [&'static str],
 }
 
+/// Live loaded executable/shared-library module discovered in an attached OS process.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NativeModuleInfo {
+    pub name: String,
+    pub path: String,
+    pub base_address: u64,
+    pub size: u64,
+    pub slide: i64,
+}
+
 pub fn native_platform_info() -> NativePlatformInfo {
     #[cfg(target_os = "macos")]
     let backend = "Mach Exception Ports + task_for_pid + ARM/x86 DebugState (pure-Rust mach2)";
@@ -2544,6 +2554,209 @@ impl NativeProcessHandle {
         }
     }
 
+    /// Single-step over a software breakpoint at `addr` (temporarily restoring original bytes).
+    pub fn step_over_breakpoint(&mut self, addr: u64) -> Result<CpuState, String> {
+        let had_bp = self.breakpoints.contains_key(&addr);
+        if had_bp {
+            self.remove_software_breakpoint(addr)?;
+        }
+        let res = self.single_step();
+        if had_bp {
+            let _ = self.set_software_breakpoint(addr);
+        }
+        res
+    }
+
+    /// Enumerate loaded executable images / shared libraries (and live ASLR slides on macOS)
+    /// inside the attached native process.
+    pub fn enumerate_modules(&self) -> Result<Vec<NativeModuleInfo>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            use mach2::kern_return::KERN_SUCCESS;
+            use mach2::task::task_info;
+            use mach2::task_info::{TASK_DYLD_INFO, TASK_DYLD_INFO_COUNT, task_dyld_info};
+
+            let mut info = task_dyld_info::default();
+            let mut count = TASK_DYLD_INFO_COUNT;
+            let kr = unsafe {
+                task_info(
+                    self.task_port,
+                    TASK_DYLD_INFO,
+                    (&mut info as *mut task_dyld_info).cast(),
+                    &mut count,
+                )
+            };
+            if kr != KERN_SUCCESS {
+                return Err(format!(
+                    "task_info(TASK_DYLD_INFO) failed (kern_return={kr})"
+                ));
+            }
+            if info.all_image_info_addr == 0 {
+                return Ok(Vec::new());
+            }
+            let hdr = self.read_memory(info.all_image_info_addr, 16)?;
+            if hdr.len() < 16 {
+                return Err("Truncated dyld_all_image_infos".into());
+            }
+            let img_count = (u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize).min(512);
+            let array_addr = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            if img_count == 0 || array_addr == 0 {
+                return Ok(Vec::new());
+            }
+            let arr_bytes = self.read_memory(array_addr, img_count * 24)?;
+            let mut out = Vec::with_capacity(img_count);
+            for entry in arr_bytes.as_chunks::<24>().0 {
+                let load_addr = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+                let path_ptr = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+                let path = if path_ptr != 0 {
+                    self.read_memory(path_ptr, 512)
+                        .ok()
+                        .map(|buf| {
+                            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                            String::from_utf8_lossy(&buf[..nul]).into_owned()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                let (size, slide) = self.inspect_live_macho_text(load_addr).unwrap_or((0, 0));
+                out.push(NativeModuleInfo {
+                    name,
+                    path,
+                    base_address: load_addr,
+                    size,
+                    slide,
+                });
+            }
+            Ok(out)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let maps = std::fs::read_to_string(format!("/proc/{}/maps", self.pid))
+                .map_err(|e| format!("Failed reading /proc/{}/maps: {e}", self.pid))?;
+            let mut by_path: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+            for line in maps.lines() {
+                let mut cols = line.split_whitespace();
+                let Some(range) = cols.next() else { continue };
+                let Some((start_s, end_s)) = range.split_once('-') else {
+                    continue;
+                };
+                let (Ok(start), Ok(end)) = (
+                    u64::from_str_radix(start_s, 16),
+                    u64::from_str_radix(end_s, 16),
+                ) else {
+                    continue;
+                };
+                let _perms = cols.next();
+                let _off = cols.next();
+                let _dev = cols.next();
+                let _inode = cols.next();
+                let path = cols.collect::<Vec<_>>().join(" ");
+                if path.is_empty() || path.starts_with('[') {
+                    continue;
+                }
+                by_path
+                    .entry(path)
+                    .and_modify(|(min_a, max_a)| {
+                        *min_a = (*min_a).min(start);
+                        *max_a = (*max_a).max(end);
+                    })
+                    .or_insert((start, end));
+            }
+            Ok(by_path
+                .into_iter()
+                .map(|(path, (base, end))| NativeModuleInfo {
+                    name: path.rsplit('/').next().unwrap_or(&path).to_owned(),
+                    path,
+                    base_address: base,
+                    size: end.saturating_sub(base),
+                    slide: 0,
+                })
+                .collect())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW,
+                TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+            };
+            let snap = unsafe {
+                CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, self.pid)
+            };
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return Err(format!(
+                    "CreateToolhelp32Snapshot(MODULE, {}) failed",
+                    self.pid
+                ));
+            }
+            let mut me = MODULEENTRY32W {
+                dwSize: core::mem::size_of::<MODULEENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            if unsafe { Module32FirstW(snap, &mut me) } != 0 {
+                loop {
+                    let mod_end = me
+                        .szModule
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(me.szModule.len());
+                    let path_end = me
+                        .szExePath
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(me.szExePath.len());
+                    out.push(NativeModuleInfo {
+                        name: String::from_utf16_lossy(&me.szModule[..mod_end]),
+                        path: String::from_utf16_lossy(&me.szExePath[..path_end]),
+                        base_address: me.modBaseAddr as u64,
+                        size: u64::from(me.modBaseSize),
+                        slide: 0,
+                    });
+                    if unsafe { Module32NextW(snap, &mut me) } == 0 {
+                        break;
+                    }
+                }
+            }
+            unsafe { CloseHandle(snap) };
+            Ok(out)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn inspect_live_macho_text(&self, load_addr: u64) -> Option<(u64, i64)> {
+        let hdr = self.read_memory(load_addr, 4096).ok()?;
+        if hdr.len() < 32 || u32::from_le_bytes(hdr[0..4].try_into().ok()?) != 0xFEED_FACF {
+            return None;
+        }
+        let ncmds = u32::from_le_bytes(hdr[16..20].try_into().ok()?) as usize;
+        let mut off = 32usize;
+        for _ in 0..ncmds.min(64) {
+            if off + 8 > hdr.len() {
+                break;
+            }
+            let cmd = u32::from_le_bytes(hdr[off..off + 4].try_into().ok()?);
+            let cmdsize = u32::from_le_bytes(hdr[off + 4..off + 8].try_into().ok()?) as usize;
+            if cmdsize < 8 || off + cmdsize > hdr.len() {
+                break;
+            }
+            if cmd == 0x19 && cmdsize >= 56 && hdr[off + 8..off + 24].starts_with(b"__TEXT\0") {
+                let vmaddr = u64::from_le_bytes(hdr[off + 24..off + 32].try_into().ok()?);
+                let vmsize = u64::from_le_bytes(hdr[off + 32..off + 40].try_into().ok()?);
+                let slide = load_addr.wrapping_sub(vmaddr) as i64;
+                return Some((vmsize, slide));
+            }
+            off += cmdsize;
+        }
+        None
+    }
+
     /// Reconstruct call stack frames from the attached process using its live registers & stack memory.
     pub fn backtrace(&self, analysis: Option<&Analysis>) -> Result<Vec<StackFrame>, String> {
         let state = self.read_registers()?;
@@ -2715,6 +2928,8 @@ mod tests {
                 assert!(!threads.is_empty());
                 let regs = handle.read_registers().unwrap();
                 assert!(!regs.registers.is_empty());
+                let mods = handle.enumerate_modules().unwrap();
+                assert!(!mods.is_empty());
                 let frames = handle.backtrace(None).unwrap();
                 assert!(!frames.is_empty());
                 let ptr = marker.as_ptr() as u64;

@@ -944,28 +944,31 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_debug_dump",
-            "Inspect, read virtual/physical memory, recover PEB/TEB/threads, backtrace, and mount Windows Minidump (.dmp) and Kernel Crash Dump (PAGEDU64) files offline.",
+            "Inspect, read virtual/physical memory, recover PEB/TEB/threads, deobfuscate KDBG, backtrace, and mount Windows Minidump (.dmp) and Kernel Crash Dump (PAGEDU64 / FDMPDUMP) files offline.",
             json!({
-                "action": {"enum": ["inspect", "mount", "read_memory", "threads", "backtrace", "peb_teb"]},
+                "action": {"enum": ["inspect", "mount", "read_memory", "threads", "backtrace", "peb_teb", "kdbg_deobfuscate"]},
                 "path": {"type": "string"},
                 "thread_id": {"type": "integer", "minimum": 0},
                 "address": {"type": "string"},
-                "length": {"type": "integer", "minimum": 1, "maximum": 65536}
+                "length": {"type": "integer", "minimum": 1, "maximum": 65536},
+                "ki_wait_never": {"type": "string"},
+                "ki_wait_always": {"type": "string"}
             }),
             &["action"],
             false,
         ),
         tool(
             "zeus_probe",
-            "Compile stealth dynamic instrumentation plans (Rhai/Wasm, ARM64/x86_64 relocating detours, zero-.text-patch HW-BP hooks), ingest lock-free ZEUSPRB1 shared-memory ring buffers into static analysis feedback, check consent gates, and query remote zeus-stub targets.",
+            "Compile stealth dynamic instrumentation plans (Rhai/Wasm, ARM64/x86_64 relocating detours, zero-.text-patch HW-BP hooks), export the live C probe runtime (libzeus_probe), ingest lock-free ZEUSPRB1 shared-memory ring buffers into static analysis feedback, check consent gates, and query remote zeus-stub targets.",
             json!({
-                "action": {"enum": ["compile_plan", "ingest_ring", "apply_feedback", "feedback_status", "live_attach_check", "stub_query"]},
+                "action": {"enum": ["compile_plan", "ingest_ring", "apply_feedback", "feedback_status", "live_attach_check", "stub_query", "export_runtime_c"]},
                 "script": {"type": "string"},
                 "specs": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
                 "arch": {"type": "string"},
                 "trampoline_base": {"type": "string"},
                 "wasm_filter_wat": {"type": "string"},
                 "path": {"type": "string"},
+                "output": {"type": "string"},
                 "hex": {"type": "string"},
                 "events": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
                 "apply": {"type": "boolean", "default": true},
@@ -973,17 +976,21 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "explicit_user_consent": {"type": "boolean", "default": false},
                 "host_port": {"type": "string"},
                 "install_hook": {"type": "object", "additionalProperties": true},
-                "drain": {"type": "boolean", "default": false}
+                "drain": {"type": "boolean", "default": false},
+                "query_modules": {"type": "boolean", "default": false},
+                "ingest_shm_path": {"type": "string"}
             }),
             &["action"],
             false,
         ),
         tool(
             "zeus_ttd",
-            "Decode Intel PT & ARM CoreSight ETMv4 traces, run deterministic Time-Travel Debugging (step, reverse_step, continue, reverse_continue, seek, watch_history), and control QEMU QMP / Windows KDNet-EXDI targets.",
+            "Decode Intel PT, Linux perf.data (PERFILE2) AUX, and ARM CoreSight ETMv4 traces, run deterministic Time-Travel Debugging (step, reverse_step, continue, reverse_continue, seek, watch_history), and control QEMU QMP (TCP/unix) / Windows KDNet-EXDI (v1/ms_v2) targets.",
             json!({
-                "action": {"enum": ["decode_pt", "decode_coresight", "load", "step", "reverse_step", "continue", "reverse_continue", "seek", "watch_history", "query_state", "hypervisor_qmp", "kdnet_probe"]},
+                "action": {"enum": ["decode_pt", "decode_coresight", "decode_perf_data", "load", "step", "reverse_step", "continue", "reverse_continue", "seek", "watch_history", "query_state", "hypervisor_qmp", "kdnet_probe"]},
                 "path": {"type": "string"},
+                "output_path": {"type": "string"},
+                "aux_format": {"type": "string"},
                 "hex": {"type": "string"},
                 "trace": {"type": "object", "additionalProperties": true},
                 "trace_id": {"type": "string"},
@@ -999,7 +1006,8 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "snapshot_name": {"type": "string"},
                 "hmp_command": {"type": "string"},
                 "kdnet_key": {"type": "string"},
-                "kdnet_op": {"type": "string"}
+                "kdnet_op": {"type": "string"},
+                "protocol": {"type": "string"}
             }),
             &["action"],
             false,

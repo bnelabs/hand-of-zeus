@@ -1,4 +1,5 @@
 use std::process::ExitCode;
+use zeus_dynamic::NativeProcessHandle;
 use zeus_dynamic::remote_stub::{StubTargetState, ZeusStubServer};
 
 fn main() -> ExitCode {
@@ -6,10 +7,33 @@ fn main() -> ExitCode {
     let mut listen = "127.0.0.1:23456".to_owned();
     let mut arch = std::env::consts::ARCH.to_owned();
     let mut self_test = false;
+    let mut attach_pid: Option<u32> = None;
+    let mut spawn_path: Option<String> = None;
+    let mut spawn_args: Vec<String> = Vec::new();
+    let mut explicit_consent = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--self-test" => self_test = true,
+            "--consent" => explicit_consent = true,
+            "--attach" => {
+                if let Some(v) = args.next()
+                    && let Ok(pid) = v.parse::<u32>()
+                {
+                    attach_pid = Some(pid);
+                } else {
+                    eprintln!("--attach requires numeric <pid>");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--spawn" => {
+                if let Some(v) = args.next() {
+                    spawn_path = Some(v);
+                } else {
+                    eprintln!("--spawn requires <path>");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--listen" => {
                 if let Some(v) = args.next() {
                     listen = v;
@@ -20,14 +44,52 @@ fn main() -> ExitCode {
                     arch = v;
                 }
             }
+            "--" => {
+                spawn_args.extend(args);
+                break;
+            }
             "-h" | "--help" => {
                 println!(
-                    "zeus-stub [--listen 127.0.0.1:23456] [--arch arm64|x86_64] [--self-test]"
+                    "zeus-stub [--listen 127.0.0.1:23456] [--arch arm64|x86_64] [--self-test] [--attach <pid> --consent] [--spawn <path> --consent [-- args...]]"
                 );
                 return ExitCode::SUCCESS;
             }
             other => {
                 eprintln!("Unknown argument: {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(pid) = attach_pid {
+        match NativeProcessHandle::attach(pid, explicit_consent)
+            .and_then(|h| ZeusStubServer::spawn_live(&listen, h))
+        {
+            Ok(srv) => {
+                println!("zeus-stub live-attached pid {pid} on {}", srv.addr);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            }
+            Err(e) => {
+                eprintln!("zeus-stub live attach failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(path) = spawn_path {
+        match NativeProcessHandle::spawn_traced(&path, &spawn_args, explicit_consent)
+            .and_then(|h| ZeusStubServer::spawn_live(&listen, h))
+        {
+            Ok(srv) => {
+                println!("zeus-stub live-spawned {path} on {}", srv.addr);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            }
+            Err(e) => {
+                eprintln!("zeus-stub live spawn failed: {e}");
                 return ExitCode::FAILURE;
             }
         }

@@ -4398,6 +4398,10 @@ pub(crate) struct DebugDumpArgs {
     pub address: Option<String>,
     #[serde(default)]
     pub length: Option<usize>,
+    #[serde(default)]
+    pub ki_wait_never: Option<String>,
+    #[serde(default)]
+    pub ki_wait_always: Option<String>,
 }
 
 pub(crate) fn run_debug_dump(
@@ -4422,8 +4426,28 @@ pub(crate) fn run_debug_dump(
         *dump_session = Some(session);
     }
     let session = dump_session
-        .as_ref()
+        .as_mut()
         .ok_or("Provide `path` to a Windows Minidump (.dmp) or Kernel Crash Dump (PAGEDU64).")?;
+    if args.action == "kdbg_deobfuscate" {
+        let never = args
+            .ki_wait_never
+            .as_deref()
+            .map(evidence::address)
+            .transpose()?
+            .unwrap_or(0);
+        let always = args
+            .ki_wait_always
+            .as_deref()
+            .map(evidence::address)
+            .transpose()?
+            .unwrap_or(0);
+        let info = session.deobfuscate_kdbg(never, always)?;
+        return Ok(json!({
+            "action": "kdbg_deobfuscate",
+            "kdbg": info,
+            "kernel": session.dump().kernel,
+        }));
+    }
     let dump = session.dump();
     match args.action.as_str() {
         "inspect" => Ok(json!({
@@ -4435,6 +4459,8 @@ pub(crate) fn run_debug_dump(
             "threads_count": dump.threads.len(),
             "exception": dump.exception,
             "kernel": dump.kernel,
+            "bitmap": dump.bitmap,
+            "kdbg": dump.kdbg,
             "memory_ranges_count": dump.memory_ranges.len(),
             "physical_runs_count": dump.physical_runs.len(),
             "peb_teb_count": dump.peb_teb.len(),
@@ -4505,7 +4531,7 @@ pub(crate) fn run_debug_dump(
             }))
         }
         other => Err(format!(
-            "Unknown zeus_debug_dump action '{other}'. Use 'inspect', 'mount', 'read_memory', 'threads', 'backtrace', or 'peb_teb'."
+            "Unknown zeus_debug_dump action '{other}'. Use 'inspect', 'mount', 'read_memory', 'threads', 'backtrace', 'peb_teb', or 'kdbg_deobfuscate'."
         )),
     }
 }
@@ -4527,6 +4553,8 @@ pub(crate) struct ProbeArgs {
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
     pub hex: Option<String>,
     #[serde(default)]
     pub events: Option<Vec<zeus_dynamic::ProbeEventRecord>>,
@@ -4542,6 +4570,10 @@ pub(crate) struct ProbeArgs {
     pub install_hook: Option<zeus_dynamic::StubProbeInstall>,
     #[serde(default)]
     pub drain: Option<bool>,
+    #[serde(default)]
+    pub query_modules: Option<bool>,
+    #[serde(default)]
+    pub ingest_shm_path: Option<String>,
 }
 
 fn merge_dynamic_feedback(
@@ -4709,6 +4741,17 @@ pub(crate) fn run_probe(
             let supported = client.query_supported().unwrap_or_default();
             let info_raw = client.command("qZeus.Info")?;
             let info: Value = serde_json::from_str(&info_raw).unwrap_or(Value::String(info_raw));
+            let modules = if args.query_modules.unwrap_or(false) {
+                let raw = client.command("qZeus.Modules")?;
+                serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw))
+            } else {
+                Value::Null
+            };
+            let ingest_reply = if let Some(shm) = args.ingest_shm_path.as_deref() {
+                Some(client.command(&format!("qZeus.ProbeIngest:{}", shm.trim()))?)
+            } else {
+                None
+            };
             let install_reply = if let Some(inst) = args.install_hook {
                 let payload = format!(
                     "qZeus.ProbeInstall:{}",
@@ -4730,12 +4773,27 @@ pub(crate) fn run_probe(
                 "host_port": ep,
                 "supported": supported,
                 "info": info,
+                "modules": modules,
+                "ingest_reply": ingest_reply,
                 "install_reply": install_reply,
                 "drained_events": drained,
             }))
         }
+        "export_runtime_c" => {
+            let src = zeus_dynamic::probe_runtime_c_source();
+            if let Some(out_path) = args.output.as_deref() {
+                std::fs::write(out_path, src)
+                    .map_err(|e| format!("Failed to write probe C runtime to {out_path}: {e}"))?;
+            }
+            Ok(json!({
+                "action": "export_runtime_c",
+                "bytes": src.len(),
+                "output": args.output,
+                "source": src,
+            }))
+        }
         other => Err(format!(
-            "Unknown zeus_probe action '{other}'. Use 'compile_plan', 'ingest_ring', 'apply_feedback', 'feedback_status', 'live_attach_check', or 'stub_query'."
+            "Unknown zeus_probe action '{other}'. Use 'compile_plan', 'ingest_ring', 'apply_feedback', 'feedback_status', 'live_attach_check', 'stub_query', or 'export_runtime_c'."
         )),
     }
 }
@@ -4746,6 +4804,10 @@ pub(crate) struct TtdArgs {
     pub action: String,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    pub aux_format: Option<String>,
     #[serde(default)]
     pub hex: Option<String>,
     #[serde(default)]
@@ -4778,6 +4840,8 @@ pub(crate) struct TtdArgs {
     pub kdnet_key: Option<String>,
     #[serde(default)]
     pub kdnet_op: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
 }
 
 fn read_bytes_from_path_or_hex(path: Option<&str>, hex: Option<&str>) -> Result<Vec<u8>, String> {
@@ -4827,8 +4891,19 @@ pub(crate) fn run_ttd(
             let bytes = read_bytes_from_path_or_hex(args.path.as_deref(), args.hex.as_deref())?;
             let pkts = zeus_dynamic::decode_coresight_etmv4(&bytes)?;
             let tid = args.trace_id.as_deref().unwrap_or("coresight_etmv4_1");
-            let exec_trace = zeus_dynamic::reconstruct_etmv4_trace(&pkts, tid);
+            let exec_trace = zeus_dynamic::reconstruct_etmv4_trace_with_analysis(
+                &pkts,
+                Some(&document.analysis),
+                tid,
+            );
             let ttd = zeus_dynamic::TtdTrace::from_execution_trace(&exec_trace);
+            let feedback = if args.apply_feedback.unwrap_or(false) {
+                let s = zeus_dynamic::TimeTravelSession::new(ttd.clone());
+                let fb = s.to_dynamic_feedback(Some(&document.analysis));
+                Some(merge_dynamic_feedback(ws, fb))
+            } else {
+                None
+            };
             if let Ok(v) = serde_json::to_value(&ttd) {
                 ws.m15_ttd_traces.push(v);
             }
@@ -4838,6 +4913,52 @@ pub(crate) fn run_ttd(
                 "packets_count": pkts.len(),
                 "events_count": exec_trace.total_steps,
                 "indirect_targets": exec_trace.indirect_targets.iter().map(|(a, b)| json!([format!("0x{a:X}"), format!("0x{b:X}")])).collect::<Vec<_>>(),
+                "feedback": feedback,
+            }))
+        }
+        "decode_perf_data" => {
+            let bytes = read_bytes_from_path_or_hex(args.path.as_deref(), args.hex.as_deref())?;
+            let perf = zeus_dynamic::parse_perf_data_aux(&bytes)?;
+            let tid = args.trace_id.as_deref().unwrap_or("perf_aux_1");
+            let aux_fmt = args.aux_format.as_deref().unwrap_or("pt");
+            let (pkts_count, exec_trace) = match aux_fmt {
+                "etmv4" | "coresight" => {
+                    let pkts = zeus_dynamic::decode_coresight_etmv4(&perf.aux_bytes)?;
+                    let tr = zeus_dynamic::reconstruct_etmv4_trace_with_analysis(
+                        &pkts,
+                        Some(&document.analysis),
+                        tid,
+                    );
+                    (pkts.len(), tr)
+                }
+                _ => {
+                    let pkts = zeus_dynamic::decode_intel_pt(&perf.aux_bytes)?;
+                    let tr =
+                        zeus_dynamic::reconstruct_pt_trace(&pkts, Some(&document.analysis), tid);
+                    (pkts.len(), tr)
+                }
+            };
+            let ttd = zeus_dynamic::TtdTrace::from_execution_trace(&exec_trace);
+            let feedback = if args.apply_feedback.unwrap_or(false) {
+                let s = zeus_dynamic::TimeTravelSession::new(ttd.clone());
+                let fb = s.to_dynamic_feedback(Some(&document.analysis));
+                Some(merge_dynamic_feedback(ws, fb))
+            } else {
+                None
+            };
+            if let Ok(v) = serde_json::to_value(&ttd) {
+                ws.m15_ttd_traces.push(v);
+            }
+            *ttd_session = Some(zeus_dynamic::TimeTravelSession::new(ttd));
+            Ok(json!({
+                "action": "decode_perf_data",
+                "aux_format": aux_fmt,
+                "mmaps": perf.mmaps,
+                "aux_chunks": perf.aux_chunks,
+                "packets_count": pkts_count,
+                "events_count": exec_trace.total_steps,
+                "indirect_targets": exec_trace.indirect_targets.iter().map(|(a, b)| json!([format!("0x{a:X}"), format!("0x{b:X}")])).collect::<Vec<_>>(),
+                "feedback": feedback,
             }))
         }
         "load" => {
@@ -4941,7 +5062,7 @@ pub(crate) fn run_ttd(
                 .host_port
                 .as_deref()
                 .ok_or("Provide `host_port` for zeus_ttd action='hypervisor_qmp'.")?;
-            let mut hv = zeus_dynamic::HypervisorDebugSession::connect(
+            let mut hv = zeus_dynamic::HypervisorDebugSession::connect_endpoint(
                 ep.trim(),
                 args.gdb_host_port.as_deref(),
                 std::time::Duration::from_secs(3),
@@ -4966,6 +5087,27 @@ pub(crate) fn run_ttd(
                 "snapshot_load" => {
                     let tag = args.snapshot_name.as_deref().unwrap_or("zeus_snap");
                     json!({ "output": hv.qmp.load_snapshot(tag)? })
+                }
+                "pmemsave" => {
+                    let phys = args
+                        .address
+                        .as_deref()
+                        .map(evidence::address)
+                        .transpose()?
+                        .unwrap_or(0);
+                    let size = args.size.unwrap_or(4096);
+                    let out =
+                        args.output_path.as_deref().or(args.path.as_deref()).ok_or(
+                            "Provide `output_path` or `path` when qmp_command='pmemsave'.",
+                        )?;
+                    hv.qmp.pmemsave(phys, size, out)?
+                }
+                "dump_guest_memory" => {
+                    let out = args.output_path.as_deref().or(args.path.as_deref()).ok_or(
+                        "Provide `output_path` or `path` when qmp_command='dump_guest_memory'.",
+                    )?;
+                    hv.qmp
+                        .dump_guest_memory(false, &format!("file:{out}"), None, None)?
                 }
                 "hmp" => {
                     let hmp = args
@@ -5008,9 +5150,18 @@ pub(crate) fn run_ttd(
                 .kdnet_key
                 .as_deref()
                 .ok_or("Provide `kdnet_key` (w.x.y.z) for kdnet_probe.")?;
-            let key = zeus_dynamic::KdNetKey::from_dotted_base36(key_str)?;
-            let client =
-                zeus_dynamic::KdNetClient::connect(remote, key, std::time::Duration::from_secs(3))?;
+            let use_v2 = matches!(args.protocol.as_deref(), Some("ms_v2" | "v2"));
+            let client = if use_v2 {
+                let key = zeus_dynamic::KdNetKey::from_microsoft_base36(key_str)?;
+                zeus_dynamic::KdNetClient::connect_v2(
+                    remote,
+                    key,
+                    std::time::Duration::from_secs(3),
+                )?
+            } else {
+                let key = zeus_dynamic::KdNetKey::from_dotted_base36(key_str)?;
+                zeus_dynamic::KdNetClient::connect(remote, key, std::time::Duration::from_secs(3))?
+            };
             let mut exdi = zeus_dynamic::ExdiKdNetAdapter { client };
             let op = args.kdnet_op.as_deref().unwrap_or("get_version");
             let data = match op {
@@ -5057,7 +5208,7 @@ pub(crate) fn run_ttd(
             }))
         }
         other => Err(format!(
-            "Unknown zeus_ttd action '{other}'. Use 'decode_pt', 'decode_coresight', 'load', 'step', 'reverse_step', 'continue', 'reverse_continue', 'seek', 'watch_history', 'query_state', 'hypervisor_qmp', or 'kdnet_probe'."
+            "Unknown zeus_ttd action '{other}'. Use 'decode_pt', 'decode_coresight', 'decode_perf_data', 'load', 'step', 'reverse_step', 'continue', 'reverse_continue', 'seek', 'watch_history', 'query_state', 'hypervisor_qmp', or 'kdnet_probe'."
         )),
     }
 }

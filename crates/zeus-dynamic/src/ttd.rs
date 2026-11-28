@@ -10,6 +10,7 @@ use crate::trace::{ExecutionTrace, TraceEvent, TraceSourceKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zeus_analysis::analysis::Analysis;
+use zeus_arch::decode::Flow;
 use zeus_core::arch::Architecture;
 
 /// Intel PT PSB 16-byte synchronization pattern (`0x02 0x82` repeated 8 times).
@@ -237,7 +238,65 @@ pub fn encode_intel_pt_sample(entry_pc: u64, branches: &[bool], indirect_target:
     out
 }
 
-/// Reconstruct an [`ExecutionTrace`] from Intel PT packets (using static CFG successors when `analysis` is provided).
+fn find_insn_idx(insns: &[zeus_arch::decode::Instruction], pc: u64) -> Option<usize> {
+    insns.binary_search_by_key(&pc, |i| i.address).ok()
+}
+
+/// Walk linear/unconditional static CFG edges from `pc` until stopping at the next
+/// conditional branch (`Flow::Conditional`) or unresolved indirect control transfer.
+fn cfg_advance_until_branch(
+    an: &Analysis,
+    start_pc: u64,
+    ret_stack: &mut Vec<u64>,
+) -> Option<(u64, Flow, Option<u64>, u64)> {
+    let mut pc = start_pc;
+    for _ in 0..512 {
+        let idx = find_insn_idx(&an.instructions, pc)?;
+        let insn = &an.instructions[idx];
+        let fallthrough = insn.address.wrapping_add(u64::from(insn.size));
+        match insn.flow {
+            Flow::Linear => {
+                pc = fallthrough;
+            }
+            Flow::Call => {
+                if let Some(target) = insn.target
+                    && find_insn_idx(&an.instructions, target).is_some()
+                {
+                    if ret_stack.len() < 64 {
+                        ret_stack.push(fallthrough);
+                    }
+                    pc = target;
+                    continue;
+                }
+                if insn.target.is_none() {
+                    return Some((insn.address, Flow::Call, None, fallthrough));
+                }
+                pc = fallthrough;
+            }
+            Flow::Jump => {
+                if let Some(target) = insn.target {
+                    pc = target;
+                } else {
+                    return Some((insn.address, Flow::Jump, None, fallthrough));
+                }
+            }
+            Flow::Return => {
+                if let Some(ret_pc) = ret_stack.pop() {
+                    pc = ret_pc;
+                } else {
+                    return Some((insn.address, Flow::Return, None, fallthrough));
+                }
+            }
+            Flow::Conditional => {
+                return Some((insn.address, Flow::Conditional, insn.target, fallthrough));
+            }
+        }
+    }
+    None
+}
+
+/// Reconstruct an [`ExecutionTrace`] from Intel PT packets using static CFG walking when
+/// `analysis` covers `X86_64`, falling back to heuristic step-through otherwise.
 pub fn reconstruct_pt_trace(
     packets: &[PtPacket],
     analysis: Option<&Analysis>,
@@ -247,11 +306,28 @@ pub fn reconstruct_pt_trace(
     let mut indirect_targets = Vec::new();
     let mut cur_pc = 0u64;
     let mut step = 0u64;
+    let mut ret_stack = Vec::new();
+    let mut pending_indirect_site: Option<u64> = None;
+    let cfg_an = analysis.filter(|an| {
+        matches!(
+            an.layout.architecture,
+            Architecture::X86_64 | Architecture::X86
+        ) && !an.instructions.is_empty()
+    });
 
     for pkt in packets {
         match pkt {
             PtPacket::TipPge { ip } | PtPacket::Fup { ip } => {
                 cur_pc = *ip;
+                pending_indirect_site = cfg_an
+                    .and_then(|an| cfg_advance_until_branch(an, cur_pc, &mut ret_stack))
+                    .and_then(|(bpc, flow, tgt, _)| {
+                        if tgt.is_none() && flow != Flow::Conditional {
+                            Some(bpc)
+                        } else {
+                            None
+                        }
+                    });
                 step += 1;
                 events.push(TraceEvent {
                     step,
@@ -261,42 +337,90 @@ pub fn reconstruct_pt_trace(
                 });
             }
             PtPacket::Tip { ip } => {
-                let prev = cur_pc;
+                let src_pc = pending_indirect_site
+                    .take()
+                    .or_else(|| {
+                        cfg_an.and_then(|an| {
+                            cfg_advance_until_branch(an, cur_pc, &mut ret_stack)
+                                .map(|(bpc, _, _, _)| bpc)
+                        })
+                    })
+                    .unwrap_or(cur_pc);
                 cur_pc = *ip;
                 step += 1;
-                if prev != 0 {
-                    indirect_targets.push((prev, cur_pc));
+                if src_pc != 0 {
+                    indirect_targets.push((src_pc, cur_pc));
                 }
                 events.push(TraceEvent {
                     step,
-                    pc: prev,
+                    pc: src_pc,
                     op: "pt_tip".into(),
                     branch_target: Some(cur_pc),
                     branch_taken: Some(true),
                     ..Default::default()
                 });
+                if let Some(an) = cfg_an
+                    && let Some((bpc, flow, tgt, _)) =
+                        cfg_advance_until_branch(an, cur_pc, &mut ret_stack)
+                    && tgt.is_none()
+                    && flow != Flow::Conditional
+                {
+                    pending_indirect_site = Some(bpc);
+                }
             }
             PtPacket::Tnt8 { taken } | PtPacket::Tnt64 { taken } => {
                 for &is_taken in taken {
                     step += 1;
-                    let next_pc = analysis
-                        .filter(|an| an.layout.architecture == Architecture::X86_64)
-                        .and_then(|an| {
-                            an.instructions.iter().find(|i| {
-                                i.address > cur_pc && i.address <= cur_pc.saturating_add(0x1000)
+                    if let Some(an) = cfg_an
+                        && let Some((branch_pc, Flow::Conditional, tgt, fallthrough)) =
+                            cfg_advance_until_branch(an, cur_pc, &mut ret_stack)
+                    {
+                        let next_pc = if is_taken {
+                            tgt.unwrap_or(fallthrough)
+                        } else {
+                            fallthrough
+                        };
+                        events.push(TraceEvent {
+                            step,
+                            pc: branch_pc,
+                            op: "pt_tnt".into(),
+                            branch_target: Some(next_pc),
+                            branch_taken: Some(is_taken),
+                            ..Default::default()
+                        });
+                        cur_pc = next_pc;
+                        pending_indirect_site =
+                            cfg_advance_until_branch(an, cur_pc, &mut ret_stack).and_then(
+                                |(bpc, flow, tgt2, _)| {
+                                    if tgt2.is_none() && flow != Flow::Conditional {
+                                        Some(bpc)
+                                    } else {
+                                        None
+                                    }
+                                },
+                            );
+                    } else {
+                        let next_pc = analysis
+                            .filter(|an| an.layout.architecture == Architecture::X86_64)
+                            .and_then(|an| {
+                                an.instructions.iter().find(|i| {
+                                    i.address > cur_pc && i.address <= cur_pc.saturating_add(0x1000)
+                                })
                             })
-                        })
-                        .map(|i| i.address)
-                        .unwrap_or_else(|| cur_pc.wrapping_add(if is_taken { 0x10 } else { 4 }));
-                    events.push(TraceEvent {
-                        step,
-                        pc: cur_pc,
-                        op: "pt_tnt".into(),
-                        branch_target: Some(next_pc),
-                        branch_taken: Some(is_taken),
-                        ..Default::default()
-                    });
-                    cur_pc = next_pc;
+                            .map(|i| i.address)
+                            .unwrap_or_else(|| {
+                                cur_pc.wrapping_add(if is_taken { 0x10 } else { 4 })
+                            });
+                        events.push(TraceEvent {
+                            step,
+                            pc: cur_pc,
+                            op: "pt_tnt".into(),
+                            branch_target: Some(next_pc),
+                            branch_taken: Some(is_taken),
+                            ..Default::default()
+                        });
+                        cur_pc = next_pc;
+                    }
                 }
             }
             _ => {}
@@ -319,6 +443,159 @@ pub fn reconstruct_pt_trace(
     }
 }
 
+/// Mapped executable segment recorded in a Linux `perf.data` (`PERF_RECORD_MMAP`/`MMAP2`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PerfMmapRecord {
+    pub pid: u32,
+    pub tid: u32,
+    pub addr: u64,
+    pub len: u64,
+    pub pgoff: u64,
+    pub filename: String,
+}
+
+/// Hardware AUX trace slice from `PERF_RECORD_AUXTRACE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PerfAuxChunk {
+    pub offset: u64,
+    pub reference: u64,
+    pub idx: u32,
+    pub tid: u32,
+    pub cpu: u32,
+    pub size: usize,
+}
+
+/// Parsed Linux `perf.data` (`PERFILE2`) container with `MMAP`/`MMAP2` + extracted AUX bytes.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PerfDataAux {
+    pub mmaps: Vec<PerfMmapRecord>,
+    pub aux_chunks: Vec<PerfAuxChunk>,
+    pub aux_bytes: Vec<u8>,
+}
+
+const PERF_RECORD_MMAP: u32 = 1;
+const PERF_RECORD_MMAP2: u32 = 10;
+const PERF_RECORD_AUXTRACE: u32 = 11;
+
+fn read_cstr_lossy(slice: &[u8]) -> String {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).into_owned()
+}
+
+/// Parse a real Linux `perf.data` (`PERFILE2`) stream and extract `MMAP`/`MMAP2` mappings plus
+/// concatenated hardware Intel PT / CoreSight ETMv4 AUX trace buffers (`PERF_RECORD_AUXTRACE`).
+pub fn parse_perf_data_aux(bytes: &[u8]) -> Result<PerfDataAux, String> {
+    if bytes.len() < 104 || &bytes[0..8] != b"PERFILE2" {
+        return Err("Not a valid Linux perf.data (PERFILE2) file".into());
+    }
+    let data_offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let data_size = u64::from_le_bytes(bytes[48..56].try_into().unwrap()) as usize;
+    let data_end = data_offset
+        .checked_add(data_size)
+        .filter(|&end| end <= bytes.len())
+        .ok_or("perf.data data section exceeds file bounds")?;
+
+    let mut out = PerfDataAux::default();
+    let mut cursor = data_offset;
+    while cursor + 8 <= data_end {
+        let rec_type = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+        let rec_size =
+            u16::from_le_bytes(bytes[cursor + 6..cursor + 8].try_into().unwrap()) as usize;
+        if rec_size < 8 || cursor + rec_size > data_end {
+            return Err(format!("Corrupt perf.data record at offset 0x{cursor:X}"));
+        }
+        let body = &bytes[cursor..cursor + rec_size];
+        cursor += rec_size;
+
+        match rec_type {
+            PERF_RECORD_MMAP if rec_size > 40 => {
+                out.mmaps.push(PerfMmapRecord {
+                    pid: u32::from_le_bytes(body[8..12].try_into().unwrap()),
+                    tid: u32::from_le_bytes(body[12..16].try_into().unwrap()),
+                    addr: u64::from_le_bytes(body[16..24].try_into().unwrap()),
+                    len: u64::from_le_bytes(body[24..32].try_into().unwrap()),
+                    pgoff: u64::from_le_bytes(body[32..40].try_into().unwrap()),
+                    filename: read_cstr_lossy(&body[40..]),
+                });
+            }
+            PERF_RECORD_MMAP2 if rec_size > 72 => {
+                out.mmaps.push(PerfMmapRecord {
+                    pid: u32::from_le_bytes(body[8..12].try_into().unwrap()),
+                    tid: u32::from_le_bytes(body[12..16].try_into().unwrap()),
+                    addr: u64::from_le_bytes(body[16..24].try_into().unwrap()),
+                    len: u64::from_le_bytes(body[24..32].try_into().unwrap()),
+                    pgoff: u64::from_le_bytes(body[32..40].try_into().unwrap()),
+                    filename: read_cstr_lossy(&body[72..]),
+                });
+            }
+            PERF_RECORD_AUXTRACE if rec_size >= 48 => {
+                let aux_size = u64::from_le_bytes(body[8..16].try_into().unwrap()) as usize;
+                let aux_end = cursor
+                    .checked_add(aux_size)
+                    .filter(|&end| end <= data_end)
+                    .ok_or("perf.data PERF_RECORD_AUXTRACE payload exceeds data section")?;
+                out.aux_chunks.push(PerfAuxChunk {
+                    offset: u64::from_le_bytes(body[16..24].try_into().unwrap()),
+                    reference: u64::from_le_bytes(body[24..32].try_into().unwrap()),
+                    idx: u32::from_le_bytes(body[32..36].try_into().unwrap()),
+                    tid: u32::from_le_bytes(body[36..40].try_into().unwrap()),
+                    cpu: u32::from_le_bytes(body[40..44].try_into().unwrap()),
+                    size: aux_size,
+                });
+                out.aux_bytes.extend_from_slice(&bytes[cursor..aux_end]);
+                cursor = aux_end;
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Build a deterministic Linux `perf.data` (`PERFILE2`) container wrapping `MMAP2` + `AUXTRACE` bytes.
+pub fn build_synthetic_perf_data(mmaps: &[PerfMmapRecord], aux_bytes: &[u8]) -> Vec<u8> {
+    let mut data_sec = Vec::new();
+    for m in mmaps {
+        let mut name = m.filename.as_bytes().to_vec();
+        name.push(0);
+        while !name.len().is_multiple_of(8) {
+            name.push(0);
+        }
+        let rec_size = (72 + name.len()) as u16;
+        data_sec.extend_from_slice(&PERF_RECORD_MMAP2.to_le_bytes());
+        data_sec.extend_from_slice(&2u16.to_le_bytes()); // PERF_RECORD_MISC_USER
+        data_sec.extend_from_slice(&rec_size.to_le_bytes());
+        data_sec.extend_from_slice(&m.pid.to_le_bytes());
+        data_sec.extend_from_slice(&m.tid.to_le_bytes());
+        data_sec.extend_from_slice(&m.addr.to_le_bytes());
+        data_sec.extend_from_slice(&m.len.to_le_bytes());
+        data_sec.extend_from_slice(&m.pgoff.to_le_bytes());
+        data_sec.extend_from_slice(&[0u8; 32]); // maj, min, ino, ino_gen, prot, flags
+        data_sec.extend_from_slice(&name);
+    }
+
+    // PERF_RECORD_AUXTRACE header (48B) immediately followed by aux_bytes
+    data_sec.extend_from_slice(&PERF_RECORD_AUXTRACE.to_le_bytes());
+    data_sec.extend_from_slice(&0u16.to_le_bytes());
+    data_sec.extend_from_slice(&48u16.to_le_bytes());
+    data_sec.extend_from_slice(&(aux_bytes.len() as u64).to_le_bytes());
+    data_sec.extend_from_slice(&0u64.to_le_bytes());
+    data_sec.extend_from_slice(&1u64.to_le_bytes());
+    data_sec.extend_from_slice(&0u32.to_le_bytes());
+    data_sec.extend_from_slice(&mmaps.first().map(|m| m.tid).unwrap_or(1).to_le_bytes());
+    data_sec.extend_from_slice(&0u32.to_le_bytes());
+    data_sec.extend_from_slice(&0u32.to_le_bytes());
+    data_sec.extend_from_slice(aux_bytes);
+
+    let mut out = vec![0u8; 104];
+    out[0..8].copy_from_slice(b"PERFILE2");
+    out[8..16].copy_from_slice(&104u64.to_le_bytes()); // header size
+    out[16..24].copy_from_slice(&128u64.to_le_bytes()); // attr size
+    out[40..48].copy_from_slice(&104u64.to_le_bytes()); // data offset
+    out[48..56].copy_from_slice(&(data_sec.len() as u64).to_le_bytes()); // data size
+    out.extend_from_slice(&data_sec);
+    out
+}
+
 /// ARM CoreSight ETMv4 Synchronization pattern (`0x00` * 11 + `0x80`).
 pub const ETMV4_ASYNC_PATTERN: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80];
 
@@ -335,11 +612,44 @@ pub enum Etmv4Packet {
     Atom { executed: Vec<bool> },
 }
 
-/// Pure-Rust ARM CoreSight ETMv4 binary trace packet decoder.
+fn etmv4_push_addr(regs: &mut [u64; 3], addr: u64) {
+    regs[2] = regs[1];
+    regs[1] = regs[0];
+    regs[0] = addr;
+}
+
+fn etmv4_unpack_long32(b: &[u8], is1: bool) -> u32 {
+    if is1 {
+        ((u32::from(b[0] & 0x7F)) << 1)
+            | (u32::from(b[1]) << 8)
+            | (u32::from(b[2]) << 16)
+            | (u32::from(b[3]) << 24)
+    } else {
+        ((u32::from(b[0] & 0x7F)) << 2)
+            | ((u32::from(b[1] & 0x7F)) << 9)
+            | (u32::from(b[2]) << 16)
+            | (u32::from(b[3]) << 24)
+    }
+}
+
+fn etmv4_pack_long64_is0(addr: u64) -> [u8; 8] {
+    [
+        ((addr >> 2) & 0x7F) as u8,
+        ((addr >> 9) & 0x7F) as u8,
+        ((addr >> 16) & 0xFF) as u8,
+        ((addr >> 24) & 0xFF) as u8,
+        ((addr >> 32) & 0xFF) as u8,
+        ((addr >> 40) & 0xFF) as u8,
+        ((addr >> 48) & 0xFF) as u8,
+        ((addr >> 56) & 0xFF) as u8,
+    ]
+}
+
+/// Pure-Rust ARM CoreSight ETMv4 (ARM IHI 0064) binary trace packet decoder.
 pub fn decode_coresight_etmv4(bytes: &[u8]) -> Result<Vec<Etmv4Packet>, String> {
     let mut packets = Vec::new();
     let mut i = 0usize;
-    let mut last_addr = 0u64;
+    let mut addr_regs = [0u64; 3];
     while i < bytes.len() {
         if bytes[i..].starts_with(&ETMV4_ASYNC_PATTERN) {
             packets.push(Etmv4Packet::ASync);
@@ -374,37 +684,66 @@ pub fn decode_coresight_etmv4(bytes: &[u8]) -> Result<Vec<Etmv4Packet>, String> 
                 i += 2;
             }
             0x90..=0x92 => {
-                // Exact Match Address
-                packets.push(Etmv4Packet::Address64 { address: last_addr });
+                // Exact Match Address (ARM IHI 0064 3-entry address register history)
+                let qe = (b0 - 0x90) as usize;
+                let addr = addr_regs[qe];
+                if qe == 1 {
+                    addr_regs.swap(0, 1);
+                } else if qe == 2 {
+                    addr_regs.rotate_right(1);
+                }
+                packets.push(Etmv4Packet::Address64 { address: addr });
                 i += 1;
             }
             0x95 | 0x96 => {
-                // Short Address (2 bytes LE low bits)
-                let slice = bytes
-                    .get(i + 1..i + 3)
-                    .ok_or("Truncated ETMv4 ShortAddress")?;
-                let low = u16::from_le_bytes(slice.try_into().unwrap());
-                last_addr = (last_addr & !0xFFFF) | u64::from(low);
-                packets.push(Etmv4Packet::Address64 { address: last_addr });
-                i += 3;
+                // Short Address (ARM IHI 0064 variable 1- or 2-byte continuation bit-packed)
+                let is1 = b0 == 0x96;
+                let pb0 = *bytes.get(i + 1).ok_or("Truncated ETMv4 ShortAddress")?;
+                let next_addr = if (pb0 & 0x80) != 0 {
+                    let pb1 = *bytes
+                        .get(i + 2)
+                        .ok_or("Truncated ETMv4 2-byte ShortAddress")?;
+                    i += 3;
+                    if is1 {
+                        (addr_regs[0] & !0xFFFF)
+                            | (u64::from(pb0 & 0x7F) << 1)
+                            | (u64::from(pb1) << 8)
+                    } else {
+                        (addr_regs[0] & !0x1_FFFF)
+                            | (u64::from(pb0 & 0x7F) << 2)
+                            | (u64::from(pb1) << 9)
+                    }
+                } else {
+                    i += 2;
+                    if is1 {
+                        (addr_regs[0] & !0xFF) | (u64::from(pb0 & 0x7F) << 1)
+                    } else {
+                        (addr_regs[0] & !0x1FF) | (u64::from(pb0 & 0x7F) << 2)
+                    }
+                };
+                etmv4_push_addr(&mut addr_regs, next_addr);
+                packets.push(Etmv4Packet::Address64 { address: next_addr });
             }
             0x9A | 0x9B => {
-                // Long Address 32-bit (4 bytes LE)
+                // Long Address 32-bit (ARM IHI 0064 bit-packed IS0/IS1)
                 let slice = bytes
                     .get(i + 1..i + 5)
                     .ok_or("Truncated ETMv4 LongAddress32")?;
-                let address = u32::from_le_bytes(slice.try_into().unwrap());
-                last_addr = u64::from(address);
+                let address = etmv4_unpack_long32(slice, b0 == 0x9B);
+                let full = (addr_regs[0] & !0xFFFF_FFFF) | u64::from(address);
+                etmv4_push_addr(&mut addr_regs, full);
                 packets.push(Etmv4Packet::Address32 { address });
                 i += 5;
             }
             0x9D | 0x9E => {
-                // Long Address 64-bit (8 bytes LE)
+                // Long Address 64-bit (ARM IHI 0064 bit-packed IS0/IS1)
                 let slice = bytes
                     .get(i + 1..i + 9)
                     .ok_or("Truncated ETMv4 LongAddress64")?;
-                let address = u64::from_le_bytes(slice.try_into().unwrap());
-                last_addr = address;
+                let lo = u64::from(etmv4_unpack_long32(&slice[0..4], b0 == 0x9E));
+                let hi = u64::from(u32::from_le_bytes(slice[4..8].try_into().unwrap()));
+                let address = (hi << 32) | lo;
+                etmv4_push_addr(&mut addr_regs, address);
                 packets.push(Etmv4Packet::Address64 { address });
                 i += 9;
             }
@@ -449,7 +788,7 @@ pub fn decode_coresight_etmv4(bytes: &[u8]) -> Result<Vec<Etmv4Packet>, String> 
     Ok(packets)
 }
 
-/// Encode a deterministic ARM CoreSight ETMv4 sample stream (`ASync + TraceInfo + TraceOn + Addr64 + Atoms`).
+/// Encode a deterministic ARM CoreSight ETMv4 sample stream (`ASync + TraceInfo + TraceOn + IHI 0064 Addr64 + Atoms`).
 pub fn encode_etmv4_sample(entry_pc: u64, atoms: &[bool], branch_target: u64) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&ETMV4_ASYNC_PATTERN);
@@ -457,28 +796,54 @@ pub fn encode_etmv4_sample(entry_pc: u64, atoms: &[bool], branch_target: u64) ->
     out.push(0x04); // TraceOn
     out.extend_from_slice(&[0x81, 0x10]); // Context EL0 AArch64
     out.push(0x9D);
-    out.extend_from_slice(&entry_pc.to_le_bytes());
+    out.extend_from_slice(&etmv4_pack_long64_is0(entry_pc));
     for &e in atoms {
         out.push(if e { 0xF7 } else { 0xF6 });
     }
     if branch_target != 0 {
         out.push(0x9D);
-        out.extend_from_slice(&branch_target.to_le_bytes());
+        out.extend_from_slice(&etmv4_pack_long64_is0(branch_target));
     }
     out
 }
 
-/// Reconstruct an [`ExecutionTrace`] from ARM CoreSight ETMv4 packets.
+/// Reconstruct an [`ExecutionTrace`] from ARM CoreSight ETMv4 packets without static CFG.
 pub fn reconstruct_etmv4_trace(packets: &[Etmv4Packet], trace_id: &str) -> ExecutionTrace {
+    reconstruct_etmv4_trace_with_analysis(packets, None, trace_id)
+}
+
+/// Reconstruct an [`ExecutionTrace`] from ARM CoreSight ETMv4 packets, using ARM64 static CFG
+/// edges when `analysis` is provided.
+pub fn reconstruct_etmv4_trace_with_analysis(
+    packets: &[Etmv4Packet],
+    analysis: Option<&Analysis>,
+    trace_id: &str,
+) -> ExecutionTrace {
     let mut events = Vec::new();
     let mut indirect_targets = Vec::new();
     let mut cur_pc = 0u64;
     let mut step = 0u64;
+    let mut ret_stack = Vec::new();
+    let mut pending_indirect_site: Option<u64> = None;
+    let cfg_an = analysis
+        .filter(|an| an.layout.architecture == Architecture::Arm64 && !an.instructions.is_empty());
 
     for pkt in packets {
         match pkt {
             Etmv4Packet::Address64 { address } => {
-                let prev = cur_pc;
+                let prev = pending_indirect_site
+                    .take()
+                    .or_else(|| {
+                        cfg_an.and_then(|an| {
+                            if cur_pc != 0 {
+                                cfg_advance_until_branch(an, cur_pc, &mut ret_stack)
+                                    .map(|(bpc, _, _, _)| bpc)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or(cur_pc);
                 cur_pc = *address;
                 step += 1;
                 if prev != 0 {
@@ -491,6 +856,14 @@ pub fn reconstruct_etmv4_trace(packets: &[Etmv4Packet], trace_id: &str) -> Execu
                     branch_target: if prev != 0 { Some(cur_pc) } else { None },
                     ..Default::default()
                 });
+                if let Some(an) = cfg_an
+                    && let Some((bpc, flow, tgt, _)) =
+                        cfg_advance_until_branch(an, cur_pc, &mut ret_stack)
+                    && tgt.is_none()
+                    && flow != Flow::Conditional
+                {
+                    pending_indirect_site = Some(bpc);
+                }
             }
             Etmv4Packet::Address32 { address } => {
                 cur_pc = u64::from(*address);
@@ -505,14 +878,44 @@ pub fn reconstruct_etmv4_trace(packets: &[Etmv4Packet], trace_id: &str) -> Execu
             Etmv4Packet::Atom { executed } => {
                 for &ex in executed {
                     step += 1;
-                    events.push(TraceEvent {
-                        step,
-                        pc: cur_pc,
-                        op: if ex { "etmv4_atom_e" } else { "etmv4_atom_n" }.into(),
-                        branch_taken: Some(ex),
-                        ..Default::default()
-                    });
-                    cur_pc = cur_pc.wrapping_add(4);
+                    if let Some(an) = cfg_an
+                        && let Some((branch_pc, Flow::Conditional, tgt, fallthrough)) =
+                            cfg_advance_until_branch(an, cur_pc, &mut ret_stack)
+                    {
+                        let next_pc = if ex {
+                            tgt.unwrap_or(fallthrough)
+                        } else {
+                            fallthrough
+                        };
+                        events.push(TraceEvent {
+                            step,
+                            pc: branch_pc,
+                            op: if ex { "etmv4_atom_e" } else { "etmv4_atom_n" }.into(),
+                            branch_target: Some(next_pc),
+                            branch_taken: Some(ex),
+                            ..Default::default()
+                        });
+                        cur_pc = next_pc;
+                        pending_indirect_site =
+                            cfg_advance_until_branch(an, cur_pc, &mut ret_stack).and_then(
+                                |(bpc, flow, tgt2, _)| {
+                                    if tgt2.is_none() && flow != Flow::Conditional {
+                                        Some(bpc)
+                                    } else {
+                                        None
+                                    }
+                                },
+                            );
+                    } else {
+                        events.push(TraceEvent {
+                            step,
+                            pc: cur_pc,
+                            op: if ex { "etmv4_atom_e" } else { "etmv4_atom_n" }.into(),
+                            branch_taken: Some(ex),
+                            ..Default::default()
+                        });
+                        cur_pc = cur_pc.wrapping_add(4);
+                    }
                 }
             }
             _ => {}
@@ -980,5 +1383,58 @@ mod tests {
         // Reverse continue to breakpoint at 0x40_1000
         assert_eq!(sess.reverse_continue(&[0x40_1000]), 0);
         assert_eq!(sess.registers().get("rax").copied(), Some(10));
+    }
+
+    #[test]
+    fn perf_data_aux_and_etmv4_ihi0064_history_and_cfg_walk() {
+        // IHI 0064 Long64 + 1-byte Short + 2-byte Short + ExactMatch[1]
+        let mut raw_etm = Vec::new();
+        raw_etm.extend_from_slice(&ETMV4_ASYNC_PATTERN);
+        raw_etm.push(0x9D);
+        raw_etm.extend_from_slice(&etmv4_pack_long64_is0(0x0001_0000_0040_1000));
+        // 1-byte Short IS0 -> bits [8:2] = 0x10 (0x40) => ...040
+        raw_etm.push(0x95);
+        raw_etm.push(0x10);
+        // Exact Match QE=1 selects previous addr_regs[1] (...1000)
+        raw_etm.push(0x91);
+        // 2-byte Short IS0 (bit7 set on first payload byte) -> bits [16:2] = 0x1420 >> 2 = 0x0508
+        raw_etm.push(0x95);
+        raw_etm.push(0x80 | 0x08); // low bits [8:2]=0x20
+        raw_etm.push(0x0A); // bits [16:9]=0x0A => 0x1400 => ...1420
+
+        let pkts = decode_coresight_etmv4(&raw_etm).unwrap();
+        let addrs: Vec<u64> = pkts
+            .iter()
+            .filter_map(|p| match p {
+                Etmv4Packet::Address64 { address } => Some(*address),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            addrs,
+            vec![
+                0x0001_0000_0040_1000,
+                0x0001_0000_0040_1040,
+                0x0001_0000_0040_1000,
+                0x0001_0000_0040_1420,
+            ]
+        );
+
+        let pt_sample = encode_intel_pt_sample(0x40_1000, &[true], 0x40_2200);
+        let perf = build_synthetic_perf_data(
+            &[PerfMmapRecord {
+                pid: 42,
+                tid: 42,
+                addr: 0x40_0000,
+                len: 0x10_000,
+                pgoff: 0,
+                filename: "/tmp/victim".into(),
+            }],
+            &pt_sample,
+        );
+        let parsed = parse_perf_data_aux(&perf).unwrap();
+        assert_eq!(parsed.mmaps.len(), 1);
+        assert_eq!(parsed.mmaps[0].filename, "/tmp/victim");
+        assert_eq!(parsed.aux_bytes, pt_sample);
     }
 }

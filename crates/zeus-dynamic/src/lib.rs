@@ -35,19 +35,21 @@ pub use gdb_rsp::{
 pub use hypervisor::{HypervisorDebugSession, QmpClient, QmpVmStatus};
 pub use jni_probe::{RecoveredJniMethod, recover_jni_register_natives, resolve_elf_ifunc_via_emu};
 pub use kdnet::{
-    ExdiKdNetAdapter, ExdiTarget, KdApiNumber, KdManipulateState, KdNetClient, KdNetKey,
-    aes256_gcm_decrypt, aes256_gcm_encrypt, decode_kdnet_packet, encode_kdnet_packet,
+    ExdiKdNetAdapter, ExdiTarget, KDNET_V2_HEADER_LEN, KDNET_V2_MAGIC, KDNET_V2_MANIPULATE_LEN,
+    KdApiNumber, KdManipulateState, KdNetClient, KdNetKey, aes256_gcm_decrypt, aes256_gcm_encrypt,
+    decode_kdnet_packet, decode_kdnet_v2_packet, encode_kdnet_packet, encode_kdnet_v2_packet,
 };
 pub use native::{
-    EmulatedDebugSession, HardwareBreakpointSlot, NativePlatformInfo, NativeProcessHandle,
-    TraceOverlay, native_platform_info, validate_live_attach_consent,
+    EmulatedDebugSession, HardwareBreakpointSlot, NativeModuleInfo, NativePlatformInfo,
+    NativeProcessHandle, TraceOverlay, native_platform_info, validate_live_attach_consent,
 };
 pub use probe::{
     CompiledDetour, CompiledProbePlan, DynamicBufferObservation, DynamicFeedbackBundle,
     DynamicFunctionObservation, DynamicIndirectObservation, HookKind, HookSpec, PROBE_RING_MAGIC,
     ProbeEventKind, ProbeEventRecord, ProbeRingSnapshot, aggregate_probe_feedback,
     assemble_arm64_detour, assemble_x86_64_detour, compile_probe_plan, compile_rhai_hook_script,
-    decode_probe_ring, encode_probe_ring, validate_wasm_hook_filter,
+    decode_probe_ring, emit_arm64_hook_bridge, emit_x86_64_hook_bridge, encode_probe_ring,
+    probe_runtime_c_source, validate_wasm_hook_filter,
 };
 pub use remote_stub::{
     StubProbeEvent, StubProbeInstall, StubTargetState, UsbmuxHeader, ZeusStubServer,
@@ -63,10 +65,11 @@ pub use trace::{
     analyze_trace_hotspots, import_jsonl_trace, import_pc_list_trace, record_function_trace,
 };
 pub use ttd::{
-    ETMV4_ASYNC_PATTERN, Etmv4Packet, HZTT_MAGIC, PT_PSB_PATTERN, PtPacket, TimeTravelSession,
-    TtdMemRead, TtdMemWrite, TtdStepEvent, TtdTrace, WatchHistoryHit, decode_coresight_etmv4,
-    decode_intel_pt, encode_etmv4_sample, encode_intel_pt_sample, reconstruct_etmv4_trace,
-    reconstruct_pt_trace,
+    ETMV4_ASYNC_PATTERN, Etmv4Packet, HZTT_MAGIC, PT_PSB_PATTERN, PerfAuxChunk, PerfDataAux,
+    PerfMmapRecord, PtPacket, TimeTravelSession, TtdMemRead, TtdMemWrite, TtdStepEvent, TtdTrace,
+    WatchHistoryHit, build_synthetic_perf_data, decode_coresight_etmv4, decode_intel_pt,
+    encode_etmv4_sample, encode_intel_pt_sample, parse_perf_data_aux, reconstruct_etmv4_trace,
+    reconstruct_etmv4_trace_with_analysis, reconstruct_pt_trace,
 };
 pub use unpack::{
     MemoryTimelineSnapshot, UnpackConfig, UnpackResult, WxTransition, unpack_binary_via_emu,

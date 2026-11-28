@@ -12,6 +12,11 @@ use zeus_core::arch::{Architecture, Endian, Layout, Section, Symbol, SymbolKind}
 const MDMP_MAGIC: u32 = 0x504D_444D; // "MDMP"
 const PAGE_MAGIC: u32 = 0x4547_4150; // "PAGE"
 const DU64_MAGIC: u32 = 0x3436_5544; // "DU64"
+const FDMP_MAGIC: u32 = 0x504D_4446; // "FDMP"
+const RDMP_MAGIC: u32 = 0x504D_4452; // "RDMP"
+const SDMP_MAGIC: u32 = 0x504D_4453; // "SDMP"
+const DUMP_MAGIC: u32 = 0x504D_5544; // "DUMP"
+pub const KDBG_OWNER_TAG: u32 = 0x4742_444B; // "KDBG"
 
 const STREAM_THREAD_LIST: u32 = 3;
 const STREAM_MODULE_LIST: u32 = 4;
@@ -23,9 +28,12 @@ const STREAM_MISC_INFO: u32 = 15;
 const STREAM_MEMORY_INFO_LIST: u32 = 16;
 
 const KERNEL_HEADER_SIZE: usize = 0x2000;
+const BITMAP_HEADER_MIN_SIZE: usize = 0x38;
+const BITMAP_CHUNK_BYTES: usize = 64;
 const PAGE_SIZE: u64 = 4096;
 const MAX_STREAMS: usize = 4096;
 const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BITMAP_BITS: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,6 +130,67 @@ pub struct KernelBugCheck {
     pub kd_debugger_data_block: u64,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BitmapKernelHeader {
+    pub signature: String,
+    pub first_page_offset: u64,
+    pub total_present_pages: u64,
+    pub bitmap_bits: u64,
+    pub bitmap_file_offset: usize,
+    #[serde(default, skip_serializing)]
+    pub chunk_prefix_counts: Vec<u64>,
+}
+
+impl BitmapKernelHeader {
+    fn pfn_file_offset(&self, data: &[u8], pfn: u64) -> Result<u64, String> {
+        if pfn >= self.bitmap_bits {
+            return Err(format!(
+                "PFN 0x{pfn:X} outside bitmap bounds (0..0x{:X})",
+                self.bitmap_bits
+            ));
+        }
+        let byte_idx = (pfn / 8) as usize;
+        let bit_idx = (pfn % 8) as u8;
+        let bmp_abs = self
+            .bitmap_file_offset
+            .checked_add(byte_idx)
+            .ok_or("Bitmap offset overflow")?;
+        let byte = *data
+            .get(bmp_abs)
+            .ok_or("Bitmap byte truncated in kernel dump")?;
+        if (byte & (1u8 << bit_idx)) == 0 {
+            return Err(format!("Physical page PFN 0x{pfn:X} not present in bitmap"));
+        }
+        let chunk_idx = byte_idx / BITMAP_CHUNK_BYTES;
+        let chunk_start = chunk_idx * BITMAP_CHUNK_BYTES;
+        let mut set_before = *self.chunk_prefix_counts.get(chunk_idx).unwrap_or(&0);
+        for off in chunk_start..byte_idx {
+            let b = data
+                .get(self.bitmap_file_offset + off)
+                .copied()
+                .unwrap_or(0);
+            set_before += u64::from(b.count_ones());
+        }
+        let low_mask = (1u8 << bit_idx).wrapping_sub(1);
+        set_before += u64::from((byte & low_mask).count_ones());
+        self.first_page_offset
+            .checked_add(set_before.saturating_mul(PAGE_SIZE))
+            .ok_or_else(|| "Bitmap page file offset overflow".into())
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KdbgInfo {
+    pub owner_tag: u32,
+    pub size: u32,
+    pub kern_base: u64,
+    pub ps_loaded_module_list: u64,
+    pub ps_active_process_head: u64,
+    pub psp_cid_table: u64,
+    pub mm_pfn_database: u64,
+    pub was_obfuscated: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CrashDump {
     pub kind: CrashDumpKind,
@@ -135,6 +204,10 @@ pub struct CrashDump {
     pub peb_teb: Vec<DumpPebTebInfo>,
     pub kernel: Option<KernelBugCheck>,
     pub physical_runs: Vec<PhysicalMemoryRun>,
+    #[serde(default)]
+    pub bitmap: Option<BitmapKernelHeader>,
+    #[serde(default)]
+    pub kdbg: Option<KdbgInfo>,
 }
 
 fn le_u16(data: &[u8], off: usize) -> Option<u16> {
@@ -566,6 +639,8 @@ pub fn parse_minidump(data: &[u8]) -> Result<CrashDump, String> {
         peb_teb: Vec::new(),
         kernel: None,
         physical_runs: Vec::new(),
+        bitmap: None,
+        kdbg: None,
     };
     dump.populate_peb_teb(data);
     Ok(dump)
@@ -603,12 +678,17 @@ pub fn parse_kernel_dump(data: &[u8]) -> Result<CrashDump, String> {
         0x014C => Architecture::X86,
         other => Architecture::Other(other),
     };
-    let kind = match dump_type {
+    let mut kind = match dump_type {
         2 => CrashDumpKind::KernelDumpSummary,
         4 => CrashDumpKind::KernelDumpTriage,
         5 | 6 => CrashDumpKind::KernelDumpBitmap,
         _ => CrashDumpKind::KernelDumpFull,
     };
+
+    let bitmap = parse_bitmap_kernel_header(data);
+    if bitmap.is_some() {
+        kind = CrashDumpKind::KernelDumpBitmap;
+    }
 
     let num_runs = (le_u32(data, 0x88).unwrap_or(0) as usize).min(256);
     let mut physical_runs = Vec::with_capacity(num_runs);
@@ -674,7 +754,7 @@ pub fn parse_kernel_dump(data: &[u8]) -> Result<CrashDump, String> {
         }
     });
 
-    Ok(CrashDump {
+    let mut dump = CrashDump {
         kind,
         architecture: arch,
         system_info: DumpSystemInfo {
@@ -701,7 +781,137 @@ pub fn parse_kernel_dump(data: &[u8]) -> Result<CrashDump, String> {
             kd_debugger_data_block: kd_data_block,
         }),
         physical_runs,
+        bitmap,
+        kdbg: None,
+    };
+    if kd_data_block != 0
+        && let Ok(raw_kdbg) = dump.read_virtual(data, kd_data_block, 0x100)
+        && let Ok((_, info)) = deobfuscate_kdbg(&raw_kdbg, kd_data_block, 0, 0)
+        && !info.was_obfuscated
+    {
+        dump.kdbg = Some(info);
+    }
+    Ok(dump)
+}
+
+fn parse_bitmap_kernel_header(data: &[u8]) -> Option<BitmapKernelHeader> {
+    let base = KERNEL_HEADER_SIZE;
+    if data.len() < base + BITMAP_HEADER_MIN_SIZE {
+        return None;
+    }
+    let sig = le_u32(data, base)?;
+    let valid = le_u32(data, base + 4)?;
+    let sig_str = match sig {
+        FDMP_MAGIC => "FDMP",
+        RDMP_MAGIC => "RDMP",
+        SDMP_MAGIC => "SDMP",
+        _ => return None,
+    };
+    if valid != DUMP_MAGIC {
+        return None;
+    }
+    let first_page_offset = le_u64(data, base + 0x20)?;
+    let total_present_pages = le_u64(data, base + 0x28)?;
+    let bitmap_bits = le_u64(data, base + 0x30)?;
+    if bitmap_bits == 0 || bitmap_bits > MAX_BITMAP_BITS {
+        return None;
+    }
+    let bitmap_file_offset = base + BITMAP_HEADER_MIN_SIZE;
+    let bitmap_bytes = usize::try_from(bitmap_bits.div_ceil(8)).ok()?;
+    let bitmap_end = bitmap_file_offset.checked_add(bitmap_bytes)?;
+    if (bitmap_end as u64) > first_page_offset || first_page_offset > data.len() as u64 {
+        return None;
+    }
+    let bmp_slice = data.get(bitmap_file_offset..bitmap_end)?;
+    let num_chunks = bitmap_bytes.div_ceil(BITMAP_CHUNK_BYTES);
+    let mut chunk_prefix_counts = Vec::with_capacity(num_chunks);
+    let mut acc = 0u64;
+    for chunk in bmp_slice.chunks(BITMAP_CHUNK_BYTES) {
+        chunk_prefix_counts.push(acc);
+        for &b in chunk {
+            acc += u64::from(b.count_ones());
+        }
+    }
+    Some(BitmapKernelHeader {
+        signature: format!("{sig_str}DUMP"),
+        first_page_offset,
+        total_present_pages,
+        bitmap_bits,
+        bitmap_file_offset,
+        chunk_prefix_counts,
     })
+}
+
+/// Parse an unobfuscated `KDDEBUGGER_DATA64` header or deobfuscate a Windows 8.1+/10/11
+/// KDBG block encrypted with `(KiWaitNever, KdDebuggerDataBlock, KiWaitAlways)`.
+pub fn deobfuscate_kdbg(
+    raw: &[u8],
+    kdbg_va: u64,
+    ki_wait_never: u64,
+    ki_wait_always: u64,
+) -> Result<(Vec<u8>, KdbgInfo), String> {
+    if raw.len() < 0xD0 {
+        return Err("KDDEBUGGER_DATA64 buffer shorter than minimum 0xD0 bytes".into());
+    }
+    let direct_tag = le_u32(raw, 0x10).unwrap_or(0);
+    let (plain, was_obfuscated) = if direct_tag == KDBG_OWNER_TAG {
+        (raw.to_vec(), false)
+    } else {
+        if !raw.len().is_multiple_of(8) {
+            return Err("Encoded KDBG buffer length must be a multiple of 8 bytes".into());
+        }
+        let shift = (ki_wait_never & 0x3F) as u32;
+        let mut decoded = Vec::with_capacity(raw.len());
+        for &chunk in raw.as_chunks::<8>().0 {
+            let mut v = u64::from_le_bytes(chunk) ^ ki_wait_never;
+            v = v.rotate_left(shift);
+            v ^= kdbg_va;
+            v = v.swap_bytes();
+            v ^= ki_wait_always;
+            decoded.extend_from_slice(&v.to_le_bytes());
+        }
+        let decoded_tag = le_u32(&decoded, 0x10).unwrap_or(0);
+        if decoded_tag != KDBG_OWNER_TAG {
+            return Err(format!(
+                "KDBG OwnerTag mismatch after deobfuscation: expected 0x{KDBG_OWNER_TAG:08X}, got 0x{decoded_tag:08X}"
+            ));
+        }
+        (decoded, true)
+    };
+    let info = KdbgInfo {
+        owner_tag: le_u32(&plain, 0x10).unwrap_or(0),
+        size: le_u32(&plain, 0x14).unwrap_or(0),
+        kern_base: le_u64(&plain, 0x18).unwrap_or(0),
+        ps_loaded_module_list: le_u64(&plain, 0x48).unwrap_or(0),
+        ps_active_process_head: le_u64(&plain, 0x50).unwrap_or(0),
+        psp_cid_table: le_u64(&plain, 0x58).unwrap_or(0),
+        mm_pfn_database: le_u64(&plain, 0xC0).unwrap_or(0),
+        was_obfuscated,
+    };
+    Ok((plain, info))
+}
+
+/// Encode a plaintext `KDDEBUGGER_DATA64` block using Windows' `(KiWaitNever, KDBG VA, KiWaitAlways)` transform.
+pub fn encode_kdbg(
+    plain: &[u8],
+    kdbg_va: u64,
+    ki_wait_never: u64,
+    ki_wait_always: u64,
+) -> Result<Vec<u8>, String> {
+    if !plain.len().is_multiple_of(8) || plain.len() < 0xD0 {
+        return Err("Plaintext KDBG length must be >= 0xD0 and a multiple of 8 bytes".into());
+    }
+    let shift = (ki_wait_never & 0x3F) as u32;
+    let mut out = Vec::with_capacity(plain.len());
+    for &chunk in plain.as_chunks::<8>().0 {
+        let mut v = u64::from_le_bytes(chunk) ^ ki_wait_always;
+        v = v.swap_bytes();
+        v ^= kdbg_va;
+        v = v.rotate_right(shift);
+        v ^= ki_wait_never;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(out)
 }
 
 impl CrashDump {
@@ -803,13 +1013,21 @@ impl CrashDump {
         while out.len() < len {
             let page = cur / PAGE_SIZE;
             let page_off = (cur % PAGE_SIZE) as usize;
-            let run = self
-                .physical_runs
-                .iter()
-                .find(|r| page >= r.base_page && page < r.base_page.saturating_add(r.page_count))
-                .ok_or_else(|| format!("Physical address 0x{cur:X} not present in kernel dump"))?;
-            let run_offset = (page - run.base_page) * PAGE_SIZE + page_off as u64;
-            let file_off = run.file_offset.saturating_add(run_offset) as usize;
+            let file_off =
+                if let Some(run) = self.physical_runs.iter().find(|r| {
+                    page >= r.base_page && page < r.base_page.saturating_add(r.page_count)
+                }) {
+                    let run_offset = (page - run.base_page) * PAGE_SIZE + page_off as u64;
+                    run.file_offset.saturating_add(run_offset) as usize
+                } else if let Some(bmp) = &self.bitmap {
+                    let page_file_off = bmp.pfn_file_offset(data, page)?;
+                    usize::try_from(page_file_off.saturating_add(page_off as u64))
+                        .map_err(|_| "Bitmap physical offset overflow")?
+                } else {
+                    return Err(format!(
+                        "Physical address 0x{cur:X} not present in kernel dump"
+                    ));
+                };
             let avail_in_page = (PAGE_SIZE as usize - page_off).min(len - out.len());
             let slice = data
                 .get(file_off..file_off.saturating_add(avail_in_page))
@@ -818,6 +1036,36 @@ impl CrashDump {
             cur = cur.saturating_add(avail_in_page as u64);
         }
         Ok(out)
+    }
+
+    /// Deobfuscate the kernel dump's `KdDebuggerDataBlock` (`KDBG`) and apply recovered kernel pointers.
+    pub fn deobfuscate_kdbg(
+        &mut self,
+        data: &[u8],
+        ki_wait_never: u64,
+        ki_wait_always: u64,
+    ) -> Result<KdbgInfo, String> {
+        let kdbg_va = self
+            .kernel
+            .as_ref()
+            .map(|k| k.kd_debugger_data_block)
+            .filter(|&v| v != 0)
+            .ok_or("Kernel dump has no KdDebuggerDataBlock VA")?;
+        let raw = self.read_virtual(data, kdbg_va, 0x290)?;
+        let (_, info) = deobfuscate_kdbg(&raw, kdbg_va, ki_wait_never, ki_wait_always)?;
+        if let Some(k) = &mut self.kernel {
+            if k.ps_loaded_module_list == 0 {
+                k.ps_loaded_module_list = info.ps_loaded_module_list;
+            }
+            if k.ps_active_process_head == 0 {
+                k.ps_active_process_head = info.ps_active_process_head;
+            }
+            if k.pfn_database == 0 {
+                k.pfn_database = info.mm_pfn_database;
+            }
+        }
+        self.kdbg = Some(info.clone());
+        Ok(info)
     }
 
     fn read_phys_u64(&self, data: &[u8], phys_addr: u64) -> Option<u64> {
@@ -1323,6 +1571,147 @@ pub fn build_synthetic_kernel_dump_x64(
     out
 }
 
+/// Parameters for building a synthetic `FDMPDUMP` bitmap kernel crash dump with an obfuscated `KDBG`.
+#[derive(Clone, Copy, Debug)]
+pub struct SyntheticKdbgSpec {
+    pub kdbg_va: u64,
+    pub ki_wait_never: u64,
+    pub ki_wait_always: u64,
+    pub kern_base: u64,
+    pub ps_loaded_module_list: u64,
+}
+
+/// Deterministic builder for a sparse Windows Bitmap Kernel Dump (`FDMPDUMP`) with 4-level x64
+/// page tables and an obfuscated `KDBG` block.
+pub fn build_synthetic_bitmap_kernel_dump_x64(
+    bugcheck_code: u32,
+    crash_pc: u64,
+    crash_sp: u64,
+    kdbg: SyntheticKdbgSpec,
+    mapped_code: (u64, &[u8]),
+) -> Vec<u8> {
+    let SyntheticKdbgSpec {
+        kdbg_va,
+        ki_wait_never,
+        ki_wait_always,
+        kern_base,
+        ps_loaded_module_list,
+    } = kdbg;
+    // Allocate sparse PFNs:
+    // PFN 2 (0x2000): PML4
+    // PFN 5 (0x5000): PDPT
+    // PFN 9 (0x9000): PD
+    // PFN 14 (0xE000): PT
+    // PFN 33 (0x21000): code page
+    // PFN 65 (0x41000): obfuscated KDBG page
+    let sparse_pfns: [u64; 6] = [2, 5, 9, 14, 33, 65];
+    let mut pages = vec![[0u8; 4096]; sparse_pfns.len()];
+    let set_pte = |page: &mut [u8; 4096], idx: u64, val: u64| {
+        let off = (idx as usize & 0x1FF) * 8;
+        page[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+
+    let cr3 = sparse_pfns[0] * PAGE_SIZE;
+    let (code_va, code_bytes) = mapped_code;
+    set_pte(
+        &mut pages[0],
+        code_va >> 39,
+        (sparse_pfns[1] * PAGE_SIZE) | 0x3,
+    );
+    set_pte(
+        &mut pages[1],
+        code_va >> 30,
+        (sparse_pfns[2] * PAGE_SIZE) | 0x3,
+    );
+    set_pte(
+        &mut pages[2],
+        code_va >> 21,
+        (sparse_pfns[3] * PAGE_SIZE) | 0x3,
+    );
+    set_pte(
+        &mut pages[3],
+        code_va >> 12,
+        (sparse_pfns[4] * PAGE_SIZE) | 0x3,
+    );
+    let copy_code = code_bytes.len().min(4096);
+    pages[4][..copy_code].copy_from_slice(&code_bytes[..copy_code]);
+
+    // Map KDBG virtual address through the same hierarchy into PFN 65.
+    set_pte(
+        &mut pages[0],
+        kdbg_va >> 39,
+        (sparse_pfns[1] * PAGE_SIZE) | 0x3,
+    );
+    set_pte(
+        &mut pages[1],
+        kdbg_va >> 30,
+        (sparse_pfns[2] * PAGE_SIZE) | 0x3,
+    );
+    set_pte(
+        &mut pages[2],
+        kdbg_va >> 21,
+        (sparse_pfns[3] * PAGE_SIZE) | 0x3,
+    );
+    set_pte(
+        &mut pages[3],
+        kdbg_va >> 12,
+        (sparse_pfns[5] * PAGE_SIZE) | 0x3,
+    );
+
+    let mut plain_kdbg = vec![0u8; 0x290];
+    let kdbg_len = plain_kdbg.len() as u32;
+    plain_kdbg[0x10..0x14].copy_from_slice(&KDBG_OWNER_TAG.to_le_bytes());
+    plain_kdbg[0x14..0x18].copy_from_slice(&kdbg_len.to_le_bytes());
+    plain_kdbg[0x18..0x20].copy_from_slice(&kern_base.to_le_bytes());
+    plain_kdbg[0x48..0x50].copy_from_slice(&ps_loaded_module_list.to_le_bytes());
+    let enc_kdbg = encode_kdbg(&plain_kdbg, kdbg_va, ki_wait_never, ki_wait_always)
+        .expect("valid synthetic KDBG");
+    pages[5][..enc_kdbg.len()].copy_from_slice(&enc_kdbg);
+
+    let bitmap_bits = 128u64;
+    let bitmap_bytes = (bitmap_bits / 8) as usize;
+    let first_page_offset = (KERNEL_HEADER_SIZE + BITMAP_HEADER_MIN_SIZE + bitmap_bytes)
+        .div_ceil(PAGE_SIZE as usize)
+        * (PAGE_SIZE as usize);
+
+    let mut out = vec![0u8; first_page_offset];
+    out[0..4].copy_from_slice(&PAGE_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&DU64_MAGIC.to_le_bytes());
+    out[0x08..0x0C].copy_from_slice(&15u32.to_le_bytes());
+    out[0x0C..0x10].copy_from_slice(&26100u32.to_le_bytes());
+    out[0x10..0x18].copy_from_slice(&cr3.to_le_bytes());
+    out[0x30..0x34].copy_from_slice(&0x8664u32.to_le_bytes());
+    out[0x34..0x38].copy_from_slice(&4u32.to_le_bytes());
+    out[0x38..0x3C].copy_from_slice(&bugcheck_code.to_le_bytes());
+    out[0x40..0x48].copy_from_slice(&crash_pc.to_le_bytes());
+    out[0xF98..0xF9C].copy_from_slice(&5u32.to_le_bytes()); // Bitmap kernel dump
+    out[0x1058..0x1060].copy_from_slice(&kdbg_va.to_le_bytes());
+    let ctx = encode_synthetic_context(Architecture::X86_64, crash_pc, crash_sp);
+    out[0x320..0x320 + ctx.len()].copy_from_slice(&ctx);
+    out[0xF00..0xF04].copy_from_slice(&0xC000_0005u32.to_le_bytes());
+    out[0xF10..0xF18].copy_from_slice(&crash_pc.to_le_bytes());
+
+    out[KERNEL_HEADER_SIZE..KERNEL_HEADER_SIZE + 4].copy_from_slice(&FDMP_MAGIC.to_le_bytes());
+    out[KERNEL_HEADER_SIZE + 4..KERNEL_HEADER_SIZE + 8].copy_from_slice(&DUMP_MAGIC.to_le_bytes());
+    out[KERNEL_HEADER_SIZE + 0x20..KERNEL_HEADER_SIZE + 0x28]
+        .copy_from_slice(&(first_page_offset as u64).to_le_bytes());
+    out[KERNEL_HEADER_SIZE + 0x28..KERNEL_HEADER_SIZE + 0x30]
+        .copy_from_slice(&(sparse_pfns.len() as u64).to_le_bytes());
+    out[KERNEL_HEADER_SIZE + 0x30..KERNEL_HEADER_SIZE + 0x38]
+        .copy_from_slice(&bitmap_bits.to_le_bytes());
+
+    let bmp_off = KERNEL_HEADER_SIZE + BITMAP_HEADER_MIN_SIZE;
+    for pfn in sparse_pfns {
+        let byte_idx = (pfn / 8) as usize;
+        let bit_idx = (pfn % 8) as u8;
+        out[bmp_off + byte_idx] |= 1u8 << bit_idx;
+    }
+    for page in &pages {
+        out.extend_from_slice(page);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1404,5 +1793,43 @@ mod tests {
         bad_mdmp[0..4].copy_from_slice(&MDMP_MAGIC.to_le_bytes());
         bad_mdmp[8..12].copy_from_slice(&99_999u32.to_le_bytes());
         assert!(parse_crash_dump(&bad_mdmp).is_err());
+    }
+
+    #[test]
+    fn bitmap_kernel_dump_and_kdbg_deobfuscation_roundtrip() {
+        let code_va = 0xFFFF_F800_1000_2000u64;
+        let kdbg_va = 0xFFFF_F800_1000_5000u64;
+        let kern_base = 0xFFFF_F800_1000_0000u64;
+        let ps_mods = 0xFFFF_F800_1023_4560u64;
+        let never = 0x9E37_79B9_7F4A_7C15u64;
+        let always = 0xD6E8_FEB8_6659_FD93u64;
+        let code = [0x48u8, 0x31, 0xC0, 0xC3];
+
+        let raw = build_synthetic_bitmap_kernel_dump_x64(
+            0x0000_0050,
+            code_va,
+            0xFFFF_F800_1000_F000,
+            SyntheticKdbgSpec {
+                kdbg_va,
+                ki_wait_never: never,
+                ki_wait_always: always,
+                kern_base,
+                ps_loaded_module_list: ps_mods,
+            },
+            (code_va, &code),
+        );
+        let mut dump = parse_crash_dump(&raw).expect("bitmap kernel dump parses");
+        assert_eq!(dump.kind, CrashDumpKind::KernelDumpBitmap);
+        assert_eq!(dump.bitmap.as_ref().unwrap().signature, "FDMPDUMP");
+        assert_eq!(dump.read_virtual(&raw, code_va, 4).unwrap(), code);
+        assert!(dump.read_physical(&raw, 0x3000, 8).is_err());
+
+        let kdbg = dump
+            .deobfuscate_kdbg(&raw, never, always)
+            .expect("KDBG deobfuscates");
+        assert!(kdbg.was_obfuscated);
+        assert_eq!(kdbg.owner_tag, KDBG_OWNER_TAG);
+        assert_eq!(kdbg.kern_base, kern_base);
+        assert_eq!(kdbg.ps_loaded_module_list, ps_mods);
     }
 }

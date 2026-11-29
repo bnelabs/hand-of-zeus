@@ -72,6 +72,26 @@ impl DumpDebugSession {
         self.dump.walk_kernel_processes(&self.bytes, None)
     }
 
+    pub fn kernel_processes_with_offsets(
+        &self,
+        offsets: Option<zeus_formats::minidump::KernelProcessOffsets>,
+    ) -> Result<Vec<zeus_formats::minidump::KernelProcessEntry>, String> {
+        self.dump.walk_kernel_processes(&self.bytes, offsets)
+    }
+
+    pub fn kernel_threads(
+        &self,
+        eprocess_va: u64,
+        offsets: Option<zeus_formats::minidump::KernelProcessOffsets>,
+    ) -> Result<Vec<zeus_formats::minidump::KernelThreadEntry>, String> {
+        self.dump
+            .walk_kernel_threads(&self.bytes, eprocess_va, offsets)
+    }
+
+    pub fn effective_kernel_offsets(&self) -> zeus_formats::minidump::KernelProcessOffsets {
+        self.dump.effective_kernel_offsets(&self.bytes)
+    }
+
     pub fn backtrace(
         &self,
         tid: Option<u32>,

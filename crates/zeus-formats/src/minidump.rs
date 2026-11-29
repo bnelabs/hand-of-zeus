@@ -934,13 +934,43 @@ pub struct KernelProcessEntry {
     pub image_file_name: String,
 }
 
-/// Configurable `_KPROCESS`/`_EPROCESS` field offsets (defaults match Win10/11 x64).
+/// Active kernel thread recovered from `_EPROCESS.ThreadListHead` (`_ETHREAD`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KernelThreadEntry {
+    pub ethread_va: u64,
+    pub pid: u64,
+    pub tid: u64,
+    pub start_address: u64,
+}
+
+fn default_thread_list_head() -> u64 {
+    0x5E0
+}
+fn default_ethread_list_entry() -> u64 {
+    0x4E8
+}
+fn default_ethread_cid() -> u64 {
+    0x478
+}
+fn default_ethread_start() -> u64 {
+    0x448
+}
+
+/// Configurable `_KPROCESS`/`_EPROCESS`/`_ETHREAD` field offsets across Windows x64 kernel builds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct KernelProcessOffsets {
     pub directory_table_base: u64,
     pub unique_process_id: u64,
     pub active_process_links: u64,
     pub image_file_name: u64,
+    #[serde(default = "default_thread_list_head")]
+    pub thread_list_head: u64,
+    #[serde(default = "default_ethread_list_entry")]
+    pub ethread_list_entry: u64,
+    #[serde(default = "default_ethread_cid")]
+    pub ethread_cid: u64,
+    #[serde(default = "default_ethread_start")]
+    pub ethread_start_address: u64,
 }
 
 impl Default for KernelProcessOffsets {
@@ -950,7 +980,128 @@ impl Default for KernelProcessOffsets {
             unique_process_id: 0x440,
             active_process_links: 0x448,
             image_file_name: 0x5A8,
+            thread_list_head: 0x5E0,
+            ethread_list_entry: 0x4E8,
+            ethread_cid: 0x478,
+            ethread_start_address: 0x448,
         }
+    }
+}
+
+impl KernelProcessOffsets {
+    /// Known Windows x64 `_EPROCESS`/`_ETHREAD` offset table keyed by NT build number.
+    pub fn for_build(build_number: u32) -> Self {
+        match build_number {
+            1..=7601 => Self {
+                directory_table_base: 0x28,
+                unique_process_id: 0x180,
+                active_process_links: 0x188,
+                image_file_name: 0x2E0,
+                thread_list_head: 0x308,
+                ethread_list_entry: 0x420,
+                ethread_cid: 0x3B0,
+                ethread_start_address: 0x388,
+            },
+            7602..=9600 => Self {
+                directory_table_base: 0x28,
+                unique_process_id: 0x2E0,
+                active_process_links: 0x2E8,
+                image_file_name: 0x438,
+                thread_list_head: 0x478,
+                ethread_list_entry: 0x668,
+                ethread_cid: 0x5F0,
+                ethread_start_address: 0x5B0,
+            },
+            9601..=17763 => Self {
+                directory_table_base: 0x28,
+                unique_process_id: 0x2E0,
+                active_process_links: 0x2E8,
+                image_file_name: 0x450,
+                thread_list_head: 0x488,
+                ethread_list_entry: 0x6B8,
+                ethread_cid: 0x638,
+                ethread_start_address: 0x600,
+            },
+            17764..=19045 => Self::default(),
+            19046..=25999 => Self {
+                directory_table_base: 0x28,
+                unique_process_id: 0x440,
+                active_process_links: 0x448,
+                image_file_name: 0x5A8,
+                thread_list_head: 0x5E0,
+                ethread_list_entry: 0x538,
+                ethread_cid: 0x4C8,
+                ethread_start_address: 0x498,
+            },
+            26000..=u32::MAX => Self {
+                directory_table_base: 0x28,
+                unique_process_id: 0x1D0,
+                active_process_links: 0x1D8,
+                image_file_name: 0x338,
+                thread_list_head: 0x370,
+                ethread_list_entry: 0x578,
+                ethread_cid: 0x508,
+                ethread_start_address: 0x4D8,
+            },
+            0 => Self::default(),
+        }
+    }
+
+    /// Derive `_KPROCESS`/`_EPROCESS`/`_ETHREAD` offsets dynamically from parsed PDB/DWARF types.
+    pub fn from_debug_info(info: &crate::debuginfo::DebugInfo) -> Result<Self, String> {
+        let mut out = Self::default();
+        let mut matched = 0usize;
+        let find_field = |ty_name: &str, field_name: &str| -> Option<u64> {
+            info.types
+                .iter()
+                .find(|t| t.name == ty_name)
+                .and_then(|t| t.fields.iter().find(|f| f.name == field_name))
+                .and_then(|f| f.offset)
+        };
+        if let Some(o) = find_field("_KPROCESS", "DirectoryTableBase") {
+            out.directory_table_base = o;
+            matched += 1;
+        }
+        if let Some(o) = find_field("_EPROCESS", "UniqueProcessId") {
+            out.unique_process_id = o;
+            matched += 1;
+        }
+        if let Some(o) = find_field("_EPROCESS", "ActiveProcessLinks") {
+            out.active_process_links = o;
+            matched += 1;
+        }
+        if let Some(o) = find_field("_EPROCESS", "ImageFileName") {
+            out.image_file_name = o;
+            matched += 1;
+        }
+        if let Some(o) = find_field("_EPROCESS", "ThreadListHead") {
+            out.thread_list_head = o;
+            matched += 1;
+        }
+        if let Some(o) = find_field("_ETHREAD", "ThreadListEntry") {
+            out.ethread_list_entry = o;
+            matched += 1;
+        }
+        if let Some(o) = find_field("_ETHREAD", "Cid") {
+            out.ethread_cid = o;
+            matched += 1;
+        }
+        if let Some(o) = find_field("_ETHREAD", "Win32StartAddress")
+            .or_else(|| find_field("_ETHREAD", "StartAddress"))
+        {
+            out.ethread_start_address = o;
+            matched += 1;
+        }
+        if matched == 0 {
+            return Err("DebugInfo contains no _EPROCESS/_KPROCESS/_ETHREAD field offsets.".into());
+        }
+        Ok(out)
+    }
+
+    /// Derive kernel offsets directly from raw `ntkrnlmp.pdb` bytes.
+    pub fn from_pdb_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let info = crate::debuginfo::parse_pdb(bytes)?;
+        Self::from_debug_info(&info)
     }
 }
 
@@ -1232,25 +1383,12 @@ impl CrashDump {
         Ok(modules)
     }
 
-    /// Walk `PsActiveProcessHead` (`_EPROCESS.ActiveProcessLinks`) inside a kernel dump.
-    pub fn walk_kernel_processes(
+    fn walk_kernel_processes_inner(
         &self,
         data: &[u8],
-        offsets: Option<KernelProcessOffsets>,
+        head: u64,
+        off: KernelProcessOffsets,
     ) -> Result<Vec<KernelProcessEntry>, String> {
-        let off = offsets.unwrap_or_default();
-        let head = self
-            .kdbg
-            .as_ref()
-            .map(|k| k.ps_active_process_head)
-            .filter(|&v| v != 0)
-            .or_else(|| {
-                self.kernel
-                    .as_ref()
-                    .map(|k| k.ps_active_process_head)
-                    .filter(|&v| v != 0)
-            })
-            .ok_or("Kernel dump has no PsActiveProcessHead pointer")?;
         let head_buf = self.read_virtual(data, head, 8)?;
         let mut cur = le_u64(&head_buf, 0).unwrap_or(0);
         let mut seen = Vec::new();
@@ -1291,6 +1429,104 @@ impl CrashDump {
             cur = le_u64(&link_buf, 0).unwrap_or(0);
         }
         Ok(processes)
+    }
+
+    /// Resolve effective kernel offsets (explicit, or auto-selected for dump NT build / fallback).
+    pub fn effective_kernel_offsets(&self, data: &[u8]) -> KernelProcessOffsets {
+        let build_off = KernelProcessOffsets::for_build(self.system_info.os_minor);
+        if build_off == KernelProcessOffsets::default() {
+            return build_off;
+        }
+        let head = self
+            .kdbg
+            .as_ref()
+            .map(|k| k.ps_active_process_head)
+            .filter(|&v| v != 0)
+            .or_else(|| {
+                self.kernel
+                    .as_ref()
+                    .map(|k| k.ps_active_process_head)
+                    .filter(|&v| v != 0)
+            });
+        if let Some(h) = head
+            && let Ok(procs) = self.walk_kernel_processes_inner(data, h, build_off)
+            && procs.iter().any(|p| {
+                p.directory_table_base != 0
+                    && (p.directory_table_base & 0xFFF) == 0
+                    && !p.image_file_name.is_empty()
+                    && p.image_file_name
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() || b == b' ')
+            })
+        {
+            return build_off;
+        }
+        KernelProcessOffsets::default()
+    }
+
+    /// Walk `PsActiveProcessHead` (`_EPROCESS.ActiveProcessLinks`) inside a kernel dump.
+    pub fn walk_kernel_processes(
+        &self,
+        data: &[u8],
+        offsets: Option<KernelProcessOffsets>,
+    ) -> Result<Vec<KernelProcessEntry>, String> {
+        let head = self
+            .kdbg
+            .as_ref()
+            .map(|k| k.ps_active_process_head)
+            .filter(|&v| v != 0)
+            .or_else(|| {
+                self.kernel
+                    .as_ref()
+                    .map(|k| k.ps_active_process_head)
+                    .filter(|&v| v != 0)
+            })
+            .ok_or("Kernel dump has no PsActiveProcessHead pointer")?;
+        let off = offsets.unwrap_or_else(|| self.effective_kernel_offsets(data));
+        self.walk_kernel_processes_inner(data, head, off)
+    }
+
+    /// Walk `_EPROCESS.ThreadListHead` (`_ETHREAD.ThreadListEntry`) for a kernel process.
+    pub fn walk_kernel_threads(
+        &self,
+        data: &[u8],
+        eprocess_va: u64,
+        offsets: Option<KernelProcessOffsets>,
+    ) -> Result<Vec<KernelThreadEntry>, String> {
+        let off = offsets.unwrap_or_else(|| self.effective_kernel_offsets(data));
+        let head = eprocess_va.saturating_add(off.thread_list_head);
+        let head_buf = self.read_virtual(data, head, 8)?;
+        let mut cur = le_u64(&head_buf, 0).unwrap_or(0);
+        let mut seen = Vec::new();
+        let mut threads = Vec::new();
+        for _ in 0..256 {
+            if cur == 0 || cur == head || seen.contains(&cur) {
+                break;
+            }
+            seen.push(cur);
+            let ethread_va = cur.saturating_sub(off.ethread_list_entry);
+            let cid = self
+                .read_virtual(data, ethread_va + off.ethread_cid, 16)
+                .unwrap_or_default();
+            let pid = le_u64(&cid, 0).unwrap_or(0);
+            let tid = le_u64(&cid, 8).unwrap_or(0);
+            let start_address = self
+                .read_virtual(data, ethread_va + off.ethread_start_address, 8)
+                .ok()
+                .and_then(|b| le_u64(&b, 0))
+                .unwrap_or(0);
+            threads.push(KernelThreadEntry {
+                ethread_va,
+                pid,
+                tid,
+                start_address,
+            });
+            let Ok(next_buf) = self.read_virtual(data, cur, 8) else {
+                break;
+            };
+            cur = le_u64(&next_buf, 0).unwrap_or(0);
+        }
+        Ok(threads)
     }
 
     /// Read virtual memory from either a Minidump (`memory_ranges`) or a Kernel Dump (`CR3` translation).
@@ -2034,6 +2270,107 @@ pub fn build_synthetic_kernel_dump_with_objects_x64(
     (out, user_cr3)
 }
 
+/// Build a full x64 `PAGEDU64` kernel dump using Windows build-specific `_EPROCESS`/`_ETHREAD` offsets.
+pub fn build_synthetic_kernel_dump_for_build_x64(
+    build_number: u32,
+    user_pid: u64,
+    user_tid: u64,
+    user_proc_name: &str,
+) -> Vec<u8> {
+    let kbase = 0xFFFF_F800_1000_0000u64;
+    let code_va = 0xFFFF_F800_1000_1000u64;
+    let obj_va = 0xFFFF_F800_1000_2000u64;
+    let thr_va = 0xFFFF_F800_1000_3000u64;
+    let kernel_cr3 = 0x1000u64;
+    let mut pages = vec![vec![0u8; PAGE_SIZE as usize]; 12];
+    let set_pte = |page: &mut [u8], idx: u64, val: u64| {
+        let off = ((idx & 0x1FF) * 8) as usize;
+        page[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    set_pte(&mut pages[1], code_va >> 39, 0x2003);
+    set_pte(&mut pages[2], code_va >> 30, 0x3003);
+    set_pte(&mut pages[3], code_va >> 21, 0x4003);
+    set_pte(&mut pages[4], code_va >> 12, (6 * PAGE_SIZE) | 0x3);
+    set_pte(&mut pages[4], obj_va >> 12, (5 * PAGE_SIZE) | 0x3);
+    set_pte(&mut pages[4], thr_va >> 12, (7 * PAGE_SIZE) | 0x3);
+    pages[6][0..4].copy_from_slice(&[0x48, 0x89, 0xC8, 0xC3]);
+
+    let off = KernelProcessOffsets::for_build(build_number);
+    let ps_mod_head = obj_va;
+    let ps_proc_head = obj_va + 0x10;
+    let mod1 = obj_va + 0x100;
+    let proc1 = obj_va + 0x300;
+    let proc_link = proc1 + off.active_process_links;
+    let thr_head = proc1 + off.thread_list_head;
+    let thr_link = thr_va + off.ethread_list_entry;
+
+    let w_u64 = |pg: &mut [u8], rel: u64, v: u64| {
+        pg[rel as usize..(rel + 8) as usize].copy_from_slice(&v.to_le_bytes());
+    };
+    let w_u32 = |pg: &mut [u8], rel: u64, v: u32| {
+        pg[rel as usize..(rel + 4) as usize].copy_from_slice(&v.to_le_bytes());
+    };
+    w_u64(&mut pages[5], 0x00, mod1);
+    w_u64(&mut pages[5], 0x08, mod1);
+    w_u64(&mut pages[5], 0x100, ps_mod_head);
+    w_u64(&mut pages[5], 0x108, ps_mod_head);
+    w_u64(&mut pages[5], 0x130, kbase);
+    w_u64(&mut pages[5], 0x138, code_va);
+    w_u32(&mut pages[5], 0x140, 0x10_0000);
+    let bname: Vec<u16> = "ntoskrnl.exe".encode_utf16().collect();
+    let blen = (bname.len() * 2) as u16;
+    pages[5][0x158..0x15A].copy_from_slice(&blen.to_le_bytes());
+    pages[5][0x15A..0x15C].copy_from_slice(&blen.to_le_bytes());
+    w_u64(&mut pages[5], 0x160, obj_va + 0x1C0);
+    for (idx, u) in bname.into_iter().enumerate() {
+        pages[5][0x1C0 + idx * 2..0x1C0 + idx * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+
+    w_u64(&mut pages[5], 0x10, proc_link);
+    w_u64(&mut pages[5], 0x18, proc_link);
+    w_u64(&mut pages[5], 0x300 + off.directory_table_base, kernel_cr3);
+    w_u64(&mut pages[5], 0x300 + off.unique_process_id, user_pid);
+    w_u64(
+        &mut pages[5],
+        0x300 + off.active_process_links,
+        ps_proc_head,
+    );
+    w_u64(&mut pages[5], 0x300 + off.thread_list_head, thr_link);
+    let nb = user_proc_name.as_bytes();
+    let nlen = nb.len().min(14);
+    pages[5][(0x300 + off.image_file_name) as usize..(0x300 + off.image_file_name) as usize + nlen]
+        .copy_from_slice(&nb[..nlen]);
+
+    w_u64(&mut pages[7], off.ethread_list_entry, thr_head);
+    w_u64(&mut pages[7], off.ethread_list_entry + 8, thr_head);
+    w_u64(&mut pages[7], off.ethread_cid, user_pid);
+    w_u64(&mut pages[7], off.ethread_cid + 8, user_tid);
+    w_u64(&mut pages[7], off.ethread_start_address, code_va);
+
+    let mut out = vec![0u8; KERNEL_HEADER_SIZE];
+    out[0..4].copy_from_slice(&PAGE_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&DU64_MAGIC.to_le_bytes());
+    out[0x08..0x0C].copy_from_slice(&15u32.to_le_bytes());
+    out[0x0C..0x10].copy_from_slice(&build_number.to_le_bytes());
+    out[0x10..0x18].copy_from_slice(&kernel_cr3.to_le_bytes());
+    out[0x20..0x28].copy_from_slice(&ps_mod_head.to_le_bytes());
+    out[0x28..0x30].copy_from_slice(&ps_proc_head.to_le_bytes());
+    out[0x30..0x34].copy_from_slice(&0x8664u32.to_le_bytes());
+    out[0x34..0x38].copy_from_slice(&4u32.to_le_bytes());
+    out[0x40..0x48].copy_from_slice(&code_va.to_le_bytes());
+    out[0x88..0x8C].copy_from_slice(&1u32.to_le_bytes());
+    out[0x90..0x98].copy_from_slice(&12u64.to_le_bytes());
+    out[0x98..0xA0].copy_from_slice(&0u64.to_le_bytes());
+    out[0xA0..0xA8].copy_from_slice(&12u64.to_le_bytes());
+    out[0xF98..0xF9C].copy_from_slice(&1u32.to_le_bytes());
+    let ctx = encode_synthetic_context(Architecture::X86_64, code_va, 0xFFFF_F800_1000_F000);
+    out[0x320..0x320 + ctx.len()].copy_from_slice(&ctx);
+    for page in &pages {
+        out.extend_from_slice(page);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2189,5 +2526,84 @@ mod tests {
                 .unwrap(),
             secret
         );
+    }
+
+    #[test]
+    fn kernel_dump_multi_build_profiles_ethread_and_pdb_offsets() {
+        for (build, pid, tid, name) in [
+            (7601u32, 444u64, 448u64, "win7_app.exe"),
+            (19045u32, 888u64, 892u64, "win10_app.exe"),
+            (26100u32, 1337u64, 1340u64, "win11_app.exe"),
+        ] {
+            let raw = build_synthetic_kernel_dump_for_build_x64(build, pid, tid, name);
+            let dump = parse_crash_dump(&raw).unwrap();
+            let procs = dump.walk_kernel_processes(&raw, None).unwrap();
+            assert_eq!(procs.len(), 1);
+            assert_eq!(procs[0].pid, pid);
+            assert_eq!(procs[0].image_file_name, name);
+            let thrs = dump
+                .walk_kernel_threads(&raw, procs[0].eprocess_va, None)
+                .unwrap();
+            assert_eq!(thrs.len(), 1);
+            assert_eq!((thrs[0].pid, thrs[0].tid), (pid, tid));
+        }
+
+        let dbg = crate::debuginfo::DebugInfo {
+            format: "pdb".into(),
+            functions: Vec::new(),
+            types: vec![
+                crate::debuginfo::DebugType {
+                    name: "_KPROCESS".into(),
+                    kind: "struct".into(),
+                    byte_size: Some(0x200),
+                    fields: vec![crate::debuginfo::DebugField {
+                        name: "DirectoryTableBase".into(),
+                        type_name: "u64".into(),
+                        offset: Some(0x28),
+                        byte_size: Some(8),
+                        array_lengths: Vec::new(),
+                        bit_size: None,
+                    }],
+                    variants: Vec::new(),
+                },
+                crate::debuginfo::DebugType {
+                    name: "_EPROCESS".into(),
+                    kind: "struct".into(),
+                    byte_size: Some(0x600),
+                    fields: vec![
+                        crate::debuginfo::DebugField {
+                            name: "UniqueProcessId".into(),
+                            type_name: "ptr".into(),
+                            offset: Some(0x1D0),
+                            byte_size: Some(8),
+                            array_lengths: Vec::new(),
+                            bit_size: None,
+                        },
+                        crate::debuginfo::DebugField {
+                            name: "ActiveProcessLinks".into(),
+                            type_name: "_LIST_ENTRY".into(),
+                            offset: Some(0x1D8),
+                            byte_size: Some(16),
+                            array_lengths: Vec::new(),
+                            bit_size: None,
+                        },
+                        crate::debuginfo::DebugField {
+                            name: "ImageFileName".into(),
+                            type_name: "str".into(),
+                            offset: Some(0x338),
+                            byte_size: Some(15),
+                            array_lengths: Vec::new(),
+                            bit_size: None,
+                        },
+                    ],
+                    variants: Vec::new(),
+                },
+            ],
+            source_files: Vec::new(),
+        };
+        let derived = KernelProcessOffsets::from_debug_info(&dbg).unwrap();
+        assert_eq!(derived.unique_process_id, 0x1D0);
+        assert_eq!(derived.active_process_links, 0x1D8);
+        assert_eq!(derived.image_file_name, 0x338);
     }
 }

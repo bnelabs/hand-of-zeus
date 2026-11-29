@@ -4,6 +4,7 @@ pub mod devirt;
 pub mod dump_session;
 pub mod emu;
 pub mod gdb_rsp;
+pub mod hvf;
 pub mod hypervisor;
 pub mod jni_probe;
 pub mod kdnet;
@@ -31,6 +32,9 @@ pub use emu::{
 pub use gdb_rsp::{
     GdbRspClient, RegisterDesc, StackFrame, StopReply, decode_g_packet, eval_watch_expr,
     parse_target_xml_registers, unwind_backtrace,
+};
+pub use hvf::{
+    AppleHvfVm, HVF_CODE_IPA, HVF_DATA_IPA, HVF_STACK_IPA, HvfRunConfig, HvfRunSummary, HvfSnapshot,
 };
 pub use hypervisor::{HypervisorDebugSession, QmpClient, QmpVmStatus};
 pub use jni_probe::{RecoveredJniMethod, recover_jni_register_natives, resolve_elf_ifunc_via_emu};

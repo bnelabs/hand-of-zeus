@@ -95,6 +95,8 @@ pub enum ProbeEventKind {
     Syscall = 4,
     HeapAlloc = 5,
     DecryptedBuffer = 6,
+    MemWrite = 7,
+    BasicBlock = 8,
 }
 
 impl ProbeEventKind {
@@ -106,6 +108,8 @@ impl ProbeEventKind {
             4 => Ok(Self::Syscall),
             5 => Ok(Self::HeapAlloc),
             6 => Ok(Self::DecryptedBuffer),
+            7 => Ok(Self::MemWrite),
+            8 => Ok(Self::BasicBlock),
             other => Err(format!("Unknown probe event kind {other}")),
         }
     }
@@ -848,6 +852,7 @@ const PROBE_RUNTIME_C_SRC: &str = r##"/* zeus-probe live in-process runtime (C11
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #if defined(__aarch64__)
@@ -888,7 +893,9 @@ typedef struct {
     uint8_t args_capture;
     uint8_t deref_arg0_str;
     uint8_t mode_stealth;
+    uint8_t mode_stalk;
     uint8_t active;
+    uint8_t orig_bytes[16];
     uint64_t hit_count;
 } zeus_hook_t;
 
@@ -897,6 +904,11 @@ static zeus_hook_t g_hooks[ZEUS_MAX_HOOKS];
 static size_t g_num_hooks = 0;
 static intptr_t g_image_slide = 0;
 static uintptr_t g_static_base = 0;
+static uintptr_t g_exec_text_start = 0;
+static uintptr_t g_exec_text_end = 0;
+#ifdef __APPLE__
+static const struct mach_header *g_exec_mh = NULL;
+#endif
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_seq = 0;
 static uint8_t *g_jit_pool = NULL;
@@ -943,10 +955,10 @@ static uint64_t zeus_norm_pc(uintptr_t live_va) {
     return (s >= 0) ? (uint64_t)s : (uint64_t)live_va;
 }
 
-static void zeus_write_event(uint8_t kind, uint32_t hook_id, uintptr_t pc,
-                             uintptr_t ret_addr, uint64_t ret_val,
-                             const uint64_t args[8], const char *payload,
-                             size_t payload_len) {
+static void zeus_write_event_ex(uint8_t kind, uint32_t hook_id, uintptr_t pc,
+                                uintptr_t ret_addr, uintptr_t indirect_target,
+                                uint64_t ret_val, const uint64_t args[8],
+                                const char *payload, size_t payload_len) {
     if (!g_ring_map) return;
     if (payload_len > 512) payload_len = 512;
     size_t aligned_pay = (payload_len + 7U) & ~7U;
@@ -966,6 +978,7 @@ static void zeus_write_event(uint8_t kind, uint32_t hook_id, uintptr_t pc,
         uint64_t tid = zeus_tid();
         uint64_t npc = zeus_norm_pc(pc);
         uint64_t nret = zeus_norm_pc(ret_addr);
+        uint64_t nind = zeus_norm_pc(indirect_target);
 
         memcpy(rec + 0, &t32, 4);
         rec[4] = kind;
@@ -976,6 +989,7 @@ static void zeus_write_event(uint8_t kind, uint32_t hook_id, uintptr_t pc,
         memcpy(rec + 36, &plen32, 4);
         memcpy(rec + 40, &npc, 8);
         memcpy(rec + 48, &nret, 8);
+        memcpy(rec + 56, &nind, 8);
         memcpy(rec + 64, &ret_val, 8);
         for (int i = 0; i < 8; i++) {
             uint64_t a = args ? args[i] : 0ULL;
@@ -993,9 +1007,41 @@ static void zeus_write_event(uint8_t kind, uint32_t hook_id, uintptr_t pc,
     }
     pthread_mutex_unlock(&g_lock);
 }
+static void zeus_write_event(uint8_t kind, uint32_t hook_id, uintptr_t pc,
+                             uintptr_t ret_addr, uint64_t ret_val,
+                             const uint64_t args[8], const char *payload,
+                             size_t payload_len) {
+    zeus_write_event_ex(kind, hook_id, pc, ret_addr, 0, ret_val, args, payload, payload_len);
+}
 
 static size_t zeus_safe_cstr(uintptr_t ptr, char *out, size_t max_len) {
-    if (ptr < 0x10000ULL) return 0;
+    if (ptr < 0x10000ULL || max_len == 0) return 0;
+#ifdef __APPLE__
+    char tmp[256];
+    size_t cap = max_len < sizeof(tmp) ? max_len : sizeof(tmp);
+    size_t pg = g_page_size ? g_page_size : 4096U;
+    size_t n = 0;
+    while (n < cap) {
+        uintptr_t cur = ptr + n;
+        size_t rem_page = pg - (size_t)(cur & (pg - 1U));
+        size_t chunk = cap - n;
+        if (chunk > rem_page) chunk = rem_page;
+        mach_vm_size_t got = 0;
+        if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)cur, (mach_vm_size_t)chunk,
+                                   (mach_vm_address_t)(tmp + n), &got) != KERN_SUCCESS ||
+            got == 0) {
+            return 0;
+        }
+        for (size_t j = 0; j < (size_t)got; j++) {
+            uint8_t c = (uint8_t)tmp[n];
+            if (c == 0) return n;
+            if (c < 0x20 || c > 0x7E) return 0;
+            out[n++] = (char)c;
+        }
+    }
+    return n;
+#else
+    if (ptr > 0x00007FFFFFFFFFFFULL) return 0;
     const char *s = (const char *)ptr;
     size_t n = 0;
     while (n < max_len) {
@@ -1005,6 +1051,7 @@ static size_t zeus_safe_cstr(uintptr_t ptr, char *out, size_t max_len) {
         out[n++] = (char)c;
     }
     return n;
+#endif
 }
 
 static void zeus_on_hook(uint32_t hook_id, uint64_t *regs) {
@@ -1170,6 +1217,304 @@ static uintptr_t emit_arm64_stealth_ret_stub(uint32_t hook_id) {
     zeus_jit_write(0);
     zeus_flush_icache(stub, (size_t)(p - stub));
     return (uintptr_t)stub;
+}
+#define ZEUS_STALK_MAX_BLOCKS 512U
+typedef struct {
+    uintptr_t orig_pc;
+    uintptr_t jit_va;
+    uint32_t record_stores;
+} zeus_stalk_entry_t;
+static zeus_stalk_entry_t g_stalk_cache[ZEUS_STALK_MAX_BLOCKS];
+static size_t g_stalk_count = 0;
+static uint8_t *g_stalk_pool = NULL;
+static size_t g_stalk_used = 0;
+static size_t g_stalk_cap = 0;
+static pthread_mutex_t g_stalk_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint8_t *zeus_stalk_alloc(size_t sz) {
+    sz = (sz + 15U) & ~15U;
+    if (!g_stalk_pool) {
+        g_stalk_cap = 256U * 1024U;
+        g_stalk_pool = (uint8_t *)mmap(NULL, g_stalk_cap, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                       MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if (g_stalk_pool == MAP_FAILED) g_stalk_pool = NULL;
+    }
+    if (!g_stalk_pool || g_stalk_used + sz > g_stalk_cap) return NULL;
+    uint8_t *p = g_stalk_pool + g_stalk_used;
+    g_stalk_used += sz;
+    return p;
+}
+static uint32_t zeus_stalk_read_insn(uintptr_t pc) {
+    for (size_t i = 0; i < g_num_hooks; i++) {
+        if (g_hooks[i].mode_stalk && pc >= g_hooks[i].target_va && pc < g_hooks[i].target_va + 16U) {
+            uint32_t w = 0;
+            memcpy(&w, g_hooks[i].orig_bytes + (pc - g_hooks[i].target_va), 4);
+            return w;
+        }
+    }
+    uint32_t w = 0;
+    memcpy(&w, (const void *)pc, 4);
+    return w;
+}
+static void zeus_stalk_emit_save(uint8_t **p) {
+    emit_u32(p, 0xD102C3FFU); /* sub sp, sp, #176 */
+    emit_u32(p, 0xA90007E0U); /* stp x0, x1, [sp, #0] */
+    emit_u32(p, 0xA9010FE2U); /* stp x2, x3, [sp, #16] */
+    emit_u32(p, 0xA90217E4U); /* stp x4, x5, [sp, #32] */
+    emit_u32(p, 0xA9031FE6U); /* stp x6, x7, [sp, #48] */
+    emit_u32(p, 0xA90427E8U); /* stp x8, x9, [sp, #64] */
+    emit_u32(p, 0xA9052FEAU); /* stp x10, x11, [sp, #80] */
+    emit_u32(p, 0xA90637ECU); /* stp x12, x13, [sp, #96] */
+    emit_u32(p, 0xA9073FEEU); /* stp x14, x15, [sp, #112] */
+    emit_u32(p, 0xA90847F0U); /* stp x16, x17, [sp, #128] */
+    emit_u32(p, 0xA90977F2U); /* stp x18, x29, [sp, #144] */
+    emit_u32(p, 0xF90053FEU); /* str x30, [sp, #160] */
+    emit_u32(p, 0xD53B4211U); /* mrs x17, nzcv */
+    emit_u32(p, 0xF90057F1U); /* str x17, [sp, #168] */
+}
+static void zeus_stalk_emit_restore(uint8_t **p, int ret_to_x16) {
+    if (ret_to_x16) {
+        emit_u32(p, 0xF90043E0U); /* str x0, [sp, #128] */
+    }
+    emit_u32(p, 0xF94057F1U); /* ldr x17, [sp, #168] */
+    emit_u32(p, 0xD51B4211U); /* msr nzcv, x17 */
+    emit_u32(p, 0xA94007E0U); /* ldp x0, x1, [sp, #0] */
+    emit_u32(p, 0xA9410FE2U); /* ldp x2, x3, [sp, #16] */
+    emit_u32(p, 0xA94217E4U); /* ldp x4, x5, [sp, #32] */
+    emit_u32(p, 0xA9431FE6U); /* ldp x6, x7, [sp, #48] */
+    emit_u32(p, 0xA94427E8U); /* ldp x8, x9, [sp, #64] */
+    emit_u32(p, 0xA9452FEAU); /* ldp x10, x11, [sp, #80] */
+    emit_u32(p, 0xA94637ECU); /* ldp x12, x13, [sp, #96] */
+    emit_u32(p, 0xA9473FEEU); /* ldp x14, x15, [sp, #112] */
+    emit_u32(p, 0xA94847F0U); /* ldp x16, x17, [sp, #128] */
+    emit_u32(p, 0xA94977F2U); /* ldp x18, x29, [sp, #144] */
+    emit_u32(p, 0xF94053FEU); /* ldr x30, [sp, #160] */
+    emit_u32(p, 0x9102C3FFU); /* add sp, sp, #176 */
+}
+static void zeus_stalk_emit_load_reg(uint8_t **p, uint8_t dst, uint8_t src) {
+    if (src <= 18U) {
+        uint32_t imm = (uint32_t)src; /* [sp, #(src*8)] */
+        emit_u32(p, 0xF94003E0U | (imm << 10) | dst);
+    } else if (src <= 28U) {
+        emit_u32(p, 0xAA0003E0U | ((uint32_t)src << 16) | dst); /* mov dst, src */
+    } else if (src == 29U) {
+        emit_u32(p, 0xF94003E0U | (19U << 10) | dst); /* [sp, #152] */
+    } else if (src == 30U) {
+        emit_u32(p, 0xF94003E0U | (20U << 10) | dst); /* [sp, #160] */
+    } else {
+        emit_u32(p, 0xD2800000U | dst); /* mov dst, #0 (xzr) */
+    }
+}
+static void zeus_stalk_on_bb(uintptr_t orig_pc) {
+    uint64_t args[8] = {0};
+    zeus_write_event_ex(8 /* BasicBlock */, 0, orig_pc, 0, 0, 0, args, NULL, 0);
+}
+static void zeus_stalk_on_store(uintptr_t orig_pc, uintptr_t addr, uint64_t new_val, uint32_t width) {
+    if (addr < 0x10000ULL || width == 0 || width > 8) return;
+    uint8_t buf[16];
+    memcpy(buf, (const void *)addr, width);
+    memcpy(buf + width, &new_val, width);
+    uint64_t args[8] = {(uint64_t)addr, (uint64_t)width, new_val, 0, 0, 0, 0, 0};
+    zeus_write_event_ex(7 /* MemWrite */, 0, orig_pc, 0, 0, 0, args, (const char *)buf, (size_t)width * 2U);
+}
+static uintptr_t zeus_stalk_lookup(uintptr_t orig_pc, uint32_t record_stores);
+static uintptr_t zeus_stalk_on_indirect(uintptr_t call_site, uintptr_t target, uint32_t record_stores) {
+    uint64_t args[8] = {(uint64_t)target, 0, 0, 0, 0, 0, 0, 0};
+    zeus_write_event_ex(3 /* IndirectCall */, 0, call_site, 0, target, 0, args, "stalk_ind", 9);
+    return zeus_stalk_lookup(target, record_stores);
+}
+static uintptr_t zeus_stalk_compile_block(uintptr_t start_pc, uint32_t record_stores) {
+    uint8_t *blk = zeus_stalk_alloc(4096);
+    if (!blk) return start_pc;
+    zeus_jit_write(1);
+    uint8_t *p = blk;
+
+    /* Emit BasicBlock log at block entry */
+    zeus_stalk_emit_save(&p);
+    emit_mov64_a64(&p, 0, (uint64_t)start_pc);
+    emit_mov64_a64(&p, 16, (uint64_t)(uintptr_t)zeus_stalk_on_bb);
+    emit_u32(&p, 0xD63F0200U); /* blr x16 */
+    zeus_stalk_emit_restore(&p, 0);
+
+    uintptr_t cur = start_pc;
+    for (size_t step = 0; step < 64 && (size_t)(p - blk) < 3500U; step++, cur += 4U) {
+        uint32_t insn = zeus_stalk_read_insn(cur);
+
+        /* Record non-stack stores (imm, unscaled, pre/post-index, register-offset) when record_stores != 0 */
+        if (record_stores && ((insn & 0x3FC00000U) == 0x39000000U || (insn & 0x3FC00400U) == 0x38000000U ||
+                              (insn & 0x3FE00C00U) == 0x38000400U || (insn & 0x3FE00C00U) == 0x38200800U)) {
+            uint8_t rt = (uint8_t)(insn & 0x1FU);
+            uint8_t rn = (uint8_t)((insn >> 5) & 0x1FU);
+            if (rn != 31U) {
+                uint32_t scale = insn >> 30;
+                uint32_t width = 1U << scale;
+                zeus_stalk_emit_save(&p);
+                zeus_stalk_emit_load_reg(&p, 1, rn);
+                if ((insn & 0x3FC00000U) == 0x39000000U) {
+                    int64_t disp = (int64_t)(((insn >> 10) & 0xFFFU) << scale);
+                    emit_mov64_a64(&p, 17, (uint64_t)disp);
+                    emit_u32(&p, 0x8B110021U); /* add x1, x1, x17 */
+                } else if ((insn & 0x3FE00C00U) == 0x38200800U) {
+                    uint8_t rm = (uint8_t)((insn >> 16) & 0x1FU);
+                    uint32_t opt = (insn >> 13) & 0x7U;
+                    uint32_t sh = ((insn >> 12) & 1U) ? scale : 0U;
+                    zeus_stalk_emit_load_reg(&p, 17, rm);
+                    if (opt == 2U) emit_u32(&p, 0x2A1103F1U); /* uxtw x17, w17 */
+                    else if (opt == 6U) emit_u32(&p, 0x93407E31U); /* sxtw x17, w17 */
+                    emit_u32(&p, 0x8B110021U | (sh << 10)); /* add x1, x1, x17, lsl #sh */
+                } else if ((insn & 0x3FE00C00U) == 0x38000000U || (insn & 0x3FE00C00U) == 0x38000C00U) {
+                    int64_t disp = s_ext((insn >> 12) & 0x1FFU, 9);
+                    emit_mov64_a64(&p, 17, (uint64_t)disp);
+                    emit_u32(&p, 0x8B110021U);
+                }
+                zeus_stalk_emit_load_reg(&p, 2, rt);
+                emit_mov64_a64(&p, 0, (uint64_t)cur);
+                emit_mov64_a64(&p, 3, (uint64_t)width);
+                emit_mov64_a64(&p, 16, (uint64_t)(uintptr_t)zeus_stalk_on_store);
+                emit_u32(&p, 0xD63F0200U);
+                zeus_stalk_emit_restore(&p, 0);
+            }
+        }
+
+        if ((insn & 0x9F000000U) == 0x10000000U) { /* ADR */
+            int64_t imm = s_ext((((insn >> 5) & 0x7FFFFULL) << 2) | ((insn >> 29) & 3ULL), 21);
+            emit_mov64_a64(&p, (uint8_t)(insn & 0x1FU), (uint64_t)((int64_t)cur + imm));
+        } else if ((insn & 0x9F000000U) == 0x90000000U) { /* ADRP */
+            int64_t imm = s_ext((((insn >> 5) & 0x7FFFFULL) << 2) | ((insn >> 29) & 3ULL), 21) << 12;
+            emit_mov64_a64(&p, (uint8_t)(insn & 0x1FU), (uint64_t)((int64_t)(cur & ~0xFFFULL) + imm));
+        } else if ((insn & 0xFF000000U) == 0x58000000U || (insn & 0xFF000000U) == 0x18000000U) {
+            uint8_t rt = (uint8_t)(insn & 0x1FU);
+            int is64 = (insn & 0xFF000000U) == 0x58000000U;
+            int64_t imm = s_ext((insn >> 5) & 0x7FFFFU, 19) << 2;
+            emit_mov64_a64(&p, rt, (uint64_t)((int64_t)cur + imm));
+            emit_u32(&p, (is64 ? 0xF9400000U : 0xB9400000U) | ((uint32_t)rt << 5) | rt);
+        } else if ((insn & 0x7C000000U) == 0x14000000U) { /* B / BL imm26 */
+            int link = (insn & 0x80000000U) != 0;
+            int64_t imm = s_ext(insn & 0x03FFFFFFU, 26) << 2;
+            uint64_t dest = (uint64_t)((int64_t)cur + imm);
+            zeus_stalk_emit_save(&p);
+            emit_mov64_a64(&p, 0, dest);
+            emit_mov64_a64(&p, 1, (uint64_t)record_stores);
+            emit_mov64_a64(&p, 16, (uint64_t)(uintptr_t)zeus_stalk_lookup);
+            emit_u32(&p, 0xD63F0200U);
+            zeus_stalk_emit_restore(&p, 1);
+            if (link) {
+                emit_u32(&p, 0xD63F0200U); /* blr x16 */
+            } else {
+                emit_u32(&p, 0xD61F0200U); /* br x16 */
+                break;
+            }
+        } else if ((insn & 0xFF000010U) == 0x54000000U || (insn & 0x7E000000U) == 0x34000000U ||
+                   (insn & 0x7E000000U) == 0x36000000U) { /* B.cond / CBZ / CBNZ / TBZ / TBNZ */
+            int is_tbz = (insn & 0x7E000000U) == 0x36000000U;
+            int64_t imm = is_tbz ? (s_ext((insn >> 5) & 0x3FFFU, 14) << 2)
+                                 : (s_ext((insn >> 5) & 0x7FFFFU, 19) << 2);
+            uint64_t taken_pc = (uint64_t)((int64_t)cur + imm);
+            uint64_t fall_pc = (uint64_t)(cur + 4U);
+            uint32_t inv_op = ((insn & 0xFF000010U) == 0x54000000U)
+                ? (insn ^ 0x1U)
+                : (insn ^ 0x01000000U);
+            uint8_t *patch_at = p;
+            emit_u32(&p, 0); /* patched below once taken trampoline size is known */
+            /* Taken branch path */
+            zeus_stalk_emit_save(&p);
+            emit_mov64_a64(&p, 0, taken_pc);
+            emit_mov64_a64(&p, 1, (uint64_t)record_stores);
+            emit_mov64_a64(&p, 16, (uint64_t)(uintptr_t)zeus_stalk_lookup);
+            emit_u32(&p, 0xD63F0200U);
+            zeus_stalk_emit_restore(&p, 1);
+            emit_u32(&p, 0xD61F0200U); /* br x16 */
+            uint32_t words = (uint32_t)((p - patch_at) / 4);
+            uint32_t patched = is_tbz
+                ? ((inv_op & 0xFFF8001FU) | ((words & 0x3FFFU) << 5))
+                : ((inv_op & 0xFF00001FU) | ((words & 0x7FFFFU) << 5));
+            memcpy(patch_at, &patched, 4);
+            /* Fallthrough path */
+            zeus_stalk_emit_save(&p);
+            emit_mov64_a64(&p, 0, fall_pc);
+            emit_mov64_a64(&p, 1, (uint64_t)record_stores);
+            emit_mov64_a64(&p, 16, (uint64_t)(uintptr_t)zeus_stalk_lookup);
+            emit_u32(&p, 0xD63F0200U);
+            zeus_stalk_emit_restore(&p, 1);
+            emit_u32(&p, 0xD61F0200U); /* br x16 */
+            break;
+        } else if ((insn & 0xFFFFFC1FU) == 0xD63F0000U || (insn & 0xFFFFFC1FU) == 0xD61F0000U) { /* BLR / BR Xn */
+            int is_blr = (insn & 0xFFFFFC1FU) == 0xD63F0000U;
+            uint8_t rn = (uint8_t)((insn >> 5) & 0x1FU);
+            zeus_stalk_emit_save(&p);
+            emit_mov64_a64(&p, 0, (uint64_t)cur);
+            zeus_stalk_emit_load_reg(&p, 1, rn);
+            emit_mov64_a64(&p, 2, (uint64_t)record_stores);
+            emit_mov64_a64(&p, 16, (uint64_t)(uintptr_t)zeus_stalk_on_indirect);
+            emit_u32(&p, 0xD63F0200U);
+            zeus_stalk_emit_restore(&p, 1);
+            if (is_blr) {
+                emit_u32(&p, 0xD63F0200U); /* blr x16 */
+            } else {
+                emit_u32(&p, 0xD61F0200U); /* br x16 */
+                break;
+            }
+        } else if (insn == 0xD65F03C0U) { /* RET */
+            emit_u32(&p, insn);
+            break;
+        } else {
+            emit_u32(&p, insn);
+        }
+    }
+    zeus_jit_write(0);
+    zeus_flush_icache(blk, (size_t)(p - blk));
+    return (uintptr_t)blk;
+}
+static uintptr_t zeus_stalk_lookup(uintptr_t orig_pc, uint32_t record_stores) {
+    if (orig_pc < g_exec_text_start || orig_pc >= g_exec_text_end) return orig_pc;
+    pthread_mutex_lock(&g_stalk_lock);
+    for (size_t i = 0; i < g_stalk_count; i++) {
+        if (g_stalk_cache[i].orig_pc == orig_pc && g_stalk_cache[i].record_stores == record_stores) {
+            uintptr_t hit = g_stalk_cache[i].jit_va;
+            pthread_mutex_unlock(&g_stalk_lock);
+            return hit;
+        }
+    }
+    uintptr_t compiled = zeus_stalk_compile_block(orig_pc, record_stores);
+    if (g_stalk_count < ZEUS_STALK_MAX_BLOCKS) {
+        g_stalk_cache[g_stalk_count].orig_pc = orig_pc;
+        g_stalk_cache[g_stalk_count].jit_va = compiled;
+        g_stalk_cache[g_stalk_count].record_stores = record_stores;
+        g_stalk_count++;
+    }
+    pthread_mutex_unlock(&g_stalk_lock);
+    return compiled;
+}
+static int install_stalk_hook(zeus_hook_t *h) {
+    memcpy(h->orig_bytes, (const void *)h->target_va, 16);
+    uint8_t *entry = zeus_jit_alloc(h->target_va, 256);
+    if (!entry) return -1;
+    uint8_t patch[16];
+    int64_t d = (int64_t)(uintptr_t)entry - (int64_t)h->target_va;
+    size_t stolen = (d >= -0x08000000LL && d <= 0x07FFFFFCLL) ? 4 : 16;
+
+    zeus_jit_write(1);
+    uint8_t *p = entry;
+    uint32_t rec_stores = (h->mode_stalk == 2U) ? 1U : 0U;
+    zeus_stalk_emit_save(&p);
+    emit_mov64_a64(&p, 0, (uint64_t)h->target_va);
+    emit_mov64_a64(&p, 1, (uint64_t)rec_stores);
+    emit_mov64_a64(&p, 16, (uint64_t)(uintptr_t)zeus_stalk_lookup);
+    emit_u32(&p, 0xD63F0200U);
+    zeus_stalk_emit_restore(&p, 1);
+    emit_u32(&p, 0xD61F0200U); /* br x16 */
+    zeus_jit_write(0);
+    zeus_flush_icache(entry, (size_t)(p - entry));
+
+    if (stolen == 4) {
+        uint32_t b_enc = 0x14000000U | (((uint32_t)(d >> 2)) & 0x03FFFFFFU);
+        memcpy(patch, &b_enc, 4);
+    } else {
+        uint8_t *pp = patch;
+        emit_abs_br_a64(&pp, 16, (uint64_t)(uintptr_t)entry);
+    }
+    h->bridge_va = (uintptr_t)entry;
+    return zeus_patch_code(h->target_va, patch, stolen);
 }
 #endif
 static int install_inline_hook(zeus_hook_t *h) {
@@ -1410,8 +1755,65 @@ static void zeus_trap_handler(int sig, siginfo_t *info, void *uctx) {
     }
 }
 
+#ifdef __APPLE__
+static uintptr_t zeus_resolve_macho_symtab(const char *pat, int substring) {
+    if (!g_exec_mh || !pat || !*pat) return 0;
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)g_exec_mh;
+    const uint8_t *lc_ptr = (const uint8_t *)(mh64 + 1);
+    uint64_t linkedit_vmaddr = 0;
+    uint64_t linkedit_fileoff = 0;
+    int has_linkedit = 0;
+    const struct symtab_command *symcmd = NULL;
+
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)lc_ptr;
+        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) {
+                linkedit_vmaddr = seg->vmaddr;
+                linkedit_fileoff = seg->fileoff;
+                has_linkedit = 1;
+            }
+        } else if (lc->cmd == LC_SYMTAB && lc->cmdsize >= sizeof(struct symtab_command)) {
+            symcmd = (const struct symtab_command *)lc;
+        }
+        lc_ptr += lc->cmdsize;
+    }
+    if (!has_linkedit || !symcmd || linkedit_vmaddr < linkedit_fileoff) return 0;
+    uintptr_t linkedit_base = (uintptr_t)((int64_t)(linkedit_vmaddr - linkedit_fileoff) + (int64_t)g_image_slide);
+    const struct nlist_64 *syms = (const struct nlist_64 *)(linkedit_base + symcmd->symoff);
+    const char *strs = (const char *)(linkedit_base + symcmd->stroff);
+    uintptr_t best_sub = 0;
+    uintptr_t best_swift = 0;
+    for (uint32_t i = 0; i < symcmd->nsyms; i++) {
+        if ((syms[i].n_type & N_TYPE) != N_SECT || syms[i].n_value == 0 || syms[i].n_un.n_strx == 0) continue;
+        const char *nm = strs + syms[i].n_un.n_strx;
+        uintptr_t va = (uintptr_t)((int64_t)syms[i].n_value + (int64_t)g_image_slide);
+        if (g_exec_text_start != 0 && (va < g_exec_text_start || va >= g_exec_text_end)) continue;
+        if (!substring) {
+            if (strcmp(nm, pat) == 0 || (nm[0] == '_' && strcmp(nm + 1, pat) == 0)) return va;
+        } else if (strstr(nm, pat) != NULL && strstr(nm, ".eh") == NULL) {
+            if (strstr(nm, "_$s") != NULL) {
+                if (strstr(nm, "Tf4") != NULL) return va;
+                if (best_swift == 0) best_swift = va;
+            }
+            if (best_sub == 0) best_sub = va;
+        }
+    }
+    return best_swift ? best_swift : best_sub;
+}
+#endif
+
 static uintptr_t zeus_resolve_target(const char *spec) {
 #ifdef __APPLE__
+    if (strncmp(spec, "sym:", 4) == 0) {
+        uintptr_t p = zeus_resolve_macho_symtab(spec + 4, 0);
+        if (p == 0) p = zeus_resolve_macho_symtab(spec + 4, 1);
+        return p;
+    }
+    if (strncmp(spec, "swift:", 6) == 0) {
+        return zeus_resolve_macho_symtab(spec + 6, 1);
+    }
     if (strncmp(spec, "objc:", 5) == 0) {
         const char *rest = spec + 5;
         const char *sep = strchr(rest, ':');
@@ -1477,7 +1879,22 @@ static void zeus_probe_init(void) {
     for (uint32_t k = 0; k < icnt; k++) {
         const struct mach_header *mh = _dyld_get_image_header(k);
         if (mh && mh->filetype == MH_EXECUTE) {
+            g_exec_mh = mh;
             g_image_slide = _dyld_get_image_vmaddr_slide(k);
+            const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+            const uint8_t *lc_ptr = (const uint8_t *)(mh64 + 1);
+            for (uint32_t i = 0; i < mh64->ncmds; i++) {
+                const struct load_command *lc = (const struct load_command *)lc_ptr;
+                if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                    const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                    if (strcmp(seg->segname, "__TEXT") == 0) {
+                        g_exec_text_start = (uintptr_t)((int64_t)seg->vmaddr + (int64_t)g_image_slide);
+                        g_exec_text_end = g_exec_text_start + (uintptr_t)seg->vmsize;
+                        break;
+                    }
+                }
+                lc_ptr += lc->cmdsize;
+            }
             break;
         }
     }
@@ -1520,8 +1937,10 @@ static void zeus_probe_init(void) {
         char *at = strchr(tok, '@');
         if (at) {
             *at = '\0';
-            if (strcmp(at + 1, "stealth") == 0) h->mode_stealth = 1;
-            else if (strcmp(at + 1, "inline") == 0) h->mode_stealth = 0;
+            if (strcmp(at + 1, "stealth") == 0) { h->mode_stealth = 1; h->mode_stalk = 0; }
+            else if (strcmp(at + 1, "inline") == 0) { h->mode_stealth = 0; h->mode_stalk = 0; }
+            else if (strcmp(at + 1, "stalk") == 0) { h->mode_stealth = 0; h->mode_stalk = 1; }
+            else if (strcmp(at + 1, "stalk_ttd") == 0) { h->mode_stealth = 0; h->mode_stalk = 2; }
         }
         char *rcolon = strrchr(tok, ':');
         if (rcolon && rcolon[1] != '\0') {
@@ -1557,6 +1976,10 @@ static void zeus_probe_init(void) {
                     mprotect((void *)h->guard_page, g_page_size, PROT_NONE);
                     h->active = 1;
                 }
+            } else if (h->mode_stalk) {
+#if defined(__APPLE__) && defined(__aarch64__)
+                if (install_stalk_hook(h) == 0) h->active = 1;
+#endif
             } else if (install_inline_hook(h) == 0) {
                 h->active = 1;
             }
@@ -1888,7 +2311,7 @@ pub fn aggregate_probe_feedback(
         if ev.event_kind == ProbeEventKind::HeapAlloc && ev.ret_val != 0 {
             heap_allocations.push((ev.ret_val, ev.args[0]));
         }
-        if !ev.payload.is_empty() {
+        if !ev.payload.is_empty() && !matches!(ev.event_kind, ProbeEventKind::MemWrite) {
             let clean: String = ev
                 .payload
                 .iter()

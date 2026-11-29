@@ -2796,9 +2796,25 @@ impl NativeProcessHandle {
             Architecture::X86
         };
         let initial_regs = init_state.registers.clone();
+        let mut auto_ranges: Vec<(u64, usize)> = if watch_ranges.is_empty() {
+            let sp_val = init_state
+                .registers
+                .get("sp")
+                .or_else(|| init_state.registers.get("rsp"))
+                .copied()
+                .unwrap_or(0);
+            if sp_val >= 0x10000 {
+                let page_base = sp_val.saturating_sub(512) & !0xFFFu64;
+                vec![(page_base, 4096)]
+            } else {
+                Vec::new()
+            }
+        } else {
+            watch_ranges.to_vec()
+        };
         let mut initial_memory = BTreeMap::new();
-        let mut prev_mem: Vec<(u64, Vec<u8>)> = Vec::with_capacity(watch_ranges.len());
-        for &(addr, len) in watch_ranges {
+        let mut prev_mem: Vec<(u64, Vec<u8>)> = Vec::with_capacity(auto_ranges.len());
+        for (addr, len) in auto_ranges.drain(..) {
             let cap_len = len.min(4096);
             if cap_len > 0
                 && let Ok(bytes) = self.read_memory(addr, cap_len)

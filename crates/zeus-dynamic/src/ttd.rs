@@ -1385,13 +1385,18 @@ impl TtdTrace {
                         prev_regs.insert(ret_reg.to_string(), ev.ret_val);
                     }
                 }
+                ProbeEventKind::MemWrite | ProbeEventKind::BasicBlock => {}
             }
 
             if idx == 0 {
                 initial_regs.insert(pc_reg.to_string(), ev.pc);
             }
 
-            let note = if !ev.payload.is_empty() {
+            let note = if matches!(ev.event_kind, ProbeEventKind::MemWrite) {
+                Some("stalk_mem_write".to_owned())
+            } else if matches!(ev.event_kind, ProbeEventKind::BasicBlock) {
+                Some("stalk_bb".to_owned())
+            } else if !ev.payload.is_empty() {
                 Some(String::from_utf8_lossy(&ev.payload).into_owned())
             } else {
                 Some(format!("{:?} hook_id={}", ev.event_kind, ev.hook_id))
@@ -1399,7 +1404,20 @@ impl TtdTrace {
 
             let mut mem_reads = Vec::new();
             let mut mem_writes = Vec::new();
-            if matches!(ev.event_kind, ProbeEventKind::DecryptedBuffer) && !ev.payload.is_empty() {
+            if matches!(ev.event_kind, ProbeEventKind::MemWrite)
+                && ev.args[0] != 0
+                && ev.payload.len() >= 2
+                && ev.payload.len().is_multiple_of(2)
+            {
+                let half = ev.payload.len() / 2;
+                mem_writes.push(TtdMemWrite {
+                    addr: ev.args[0],
+                    old_bytes: ev.payload[..half].to_vec(),
+                    new_bytes: ev.payload[half..].to_vec(),
+                });
+            } else if matches!(ev.event_kind, ProbeEventKind::DecryptedBuffer)
+                && !ev.payload.is_empty()
+            {
                 let addr = if ev.ret_val != 0 {
                     ev.ret_val
                 } else {
@@ -1944,5 +1962,45 @@ mod tests {
         sess.reverse_step().unwrap();
         assert_eq!(sess.registers().get("x0").copied(), Some(11));
         assert_eq!(sess.registers().get("x1").copied(), Some(22));
+
+        // Stalked MemWrite + BasicBlock reverse_watchpoint rollback
+        let stalk_events = vec![
+            crate::probe::ProbeEventRecord {
+                event_kind: crate::probe::ProbeEventKind::BasicBlock,
+                seq: 1,
+                timestamp_ns: 100,
+                tid: 1,
+                hook_id: 0,
+                pc: 0x0001_0000_5000,
+                ret_addr: 0,
+                indirect_target: 0,
+                ret_val: 0,
+                args: [0; 8],
+                payload: Vec::new(),
+            },
+            crate::probe::ProbeEventRecord {
+                event_kind: crate::probe::ProbeEventKind::MemWrite,
+                seq: 2,
+                timestamp_ns: 101,
+                tid: 1,
+                hook_id: 0,
+                pc: 0x0001_0000_5014,
+                ret_addr: 0,
+                indirect_target: 0,
+                ret_val: 0,
+                args: [0x60_0000, 4, 0, 0, 0, 0, 0, 0],
+                payload: vec![0xAA, 0xBB, 0xCC, 0xDD, b'Z', b'E', b'U', b'S'],
+            },
+        ];
+        let st_ttd = TtdTrace::from_probe_events(&stalk_events, Architecture::Arm64, "stalk-ttd");
+        let mut st_sess = TimeTravelSession::new(st_ttd);
+        assert_eq!(st_sess.continue_forward(&[]), 2);
+        assert_eq!(st_sess.read_memory(0x60_0000, 4), b"ZEUS");
+        let wh = st_sess.reverse_watchpoint(0x60_0000, 4).unwrap().unwrap();
+        assert_eq!(wh.pc, 0x0001_0000_5014);
+        assert_eq!(
+            st_sess.read_memory(0x60_0000, 4),
+            vec![0xAA, 0xBB, 0xCC, 0xDD]
+        );
     }
 }

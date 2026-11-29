@@ -4393,6 +4393,8 @@ pub(crate) struct DebugDumpArgs {
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
+    pub pdb_path: Option<String>,
+    #[serde(default)]
     pub thread_id: Option<u32>,
     #[serde(default)]
     pub address: Option<String>,
@@ -4509,15 +4511,38 @@ pub(crate) fn run_debug_dump(
             }))
         }
         "kernel_objects" => {
+            let explicit_offsets = if let Some(pdb_p) = args.pdb_path.as_deref() {
+                let pdb_bytes = std::fs::read(pdb_p)
+                    .map_err(|e| format!("Failed to read kernel PDB {pdb_p}: {e}"))?;
+                Some(zeus_formats::minidump::KernelProcessOffsets::from_pdb_bytes(&pdb_bytes)?)
+            } else {
+                None
+            };
             let mods = session.kernel_modules();
-            let procs = session.kernel_processes();
+            let procs = session.kernel_processes_with_offsets(explicit_offsets);
             if let (Err(e), Err(_)) = (&mods, &procs) {
                 return Err(e.clone());
             }
+            let offsets_used =
+                explicit_offsets.unwrap_or_else(|| session.effective_kernel_offsets());
+            let procs_vec = procs.unwrap_or_default();
+            let mut threads_by_pid = serde_json::Map::new();
+            for p in &procs_vec {
+                if let Ok(thrs) = session.kernel_threads(p.eprocess_va, Some(offsets_used))
+                    && !thrs.is_empty()
+                {
+                    threads_by_pid.insert(
+                        p.pid.to_string(),
+                        serde_json::to_value(&thrs).unwrap_or(Value::Null),
+                    );
+                }
+            }
             Ok(json!({
                 "action": "kernel_objects",
+                "offsets_used": offsets_used,
                 "modules": mods.unwrap_or_default(),
-                "processes": procs.unwrap_or_default(),
+                "processes": procs_vec,
+                "threads_by_pid": threads_by_pid,
             }))
         }
         "backtrace" => {
@@ -4859,6 +4884,18 @@ pub(crate) struct TtdArgs {
     pub cpu: Option<u32>,
     #[serde(default)]
     pub arch: Option<String>,
+    #[serde(default)]
+    pub data_hex: Option<String>,
+    #[serde(default)]
+    pub initial_regs: Option<std::collections::BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub trap_data_writes: Option<bool>,
+    #[serde(default)]
+    pub single_step: Option<bool>,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+    #[serde(default)]
+    pub test_snapshot_rollback: Option<bool>,
     #[serde(default)]
     pub hex: Option<String>,
     #[serde(default)]
@@ -5317,8 +5354,55 @@ pub(crate) fn run_ttd(
                 "result": data,
             }))
         }
+        "hv_run" => {
+            let code = read_bytes_from_path_or_hex(args.path.as_deref(), args.hex.as_deref())?;
+            let data = match args.data_hex.as_deref() {
+                Some(h) => zeus_dynamic::gdb_rsp::hex_decode(h)?,
+                None => Vec::new(),
+            };
+            let trap_writes = args.trap_data_writes.unwrap_or(true);
+            let mut vm = zeus_dynamic::AppleHvfVm::new(trap_writes)?;
+            let cfg = zeus_dynamic::HvfRunConfig {
+                code,
+                data,
+                initial_regs: args.initial_regs.unwrap_or_default(),
+                trap_data_writes: trap_writes,
+                single_step: args.single_step.unwrap_or(false),
+                max_steps: args.max_steps.unwrap_or(256),
+                trace_id: args.trace_id.unwrap_or_else(|| "hvf_el2_ttd".to_owned()),
+            };
+            let snap = if args.test_snapshot_rollback.unwrap_or(false) {
+                Some(vm.save_snapshot())
+            } else {
+                None
+            };
+            let summary = vm.run_with_ttd(&cfg)?;
+            let rollback_ok = if let Some(s) = snap {
+                vm.restore_snapshot(&s, trap_writes);
+                let replay = vm.run_with_ttd(&cfg)?;
+                replay.final_regs == summary.final_regs
+                    && replay.mem_writes_count == summary.mem_writes_count
+            } else {
+                false
+            };
+            let events_count = summary.trace.events.len();
+            if let Ok(v) = serde_json::to_value(&summary.trace) {
+                ws.m15_ttd_traces.push(v);
+            }
+            *ttd_session = Some(zeus_dynamic::TimeTravelSession::new(summary.trace.clone()));
+            Ok(json!({
+                "action": "hv_run",
+                "stop_reason": summary.stop_reason,
+                "exits": summary.exits,
+                "events_count": events_count,
+                "mem_writes_count": summary.mem_writes_count,
+                "final_regs": summary.final_regs,
+                "final_data_preview_hex": summary.final_data_preview_hex,
+                "snapshot_rollback_verified": rollback_ok,
+            }))
+        }
         other => Err(format!(
-            "Unknown zeus_ttd action '{other}'. Use 'decode_pt', 'decode_coresight', 'decode_perf_data', 'from_probe_ring', 'load', 'step', 'reverse_step', 'continue', 'reverse_continue', 'seek', 'watch_history', 'query_state', 'hypervisor_qmp', or 'kdnet_probe'."
+            "Unknown zeus_ttd action '{other}'. Use 'decode_pt', 'decode_coresight', 'decode_perf_data', 'from_probe_ring', 'hv_run', 'load', 'step', 'reverse_step', 'continue', 'reverse_continue', 'seek', 'watch_history', 'query_state', 'hypervisor_qmp', or 'kdnet_probe'."
         )),
     }
 }

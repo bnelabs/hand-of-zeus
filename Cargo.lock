@@ -6769,6 +6769,7 @@ name = "zeus-core"
 version = "0.2.0"
 dependencies = [
  "memmap2",
+ "p256",
  "redb",
  "rustix 1.1.6",
  "serde",
@@ -6888,6 +6889,7 @@ dependencies = [
  "zeus-decompiler",
  "zeus-dynamic",
  "zeus-firmware",
+ "zeus-ir",
  "zeus-types",
 ]
 

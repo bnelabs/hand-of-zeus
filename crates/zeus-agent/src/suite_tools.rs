@@ -26,8 +26,8 @@ use zeus_core::{
     workspace::{CrossImageXref, CrossXrefKind, ImageOrigin},
 };
 use zeus_decompiler::{
-    SsaDecompileResult, add_prototype_fingerprints, decompile_ssa, decompile_ssa_with_deobf,
-    decompile_zir_function,
+    LocalVarOverride, SsaDecompileResult, VerifiedDeobfOverrides, add_prototype_fingerprints,
+    decompile_ssa, decompile_ssa_with_deobf, decompile_ssa_with_pipeline, decompile_zir_function,
 };
 use zeus_dynamic::{
     ExecutionTrace, GdbRspClient, Interval, PersistedTraceOverlay, RecoveredJniMethod, TaintSource,
@@ -46,7 +46,7 @@ use zeus_formats::{
     rebuild::rebuild_unpacked_binary,
     swift_demangle::{SwiftParamType, parse_swift_symbol},
 };
-use zeus_ir::deobf::{DeobfConfig, deobfuscate_function};
+use zeus_ir::deobf::{DeobfConfig, ZirTransform, deobfuscate_function};
 use zeus_ir::mba::{
     MbaConfig, format_mba_expr, parse_mba_expr, simplify_mba_expr, simplify_mba_in_function,
 };
@@ -771,6 +771,122 @@ pub(crate) fn compute_decompile_ssa_with_options(
     } else {
         decompile_ssa(analysis, func.start, Some(types))
     }
+}
+
+pub(crate) fn workspace_has_decompile_pipeline_overrides(
+    ws: &Workspace,
+    analysis: &Analysis,
+    address: u64,
+) -> bool {
+    let Some(func) = analysis.function(address) else {
+        return false;
+    };
+    if !ws.m16_ir_transforms.is_empty() {
+        return true;
+    }
+    if ws.m16_deobf_rules.iter().any(|((addr, kind), _)| {
+        (*addr == 0 || (*addr >= func.start && *addr < func.end))
+            && matches!(kind.as_str(), "opaque_branch" | "mba_formula" | "vm_devirt")
+    }) {
+        return true;
+    }
+    ws.m16_collab_log.as_ref().is_some_and(|log| {
+        log.project()
+            .local_vars
+            .keys()
+            .any(|(fn_addr, _)| *fn_addr == func.start)
+    })
+}
+
+pub(crate) fn compute_decompile_ssa_with_pipeline(
+    ws: &Workspace,
+    analysis: &Analysis,
+    types: &TypeLibrary,
+    address: u64,
+    type_pack: Option<&str>,
+    deobfuscate: bool,
+    smt_solver: Option<&str>,
+) -> Result<SsaDecompileResult, String> {
+    let func = analysis
+        .function(address)
+        .ok_or_else(|| format!("No recognized function at 0x{address:X}."))?;
+    let mut staged;
+    let types = if let Some(path) = type_pack {
+        let target = PackTarget::from_layout(&analysis.layout);
+        let incoming = pack::open(Path::new(path), &target)?;
+        staged = types.clone();
+        pack::merge(&mut staged, incoming)?;
+        &staged
+    } else {
+        types
+    };
+
+    let mut transforms: Vec<ZirTransform> = ws
+        .m16_ir_transforms
+        .iter()
+        .filter_map(|v| serde_json::from_value::<ZirTransform>(v.clone()).ok())
+        .collect();
+
+    let mut has_verified_deobf = false;
+    for ((addr, kind), rule) in &ws.m16_deobf_rules {
+        if *addr == 0 || (*addr >= func.start && *addr < func.end) {
+            if matches!(kind.as_str(), "opaque_branch" | "mba_formula") {
+                has_verified_deobf = true;
+            }
+            if *addr != 0
+                && let Some(taken) = rule.branch_taken
+            {
+                let xf = ZirTransform::PruneBranch {
+                    address: *addr,
+                    taken,
+                };
+                if !transforms.contains(&xf) {
+                    transforms.push(xf);
+                }
+            }
+        }
+    }
+
+    let mut local_overrides = BTreeMap::new();
+    if let Some(log) = &ws.m16_collab_log {
+        let proj = log.project();
+        for ((fn_addr, slot), lv) in &proj.local_vars {
+            if *fn_addr == func.start {
+                local_overrides.insert(
+                    slot.clone(),
+                    LocalVarOverride {
+                        name: lv.name.clone(),
+                        c_type: lv.ty.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    let cfg_opt = if deobfuscate || smt_solver.is_some() || has_verified_deobf {
+        let solver = build_solver_config(smt_solver, None);
+        Some(DeobfConfig {
+            mba: MbaConfig {
+                solver: solver.clone(),
+                ..MbaConfig::default()
+            },
+            solver,
+            ..DeobfConfig::default()
+        })
+    } else {
+        None
+    };
+
+    let verified_opt = (!transforms.is_empty()).then_some(VerifiedDeobfOverrides { transforms });
+    let overrides_opt = (!local_overrides.is_empty()).then_some(&local_overrides);
+    decompile_ssa_with_pipeline(
+        analysis,
+        func.start,
+        Some(types),
+        overrides_opt,
+        cfg_opt.as_ref(),
+        verified_opt.as_ref(),
+    )
 }
 
 #[derive(Serialize)]
@@ -5397,6 +5513,24 @@ pub(crate) struct CollabArgs {
     pub server_url: Option<String>,
     #[serde(default)]
     pub auth_token: Option<String>,
+    #[serde(default)]
+    pub target_key: Option<String>,
+    #[serde(default)]
+    pub chosen_op_hash: Option<String>,
+    #[serde(default)]
+    pub address: Option<Value>,
+    #[serde(default)]
+    pub function_name: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_events: Option<usize>,
 }
 
 pub(crate) struct CollabContext<'a> {
@@ -5584,8 +5718,125 @@ pub(crate) fn run_collab(mut ctx: CollabContext<'_>, args: CollabArgs) -> ToolRe
                 "conflicts": state.conflicts,
             }))
         }
+        "resolve_conflict" => {
+            let target_key = args
+                .target_key
+                .as_deref()
+                .ok_or("Supply `target_key` for zeus_collab action='resolve_conflict'.")?;
+            let chosen_op_hash = args
+                .chosen_op_hash
+                .as_deref()
+                .ok_or("Supply `chosen_op_hash` for zeus_collab action='resolve_conflict'.")?;
+            let rev = *ctx.revision;
+            let op = ctx.ws.ensure_collab_log(&peer).resolve_conflict(
+                target_key,
+                chosen_op_hash,
+                rev,
+            )?;
+            let state = ctx.ws.ensure_collab_log(&peer).project();
+            let applied = project_crdt_state_into_session(&state, &mut ctx)?;
+            Ok(json!({
+                "action": "resolve_conflict",
+                "op": op,
+                "applied_to_session": applied,
+                "conflicts_count": state.conflicts.len(),
+                "conflicts": state.conflicts,
+                "resolved_conflicts": state.resolved_conflicts,
+            }))
+        }
+        "presence_update" => {
+            let url = args
+                .server_url
+                .as_deref()
+                .ok_or("Supply `server_url` for presence_update.")?;
+            let addr = args
+                .address
+                .as_ref()
+                .map(parse_u64_val)
+                .transpose()?
+                .unwrap_or_else(|| ctx.document.start_address());
+            let fn_name = args
+                .function_name
+                .as_deref()
+                .or_else(|| {
+                    ctx.document
+                        .analysis
+                        .function(addr)
+                        .map(|f| f.name.as_str())
+                })
+                .unwrap_or("entry");
+            let status_str = args.status.as_deref().unwrap_or("active");
+            let client = SyncClient::new(url, args.auth_token);
+            let peers = client.update_presence(&sample_sha, &peer, addr, fn_name, status_str)?;
+            Ok(json!({
+                "action": "presence_update",
+                "sample_sha256": sample_sha,
+                "peers": peers,
+            }))
+        }
+        "presence_list" => {
+            let url = args
+                .server_url
+                .as_deref()
+                .ok_or("Supply `server_url` for presence_list.")?;
+            let client = SyncClient::new(url, args.auth_token);
+            let peers = client.get_presence(&sample_sha)?;
+            Ok(json!({
+                "action": "presence_list",
+                "sample_sha256": sample_sha,
+                "count": peers.len(),
+                "peers": peers,
+            }))
+        }
+        "audit_log" => {
+            let url = args
+                .server_url
+                .as_deref()
+                .ok_or("Supply `server_url` for audit_log.")?;
+            let limit = args.limit.unwrap_or(100).clamp(1, 1024);
+            let client = SyncClient::new(url, args.auth_token);
+            let events = client.get_audit(limit)?;
+            Ok(json!({
+                "action": "audit_log",
+                "count": events.len(),
+                "events": events,
+            }))
+        }
+        "subscribe_sse" => {
+            let url = args
+                .server_url
+                .as_deref()
+                .ok_or("Supply `server_url` for subscribe_sse.")?;
+            let timeout_ms = args.timeout_ms.unwrap_or(1_500).clamp(50, 30_000);
+            let max_events = args.max_events.unwrap_or(8).clamp(1, 128);
+            let client = SyncClient::new(url, args.auth_token);
+            let events =
+                client.subscribe_sse_events(&sample_sha, args.since_seq, timeout_ms, max_events)?;
+            let mut applied_ops = 0usize;
+            if args.apply.unwrap_or(true) {
+                let log = ctx.ws.ensure_collab_log(&peer);
+                for ev in &events {
+                    if ev.event == "op"
+                        && let Ok(op) = serde_json::from_str::<CrdtOp>(&ev.data)
+                        && log.apply_op(op)?
+                    {
+                        applied_ops += 1;
+                    }
+                }
+                if applied_ops > 0 {
+                    let state = log.project();
+                    let _ = project_crdt_state_into_session(&state, &mut ctx)?;
+                }
+            }
+            Ok(json!({
+                "action": "subscribe_sse",
+                "count": events.len(),
+                "applied_ops": applied_ops,
+                "events": events,
+            }))
+        }
         other => Err(format!(
-            "Unknown zeus_collab action '{other}'. Use 'status', 'record', 'apply_ops', 'export_jsonl', 'import_jsonl', 'git_merge3', 'conflicts', 'project_state', 'sync_push', 'sync_pull', or 'sync_bidirectional'."
+            "Unknown zeus_collab action '{other}'. Use 'status', 'record', 'apply_ops', 'export_jsonl', 'import_jsonl', 'git_merge3', 'conflicts', 'project_state', 'sync_push', 'sync_pull', 'sync_bidirectional', 'resolve_conflict', 'presence_update', 'presence_list', 'audit_log', or 'subscribe_sse'."
         )),
     }
 }
@@ -5968,6 +6219,14 @@ fn finalize_plugin_run(
         );
     }
 
+    for xform in &result.ir_transforms {
+        if let Ok(val) = serde_json::to_value(xform)
+            && !ctx.ws.m16_ir_transforms.iter().any(|v| v == &val)
+        {
+            ctx.ws.m16_ir_transforms.push(val);
+        }
+    }
+
     let mut mounted_loader_ids = Vec::new();
     for img in &result.loader_images {
         let analysis = build_analysis_from_loader_image(img, &ctx.document.analysis.bytes)?;
@@ -5983,6 +6242,12 @@ fn finalize_plugin_run(
             analysis,
         )?;
         mounted_loader_ids.push(id);
+        if let Ok(val) = serde_json::to_value(img) {
+            ctx.ws
+                .m16_plugin_loaders
+                .retain(|existing| existing.get("name").and_then(Value::as_str) != Some(&img.name));
+            ctx.ws.m16_plugin_loaders.push(val);
+        }
     }
 
     for panel in &result.ui_panels {
@@ -6000,6 +6265,7 @@ fn finalize_plugin_run(
         "applied_mutations": applied,
         "mutations": result.mutations,
         "deobf_rules_count": result.deobf_rules.len(),
+        "ir_transforms_count": result.ir_transforms.len(),
         "mounted_loader_ids": mounted_loader_ids,
         "ui_panels": result.ui_panels,
         "logs": result.logs,

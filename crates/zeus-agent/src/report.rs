@@ -157,6 +157,9 @@ pub fn generate_sarif_with_evidence(document: &Document, chain: Option<&Evidence
                     "witness": entry.witness,
                     "committed": entry.committed,
                     "committed_op_ids": entry.committed_op_ids,
+                    "signer_id": entry.signer_id,
+                    "signer_pubkey_hex": entry.signer_pubkey_hex,
+                    "signature_hex": entry.signature_hex,
                 }
             }));
         }
@@ -327,17 +330,27 @@ pub fn generate_markdown_with_evidence(
             verification.head_hash
         ));
         if !evidence.entries.is_empty() {
-            md.push_str("| Seq | Kind | Status | Location | Engine | Rev | Entry Hash |\n");
-            md.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+            md.push_str(
+                "| Seq | Kind | Status | Location | Engine | Rev | Signature | Entry Hash |\n",
+            );
+            md.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
             for entry in &evidence.entries {
+                let sig_badge = match (&entry.signer_pubkey_hex, &entry.signature_hex) {
+                    (Some(pk), Some(_)) => {
+                        let prefix = &pk[..pk.len().min(12)];
+                        format!("`SIGNED P-256:{prefix}…`")
+                    }
+                    _ => "`unsigned`".into(),
+                };
                 md.push_str(&format!(
-                    "| {} | `{}` | `{:?}` | `{}` | `{}` | {} | `{}…` |\n",
+                    "| {} | `{}` | `{:?}` | `{}` | `{}` | {} | {} | `{}…` |\n",
                     entry.seq,
                     entry.hypothesis_kind,
                     entry.status,
                     entry.location.as_deref().unwrap_or("-"),
                     entry.engine,
                     entry.mapping_revision,
+                    sig_badge,
                     &entry.entry_hash[..entry.entry_hash.len().min(16)],
                 ));
             }

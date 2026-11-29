@@ -13,6 +13,7 @@ use zeus_core::{
     collab::DeobfRule,
 };
 use zeus_decompiler::decompile_ssa;
+use zeus_ir::deobf::ZirTransform;
 use zeus_types::TypeLibrary;
 
 pub const ZEUS_PLUGIN_ABI_VERSION: u32 = 2;
@@ -193,6 +194,16 @@ pub enum UiWidget {
     Tree {
         nodes: Vec<UiTreeNode>,
     },
+    AddressLink {
+        label: String,
+        address: u64,
+    },
+    ActionButton {
+        label: String,
+        action_id: String,
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -255,6 +266,8 @@ pub struct PluginRunResult {
     pub return_value: Option<i64>,
     pub mutations: Vec<ScriptMutation>,
     pub deobf_rules: Vec<(u64, DeobfRule)>,
+    #[serde(default)]
+    pub ir_transforms: Vec<ZirTransform>,
     pub loader_images: Vec<CustomLoaderImage>,
     pub ui_panels: Vec<PluginUiPanel>,
     pub logs: Vec<String>,

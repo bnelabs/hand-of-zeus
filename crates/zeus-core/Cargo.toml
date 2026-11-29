@@ -7,6 +7,7 @@ description = "Core memory model, patching, undo history, and transactional .zeu
 
 [dependencies]
 memmap2.workspace = true
+p256.workspace = true
 redb.workspace = true
 serde.workspace = true
 serde_json.workspace = true

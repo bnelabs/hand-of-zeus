@@ -110,6 +110,11 @@ pub fn decompile_ssa_with_overrides(
     decompile_ssa_with_deobf(analysis, address, types, local_overrides, None)
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VerifiedDeobfOverrides {
+    pub transforms: Vec<zeus_ir::deobf::ZirTransform>,
+}
+
 /// Decompile a recognized function with optional overrides and M14 adversarial deobfuscation passes.
 pub fn decompile_ssa_with_deobf(
     analysis: &Analysis,
@@ -117,6 +122,18 @@ pub fn decompile_ssa_with_deobf(
     types: Option<&TypeLibrary>,
     local_overrides: Option<&BTreeMap<String, LocalVarOverride>>,
     deobf: Option<&zeus_ir::deobf::DeobfConfig>,
+) -> Result<SsaDecompileResult, String> {
+    decompile_ssa_with_pipeline(analysis, address, types, local_overrides, deobf, None)
+}
+
+/// Decompile a recognized function with optional overrides, M14 deobfuscation passes, and M16.5 verified IR transforms.
+pub fn decompile_ssa_with_pipeline(
+    analysis: &Analysis,
+    address: u64,
+    types: Option<&TypeLibrary>,
+    local_overrides: Option<&BTreeMap<String, LocalVarOverride>>,
+    deobf: Option<&zeus_ir::deobf::DeobfConfig>,
+    verified: Option<&VerifiedDeobfOverrides>,
 ) -> Result<SsaDecompileResult, String> {
     let function = analysis
         .function(address)
@@ -274,6 +291,17 @@ pub fn decompile_ssa_with_deobf(
             optimize(&mut zir);
         }
         deobf_report = Some(report);
+    }
+    if let Some(overrides_ir) = verified
+        && !overrides_ir.transforms.is_empty()
+    {
+        let applied = zeus_ir::deobf::apply_zir_transforms(&mut zir, &overrides_ir.transforms);
+        if applied > 0 {
+            optimize(&mut zir);
+            let rep = deobf_report.get_or_insert_with(Default::default);
+            rep.passes_run += 1;
+            rep.notes.push(format!("verified_zir_transforms={applied}"));
+        }
     }
     let mut switches = switches::recover(analysis, &zir);
     if !switches.is_empty() {

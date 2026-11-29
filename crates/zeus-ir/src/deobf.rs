@@ -139,6 +139,123 @@ pub fn deobfuscate_function(
     report
 }
 
+/// Deterministic, bounded IR-level transform emitted by verified analysis or sandboxed plugins.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ZirTransform {
+    /// Force a conditional branch (`CBranch`) at `address` to unconditionally take `taken` or fallthrough.
+    PruneBranch { address: u64, taken: bool },
+    /// Replace the value produced by instruction at `address` with a constant `Op::Copy`.
+    FoldConst {
+        address: u64,
+        value: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size_bytes: Option<u16>,
+    },
+    /// Neutralize a non-terminator instruction at `address` into `Op::Nop`.
+    NopInsn { address: u64 },
+}
+
+/// Apply up to 256 deterministic [`ZirTransform`] rewrites in-pass on `func` and prune dead CFG/phis.
+pub fn apply_zir_transforms(func: &mut ZirFunction, transforms: &[ZirTransform]) -> usize {
+    const MAX_TRANSFORMS: usize = 256;
+    if func.blocks.is_empty() || transforms.is_empty() {
+        return 0;
+    }
+
+    let mut applied = 0usize;
+    let mut cfg_changed = false;
+
+    for transform in transforms.iter().take(MAX_TRANSFORMS) {
+        match *transform {
+            ZirTransform::PruneBranch { address, taken } => {
+                let mut target_bid: Option<usize> = None;
+                for (bid, block) in func.blocks.iter().enumerate() {
+                    if block.successors.len() == 2
+                        && block.successors[0] != block.successors[1]
+                        && let Some(last) = block.insns.last()
+                        && last.op == Op::CBranch
+                        && (last.address == address
+                            || block.insns.iter().any(|ins| ins.address == address)
+                            || block.start_address == address)
+                    {
+                        target_bid = Some(bid);
+                        break;
+                    }
+                }
+                if let Some(bid) = target_bid {
+                    let old_succs = func.blocks[bid].successors.clone();
+                    let chosen_succ = if taken { old_succs[1] } else { old_succs[0] };
+                    let target_addr = func
+                        .blocks
+                        .get(chosen_succ)
+                        .map_or(address, |b| b.start_address);
+                    if let Some(last) = func.blocks[bid].insns.last_mut() {
+                        last.op = Op::Branch;
+                        last.inputs = vec![VarNode::constant(target_addr, 8)];
+                        last.note = Some(format!(
+                            "zir_prune_branch_{}",
+                            if taken { "taken" } else { "fallthrough" }
+                        ));
+                    }
+                    func.blocks[bid].successors = vec![chosen_succ];
+                    for old_succ in old_succs {
+                        if old_succ != chosen_succ {
+                            remove_phi_predecessor(func, old_succ, bid);
+                        }
+                    }
+                    cfg_changed = true;
+                    applied += 1;
+                }
+            }
+            ZirTransform::FoldConst {
+                address,
+                value,
+                size_bytes,
+            } => {
+                for block in &mut func.blocks {
+                    for insn in &mut block.insns {
+                        if insn.address == address
+                            && let Some(out) = insn.output.as_ref()
+                        {
+                            let width = size_bytes.unwrap_or_else(|| out.size.max(1));
+                            insn.op = Op::Copy;
+                            insn.inputs = vec![VarNode::constant(value, width)];
+                            insn.note = Some(format!("zir_fold_const_0x{value:X}"));
+                            applied += 1;
+                        }
+                    }
+                }
+            }
+            ZirTransform::NopInsn { address } => {
+                for block in &mut func.blocks {
+                    for insn in &mut block.insns {
+                        if insn.address == address
+                            && !matches!(
+                                insn.op,
+                                Op::Branch | Op::CBranch | Op::BranchInd | Op::Return
+                            )
+                        {
+                            insn.op = Op::Nop;
+                            insn.output = None;
+                            insn.inputs.clear();
+                            insn.note = Some("zir_nop_insn".into());
+                            applied += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cfg_changed {
+        rebuild_predecessors(func);
+        compact_unreachable_blocks(func);
+    }
+
+    applied
+}
+
 // ============================================================================
 // SSA Reconstruction & CFG Compaction Helpers
 // ============================================================================
@@ -5045,5 +5162,98 @@ mod tests {
                     .any(|n| n.space == Space::Constant && n.offset == 7)
         });
         assert!(has_add_7, "case 0x1111 `x0 + 7` was lost: {func:?}");
+    }
+
+    #[test]
+    fn apply_zir_transforms_prunes_dead_branch_folds_const_and_nops_insn() {
+        let mut func = ZirFunction {
+            name: "plugin_xform_test".into(),
+            architecture: zeus_core::arch::Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x1000,
+                    predecessors: vec![],
+                    successors: vec![1, 2],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1000,
+                            op: Op::Xor,
+                            output: Some(VarNode::reg("x0", 8)),
+                            inputs: vec![VarNode::reg("x1", 8), VarNode::reg("x2", 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1004,
+                            op: Op::Add,
+                            output: Some(VarNode::reg("x3", 8)),
+                            inputs: vec![VarNode::reg("x0", 8), VarNode::constant(5, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1008,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![VarNode::reg("x0", 1), VarNode::constant(0x2000, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x100c,
+                    predecessors: vec![0],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x100c,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![VarNode::constant(42, 8)],
+                        note: None,
+                    }],
+                },
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x2000,
+                    predecessors: vec![0],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x2000,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![VarNode::constant(0xdead, 8)],
+                        note: None,
+                    }],
+                },
+            ],
+        };
+
+        let applied = apply_zir_transforms(
+            &mut func,
+            &[
+                ZirTransform::FoldConst {
+                    address: 0x1000,
+                    value: 99,
+                    size_bytes: Some(8),
+                },
+                ZirTransform::NopInsn { address: 0x1004 },
+                ZirTransform::PruneBranch {
+                    address: 0x1008,
+                    taken: false,
+                },
+            ],
+        );
+        assert_eq!(applied, 3);
+        assert_eq!(
+            func.blocks.len(),
+            2,
+            "dead taken block 0x2000 must be pruned"
+        );
+        assert_eq!(func.blocks[0].insns[0].op, Op::Copy);
+        assert_eq!(func.blocks[0].insns[0].inputs[0].offset, 99);
+        assert_eq!(func.blocks[0].insns[1].op, Op::Nop);
+        assert_eq!(func.blocks[0].insns[2].op, Op::Branch);
     }
 }

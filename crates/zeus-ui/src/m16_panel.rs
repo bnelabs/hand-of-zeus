@@ -15,6 +15,8 @@ impl Zeus {
         }
         let mut open = self.workstation.show_m16_panel;
         let sample_sha = self.document.analysis.hash.clone();
+        let mut jump_target: Option<u64> = None;
+        let mut action_feedback: Option<String> = None;
 
         egui::Window::new("Collaboration, Plugins & Evidence")
             .open(&mut open)
@@ -116,7 +118,48 @@ impl Zeus {
                                 }
                             }
                         }
+                        if ui.button("Refresh Peers").clicked() {
+                            let tok = (!self.workstation.collab_token.trim().is_empty())
+                                .then(|| self.workstation.collab_token.trim().to_owned());
+                            let client = SyncClient::new(&self.workstation.collab_server_url, tok);
+                            let peer = self.workstation.collab_peer_id.trim().to_owned();
+                            let _ = client.update_presence(
+                                &sample_sha,
+                                &peer,
+                                self.address,
+                                self.document
+                                    .analysis
+                                    .function(self.address)
+                                    .map_or("entry", |f| f.name.as_str()),
+                                "active",
+                            );
+                            match client.get_presence(&sample_sha) {
+                                Ok(peers) => {
+                                    self.workstation.collab_peers = peers;
+                                }
+                                Err(err) => {
+                                    self.workstation.collab_status =
+                                        Some(format!("Presence error: {err}"));
+                                }
+                            }
+                        }
                     });
+                    if !self.workstation.collab_peers.is_empty() {
+                        small(
+                            ui,
+                            format!("Active peers ({}):", self.workstation.collab_peers.len()),
+                        );
+                        for p in &self.workstation.collab_peers {
+                            mono(
+                                ui,
+                                format!(
+                                    "  {} @ 0x{:X} ({}) [{}]",
+                                    p.peer_id, p.address, p.function_name, p.status
+                                ),
+                                palette().teal,
+                            );
+                        }
+                    }
                     if let Some(status) = &self.workstation.collab_status {
                         small(ui, status);
                     }
@@ -133,18 +176,35 @@ impl Zeus {
                             ),
                         );
                         if !proj.conflicts.is_empty() {
+                            let mut chosen_resolution: Option<(String, String)> = None;
                             for c in &proj.conflicts {
-                                mono(
-                                    ui,
-                                    format!(
-                                        "CONFLICT {} winner={} loser={} ({})",
-                                        c.target_key,
-                                        c.winner.key_string(),
-                                        c.loser.key_string(),
-                                        c.reason
-                                    ),
-                                    palette().warm,
-                                );
+                                ui.horizontal(|ui| {
+                                    mono(
+                                        ui,
+                                        format!(
+                                            "CONFLICT {} winner={} loser={} ({})",
+                                            c.target_key,
+                                            c.winner.key_string(),
+                                            c.loser.key_string(),
+                                            c.reason
+                                        ),
+                                        palette().warm,
+                                    );
+                                    if ui.small_button("Keep Winner").clicked() {
+                                        chosen_resolution =
+                                            Some((c.target_key.clone(), c.winner_hash.clone()));
+                                    }
+                                    if ui.small_button("Pick Loser").clicked() {
+                                        chosen_resolution =
+                                            Some((c.target_key.clone(), c.loser_hash.clone()));
+                                    }
+                                });
+                            }
+                            if let Some((target_key, chosen_hash)) = chosen_resolution
+                                && let Some(log_mut) = self.workstation.collab_log.as_mut()
+                            {
+                                let _ = log_mut.resolve_conflict(&target_key, &chosen_hash, 1);
+                                self.dirty = true;
                             }
                         }
                     }
@@ -158,8 +218,14 @@ impl Zeus {
                         small(ui, "No plugin UI panels registered yet.");
                     } else {
                         for panel in &self.workstation.plugin_panels {
-                            render_plugin_panel(ui, panel);
+                            render_plugin_panel(ui, panel, &mut jump_target, &mut action_feedback);
                         }
+                    }
+                    if let Some(addr) = jump_target {
+                        self.jump(addr, None);
+                    }
+                    if let Some(msg) = action_feedback {
+                        self.workstation.collab_status = Some(msg);
                     }
 
                     ui.separator();
@@ -195,12 +261,19 @@ impl Zeus {
                             VerificationStatus::Refuted => "REFUTED",
                             VerificationStatus::Inconclusive => "INCONCLUSIVE",
                         };
+                        let sig_badge = match (&entry.signer_pubkey_hex, &entry.signature_hex) {
+                            (Some(pk), Some(_)) => {
+                                format!(" [SIGNED P-256:{}…]", &pk[..pk.len().min(8)])
+                            }
+                            _ => String::new(),
+                        };
                         mono(
                             ui,
                             format!(
-                                "#{} [{}] {} @ {} ({}) rev={} hash={}…",
+                                "#{} [{}]{} {} @ {} ({}) rev={} hash={}…",
                                 entry.seq,
                                 status_tag,
+                                sig_badge,
                                 entry.hypothesis_kind,
                                 entry.location.as_deref().unwrap_or("-"),
                                 entry.engine,
@@ -216,7 +289,12 @@ impl Zeus {
     }
 }
 
-fn render_plugin_panel(ui: &mut Ui, panel: &PluginUiPanel) {
+fn render_plugin_panel(
+    ui: &mut Ui,
+    panel: &PluginUiPanel,
+    jump_target: &mut Option<u64>,
+    action_feedback: &mut Option<String>,
+) {
     ui.group(|ui| {
         ui.label(RichText::new(format_panel_summary(panel)).strong());
         for widget in &panel.widgets {
@@ -247,6 +325,23 @@ fn render_plugin_panel(ui: &mut Ui, panel: &PluginUiPanel) {
                 UiWidget::Tree { nodes } => {
                     for node in nodes {
                         render_tree_node(ui, node);
+                    }
+                }
+                UiWidget::AddressLink { label, address } => {
+                    if ui.link(format!("{label} (0x{address:X})")).clicked() {
+                        *jump_target = Some(*address);
+                    }
+                }
+                UiWidget::ActionButton {
+                    label,
+                    action_id,
+                    payload,
+                } => {
+                    if ui.button(label).clicked() {
+                        *action_feedback = Some(format!(
+                            "Triggered plugin action '{}' ({})",
+                            action_id, payload
+                        ));
                     }
                 }
             }
@@ -294,33 +389,51 @@ mod tests {
                     columns: vec!["Addr".into(), "Key".into()],
                     rows: vec![vec!["0x1000".into(), "0x5A".into()]],
                 },
+                UiWidget::AddressLink {
+                    label: "Decrypt Loop".into(),
+                    address: 0x1000,
+                },
+                UiWidget::ActionButton {
+                    label: "Verify Key".into(),
+                    action_id: "verify_key".into(),
+                    payload: serde_json::json!({"addr": 4096}),
+                },
             ],
         };
         assert_eq!(
             format_panel_summary(&panel),
-            "Recovered Keys (z3-solver): 2 widget(s)"
+            "Recovered Keys (z3-solver): 4 widget(s)"
         );
 
+        let signer =
+            zeus_core::evidence_chain::EvidenceSigner::from_passphrase("ui-test", "ui-secret")
+                .unwrap();
         let mut chain = EvidenceChain::new("sample_sha");
-        chain.append(NewEvidenceRecord {
-            mapping_revision: 1,
-            hypothesis_kind: "decrypt_buffer".into(),
-            location: Some("0x1000".into()),
-            claim: "XOR key 0x5A".into(),
-            engine: "zir_emulator".into(),
-            status: VerificationStatus::Verified,
-            bounds: ExperimentBounds {
-                max_steps: 1000,
-                timeout_ms: 1000,
-                steps_used: 12,
-                elapsed_ms: 1,
+        chain.append_signed(
+            NewEvidenceRecord {
+                mapping_revision: 1,
+                hypothesis_kind: "decrypt_buffer".into(),
+                location: Some("0x1000".into()),
+                claim: "XOR key 0x5A".into(),
+                engine: "zir_emulator".into(),
+                status: VerificationStatus::Verified,
+                bounds: ExperimentBounds {
+                    max_steps: 1000,
+                    timeout_ms: 1000,
+                    steps_used: 12,
+                    elapsed_ms: 1,
+                },
+                inputs: serde_json::json!({}),
+                outputs: serde_json::json!({}),
+                witness: Some("SECRET".into()),
+                committed: true,
+                committed_op_ids: vec![],
             },
-            inputs: serde_json::json!({}),
-            outputs: serde_json::json!({}),
-            witness: Some("SECRET".into()),
-            committed: true,
-            committed_op_ids: vec![],
-        });
-        assert!(chain.verify_chain("sample_sha", Some(1)).valid);
+            Some(&signer),
+        );
+        let rep =
+            chain.verify_chain_with_policy("sample_sha", Some(1), Some(&signer.pubkey_hex()), true);
+        assert!(rep.valid);
+        assert_eq!(rep.verified_signatures, 1);
     }
 }

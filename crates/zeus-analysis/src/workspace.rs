@@ -40,6 +40,8 @@ pub const WORKSPACE_COLLAB_LOG_KEY: &str = "workspace_m16_collab_log_v1";
 pub const WORKSPACE_PLUGIN_PANELS_KEY: &str = "workspace_m16_plugin_panels_v1";
 pub const WORKSPACE_EVIDENCE_CHAIN_KEY: &str = "workspace_m16_evidence_chain_v1";
 pub const WORKSPACE_DEOBF_RULES_KEY: &str = "workspace_m16_deobf_rules_v1";
+pub const WORKSPACE_PLUGIN_LOADERS_KEY: &str = "workspace_m16_plugin_loaders_v1";
+pub const WORKSPACE_IR_TRANSFORMS_KEY: &str = "workspace_m16_ir_transforms_v1";
 
 const DEFAULT_REBASE_START: u64 = 0x2_0000_0000;
 const REBASE_ALIGN: u64 = 0x1_0000;
@@ -97,6 +99,8 @@ pub struct Workspace {
     pub m16_plugin_panels: Vec<serde_json::Value>,
     pub m16_evidence_chain: Option<zeus_core::evidence_chain::EvidenceChain>,
     pub m16_deobf_rules: BTreeMap<(u64, String), zeus_core::collab::DeobfRule>,
+    pub m16_plugin_loaders: Vec<serde_json::Value>,
+    pub m16_ir_transforms: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,6 +176,8 @@ impl Workspace {
             m16_plugin_panels: Vec::new(),
             m16_evidence_chain: None,
             m16_deobf_rules: BTreeMap::new(),
+            m16_plugin_loaders: Vec::new(),
+            m16_ir_transforms: Vec::new(),
         };
         ws.auto_register_managed_from_image(1, &name, &origin);
         ws.link_managed_native_bridges(&[]);
@@ -2016,6 +2022,16 @@ impl Workspace {
             let rules_json = serde_json::to_string(&rules_vec).map_err(|e| e.to_string())?;
             db.set_kv(WORKSPACE_DEOBF_RULES_KEY, Some(&rules_json))?;
         }
+        if !self.m16_plugin_loaders.is_empty() {
+            let loaders_json =
+                serde_json::to_string(&self.m16_plugin_loaders).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_PLUGIN_LOADERS_KEY, Some(&loaders_json))?;
+        }
+        if !self.m16_ir_transforms.is_empty() {
+            let xforms_json =
+                serde_json::to_string(&self.m16_ir_transforms).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_IR_TRANSFORMS_KEY, Some(&xforms_json))?;
+        }
         Ok(())
     }
 
@@ -2238,6 +2254,16 @@ impl Workspace {
                 serde_json::from_str(&raw_rules)
                     .map_err(|e| format!("Corrupt workspace M16 deobf rules in .zeusdb: {e}"))?;
             self.m16_deobf_rules = rules_vec.into_iter().collect();
+        }
+        if let Some(raw_loaders) = db.get_kv(WORKSPACE_PLUGIN_LOADERS_KEY)? {
+            let loaders: Vec<serde_json::Value> = serde_json::from_str(&raw_loaders)
+                .map_err(|e| format!("Corrupt workspace M16 plugin loaders in .zeusdb: {e}"))?;
+            self.m16_plugin_loaders = loaders;
+        }
+        if let Some(raw_xforms) = db.get_kv(WORKSPACE_IR_TRANSFORMS_KEY)? {
+            let xforms: Vec<serde_json::Value> = serde_json::from_str(&raw_xforms)
+                .map_err(|e| format!("Corrupt workspace M16 IR transforms in .zeusdb: {e}"))?;
+            self.m16_ir_transforms = xforms;
         }
         Ok(Some(manifest))
     }
@@ -2632,6 +2658,14 @@ mod tests {
             "title": "Demo Panel",
             "widgets": []
         }));
+        ws.m16_plugin_loaders.push(serde_json::json!({
+            "name": "demo_loader",
+            "architecture": "Arm64"
+        }));
+        ws.m16_ir_transforms.push(serde_json::json!({
+            "kind": "nop_insn",
+            "address": 0x1004
+        }));
         ws.m16_deobf_rules.insert(
             (0x1000, "opaque_branch".into()),
             zeus_core::collab::DeobfRule {
@@ -2681,6 +2715,8 @@ mod tests {
         assert_eq!(ws2.m16_collab_log.as_ref().unwrap().ops.len(), 1);
         assert_eq!(ws2.m16_plugin_panels.len(), 1);
         assert_eq!(ws2.m16_deobf_rules.len(), 1);
+        assert_eq!(ws2.m16_plugin_loaders.len(), 1);
+        assert_eq!(ws2.m16_ir_transforms.len(), 1);
         let chain_rep = ws2
             .m16_evidence_chain
             .as_ref()

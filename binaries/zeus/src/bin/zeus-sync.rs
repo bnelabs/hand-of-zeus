@@ -2,12 +2,13 @@
 //! Lightweight pure-Rust collaborative CRDT sync server (`zeus-sync`).
 
 use std::{path::PathBuf, process::ExitCode};
-use zeus_core::collab::{CrdtLog, MutationKind, SyncClient, ZeusSyncServer};
+use zeus_core::collab::{CrdtLog, MutationKind, SyncAuthConfig, SyncClient, ZeusSyncServer};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut listen = "127.0.0.1:23457".to_owned();
     let mut token: Option<String> = None;
+    let mut tokens_spec: Option<String> = None;
     let mut persist_dir: Option<PathBuf> = None;
     let mut self_test = false;
 
@@ -29,6 +30,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            "--tokens" => {
+                if let Some(v) = args.next() {
+                    tokens_spec = Some(v);
+                } else {
+                    eprintln!("--tokens requires 'tok1=viewer,tok2=analyst,tok3=admin'");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--persist-dir" => {
                 if let Some(v) = args.next() {
                     persist_dir = Some(PathBuf::from(v));
@@ -40,7 +49,7 @@ fn main() -> ExitCode {
             "--self-test" => self_test = true,
             "-h" | "--help" => {
                 println!(
-                    "zeus-sync [--listen 127.0.0.1:23457] [--token SECRET] [--persist-dir DIR] [--self-test]"
+                    "zeus-sync [--listen 127.0.0.1:23457] [--token SECRET] [--tokens SPEC] [--persist-dir DIR] [--self-test]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -51,8 +60,23 @@ fn main() -> ExitCode {
         }
     }
 
+    let mut auth_cfg = SyncAuthConfig::from_token_and_env(token.clone());
+    if let Some(spec) = tokens_spec {
+        match SyncAuthConfig::parse_tokens_spec(&spec) {
+            Ok(parsed) => {
+                for (tok, role) in parsed {
+                    auth_cfg.scoped_tokens.insert(tok, role);
+                }
+            }
+            Err(e) => {
+                eprintln!("Invalid --tokens specification: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     if self_test {
-        let srv = match ZeusSyncServer::spawn("127.0.0.1:0", token.clone(), persist_dir) {
+        let srv = match ZeusSyncServer::spawn_with_config("127.0.0.1:0", auth_cfg, persist_dir) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("zeus-sync self-test spawn failed: {e}");
@@ -94,7 +118,7 @@ fn main() -> ExitCode {
         }
     }
 
-    match ZeusSyncServer::spawn(&listen, token, persist_dir) {
+    match ZeusSyncServer::spawn_with_config(&listen, auth_cfg, persist_dir) {
         Ok(srv) => {
             println!("zeus-sync listening on http://{}", srv.addr);
             loop {

@@ -25,6 +25,7 @@ use wasmi::{
 };
 use zeus_analysis::document::Document;
 use zeus_core::collab::DeobfRule;
+use zeus_ir::deobf::ZirTransform;
 use zeus_types::TypeLibrary;
 
 pub const DEFAULT_FUEL: u64 = 50_000_000;
@@ -185,6 +186,7 @@ struct SdkHostState {
     logs: Vec<String>,
     mutations: Vec<ScriptMutation>,
     deobf_rules: Vec<(u64, DeobfRule)>,
+    ir_transforms: Vec<ZirTransform>,
     loader_images: Vec<CustomLoaderImage>,
     ui_panels: Vec<PluginUiPanel>,
     denied_capabilities: Vec<String>,
@@ -264,6 +266,7 @@ impl WasmPluginHost {
             logs: Vec::new(),
             mutations: Vec::new(),
             deobf_rules: Vec::new(),
+            ir_transforms: Vec::new(),
             loader_images: Vec::new(),
             ui_panels: Vec::new(),
             denied_capabilities: Vec::new(),
@@ -385,6 +388,7 @@ impl WasmPluginHost {
             return_value,
             mutations: final_state.mutations,
             deobf_rules: final_state.deobf_rules,
+            ir_transforms: final_state.ir_transforms,
             loader_images: final_state.loader_images,
             ui_panels: final_state.ui_panels,
             logs: final_state.logs,
@@ -742,6 +746,37 @@ fn link_sdk_imports(linker: &mut Linker<SdkHostState>) -> Result<(), String> {
     linker
         .func_wrap(
             "env",
+            "zeus_emit_ir_transform",
+            |mut caller: Caller<'_, SdkHostState>, json_ptr: i32, json_len: i32| -> i32 {
+                if !caller
+                    .data_mut()
+                    .require_cap(PluginCapability::DeobfuscateIr)
+                {
+                    return -1;
+                }
+                let Some(buf) = read_guest_bytes(&mut caller, json_ptr, json_len) else {
+                    return -2;
+                };
+                if !caller.data_mut().record_output(buf.len()) {
+                    return -3;
+                }
+                if caller.data().ir_transforms.len() >= 128 {
+                    caller.data_mut().error =
+                        Some("Plugin exceeded IR transform limit (128).".into());
+                    return -3;
+                }
+                let Ok(xform) = serde_json::from_slice::<ZirTransform>(&buf) else {
+                    return -4;
+                };
+                caller.data_mut().ir_transforms.push(xform);
+                0
+            },
+        )
+        .map_err(|e| format!("Link zeus_emit_ir_transform: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
             "zeus_emit_ui_panel",
             |mut caller: Caller<'_, SdkHostState>, json_ptr: i32, json_len: i32| -> i32 {
                 if !caller
@@ -954,5 +989,37 @@ mod tests {
         let custom_analysis =
             build_analysis_from_loader_image(&lres.loader_images[0], &[]).unwrap();
         assert!(custom_analysis.function(4096).is_some());
+
+        // 5. In-pass ZirTransform emission via zeus_emit_ir_transform
+        let xform_json = r#"{"kind":"prune_branch","address":4096,"taken":false}"#;
+        let xform_wat = format!(
+            r#"
+            (module
+              (import "env" "zeus_emit_ir_transform" (func $xf (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "{}")
+              (func (export "run") (result i32)
+                (call $xf (i32.const 0) (i32.const {}))))
+            "#,
+            xform_json.replace('"', "\\\""),
+            xform_json.len()
+        );
+        let xres = WasmPluginHost::run(
+            xform_wat.as_bytes(),
+            &manifest,
+            Arc::new(Document::sample().unwrap()),
+            Arc::new(TypeLibrary::default()),
+            "run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(xres.return_value, Some(0));
+        assert_eq!(
+            xres.ir_transforms,
+            vec![ZirTransform::PruneBranch {
+                address: 4096,
+                taken: false,
+            }]
+        );
     }
 }

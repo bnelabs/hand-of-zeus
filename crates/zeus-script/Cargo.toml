@@ -11,6 +11,7 @@ zeus-core.workspace = true
 zeus-decompiler.workspace = true
 zeus-dynamic.workspace = true
 zeus-firmware.workspace = true
+zeus-ir.workspace = true
 zeus-types.workspace = true
 zeus-arch.workspace = true
 rhai.workspace = true

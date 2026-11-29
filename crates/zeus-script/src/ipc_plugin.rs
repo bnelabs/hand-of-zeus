@@ -21,6 +21,7 @@ use std::{
 };
 use zeus_analysis::document::Document;
 use zeus_core::collab::DeobfRule;
+use zeus_ir::deobf::ZirTransform;
 use zeus_types::TypeLibrary;
 
 const MAX_IPC_LINE_BYTES: usize = 2 * 1024 * 1024;
@@ -512,6 +513,26 @@ fn handle_ipc_callback(
             res.deobf_rules.push((va, rule));
             Ok(json!({ "ok": true }))
         }
+        "zeus/emit_ir_transform" => {
+            require_cap(manifest, PluginCapability::DeobfuscateIr, res)?;
+            if res.ir_transforms.len() >= 128 {
+                return Err((-32004, "Plugin exceeded IR transform limit (128).".into()));
+            }
+            let raw_val = params
+                .get("transform")
+                .cloned()
+                .unwrap_or_else(|| params.clone());
+            let xform: ZirTransform = serde_json::from_value(raw_val)
+                .map_err(|e| (-32602, format!("Invalid IR transform: {e}")))?;
+            push_bounded_output(
+                &mut res.output_bytes_used,
+                manifest.limits.max_output_bytes,
+                params.to_string().len(),
+            )
+            .map_err(|e| (-32004, e))?;
+            res.ir_transforms.push(xform);
+            Ok(json!({ "ok": true }))
+        }
         "zeus/emit_ui_panel" => {
             require_cap(manifest, PluginCapability::RenderUiPanel, res)?;
             let mut panel: PluginUiPanel = serde_json::from_value(params.clone())
@@ -574,7 +595,15 @@ addr = fns[0]["start"] if fns else 4096
 call("zeus/add_comment", {"address": addr, "comment": "py ipc verified"})
 denied = call("zeus/apply_patch", {"file_offset": 0, "hex": "90"})
 assert denied["error"]["code"] == -32003
-call("zeus/emit_ui_panel", {"title": "PyPanel", "widgets": [{"kind": "metric", "label": "Fns", "value": str(len(fns))}]})
+call("zeus/emit_ir_transform", {"kind": "fold_const", "address": addr, "value": 42})
+call("zeus/emit_ui_panel", {
+    "title": "PyPanel",
+    "widgets": [
+        {"kind": "metric", "label": "Fns", "value": str(len(fns))},
+        {"kind": "address_link", "label": "Jump Entry", "address": addr},
+        {"kind": "action_button", "label": "Re-Decompile", "action_id": "redecompile", "payload": {"address": addr}}
+    ]
+})
 sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":1,"result":{"return_value": len(fns)}}) + "\n")
 sys.stdout.flush()
 "#;
@@ -587,6 +616,7 @@ sys.stdout.flush()
             capabilities: BTreeSet::from([
                 PluginCapability::ReadDisasm,
                 PluginCapability::WriteAnnotations,
+                PluginCapability::DeobfuscateIr,
                 PluginCapability::RenderUiPanel,
             ]),
             limits: PluginResourceLimits::default(),
@@ -602,7 +632,9 @@ sys.stdout.flush()
         assert!(res.return_value.unwrap_or(0) >= 1);
         assert_eq!(res.denied_capabilities, vec!["write_patches"]);
         assert_eq!(res.mutations.len(), 1);
+        assert_eq!(res.ir_transforms.len(), 1);
         assert_eq!(res.ui_panels.len(), 1);
+        assert_eq!(res.ui_panels[0].widgets.len(), 3);
 
         // Timeout isolation
         let mut short = manifest.clone();

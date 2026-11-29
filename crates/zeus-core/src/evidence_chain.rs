@@ -6,6 +6,10 @@
 //! revision, bounded experiment inputs/outputs, witness status, and any resulting
 //! CRDT mutation `OpId`s.
 
+use p256::ecdsa::{
+    Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
+    signature::{Signer as _, Verifier as _},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -47,12 +51,126 @@ pub struct EvidenceEntry {
     pub committed: bool,
     pub committed_op_ids: Vec<String>,
     pub entry_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hex: Option<String>,
+}
+
+/// Deterministic ECDSA P-256 signer for cryptographic evidence attestation.
+#[derive(Clone)]
+pub struct EvidenceSigner {
+    pub signer_id: String,
+    signing_key: P256SigningKey,
+}
+
+impl EvidenceSigner {
+    /// Construct a signer from a 32-byte (64-hex-char) P-256 scalar.
+    pub fn from_secret_hex(signer_id: impl Into<String>, secret_hex: &str) -> Result<Self, String> {
+        let bytes = decode_hex(secret_hex.trim())?;
+        let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+            format!(
+                "expected 32-byte P-256 secret key (64 hex chars), got {} bytes",
+                v.len()
+            )
+        })?;
+        let signing_key = P256SigningKey::from_bytes((&arr).into())
+            .map_err(|e| format!("invalid P-256 secret key: {e}"))?;
+        Ok(Self {
+            signer_id: signer_id.into(),
+            signing_key,
+        })
+    }
+
+    /// Derive a deterministic P-256 signing key from a passphrase (domain-separated SHA-256).
+    pub fn from_passphrase(signer_id: impl Into<String>, passphrase: &str) -> Result<Self, String> {
+        let (signer, _) = Self::from_passphrase_with_secret(signer_id, passphrase)?;
+        Ok(signer)
+    }
+
+    /// Derive a P-256 signing key and its lowercase hex secret scalar from a seed string.
+    pub fn from_passphrase_with_secret(
+        signer_id: impl Into<String>,
+        passphrase: &str,
+    ) -> Result<(Self, String), String> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"hoz-evidence-p256-v1:");
+        hasher.update(passphrase.as_bytes());
+        let digest = hasher.finalize();
+        let signing_key = P256SigningKey::from_bytes(&digest)
+            .map_err(|e| format!("derived P-256 key invalid: {e}"))?;
+        Ok((
+            Self {
+                signer_id: signer_id.into(),
+                signing_key,
+            },
+            encode_hex(digest.as_slice()),
+        ))
+    }
+
+    /// SEC1-compressed public key encoded as lowercase hex (33 bytes = 66 hex chars).
+    pub fn pubkey_hex(&self) -> String {
+        let vk = self.signing_key.verifying_key();
+        let point = vk.to_sec1_point(true);
+        encode_hex(point.as_bytes())
+    }
+
+    /// Sign an `entry_hash` (UTF-8 hex digest bytes) with ECDSA P-256 / SHA-256.
+    pub fn sign_hex(&self, entry_hash: &str) -> String {
+        let sig: P256Signature = self.signing_key.sign(entry_hash.as_bytes());
+        encode_hex(sig.to_bytes().as_slice())
+    }
+}
+
+/// Verify an ECDSA P-256 signature over `entry_hash` using a compressed/uncompressed SEC1 pubkey.
+pub fn verify_signature_hex(
+    pubkey_hex: &str,
+    entry_hash: &str,
+    signature_hex: &str,
+) -> Result<(), String> {
+    let pk_bytes = decode_hex(pubkey_hex.trim())?;
+    let vk = P256VerifyingKey::from_sec1_bytes(&pk_bytes)
+        .map_err(|e| format!("invalid P-256 public key: {e}"))?;
+    let sig_bytes = decode_hex(signature_hex.trim())?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| format!("expected 64-byte P-256 signature, got {} bytes", v.len()))?;
+    let sig = P256Signature::from_bytes((&sig_arr).into())
+        .map_err(|e| format!("invalid P-256 signature encoding: {e}"))?;
+    vk.verify(entry_hash.as_bytes(), &sig)
+        .map_err(|e| format!("P-256 signature verification failed: {e}"))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(format!("odd hex length: {}", hex.len()));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let (chunks, _) = hex.as_bytes().as_chunks::<2>();
+    for chunk in chunks {
+        let s = std::str::from_utf8(chunk).map_err(|e| format!("invalid hex utf8: {e}"))?;
+        let byte = u8::from_str_radix(s, 16).map_err(|e| format!("invalid hex byte '{s}': {e}"))?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChainVerificationReport {
     pub valid: bool,
     pub entry_count: usize,
+    pub signed_entries: usize,
+    pub verified_signatures: usize,
     pub head_hash: String,
     pub expected_sample_sha256: String,
     pub expected_mapping_revision: Option<u64>,
@@ -97,6 +215,14 @@ impl EvidenceChain {
     }
 
     pub fn append(&mut self, record: NewEvidenceRecord) -> EvidenceEntry {
+        self.append_signed(record, None)
+    }
+
+    pub fn append_signed(
+        &mut self,
+        record: NewEvidenceRecord,
+        signer: Option<&EvidenceSigner>,
+    ) -> EvidenceEntry {
         let seq = (self.entries.len() as u64) + 1;
         let prev_hash = self.head_hash().to_owned();
         let mut entry = EvidenceEntry {
@@ -116,8 +242,16 @@ impl EvidenceChain {
             committed: record.committed,
             committed_op_ids: record.committed_op_ids,
             entry_hash: String::new(),
+            signer_id: None,
+            signer_pubkey_hex: None,
+            signature_hex: None,
         };
         entry.entry_hash = compute_entry_hash(&entry);
+        if let Some(s) = signer {
+            entry.signer_id = Some(s.signer_id.clone());
+            entry.signer_pubkey_hex = Some(s.pubkey_hex());
+            entry.signature_hex = Some(s.sign_hex(&entry.entry_hash));
+        }
         self.entries.push(entry.clone());
         entry
     }
@@ -127,7 +261,24 @@ impl EvidenceChain {
         expected_sample_sha256: &str,
         expected_mapping_revision: Option<u64>,
     ) -> ChainVerificationReport {
+        self.verify_chain_with_policy(
+            expected_sample_sha256,
+            expected_mapping_revision,
+            None,
+            false,
+        )
+    }
+
+    pub fn verify_chain_with_policy(
+        &self,
+        expected_sample_sha256: &str,
+        expected_mapping_revision: Option<u64>,
+        required_pubkey_hex: Option<&str>,
+        require_signatures: bool,
+    ) -> ChainVerificationReport {
         let mut errors = Vec::new();
+        let mut signed_entries = 0usize;
+        let mut verified_signatures = 0usize;
         if self.schema_version != EVIDENCE_CHAIN_SCHEMA_VERSION {
             errors.push(format!(
                 "Unsupported evidence chain schema_version {}",
@@ -176,11 +327,45 @@ impl EvidenceChain {
                     entry.seq, entry.entry_hash, recomputed
                 ));
             }
+            match (&entry.signer_pubkey_hex, &entry.signature_hex) {
+                (Some(pk), Some(sig)) => {
+                    signed_entries += 1;
+                    if let Some(req_pk) = required_pubkey_hex
+                        && !pk.eq_ignore_ascii_case(req_pk.trim())
+                    {
+                        errors.push(format!(
+                            "Entry seq {} signed by unexpected pubkey '{}' (expected '{}').",
+                            entry.seq, pk, req_pk
+                        ));
+                    }
+                    match verify_signature_hex(pk, &entry.entry_hash, sig) {
+                        Ok(()) => verified_signatures += 1,
+                        Err(e) => errors.push(format!("Entry seq {} {e}", entry.seq)),
+                    }
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    signed_entries += 1;
+                    errors.push(format!(
+                        "Entry seq {} has incomplete signature metadata.",
+                        entry.seq
+                    ));
+                }
+                (None, None) => {
+                    if require_signatures || required_pubkey_hex.is_some() {
+                        errors.push(format!(
+                            "Entry seq {} is unsigned but signature policy requires P-256 signature.",
+                            entry.seq
+                        ));
+                    }
+                }
+            }
             expected_prev = entry.entry_hash.clone();
         }
         ChainVerificationReport {
             valid: errors.is_empty(),
             entry_count: self.entries.len(),
+            signed_entries,
+            verified_signatures,
             head_hash: self.head_hash().to_owned(),
             expected_sample_sha256: expected_sample_sha256.to_owned(),
             expected_mapping_revision,
@@ -311,5 +496,66 @@ mod tests {
             "{:?}",
             tamper_report.errors
         );
+    }
+
+    #[test]
+    fn p256_signed_evidence_chain_verifies_and_rejects_wrong_key() {
+        let signer = EvidenceSigner::from_passphrase("ci-bot", "zeus-ci-secret-passphrase")
+            .expect("valid passphrase signer");
+        let wrong_signer = EvidenceSigner::from_passphrase("evil", "wrong-passphrase")
+            .expect("valid wrong signer");
+
+        let mut chain = EvidenceChain::new("deadbeefsample");
+        let entry = chain.append_signed(
+            NewEvidenceRecord {
+                mapping_revision: 3,
+                hypothesis_kind: "smt".into(),
+                location: Some("0x100001234".into()),
+                claim: "Opaque branch always false".into(),
+                engine: "z3".into(),
+                status: VerificationStatus::Verified,
+                bounds: ExperimentBounds {
+                    max_steps: 1_000,
+                    timeout_ms: 500,
+                    steps_used: 1,
+                    elapsed_ms: 0,
+                },
+                inputs: json!({"expr": "(x ^ x) != 0"}),
+                outputs: json!({"result": "ProvenFalse"}),
+                witness: Some("ProvenFalse".into()),
+                committed: true,
+                committed_op_ids: vec!["1:ci-bot:1".into()],
+            },
+            Some(&signer),
+        );
+        assert!(entry.signature_hex.is_some());
+        assert_eq!(
+            entry.signer_pubkey_hex.as_deref(),
+            Some(signer.pubkey_hex().as_str())
+        );
+
+        let ok = chain.verify_chain_with_policy(
+            "deadbeefsample",
+            Some(3),
+            Some(&signer.pubkey_hex()),
+            true,
+        );
+        assert!(ok.valid, "{:?}", ok.errors);
+        assert_eq!(ok.signed_entries, 1);
+        assert_eq!(ok.verified_signatures, 1);
+
+        let wrong_pk = chain.verify_chain_with_policy(
+            "deadbeefsample",
+            Some(3),
+            Some(&wrong_signer.pubkey_hex()),
+            true,
+        );
+        assert!(!wrong_pk.valid);
+
+        let mut bad_sig = chain.clone();
+        bad_sig.entries[0].signature_hex =
+            Some(wrong_signer.sign_hex(&bad_sig.entries[0].entry_hash));
+        let forged = bad_sig.verify_chain_with_policy("deadbeefsample", Some(3), None, true);
+        assert!(!forged.valid);
     }
 }

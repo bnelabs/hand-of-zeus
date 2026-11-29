@@ -1211,9 +1211,9 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_collab",
-            "Multiplayer CRDT operation log, Git-friendly .zeuslog JSONL 3-way merge, conflict audit, and live HTTP/TCP delta sync against zeus-sync.",
+            "Multiplayer CRDT operation log, Git-friendly .zeuslog JSONL 3-way merge, interactive conflict resolution, live SSE/presence/RBAC sync against zeus-sync.",
             json!({
-                "action": {"enum": ["status", "record", "apply_ops", "export_jsonl", "import_jsonl", "git_merge3", "conflicts", "project_state", "sync_push", "sync_pull", "sync_bidirectional"]},
+                "action": {"enum": ["status", "record", "apply_ops", "export_jsonl", "import_jsonl", "git_merge3", "conflicts", "project_state", "sync_push", "sync_pull", "sync_bidirectional", "resolve_conflict", "presence_update", "presence_list", "audit_log", "subscribe_sse"]},
                 "peer_id": {"type": "string"},
                 "mutation": {"type": "object", "additionalProperties": true},
                 "ops": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
@@ -1223,7 +1223,16 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "theirs_jsonl": {"type": "string"},
                 "apply": {"type": "boolean", "default": true},
                 "server_url": {"type": "string"},
-                "auth_token": {"type": "string"}
+                "auth_token": {"type": "string"},
+                "target_key": {"type": "string"},
+                "chosen_op_hash": {"type": "string"},
+                "address": location,
+                "function_name": {"type": "string"},
+                "status": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1024},
+                "since_seq": {"type": "integer", "minimum": 0},
+                "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000},
+                "max_events": {"type": "integer", "minimum": 1, "maximum": 128}
             }),
             &["action"],
             false,
@@ -1254,9 +1263,9 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_verify",
-            "Closed-loop autonomous verification engine: formulate hypotheses (decrypt_buffer, opaque_predicate, mba_equivalence, function_prototype, vm_semantic_equivalence), verify via bounded ZIR emulation/SMT/devirt, commit verified mutations atomically (fail-closed on inconclusive), and verify/export SHA-256 cryptographic evidence chains.",
+            "Closed-loop autonomous verification engine: self-directed binary auto_analyze, hypothesis verification (decrypt_buffer, opaque_predicate, mba_equivalence, function_prototype, vm_semantic_equivalence), atomic commit, ECDSA P-256 attestation & keypair generation.",
             json!({
-                "action": {"enum": ["hypothesize", "verify_chain", "list_evidence", "export_report"]},
+                "action": {"enum": ["hypothesize", "auto_analyze", "generate_keypair", "verify_chain", "list_evidence", "export_report"]},
                 "kind": {"enum": ["decrypt_buffer", "opaque_predicate", "mba_equivalence", "function_prototype", "vm_semantic_equivalence"]},
                 "location": location,
                 "claim": {"type": "string"},
@@ -1285,7 +1294,17 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "expected_sample_sha256": {"type": "string"},
                 "expected_mapping_revision": {"type": "integer", "minimum": 1},
                 "strict_revision": {"type": "boolean"},
-                "format": {"enum": ["sarif", "markdown"]}
+                "format": {"enum": ["sarif", "markdown"]},
+                "signer_id": {"type": "string"},
+                "signer_secret_hex": {"type": "string"},
+                "signer_passphrase": {"type": "string"},
+                "required_pubkey_hex": {"type": "string"},
+                "require_signatures": {"type": "boolean"},
+                "max_functions": {"type": "integer", "minimum": 1, "maximum": 64},
+                "enable_mba": {"type": "boolean"},
+                "enable_decryptors": {"type": "boolean"},
+                "enable_prototypes": {"type": "boolean"},
+                "auto_commit": {"type": "boolean"}
             }),
             &["action"],
             false,

@@ -78,6 +78,7 @@ pub(super) struct WorkstationState {
     pub collab_peer_id: String,
     pub collab_status: Option<String>,
     pub collab_log: Option<zeus_core::collab::CrdtLog>,
+    pub collab_peers: Vec<zeus_core::collab::PeerPresence>,
     pub plugin_panels: Vec<zeus_script::PluginUiPanel>,
     pub evidence_chain: Option<zeus_core::evidence_chain::EvidenceChain>,
 }
@@ -145,6 +146,7 @@ impl Default for WorkstationState {
             collab_peer_id: "desktop".into(),
             collab_status: None,
             collab_log: None,
+            collab_peers: Vec::new(),
             plugin_panels: Vec::new(),
             evidence_chain: None,
         }
@@ -183,6 +185,7 @@ impl WorkstationState {
         self.live_debugger.native_mem_dump = None;
         self.collab_status = None;
         self.collab_log = None;
+        self.collab_peers.clear();
         self.plugin_panels.clear();
         self.evidence_chain = None;
     }

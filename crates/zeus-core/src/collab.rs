@@ -118,6 +118,20 @@ pub enum MutationKind {
         address: u64,
         rule: DeobfRule,
     },
+    RenameLocalVar {
+        function_addr: u64,
+        slot: String,
+        name: String,
+    },
+    SetVarType {
+        function_addr: u64,
+        slot: String,
+        ty: String,
+    },
+    ResolveConflict {
+        target_key: String,
+        chosen_op_hash: String,
+    },
 }
 
 impl MutationKind {
@@ -140,6 +154,17 @@ impl MutationKind {
             Self::SetDeobfRule { address, rule } => {
                 format!("deobf:0x{address:X}:{}", rule.kind)
             }
+            Self::RenameLocalVar {
+                function_addr,
+                slot,
+                ..
+            } => format!("lvar:0x{function_addr:X}:{slot}"),
+            Self::SetVarType {
+                function_addr,
+                slot,
+                ..
+            } => format!("lvartype:0x{function_addr:X}:{slot}"),
+            Self::ResolveConflict { target_key, .. } => target_key.clone(),
         }
     }
 
@@ -227,6 +252,21 @@ pub struct ConflictRecord {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProjectedLocalVar {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ty: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedConflict {
+    pub target_key: String,
+    pub chosen_op_hash: String,
+    pub resolver: OpId,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProjectedState {
     pub symbols: BTreeMap<u64, String>,
     pub comments: BTreeMap<u64, String>,
@@ -240,7 +280,36 @@ pub struct ProjectedState {
         deserialize_with = "deserialize_deobf_rules_map"
     )]
     pub deobf_rules: BTreeMap<(u64, String), DeobfRule>,
+    #[serde(
+        default,
+        serialize_with = "serialize_local_vars_map",
+        deserialize_with = "deserialize_local_vars_map"
+    )]
+    pub local_vars: BTreeMap<(u64, String), ProjectedLocalVar>,
     pub conflicts: Vec<ConflictRecord>,
+    #[serde(default)]
+    pub resolved_conflicts: Vec<ResolvedConflict>,
+}
+
+fn serialize_local_vars_map<S>(
+    vars: &BTreeMap<(u64, String), ProjectedLocalVar>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let items: Vec<(&(u64, String), &ProjectedLocalVar)> = vars.iter().collect();
+    items.serialize(serializer)
+}
+
+fn deserialize_local_vars_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<(u64, String), ProjectedLocalVar>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items = Vec::<((u64, String), ProjectedLocalVar)>::deserialize(deserializer)?;
+    Ok(items.into_iter().collect())
 }
 
 fn serialize_deobf_rules_map<S>(
@@ -417,6 +486,37 @@ impl CrdtLog {
             .collect()
     }
 
+    pub fn resolve_conflict(
+        &mut self,
+        target_key: &str,
+        chosen_op_hash: &str,
+        mapping_revision: u64,
+    ) -> Result<CrdtOp, String> {
+        let Some(chosen) = self
+            .ops
+            .values()
+            .find(|op| op.op_hash == chosen_op_hash)
+            .cloned()
+        else {
+            return Err(format!(
+                "Cannot resolve conflict for '{target_key}': chosen op hash '{chosen_op_hash}' not found in CRDT log."
+            ));
+        };
+        if chosen.mutation.target_key() != target_key {
+            return Err(format!(
+                "Chosen op '{chosen_op_hash}' belongs to '{}', not '{target_key}'.",
+                chosen.mutation.target_key()
+            ));
+        }
+        Ok(self.record_local(
+            mapping_revision,
+            MutationKind::ResolveConflict {
+                target_key: target_key.to_owned(),
+                chosen_op_hash: chosen_op_hash.to_owned(),
+            },
+        ))
+    }
+
     pub fn project(&self) -> ProjectedState {
         let mut state = ProjectedState::default();
 
@@ -455,6 +555,33 @@ impl CrdtLog {
 
         for op in self.ops.values() {
             let key = op.mutation.target_key();
+            if let MutationKind::ResolveConflict {
+                target_key,
+                chosen_op_hash,
+            } = &op.mutation
+            {
+                if let Some(&chosen_id) = hash_to_id.get(chosen_op_hash.as_str())
+                    && let Some(chosen_op) = self.ops.get(chosen_id)
+                {
+                    apply_mutation_value(
+                        &mut state,
+                        chosen_op,
+                        &key,
+                        &mut patch_ranges,
+                        &ancestors,
+                        false,
+                    );
+                    last_by_key.insert(target_key.clone(), op);
+                    state.conflicts.retain(|c| c.target_key != *target_key);
+                    state.resolved_conflicts.push(ResolvedConflict {
+                        target_key: target_key.clone(),
+                        chosen_op_hash: chosen_op_hash.clone(),
+                        resolver: op.id.clone(),
+                    });
+                }
+                continue;
+            }
+
             if let Some(prev) = last_by_key.get(&key) {
                 let prev_is_ancestor = ancestors
                     .get(&op.id)
@@ -471,110 +598,7 @@ impl CrdtLog {
                 }
             }
             last_by_key.insert(key.clone(), op);
-
-            match &op.mutation {
-                MutationKind::SetSymbolName { address, name } => {
-                    if name.is_empty() {
-                        state.symbols.remove(address);
-                    } else {
-                        state.symbols.insert(*address, name.clone());
-                    }
-                }
-                MutationKind::SetComment { address, comment } => {
-                    if comment.is_empty() {
-                        state.comments.remove(address);
-                    } else {
-                        state.comments.insert(*address, comment.clone());
-                    }
-                }
-                MutationKind::SetBookmark {
-                    address,
-                    bookmarked,
-                } => {
-                    if *bookmarked {
-                        state.bookmarks.insert(*address, true);
-                    } else {
-                        state.bookmarks.remove(address);
-                    }
-                }
-                MutationKind::AddTag { address, tag } => {
-                    state.tags.entry(*address).or_default().insert(tag.clone());
-                }
-                MutationKind::RemoveTag { address, tag } => {
-                    if let Some(set) = state.tags.get_mut(address) {
-                        set.remove(tag);
-                        if set.is_empty() {
-                            state.tags.remove(address);
-                        }
-                    }
-                }
-                MutationKind::DefineType { name, c_decl } => {
-                    if c_decl.is_empty() {
-                        state.types.remove(name);
-                    } else {
-                        state.types.insert(name.clone(), c_decl.clone());
-                    }
-                }
-                MutationKind::SetPrototype {
-                    address,
-                    symbol,
-                    prototype,
-                } => {
-                    state
-                        .prototypes
-                        .insert(*address, (symbol.clone(), prototype.clone()));
-                }
-                MutationKind::ApplyBytePatch {
-                    file_offset,
-                    address,
-                    original,
-                    replacement,
-                    description,
-                } => {
-                    let end = file_offset.saturating_add(replacement.len());
-                    for &(p_start, p_end, prev) in &patch_ranges {
-                        let overlap = *file_offset < p_end && p_start < end;
-                        if overlap && prev.mutation.target_key() != key {
-                            let prev_is_ancestor = ancestors
-                                .get(&op.id)
-                                .is_some_and(|set| set.contains(&prev.op_hash));
-                            if !prev_is_ancestor {
-                                state.conflicts.push(ConflictRecord {
-                                    target_key: key.clone(),
-                                    winner: op.id.clone(),
-                                    loser: prev.id.clone(),
-                                    winner_hash: op.op_hash.clone(),
-                                    loser_hash: prev.op_hash.clone(),
-                                    reason: "concurrent_overlapping_byte_patch".into(),
-                                });
-                            }
-                        }
-                    }
-                    patch_ranges.push((*file_offset, end, op));
-                    state.patches.insert(
-                        key.clone(),
-                        ProjectedPatch {
-                            patch_key: key,
-                            file_offset: *file_offset,
-                            address: *address,
-                            original: original.clone(),
-                            replacement: replacement.clone(),
-                            description: description.clone(),
-                            enabled: true,
-                        },
-                    );
-                }
-                MutationKind::SetPatchEnabled { patch_key, enabled } => {
-                    if let Some(patch) = state.patches.get_mut(patch_key) {
-                        patch.enabled = *enabled;
-                    }
-                }
-                MutationKind::SetDeobfRule { address, rule } => {
-                    state
-                        .deobf_rules
-                        .insert((*address, rule.kind.clone()), rule.clone());
-                }
-            }
+            apply_mutation_value(&mut state, op, &key, &mut patch_ranges, &ancestors, true);
         }
 
         state
@@ -691,21 +715,378 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_mutation_value<'a>(
+    state: &mut ProjectedState,
+    op: &'a CrdtOp,
+    key: &str,
+    patch_ranges: &mut Vec<(usize, usize, &'a CrdtOp)>,
+    ancestors: &BTreeMap<OpId, BTreeSet<String>>,
+    check_patch_overlap: bool,
+) {
+    match &op.mutation {
+        MutationKind::SetSymbolName { address, name } => {
+            if name.is_empty() {
+                state.symbols.remove(address);
+            } else {
+                state.symbols.insert(*address, name.clone());
+            }
+        }
+        MutationKind::SetComment { address, comment } => {
+            if comment.is_empty() {
+                state.comments.remove(address);
+            } else {
+                state.comments.insert(*address, comment.clone());
+            }
+        }
+        MutationKind::SetBookmark {
+            address,
+            bookmarked,
+        } => {
+            if *bookmarked {
+                state.bookmarks.insert(*address, true);
+            } else {
+                state.bookmarks.remove(address);
+            }
+        }
+        MutationKind::AddTag { address, tag } => {
+            state.tags.entry(*address).or_default().insert(tag.clone());
+        }
+        MutationKind::RemoveTag { address, tag } => {
+            if let Some(set) = state.tags.get_mut(address) {
+                set.remove(tag);
+                if set.is_empty() {
+                    state.tags.remove(address);
+                }
+            }
+        }
+        MutationKind::DefineType { name, c_decl } => {
+            if c_decl.is_empty() {
+                state.types.remove(name);
+            } else {
+                state.types.insert(name.clone(), c_decl.clone());
+            }
+        }
+        MutationKind::SetPrototype {
+            address,
+            symbol,
+            prototype,
+        } => {
+            state
+                .prototypes
+                .insert(*address, (symbol.clone(), prototype.clone()));
+        }
+        MutationKind::ApplyBytePatch {
+            file_offset,
+            address,
+            original,
+            replacement,
+            description,
+        } => {
+            let end = file_offset.saturating_add(replacement.len());
+            if check_patch_overlap {
+                for &(p_start, p_end, prev) in patch_ranges.iter() {
+                    let overlap = *file_offset < p_end && p_start < end;
+                    if overlap && prev.mutation.target_key() != key {
+                        let prev_is_ancestor = ancestors
+                            .get(&op.id)
+                            .is_some_and(|set| set.contains(&prev.op_hash));
+                        if !prev_is_ancestor {
+                            state.conflicts.push(ConflictRecord {
+                                target_key: key.to_owned(),
+                                winner: op.id.clone(),
+                                loser: prev.id.clone(),
+                                winner_hash: op.op_hash.clone(),
+                                loser_hash: prev.op_hash.clone(),
+                                reason: "concurrent_overlapping_byte_patch".into(),
+                            });
+                        }
+                    }
+                }
+                patch_ranges.push((*file_offset, end, op));
+            }
+            state.patches.insert(
+                key.to_owned(),
+                ProjectedPatch {
+                    patch_key: key.to_owned(),
+                    file_offset: *file_offset,
+                    address: *address,
+                    original: original.clone(),
+                    replacement: replacement.clone(),
+                    description: description.clone(),
+                    enabled: true,
+                },
+            );
+        }
+        MutationKind::SetPatchEnabled { patch_key, enabled } => {
+            if let Some(patch) = state.patches.get_mut(patch_key) {
+                patch.enabled = *enabled;
+            }
+        }
+        MutationKind::SetDeobfRule { address, rule } => {
+            state
+                .deobf_rules
+                .insert((*address, rule.kind.clone()), rule.clone());
+        }
+        MutationKind::RenameLocalVar {
+            function_addr,
+            slot,
+            name,
+        } => {
+            let entry = state
+                .local_vars
+                .entry((*function_addr, slot.clone()))
+                .or_default();
+            entry.name = (!name.is_empty()).then(|| name.clone());
+        }
+        MutationKind::SetVarType {
+            function_addr,
+            slot,
+            ty,
+        } => {
+            let entry = state
+                .local_vars
+                .entry((*function_addr, slot.clone()))
+                .or_default();
+            entry.ty = (!ty.is_empty()).then(|| ty.clone());
+        }
+        MutationKind::ResolveConflict { .. } => {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncRole {
+    Viewer,
+    Analyst,
+    Admin,
+}
+
+impl SyncRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Analyst => "analyst",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "viewer" | "read" | "ro" => Ok(Self::Viewer),
+            "analyst" | "editor" | "rw" => Ok(Self::Analyst),
+            "admin" | "owner" => Ok(Self::Admin),
+            other => Err(format!(
+                "Unsupported sync role '{other}' (expected viewer, analyst, admin)."
+            )),
+        }
+    }
+
+    pub fn can_push(self) -> bool {
+        matches!(self, Self::Analyst | Self::Admin)
+    }
+
+    pub fn can_update_presence(self) -> bool {
+        matches!(self, Self::Analyst | Self::Admin)
+    }
+
+    pub fn can_view_audit(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SyncAuthConfig {
+    pub admin_token: Option<String>,
+    pub scoped_tokens: BTreeMap<String, SyncRole>,
+}
+
+impl SyncAuthConfig {
+    pub fn from_token_and_env(admin_token: Option<String>) -> Self {
+        let mut cfg = Self {
+            admin_token,
+            scoped_tokens: BTreeMap::new(),
+        };
+        if let Ok(raw) = std::env::var("ZEUS_SYNC_TOKENS")
+            && !raw.trim().is_empty()
+            && let Ok(parsed) = Self::parse_tokens_spec(&raw)
+        {
+            cfg.scoped_tokens = parsed;
+        }
+        cfg
+    }
+
+    pub fn parse_tokens_spec(spec: &str) -> Result<BTreeMap<String, SyncRole>, String> {
+        let mut out = BTreeMap::new();
+        for entry in spec.split([',', ';']) {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (tok, role_str) = trimmed
+                .split_once('=')
+                .ok_or_else(|| format!("Invalid token spec '{trimmed}' (expected token=role)."))?;
+            let tok = tok.trim();
+            if tok.is_empty() {
+                return Err("Empty token in token spec.".into());
+            }
+            out.insert(tok.to_owned(), SyncRole::parse(role_str)?);
+        }
+        Ok(out)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.admin_token.is_none() && self.scoped_tokens.is_empty()
+    }
+
+    fn authenticate(&self, headers: &BTreeMap<String, String>, body: &[u8]) -> Option<SyncRole> {
+        if self.is_open() {
+            return Some(SyncRole::Admin);
+        }
+        let bearer = headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        let sig = headers
+            .get("x-zeus-signature")
+            .map(String::as_str)
+            .map(str::trim);
+
+        if let Some(secret) = self.admin_token.as_deref() {
+            let bearer_ok = bearer.is_some_and(|t| constant_time_eq(t, secret));
+            let expected = hmac_sha256_hex(secret.as_bytes(), body);
+            let hmac_ok = sig.is_some_and(|s| constant_time_eq(s, &expected));
+            if bearer_ok || hmac_ok {
+                return Some(SyncRole::Admin);
+            }
+        }
+        for (tok, role) in &self.scoped_tokens {
+            let bearer_ok = bearer.is_some_and(|t| constant_time_eq(t, tok));
+            let expected = hmac_sha256_hex(tok.as_bytes(), body);
+            let hmac_ok = sig.is_some_and(|s| constant_time_eq(s, &expected));
+            if bearer_ok || hmac_ok {
+                return Some(*role);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PeerPresence {
+    pub sample_sha256: String,
+    pub peer_id: String,
+    pub address: u64,
+    pub function_name: String,
+    pub status: String,
+    pub updated_epoch_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SyncAuditEvent {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub actor_role: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_sha256: Option<String>,
+    pub outcome: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SseSyncEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub event: String,
+    pub data: String,
+}
+
 #[derive(Default)]
 struct SyncServerState {
     rooms: BTreeMap<String, CrdtLog>,
+    presence: BTreeMap<(String, String), PeerPresence>,
+    sse_events: std::collections::VecDeque<(u64, String, CrdtOp)>,
+    next_stream_seq: u64,
+    audit_log: std::collections::VecDeque<SyncAuditEvent>,
+    next_audit_seq: u64,
+}
+
+impl SyncServerState {
+    fn record_audit(
+        &mut self,
+        persist_dir: Option<&PathBuf>,
+        actor_role: &str,
+        action: &str,
+        sample_sha256: Option<&str>,
+        outcome: &str,
+        detail: impl Into<String>,
+    ) {
+        self.next_audit_seq += 1;
+        let ev = SyncAuditEvent {
+            seq: self.next_audit_seq,
+            timestamp_ms: unix_epoch_ms(),
+            actor_role: actor_role.to_owned(),
+            action: action.to_owned(),
+            sample_sha256: sample_sha256.map(str::to_owned),
+            outcome: outcome.to_owned(),
+            detail: detail.into(),
+        };
+        if self.audit_log.len() >= 1024 {
+            self.audit_log.pop_front();
+        }
+        if let Some(dir) = persist_dir
+            && let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("sync_audit.jsonl"))
+            && let Ok(line) = serde_json::to_string(&ev)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        self.audit_log.push_back(ev);
+    }
+}
+
+struct SyncHub {
+    state: Mutex<SyncServerState>,
+    events_cvar: std::sync::Condvar,
+}
+
+fn unix_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub struct ZeusSyncServer {
     pub addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    hub: Arc<SyncHub>,
+    queue: Arc<(
+        Mutex<std::collections::VecDeque<TcpStream>>,
+        std::sync::Condvar,
+    )>,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl ZeusSyncServer {
     pub fn spawn(
         listen_addr: &str,
         auth_token: Option<String>,
+        persist_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::spawn_with_config(
+            listen_addr,
+            SyncAuthConfig::from_token_and_env(auth_token),
+            persist_dir,
+        )
+    }
+
+    pub fn spawn_with_config(
+        listen_addr: &str,
+        auth_config: SyncAuthConfig,
         persist_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(listen_addr)
@@ -717,12 +1098,15 @@ impl ZeusSyncServer {
             .set_nonblocking(true)
             .map_err(|e| format!("Could not configure sync listener: {e}"))?;
 
-        let state = Arc::new(Mutex::new(SyncServerState::default()));
+        let hub = Arc::new(SyncHub {
+            state: Mutex::new(SyncServerState::default()),
+            events_cvar: std::sync::Condvar::new(),
+        });
         if let Some(dir) = persist_dir.as_ref() {
             fs::create_dir_all(dir)
                 .map_err(|e| format!("Could not create sync persist dir {}: {e}", dir.display()))?;
             if let Ok(entries) = fs::read_dir(dir) {
-                let mut guard = state.lock().map_err(|_| "Sync state lock poisoned.")?;
+                let mut guard = hub.state.lock().map_err(|_| "Sync state lock poisoned.")?;
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().and_then(|s| s.to_str()) == Some("zeuslog")
@@ -737,25 +1121,73 @@ impl ZeusSyncServer {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let auth = auth_token.map(Arc::<str>::from);
+        let auth = Arc::new(auth_config);
         let persist = persist_dir.map(Arc::new);
+        let queue = Arc::new((
+            Mutex::new(std::collections::VecDeque::<TcpStream>::new()),
+            std::sync::Condvar::new(),
+        ));
 
-        let handle = thread::Builder::new()
-            .name("zeus-sync-server".into())
-            .spawn(move || {
-                while !stop_flag.load(AtomicOrdering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _peer)) => {
-                            let state = Arc::clone(&state);
-                            let auth = auth.clone();
-                            let persist = persist.clone();
+        let mut handles = Vec::with_capacity(7);
+        for worker_idx in 0..6usize {
+            let stop_w = Arc::clone(&stop);
+            let hub_w = Arc::clone(&hub);
+            let auth_w = Arc::clone(&auth);
+            let persist_w = persist.clone();
+            let queue_w = Arc::clone(&queue);
+            let w_handle = thread::Builder::new()
+                .name(format!("zeus-sync-worker-{worker_idx}"))
+                .spawn(move || {
+                    let (q_lock, q_cvar) = &*queue_w;
+                    loop {
+                        let stream = {
+                            let Ok(mut guard) = q_lock.lock() else {
+                                break;
+                            };
+                            while guard.is_empty() && !stop_w.load(AtomicOrdering::Relaxed) {
+                                let (g, _) =
+                                    match q_cvar.wait_timeout(guard, Duration::from_millis(25)) {
+                                        Ok(pair) => pair,
+                                        Err(_) => return,
+                                    };
+                                guard = g;
+                            }
+                            if stop_w.load(AtomicOrdering::Relaxed) {
+                                break;
+                            }
+                            guard.pop_front()
+                        };
+                        if let Some(stream) = stream {
                             let _ = handle_sync_connection(
                                 stream,
-                                &state,
-                                auth.as_deref(),
-                                persist.as_deref(),
+                                &hub_w,
+                                &auth_w,
+                                persist_w.as_deref(),
+                                &stop_w,
                             );
+                        }
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn sync worker thread: {e}"))?;
+            handles.push(w_handle);
+        }
+
+        let stop_accept = Arc::clone(&stop);
+        let queue_accept = Arc::clone(&queue);
+        let accept_handle = thread::Builder::new()
+            .name("zeus-sync-acceptor".into())
+            .spawn(move || {
+                let (q_lock, q_cvar) = &*queue_accept;
+                while !stop_accept.load(AtomicOrdering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            if let Ok(mut guard) = q_lock.lock() {
+                                if guard.len() >= 128 {
+                                    guard.pop_front();
+                                }
+                                guard.push_back(stream);
+                                q_cvar.notify_one();
+                            }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(10));
@@ -766,12 +1198,15 @@ impl ZeusSyncServer {
                     }
                 }
             })
-            .map_err(|e| format!("Failed to spawn sync server thread: {e}"))?;
+            .map_err(|e| format!("Failed to spawn sync acceptor thread: {e}"))?;
+        handles.push(accept_handle);
 
         Ok(Self {
             addr,
             stop,
-            handle: Some(handle),
+            hub,
+            queue,
+            handles,
         })
     }
 
@@ -780,8 +1215,14 @@ impl ZeusSyncServer {
     }
 
     pub fn shutdown(mut self) {
+        self.stop_all();
+    }
+
+    fn stop_all(&mut self) {
         self.stop.store(true, AtomicOrdering::Relaxed);
-        if let Some(h) = self.handle.take() {
+        self.queue.1.notify_all();
+        self.hub.events_cvar.notify_all();
+        for h in self.handles.drain(..) {
             let _ = h.join();
         }
     }
@@ -789,10 +1230,7 @@ impl ZeusSyncServer {
 
 impl Drop for ZeusSyncServer {
     fn drop(&mut self) {
-        self.stop.store(true, AtomicOrdering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        self.stop_all();
     }
 }
 
@@ -827,11 +1265,38 @@ struct PullResponse {
     vector_clock: BTreeMap<String, u64>,
 }
 
+#[derive(Deserialize)]
+struct PresenceRequest {
+    sample_sha256: String,
+    peer_id: String,
+    address: u64,
+    #[serde(default)]
+    function_name: String,
+    #[serde(default = "default_presence_status")]
+    status: String,
+}
+
+fn default_presence_status() -> String {
+    "active".into()
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find_map(|(k, v)| (k == key).then_some(v))
+}
+
+fn prune_stale_presence(presence: &mut BTreeMap<(String, String), PeerPresence>, now_ms: u64) {
+    presence.retain(|_, p| now_ms.saturating_sub(p.updated_epoch_ms) <= 120_000);
+}
+
 fn handle_sync_connection(
     mut stream: TcpStream,
-    state: &Arc<Mutex<SyncServerState>>,
-    auth_token: Option<&str>,
+    hub: &SyncHub,
+    auth_config: &SyncAuthConfig,
     persist_dir: Option<&PathBuf>,
+    stop_flag: &AtomicBool,
 ) -> Result<(), String> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -899,37 +1364,34 @@ fn handle_sync_connection(
             &mut stream,
             200,
             "OK",
-            &serde_json::json!({"status": "ok", "protocol": "zeus-sync/1"}),
+            &serde_json::json!({"status": "ok", "protocol": "zeus-sync/1.1"}),
         );
     }
 
-    if let Some(secret) = auth_token {
-        let bearer_ok = headers
-            .get("authorization")
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|tok| constant_time_eq(tok.trim(), secret));
-        let hmac_expected = hmac_sha256_hex(secret.as_bytes(), &body);
-        let hmac_ok = headers
-            .get("x-zeus-signature")
-            .is_some_and(|sig| constant_time_eq(sig.trim(), &hmac_expected));
-        if !bearer_ok && !hmac_ok {
-            return write_http_json(
-                &mut stream,
-                401,
-                "Unauthorized",
-                &serde_json::json!({"error": "Missing or invalid sync credentials"}),
+    let Some(role) = auth_config.authenticate(&headers, &body) else {
+        if let Ok(mut guard) = hub.state.lock() {
+            guard.record_audit(
+                persist_dir,
+                "anonymous",
+                &format!("{method} {target}"),
+                None,
+                "denied_401",
+                "Missing or invalid sync credentials",
             );
         }
-    }
+        return write_http_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &serde_json::json!({"error": "Missing or invalid sync credentials"}),
+        );
+    };
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match (method, path) {
         ("GET", "/v1/status") => {
-            let sample = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("sample="))
-                .unwrap_or("");
-            let guard = state.lock().map_err(|_| "Sync lock poisoned.")?;
+            let sample = query_param(query, "sample").unwrap_or("");
+            let guard = hub.state.lock().map_err(|_| "Sync lock poisoned.")?;
             if let Some(room) = guard.rooms.get(sample) {
                 let proj = room.project();
                 write_http_json(
@@ -941,6 +1403,7 @@ fn handle_sync_connection(
                         "total_ops": room.ops.len(),
                         "conflicts": proj.conflicts.len(),
                         "vector_clock": room.vector_clock,
+                        "stream_head_seq": guard.next_stream_seq,
                     }),
                 )
             } else {
@@ -953,11 +1416,30 @@ fn handle_sync_connection(
                         "total_ops": 0,
                         "conflicts": 0,
                         "vector_clock": {},
+                        "stream_head_seq": guard.next_stream_seq,
                     }),
                 )
             }
         }
         ("POST", "/v1/push") => {
+            if !role.can_push() {
+                if let Ok(mut guard) = hub.state.lock() {
+                    guard.record_audit(
+                        persist_dir,
+                        role.as_str(),
+                        "POST /v1/push",
+                        None,
+                        "denied_403",
+                        "Viewer role cannot push mutations",
+                    );
+                }
+                return write_http_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": "Forbidden: viewer role cannot push mutations"}),
+                );
+            }
             let req: PushRequest = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1000,35 +1482,67 @@ fn handle_sync_connection(
                     );
                 }
             }
-            let mut guard = state.lock().map_err(|_| "Sync lock poisoned.")?;
-            let room = guard
-                .rooms
-                .entry(req.sample_sha256.clone())
-                .or_insert_with(|| CrdtLog::new(&req.sample_sha256, "server"));
-            let mut accepted = 0usize;
-            let mut duplicates = 0usize;
-            let mut newly_added = Vec::new();
-            for op in req.ops {
-                if room.apply_op(op.clone())? {
-                    accepted += 1;
-                    newly_added.push(op);
-                } else {
-                    duplicates += 1;
+            let mut guard = hub.state.lock().map_err(|_| "Sync lock poisoned.")?;
+            let (accepted, duplicates, newly_added, total_ops, conflicts, vector_clock) = {
+                let room = guard
+                    .rooms
+                    .entry(req.sample_sha256.clone())
+                    .or_insert_with(|| CrdtLog::new(&req.sample_sha256, "server"));
+                let mut accepted = 0usize;
+                let mut duplicates = 0usize;
+                let mut newly_added = Vec::new();
+                for op in req.ops {
+                    if room.apply_op(op.clone())? {
+                        accepted += 1;
+                        newly_added.push(op);
+                    } else {
+                        duplicates += 1;
+                    }
                 }
-            }
-            if !newly_added.is_empty()
-                && let Some(dir) = persist_dir
-            {
-                let log_path = dir.join(format!("{}.zeuslog", req.sample_sha256));
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-                    for op in &newly_added {
-                        if let Ok(line) = serde_json::to_string(op) {
-                            let _ = writeln!(f, "{line}");
+                if !newly_added.is_empty()
+                    && let Some(dir) = persist_dir
+                {
+                    let log_path = dir.join(format!("{}.zeuslog", req.sample_sha256));
+                    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+                        for op in &newly_added {
+                            if let Ok(line) = serde_json::to_string(op) {
+                                let _ = writeln!(f, "{line}");
+                            }
                         }
                     }
                 }
+                let conflicts = room.project().conflicts.len();
+                (
+                    accepted,
+                    duplicates,
+                    newly_added,
+                    room.ops.len(),
+                    conflicts,
+                    room.vector_clock.clone(),
+                )
+            };
+            for op in &newly_added {
+                guard.next_stream_seq += 1;
+                let seq = guard.next_stream_seq;
+                if guard.sse_events.len() >= 1024 {
+                    guard.sse_events.pop_front();
+                }
+                guard
+                    .sse_events
+                    .push_back((seq, req.sample_sha256.clone(), op.clone()));
             }
-            let conflicts = room.project().conflicts.len();
+            guard.record_audit(
+                persist_dir,
+                role.as_str(),
+                "POST /v1/push",
+                Some(&req.sample_sha256),
+                "ok",
+                format!("accepted={accepted}, duplicates={duplicates}, total={total_ops}"),
+            );
+            if !newly_added.is_empty() {
+                hub.events_cvar.notify_all();
+            }
+            drop(guard);
             write_http_json(
                 &mut stream,
                 200,
@@ -1037,9 +1551,9 @@ fn handle_sync_connection(
                     sample_sha256: req.sample_sha256,
                     accepted,
                     duplicates,
-                    total_ops: room.ops.len(),
+                    total_ops,
                     conflicts,
-                    vector_clock: room.vector_clock.clone(),
+                    vector_clock,
                 },
             )
         }
@@ -1055,33 +1569,233 @@ fn handle_sync_connection(
                     );
                 }
             };
-            let guard = state.lock().map_err(|_| "Sync lock poisoned.")?;
-            if let Some(room) = guard.rooms.get(&req.sample_sha256) {
-                let ops = room.delta_since(&req.since_clock);
-                write_http_json(
+            let mut guard = hub.state.lock().map_err(|_| "Sync lock poisoned.")?;
+            let (ops, total_ops, vector_clock) =
+                if let Some(room) = guard.rooms.get(&req.sample_sha256) {
+                    (
+                        room.delta_since(&req.since_clock),
+                        room.ops.len(),
+                        room.vector_clock.clone(),
+                    )
+                } else {
+                    (Vec::new(), 0, BTreeMap::new())
+                };
+            guard.record_audit(
+                persist_dir,
+                role.as_str(),
+                "POST /v1/pull",
+                Some(&req.sample_sha256),
+                "ok",
+                format!("returned={}", ops.len()),
+            );
+            drop(guard);
+            write_http_json(
+                &mut stream,
+                200,
+                "OK",
+                &PullResponse {
+                    sample_sha256: req.sample_sha256,
+                    ops,
+                    total_ops,
+                    vector_clock,
+                },
+            )
+        }
+        ("POST", "/v1/presence") => {
+            if !role.can_update_presence() {
+                if let Ok(mut guard) = hub.state.lock() {
+                    guard.record_audit(
+                        persist_dir,
+                        role.as_str(),
+                        "POST /v1/presence",
+                        None,
+                        "denied_403",
+                        "Viewer role cannot publish presence",
+                    );
+                }
+                return write_http_json(
                     &mut stream,
-                    200,
-                    "OK",
-                    &PullResponse {
-                        sample_sha256: req.sample_sha256,
-                        ops,
-                        total_ops: room.ops.len(),
-                        vector_clock: room.vector_clock.clone(),
-                    },
-                )
-            } else {
-                write_http_json(
-                    &mut stream,
-                    200,
-                    "OK",
-                    &PullResponse {
-                        sample_sha256: req.sample_sha256,
-                        ops: Vec::new(),
-                        total_ops: 0,
-                        vector_clock: BTreeMap::new(),
-                    },
-                )
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": "Forbidden: viewer role cannot update presence"}),
+                );
             }
+            let req: PresenceRequest = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_http_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &serde_json::json!({"error": format!("Invalid presence JSON: {e}")}),
+                    );
+                }
+            };
+            let now_ms = unix_epoch_ms();
+            let mut guard = hub.state.lock().map_err(|_| "Sync lock poisoned.")?;
+            prune_stale_presence(&mut guard.presence, now_ms);
+            guard.presence.insert(
+                (req.sample_sha256.clone(), req.peer_id.clone()),
+                PeerPresence {
+                    sample_sha256: req.sample_sha256.clone(),
+                    peer_id: req.peer_id,
+                    address: req.address,
+                    function_name: req.function_name,
+                    status: req.status,
+                    updated_epoch_ms: now_ms,
+                },
+            );
+            let peers: Vec<PeerPresence> = guard
+                .presence
+                .values()
+                .filter(|p| p.sample_sha256 == req.sample_sha256)
+                .cloned()
+                .collect();
+            drop(guard);
+            write_http_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({
+                    "sample_sha256": req.sample_sha256,
+                    "peers": peers,
+                }),
+            )
+        }
+        ("GET", "/v1/presence") => {
+            let sample = query_param(query, "sample").unwrap_or("");
+            let now_ms = unix_epoch_ms();
+            let mut guard = hub.state.lock().map_err(|_| "Sync lock poisoned.")?;
+            prune_stale_presence(&mut guard.presence, now_ms);
+            let peers: Vec<PeerPresence> = guard
+                .presence
+                .values()
+                .filter(|p| sample.is_empty() || p.sample_sha256 == sample)
+                .cloned()
+                .collect();
+            drop(guard);
+            write_http_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({
+                    "sample_sha256": sample,
+                    "peers": peers,
+                }),
+            )
+        }
+        ("GET", "/v1/audit") => {
+            if !role.can_view_audit() {
+                if let Ok(mut guard) = hub.state.lock() {
+                    guard.record_audit(
+                        persist_dir,
+                        role.as_str(),
+                        "GET /v1/audit",
+                        None,
+                        "denied_403",
+                        "Admin role required to inspect sync audit log",
+                    );
+                }
+                return write_http_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &serde_json::json!({"error": "Forbidden: admin role required to view audit log"}),
+                );
+            }
+            let limit = query_param(query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 1024);
+            let guard = hub.state.lock().map_err(|_| "Sync lock poisoned.")?;
+            let total = guard.audit_log.len();
+            let skip = total.saturating_sub(limit);
+            let events: Vec<SyncAuditEvent> = guard.audit_log.iter().skip(skip).cloned().collect();
+            drop(guard);
+            write_http_json(
+                &mut stream,
+                200,
+                "OK",
+                &serde_json::json!({
+                    "count": events.len(),
+                    "events": events,
+                }),
+            )
+        }
+        ("GET", "/v1/stream") => {
+            let sample = query_param(query, "sample").unwrap_or("");
+            let since_seq = query_param(query, "since_seq").and_then(|v| v.parse::<u64>().ok());
+            let idle_ms = query_param(query, "timeout_ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(10_000)
+                .clamp(50, 30_000);
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            if stream.write_all(header.as_bytes()).is_err() {
+                return Ok(());
+            }
+            let mut cursor_seq = {
+                let guard = hub.state.lock().map_err(|_| "Sync lock poisoned.")?;
+                since_seq.unwrap_or(guard.next_stream_seq)
+            };
+            let ready_payload = serde_json::json!({
+                "sample_sha256": sample,
+                "head_seq": cursor_seq,
+            });
+            let ready_msg = format!("event: ready\ndata: {ready_payload}\n\n");
+            if stream
+                .write_all(ready_msg.as_bytes())
+                .and_then(|_| stream.flush())
+                .is_err()
+            {
+                return Ok(());
+            }
+
+            let started = std::time::Instant::now();
+            while !stop_flag.load(AtomicOrdering::Relaxed)
+                && started.elapsed() < Duration::from_millis(idle_ms)
+            {
+                let batch: Vec<(u64, CrdtOp)> = {
+                    let mut guard = hub.state.lock().map_err(|_| "Sync lock poisoned.")?;
+                    let mut found: Vec<(u64, CrdtOp)> = guard
+                        .sse_events
+                        .iter()
+                        .filter(|(seq, s, _)| {
+                            *seq > cursor_seq && (sample.is_empty() || s == sample)
+                        })
+                        .map(|(seq, _, op)| (*seq, op.clone()))
+                        .collect();
+                    if found.is_empty() {
+                        let (g, _) = hub
+                            .events_cvar
+                            .wait_timeout(guard, Duration::from_millis(25))
+                            .map_err(|_| "Sync cvar lock poisoned.")?;
+                        guard = g;
+                        found = guard
+                            .sse_events
+                            .iter()
+                            .filter(|(seq, s, _)| {
+                                *seq > cursor_seq && (sample.is_empty() || s == sample)
+                            })
+                            .map(|(seq, _, op)| (*seq, op.clone()))
+                            .collect();
+                    }
+                    found
+                };
+                for (seq, op) in batch {
+                    cursor_seq = cursor_seq.max(seq);
+                    if let Ok(json) = serde_json::to_string(&op) {
+                        let frame = format!("id: {seq}\nevent: op\ndata: {json}\n\n");
+                        if stream
+                            .write_all(frame.as_bytes())
+                            .and_then(|_| stream.flush())
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(())
         }
         _ => write_http_json(
             &mut stream,
@@ -1226,6 +1940,168 @@ impl SyncClient {
         let push = self.push(log)?;
         let pull = self.pull(log, None)?;
         Ok((push, pull))
+    }
+
+    pub fn update_presence(
+        &self,
+        sample_sha256: &str,
+        peer_id: &str,
+        address: u64,
+        function_name: &str,
+        status: &str,
+    ) -> Result<Vec<PeerPresence>, String> {
+        let req_body = serde_json::to_vec(&serde_json::json!({
+            "sample_sha256": sample_sha256,
+            "peer_id": peer_id,
+            "address": address,
+            "function_name": function_name,
+            "status": status,
+        }))
+        .map_err(|e| e.to_string())?;
+        let (status_code, body) = self.request("POST", "/v1/presence", &req_body)?;
+        if status_code != 200 {
+            return Err(format!(
+                "Sync presence update failed ({status_code}): {body}"
+            ));
+        }
+        let val: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        serde_json::from_value(val["peers"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn get_presence(&self, sample_sha256: &str) -> Result<Vec<PeerPresence>, String> {
+        let path = format!("/v1/presence?sample={sample_sha256}");
+        let (status_code, body) = self.request("GET", &path, &[])?;
+        if status_code != 200 {
+            return Err(format!(
+                "Sync presence query failed ({status_code}): {body}"
+            ));
+        }
+        let val: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        serde_json::from_value(val["peers"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn get_audit(&self, limit: usize) -> Result<Vec<SyncAuditEvent>, String> {
+        let path = format!("/v1/audit?limit={limit}");
+        let (status_code, body) = self.request("GET", &path, &[])?;
+        if status_code != 200 {
+            return Err(format!("Sync audit query failed ({status_code}): {body}"));
+        }
+        let val: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        serde_json::from_value(val["events"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub fn subscribe_sse_events(
+        &self,
+        sample_sha256: &str,
+        since_seq: Option<u64>,
+        timeout_ms: u64,
+        max_op_events: usize,
+    ) -> Result<Vec<SseSyncEvent>, String> {
+        let host_port = self
+            .base_url
+            .strip_prefix("http://")
+            .unwrap_or(self.base_url.as_str());
+        let (host, _) = host_port.split_once('/').unwrap_or((host_port, ""));
+        let mut stream = TcpStream::connect(host)
+            .map_err(|e| format!("Could not connect to sync server SSE at {host}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms.clamp(100, 30_000))));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let mut path = format!("/v1/stream?sample={sample_sha256}&timeout_ms={timeout_ms}");
+        if let Some(seq) = since_seq {
+            let _ = write!(path, "&since_seq={seq}");
+        }
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: text/event-stream\r\nConnection: close\r\n"
+        );
+        if let Some(tok) = self.auth_token.as_deref() {
+            let sig = hmac_sha256_hex(tok.as_bytes(), &[]);
+            let _ = write!(
+                req,
+                "Authorization: Bearer {tok}\r\nX-Zeus-Signature: {sig}\r\n"
+            );
+        }
+        req.push_str("\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("Failed sending SSE request: {e}"))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .map_err(|e| format!("Failed reading SSE status: {e}"))?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status != 200 {
+            return Err(format!("SSE subscription failed ({status}): {status_line}"));
+        }
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Failed reading SSE header: {e}"))?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+
+        let mut events = Vec::new();
+        let mut op_count = 0usize;
+        let mut cur_id: Option<String> = None;
+        let mut cur_event = String::new();
+        let mut cur_data = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        while std::time::Instant::now() < deadline {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        if !cur_data.is_empty() || !cur_event.is_empty() {
+                            let ev = SseSyncEvent {
+                                id: cur_id.take(),
+                                event: if cur_event.is_empty() {
+                                    "message".into()
+                                } else {
+                                    std::mem::take(&mut cur_event)
+                                },
+                                data: cur_data.join("\n"),
+                            };
+                            if ev.event == "op" {
+                                op_count += 1;
+                            }
+                            events.push(ev);
+                            cur_data.clear();
+                            if max_op_events > 0 && op_count >= max_op_events {
+                                break;
+                            }
+                        }
+                    } else if let Some(val) = trimmed.strip_prefix("id:") {
+                        cur_id = Some(val.trim().to_owned());
+                    } else if let Some(val) = trimmed.strip_prefix("event:") {
+                        cur_event = val.trim().to_owned();
+                    } else if let Some(val) = trimmed.strip_prefix("data:") {
+                        cur_data.push(val.trim_start().to_owned());
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => return Err(format!("SSE read error: {e}")),
+            }
+        }
+        Ok(events)
     }
 
     fn request(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, String), String> {
@@ -1495,6 +2371,103 @@ mod tests {
             },
         );
         assert!(client_a.push_ops(sample, &[&wrong_op]).is_err());
+
+        srv.shutdown();
+    }
+
+    #[test]
+    fn rbac_sse_presence_local_vars_and_conflict_resolution() {
+        let sample = "sha256_m16_5_collab";
+        let mut a = CrdtLog::new(sample, "alice");
+        let mut b = CrdtLog::new(sample, "bob");
+
+        let op_a = a.record_local(
+            1,
+            MutationKind::RenameLocalVar {
+                function_addr: 0x1000,
+                slot: "var_1".into(),
+                name: "rc4_key".into(),
+            },
+        );
+        b.record_local(
+            1,
+            MutationKind::RenameLocalVar {
+                function_addr: 0x1000,
+                slot: "var_1".into(),
+                name: "aes_iv".into(),
+            },
+        );
+        b.record_local(
+            1,
+            MutationKind::SetVarType {
+                function_addr: 0x1000,
+                slot: "var_1".into(),
+                ty: "uint8_t[16]".into(),
+            },
+        );
+
+        a.merge(&b).unwrap();
+        let conflicted = a.project();
+        assert_eq!(conflicted.conflicts.len(), 1);
+        // LWW winner was bob ("aes_iv"), now alice explicitly resolves choosing op_a ("rc4_key").
+        a.resolve_conflict(&op_a.mutation.target_key(), &op_a.op_hash, 1)
+            .unwrap();
+        let resolved = a.project();
+        assert!(resolved.conflicts.is_empty());
+        assert_eq!(resolved.resolved_conflicts.len(), 1);
+        let lv = &resolved.local_vars[&(0x1000, "var_1".into())];
+        assert_eq!(lv.name.as_deref(), Some("rc4_key"));
+        assert_eq!(lv.ty.as_deref(), Some("uint8_t[16]"));
+
+        // Live server with RBAC + SSE + Presence + Audit.
+        let dir = tempfile::tempdir().unwrap();
+        let mut scoped = BTreeMap::new();
+        scoped.insert("viewer-tok".into(), SyncRole::Viewer);
+        scoped.insert("analyst-tok".into(), SyncRole::Analyst);
+        let srv = ZeusSyncServer::spawn_with_config(
+            "127.0.0.1:0",
+            SyncAuthConfig {
+                admin_token: Some("admin-tok".into()),
+                scoped_tokens: scoped,
+            },
+            Some(dir.path().to_path_buf()),
+        )
+        .unwrap();
+
+        let viewer = SyncClient::new(srv.url(), Some("viewer-tok".into()));
+        let analyst = SyncClient::new(srv.url(), Some("analyst-tok".into()));
+        let admin = SyncClient::new(srv.url(), Some("admin-tok".into()));
+
+        assert!(viewer.push(&a).unwrap_err().contains("403"));
+        assert!(analyst.get_audit(10).unwrap_err().contains("403"));
+
+        // Presence roundtrip.
+        let peers = analyst
+            .update_presence(sample, "alice", 0x1000, "decrypt_cfg", "editing")
+            .unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(viewer.get_presence(sample).unwrap().len(), 1);
+
+        // Concurrent SSE stream receives op pushed on another thread.
+        let srv_url = srv.url();
+        let sse_handle = thread::spawn(move || {
+            let sub = SyncClient::new(srv_url, Some("viewer-tok".into()));
+            sub.subscribe_sse_events(sample, Some(0), 2_000, 1)
+        });
+        thread::sleep(Duration::from_millis(60));
+        let push_res = analyst.push(&a).unwrap();
+        assert!(push_res.accepted >= 4);
+
+        let sse_events = sse_handle.join().unwrap().unwrap();
+        assert!(
+            sse_events.iter().any(|e| e.event == "ready"),
+            "{sse_events:?}"
+        );
+        assert!(sse_events.iter().any(|e| e.event == "op"), "{sse_events:?}");
+
+        let audit = admin.get_audit(20).unwrap();
+        assert!(audit.iter().any(|e| e.outcome == "denied_403"));
+        assert!(dir.path().join("sync_audit.jsonl").exists());
 
         srv.shutdown();
     }

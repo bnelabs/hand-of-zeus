@@ -322,9 +322,21 @@ impl Session {
                         .map(SessionReply::Json);
                 }
                 let edits = matches!(args.action.as_str(), "load" | "load_pack");
+                let crdt_c_decl = (args.action == "load")
+                    .then(|| {
+                        let name = args.type_name.clone().unwrap_or_else(|| "header".into());
+                        args.header.clone().map(|c_decl| (name, c_decl))
+                    })
+                    .flatten();
                 let result = suite_tools::run_types(&case.document, &mut case.types, args)?;
                 if edits {
                     case.refresh_type_views();
+                    if let Some((name, c_decl)) = crdt_c_decl {
+                        case.workspace.ensure_collab_log("local").record_local(
+                            case.revision,
+                            zeus_core::collab::MutationKind::DefineType { name, c_decl },
+                        );
+                    }
                 }
                 Ok(result)
             }
@@ -364,7 +376,32 @@ impl Session {
                     .as_deref()
                     .map(|loc| case.resolve(loc))
                     .transpose()?;
-                suite_tools::run_patch(&case.document, &mut case.patches, addr, args)
+                let prev_count = case.patches.patches().len();
+                let res = suite_tools::run_patch(&case.document, &mut case.patches, addr, args)?;
+                if case.patches.patches().len() > prev_count {
+                    let new_patches: Vec<_> = case
+                        .patches
+                        .patches()
+                        .iter()
+                        .skip(prev_count)
+                        .cloned()
+                        .collect();
+                    let rev = case.revision;
+                    let log = case.workspace.ensure_collab_log("local");
+                    for p in new_patches {
+                        log.record_local(
+                            rev,
+                            zeus_core::collab::MutationKind::ApplyBytePatch {
+                                file_offset: p.file_offset,
+                                address: p.address,
+                                original: p.original,
+                                replacement: p.replacement,
+                                description: p.description,
+                            },
+                        );
+                    }
+                }
+                Ok(res)
             }
             "zeus_script" => {
                 stage("execute_script");
@@ -425,6 +462,8 @@ impl Session {
                         | "git_merge3"
                         | "sync_pull"
                         | "sync_bidirectional"
+                        | "resolve_conflict"
+                        | "subscribe_sse"
                 );
                 let res = suite_tools::run_collab(
                     suite_tools::CollabContext {
@@ -489,7 +528,9 @@ impl Session {
                     },
                     args,
                 )?;
-                if res["committed"].as_bool() == Some(true) {
+                if res["committed"].as_bool() == Some(true)
+                    || res["committed_count"].as_u64().unwrap_or(0) > 0
+                {
                     case.cached_code = None;
                     case.cached_ssa.clear();
                 }
@@ -793,6 +834,26 @@ impl Case {
             }
         }
         suite_tools::sync_workspace_analysis_symbols(&workspace, &mut document.analysis);
+        let persisted_loaders = workspace.m16_plugin_loaders.clone();
+        for raw_loader in persisted_loaders {
+            if let Ok(img) = serde_json::from_value::<zeus_script::CustomLoaderImage>(raw_loader)
+                && !workspace.images().any(|im| im.meta.name == img.name)
+                && let Ok(analysis) =
+                    zeus_script::build_analysis_from_loader_image(&img, &document.analysis.bytes)
+            {
+                let (base, _) = zeus_analysis::workspace::layout_span(&analysis.layout);
+                let _ = workspace.mount_analysis(
+                    img.name.clone(),
+                    Some(img.format.clone()),
+                    zeus_core::workspace::ImageOrigin::Memory {
+                        label: "plugin:persisted".into(),
+                    },
+                    base,
+                    0,
+                    analysis,
+                );
+            }
+        }
         let _ = suite_tools::resolve_workspace_ifuncs_with_emu(
             &mut workspace,
             Some(&mut document.analysis),
@@ -970,7 +1031,8 @@ impl Case {
                 owner,
             );
             let types = merged.as_ref().unwrap_or(&self.types);
-            let result = suite_tools::compute_decompile_ssa_with_options(
+            let result = suite_tools::compute_decompile_ssa_with_pipeline(
+                &self.workspace,
                 &img.analysis,
                 types,
                 address,
@@ -994,8 +1056,14 @@ impl Case {
             );
             return Ok(rendered);
         }
-        let use_deobf = args.deobfuscate.unwrap_or(false) || args.smt_solver.is_some();
-        if use_deobf {
+        let use_pipeline = args.deobfuscate.unwrap_or(false)
+            || args.smt_solver.is_some()
+            || suite_tools::workspace_has_decompile_pipeline_overrides(
+                &self.workspace,
+                &self.document.analysis,
+                address,
+            );
+        if use_pipeline {
             self.prepare_function(address);
             let merged = suite_tools::effective_workspace_types(
                 &self.workspace,
@@ -1004,7 +1072,8 @@ impl Case {
                 self.workspace.primary_id(),
             );
             let types = merged.as_ref().unwrap_or(&self.types);
-            let result = suite_tools::compute_decompile_ssa_with_options(
+            let result = suite_tools::compute_decompile_ssa_with_pipeline(
+                &self.workspace,
                 &self.document.analysis,
                 types,
                 address,
@@ -1510,6 +1579,10 @@ impl Case {
         {
             return Err("Labels can use up to 256 bytes and notes up to 4,096 bytes.".into());
         }
+        let rev = self.revision;
+        let label_arg = args.label.clone();
+        let text_arg = args.note.clone();
+        let bookmark_arg = args.bookmarked;
         let note = self.draft.notes.entry(address).or_default();
         if let Some(label) = args.label {
             note.label = label;
@@ -1524,6 +1597,28 @@ impl Case {
         let result = evidence::annotation(analysis, address, note);
         if note.is_empty() {
             self.draft.notes.remove(&address);
+        }
+        let log = self.workspace.ensure_collab_log("local");
+        if let Some(name) = label_arg {
+            log.record_local(
+                rev,
+                zeus_core::collab::MutationKind::SetSymbolName { address, name },
+            );
+        }
+        if let Some(comment) = text_arg {
+            log.record_local(
+                rev,
+                zeus_core::collab::MutationKind::SetComment { address, comment },
+            );
+        }
+        if let Some(bookmarked) = bookmark_arg {
+            log.record_local(
+                rev,
+                zeus_core::collab::MutationKind::SetBookmark {
+                    address,
+                    bookmarked,
+                },
+            );
         }
         Ok(result)
     }

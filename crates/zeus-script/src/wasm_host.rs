@@ -1,26 +1,42 @@
-//! Sandboxed, fuel-bounded WebAssembly plugin host built on pure-Rust `wasmi`.
+#![forbid(unsafe_code)]
+//! Sandboxed, fuel-bounded, memory-capped WebAssembly plugin host built on pure-Rust `wasmi`.
 //!
-//! Plugin ABI (all optional except the functions you call):
-//! - `memory` export: linear memory used for byte-buffer exchange.
-//! - `alloc(len: i32) -> i32`: returns a pointer where the host may write `len` bytes.
-//! - Any `fn(ptr: i32, len: i32) -> i32|i64` export can analyze a host buffer via
-//!   [`WasmPlugin::analyze_bytes`].
-//! - Host import `env.zeus_log(ptr: i32, len: i32)` appends a UTF-8 log line.
+//! Legacy compatibility ABI ([`WasmPlugin`]):
+//! - `memory` export + `alloc(len: i32) -> i32` + `fn(ptr: i32, len: i32) -> i32|i64`
+//! - `env.zeus_log(ptr: i32, len: i32)`
 //!
-//! Plugins have no filesystem, network, clock, or host-memory access.
+//! Versioned capability-gated Plugin SDK v2 ([`WasmPluginHost`]):
+//! - Enforces [`PluginManifest`] capabilities, linear memory limits via `wasmi::StoreLimits`,
+//!   fuel bounds, output byte caps, and optional `zeus_abi_version() -> i32 == 2`.
+//! - Exposes narrow `env.*` hostcalls for memory/disasm/SSA reads, annotations, byte patches,
+//!   custom binary loaders, deobfuscation rules, and declarative UI panels.
+//! - Zero ambient filesystem, network, clock, or WASI access.
 
-use wasmi::{Caller, Config, Engine, Extern, Instance, Linker, Module, Store, Val, ValType};
+use crate::ScriptMutation;
+use crate::plugin_api::{
+    CustomLoaderImage, PluginCapability, PluginManifest, PluginRunResult, PluginUiPanel,
+    ZEUS_PLUGIN_ABI_VERSION, push_bounded_output, query_disasm_json, query_functions_json,
+    query_ssa_json,
+};
+use std::sync::Arc;
+use wasmi::{
+    Caller, Config, Engine, Extern, Instance, Linker, Module, Store, StoreLimits,
+    StoreLimitsBuilder, Val, ValType,
+};
+use zeus_analysis::document::Document;
+use zeus_core::collab::DeobfRule;
+use zeus_types::TypeLibrary;
 
 pub const DEFAULT_FUEL: u64 = 50_000_000;
 const MAX_LOG_LINES: usize = 1024;
 
 #[derive(Default)]
-struct HostState {
+struct LegacyHostState {
     logs: Vec<String>,
 }
 
 pub struct WasmPlugin {
-    store: Store<HostState>,
+    store: Store<LegacyHostState>,
     instance: Instance,
     fuel_limit: u64,
 }
@@ -28,29 +44,23 @@ pub struct WasmPlugin {
 impl WasmPlugin {
     /// Load a plugin from a WebAssembly binary or WAT text module.
     pub fn load(source: &[u8], fuel: u64) -> Result<Self, String> {
-        let binary = if source.starts_with(b"\0asm") {
-            source.to_vec()
-        } else {
-            let text = std::str::from_utf8(source)
-                .map_err(|_| "Plugin is neither a Wasm binary nor UTF-8 WAT text.")?;
-            wat::parse_str(text).map_err(|e| format!("Invalid WAT plugin: {e}"))?
-        };
+        let binary = parse_wasm_or_wat(source)?;
         let mut config = Config::default();
         config.consume_fuel(true);
         let engine = Engine::new(&config);
         let module =
             Module::new(&engine, &binary[..]).map_err(|e| format!("Invalid Wasm plugin: {e}"))?;
-        let mut store = Store::new(&engine, HostState::default());
+        let mut store = Store::new(&engine, LegacyHostState::default());
         store
             .set_fuel(fuel)
             .map_err(|e| format!("Could not set plugin fuel: {e}"))?;
 
-        let mut linker = <Linker<HostState>>::new(&engine);
+        let mut linker = <Linker<LegacyHostState>>::new(&engine);
         linker
             .func_wrap(
                 "env",
                 "zeus_log",
-                |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| {
+                |mut caller: Caller<'_, LegacyHostState>, ptr: i32, len: i32| {
                     let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory)
                     else {
                         return;
@@ -157,9 +167,615 @@ impl WasmPlugin {
     }
 }
 
+fn parse_wasm_or_wat(source: &[u8]) -> Result<Vec<u8>, String> {
+    if source.starts_with(b"\0asm") {
+        Ok(source.to_vec())
+    } else {
+        let text = std::str::from_utf8(source)
+            .map_err(|_| "Plugin is neither a Wasm binary nor UTF-8 WAT text.")?;
+        wat::parse_str(text).map_err(|e| format!("Invalid WAT plugin: {e}"))
+    }
+}
+
+struct SdkHostState {
+    manifest: PluginManifest,
+    document: Arc<Document>,
+    types: Arc<TypeLibrary>,
+    store_limits: StoreLimits,
+    logs: Vec<String>,
+    mutations: Vec<ScriptMutation>,
+    deobf_rules: Vec<(u64, DeobfRule)>,
+    loader_images: Vec<CustomLoaderImage>,
+    ui_panels: Vec<PluginUiPanel>,
+    denied_capabilities: Vec<String>,
+    output_bytes_used: usize,
+    error: Option<String>,
+}
+
+impl SdkHostState {
+    fn require_cap(&mut self, cap: PluginCapability) -> bool {
+        if self.manifest.allows(cap) {
+            true
+        } else {
+            let label = cap.label().to_owned();
+            if !self.denied_capabilities.contains(&label) {
+                self.denied_capabilities.push(label);
+            }
+            false
+        }
+    }
+
+    fn check_mutation_budget(&mut self) -> bool {
+        if self.mutations.len() >= self.manifest.limits.max_mutations {
+            self.error = Some(format!(
+                "Plugin exceeded mutation limit ({}).",
+                self.manifest.limits.max_mutations
+            ));
+            false
+        } else {
+            true
+        }
+    }
+
+    fn record_output(&mut self, bytes: usize) -> bool {
+        if let Err(err) = push_bounded_output(
+            &mut self.output_bytes_used,
+            self.manifest.limits.max_output_bytes,
+            bytes,
+        ) {
+            self.error = Some(err);
+            false
+        } else {
+            true
+        }
+    }
+}
+
+pub struct WasmPluginHost;
+
+impl WasmPluginHost {
+    pub fn run(
+        source: &[u8],
+        manifest: &PluginManifest,
+        document: Arc<Document>,
+        types: Arc<TypeLibrary>,
+        entry_func: &str,
+        input_payload: &[u8],
+    ) -> Result<PluginRunResult, String> {
+        manifest.validate()?;
+        let binary = parse_wasm_or_wat(source)?;
+
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config);
+        let module =
+            Module::new(&engine, &binary[..]).map_err(|e| format!("Invalid Wasm plugin: {e}"))?;
+
+        let store_limits = StoreLimitsBuilder::new()
+            .memory_size(manifest.limits.max_memory_bytes)
+            .instances(1)
+            .tables(4)
+            .build();
+        let state = SdkHostState {
+            manifest: manifest.clone(),
+            document,
+            types,
+            store_limits,
+            logs: Vec::new(),
+            mutations: Vec::new(),
+            deobf_rules: Vec::new(),
+            loader_images: Vec::new(),
+            ui_panels: Vec::new(),
+            denied_capabilities: Vec::new(),
+            output_bytes_used: 0,
+            error: None,
+        };
+        let mut store = Store::new(&engine, state);
+        store.limiter(|s| &mut s.store_limits);
+        store
+            .set_fuel(manifest.limits.max_fuel)
+            .map_err(|e| format!("Could not set plugin fuel: {e}"))?;
+
+        let mut linker = <Linker<SdkHostState>>::new(&engine);
+        link_sdk_imports(&mut linker)?;
+
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|e| format!("Could not instantiate plugin (memory/limit check): {e}"))?;
+
+        if let Some(abi_fn) = instance.get_func(&store, "zeus_abi_version") {
+            let mut res = [Val::I32(0)];
+            abi_fn
+                .call(&mut store, &[], &mut res)
+                .map_err(|e| format!("`zeus_abi_version` trapped: {e}"))?;
+            let got = match res[0] {
+                Val::I32(v) => v,
+                _ => -1,
+            };
+            if got != ZEUS_PLUGIN_ABI_VERSION as i32 {
+                return Err(format!(
+                    "Plugin reported ABI version {got}, expected {ZEUS_PLUGIN_ABI_VERSION}."
+                ));
+            }
+        }
+
+        let func = instance
+            .get_func(&store, entry_func)
+            .ok_or_else(|| format!("Plugin does not export `{entry_func}`."))?;
+        let ty = func.ty(&store);
+        let return_value = match ty.params().len() {
+            0 => {
+                let mut out: Vec<Val> = ty
+                    .results()
+                    .iter()
+                    .map(|t| match t {
+                        ValType::I64 => Val::I64(0),
+                        _ => Val::I32(0),
+                    })
+                    .collect();
+                func.call(&mut store, &[], &mut out)
+                    .map_err(|e| format!("Plugin `{entry_func}` trapped: {e}"))?;
+                out.first().and_then(|v| match v {
+                    Val::I32(x) => Some(i64::from(*x)),
+                    Val::I64(x) => Some(*x),
+                    _ => None,
+                })
+            }
+            2 => {
+                let alloc = instance
+                    .get_func(&store, "alloc")
+                    .ok_or("2-arg plugin entrypoint requires `alloc(i32) -> i32`.")?;
+                let len = i32::try_from(input_payload.len())
+                    .map_err(|_| "Plugin payload exceeds 2 GiB.")?;
+                let mut ptr_out = [Val::I32(0)];
+                alloc
+                    .call(&mut store, &[Val::I32(len)], &mut ptr_out)
+                    .map_err(|e| format!("Plugin `alloc` trapped: {e}"))?;
+                let ptr = match ptr_out[0] {
+                    Val::I32(p) => p,
+                    _ => return Err("`alloc` must return i32.".into()),
+                };
+                if !input_payload.is_empty() {
+                    let memory = instance
+                        .get_memory(&store, "memory")
+                        .ok_or("Plugin must export `memory`.")?;
+                    memory
+                        .write(&mut store, ptr.max(0) as usize, input_payload)
+                        .map_err(|e| format!("Could not write payload into plugin memory: {e}"))?;
+                }
+                let mut out: Vec<Val> = ty
+                    .results()
+                    .iter()
+                    .map(|t| match t {
+                        ValType::I64 => Val::I64(0),
+                        _ => Val::I32(0),
+                    })
+                    .collect();
+                func.call(&mut store, &[Val::I32(ptr), Val::I32(len)], &mut out)
+                    .map_err(|e| format!("Plugin `{entry_func}` trapped: {e}"))?;
+                out.first().and_then(|v| match v {
+                    Val::I32(x) => Some(i64::from(*x)),
+                    Val::I64(x) => Some(*x),
+                    _ => None,
+                })
+            }
+            n => {
+                return Err(format!(
+                    "Entrypoint `{entry_func}` has {n} parameters (expected 0 or 2)."
+                ));
+            }
+        };
+
+        let memory_bytes_used = instance
+            .get_memory(&store, "memory")
+            .map_or(0, |m| m.data_size(&store));
+        let fuel_consumed = manifest
+            .limits
+            .max_fuel
+            .saturating_sub(store.get_fuel().unwrap_or(0));
+        let final_state = store.into_data();
+        if let Some(err) = final_state.error {
+            return Err(err);
+        }
+
+        Ok(PluginRunResult {
+            plugin_name: manifest.name.clone(),
+            abi_version: manifest.abi_version,
+            role: manifest.role,
+            return_value,
+            mutations: final_state.mutations,
+            deobf_rules: final_state.deobf_rules,
+            loader_images: final_state.loader_images,
+            ui_panels: final_state.ui_panels,
+            logs: final_state.logs,
+            denied_capabilities: final_state.denied_capabilities,
+            fuel_consumed,
+            memory_bytes_used,
+            output_bytes_used: final_state.output_bytes_used,
+        })
+    }
+}
+
+fn read_guest_bytes(caller: &mut Caller<'_, SdkHostState>, ptr: i32, len: i32) -> Option<Vec<u8>> {
+    if ptr < 0 || len < 0 {
+        return None;
+    }
+    let len = (len as usize).min(1024 * 1024);
+    let memory = caller.get_export("memory").and_then(Extern::into_memory)?;
+    let mut buf = vec![0u8; len];
+    memory.read(&*caller, ptr as usize, &mut buf).ok()?;
+    Some(buf)
+}
+
+fn write_guest_bytes(caller: &mut Caller<'_, SdkHostState>, ptr: i32, bytes: &[u8]) -> i32 {
+    if ptr < 0 {
+        return -1;
+    }
+    let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory) else {
+        return -1;
+    };
+    if memory.write(caller, ptr as usize, bytes).is_err() {
+        return -1;
+    }
+    bytes.len() as i32
+}
+
+fn link_sdk_imports(linker: &mut Linker<SdkHostState>) -> Result<(), String> {
+    linker
+        .func_wrap(
+            "env",
+            "zeus_log",
+            |mut caller: Caller<'_, SdkHostState>, ptr: i32, len: i32| {
+                let Some(buf) = read_guest_bytes(&mut caller, ptr, len) else {
+                    return;
+                };
+                let max_logs = caller.data().manifest.limits.max_log_lines;
+                if caller.data().logs.len() < max_logs && caller.data_mut().record_output(buf.len())
+                {
+                    caller
+                        .data_mut()
+                        .logs
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                }
+            },
+        )
+        .map_err(|e| format!("Link zeus_log: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_read_bytes",
+            |mut caller: Caller<'_, SdkHostState>, va: i64, dst_ptr: i32, len: i32| -> i32 {
+                if !caller.data_mut().require_cap(PluginCapability::ReadMemory) {
+                    return -1;
+                }
+                if len <= 0 {
+                    return 0;
+                }
+                let count = (len as usize).min(64 * 1024);
+                let slice = caller.data().document.analysis.bytes_at(va as u64, count);
+                let copied = slice.to_vec();
+                write_guest_bytes(&mut caller, dst_ptr, &copied)
+            },
+        )
+        .map_err(|e| format!("Link zeus_read_bytes: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_read_file_bytes",
+            |mut caller: Caller<'_, SdkHostState>, file_off: i32, dst_ptr: i32, len: i32| -> i32 {
+                if !caller.data_mut().require_cap(PluginCapability::ReadMemory) {
+                    return -1;
+                }
+                if file_off < 0 || len <= 0 {
+                    return 0;
+                }
+                let off = file_off as usize;
+                let count = (len as usize).min(256 * 1024);
+                let bytes = &caller.data().document.analysis.bytes;
+                let Some(end) = off.checked_add(count) else {
+                    return -1;
+                };
+                let avail = bytes
+                    .get(off..end.min(bytes.len()))
+                    .unwrap_or_default()
+                    .to_vec();
+                write_guest_bytes(&mut caller, dst_ptr, &avail)
+            },
+        )
+        .map_err(|e| format!("Link zeus_read_file_bytes: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_get_symbol",
+            |mut caller: Caller<'_, SdkHostState>, name_ptr: i32, name_len: i32| -> i64 {
+                if !caller.data_mut().require_cap(PluginCapability::ReadDisasm) {
+                    return -1;
+                }
+                let Some(buf) = read_guest_bytes(&mut caller, name_ptr, name_len) else {
+                    return -1;
+                };
+                let name = String::from_utf8_lossy(&buf);
+                caller
+                    .data()
+                    .document
+                    .analysis
+                    .by_name(name.as_ref())
+                    .map_or(-1, |a| a as i64)
+            },
+        )
+        .map_err(|e| format!("Link zeus_get_symbol: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_list_functions",
+            |mut caller: Caller<'_, SdkHostState>, dst_ptr: i32, dst_cap: i32| -> i32 {
+                if !caller.data_mut().require_cap(PluginCapability::ReadDisasm) {
+                    return -1;
+                }
+                if dst_cap <= 0 {
+                    return 0;
+                }
+                let json = query_functions_json(&caller.data().document, 256);
+                if json.len() > dst_cap as usize {
+                    return -2;
+                }
+                write_guest_bytes(&mut caller, dst_ptr, &json)
+            },
+        )
+        .map_err(|e| format!("Link zeus_list_functions: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_read_disasm",
+            |mut caller: Caller<'_, SdkHostState>,
+             va: i64,
+             max_insns: i32,
+             dst_ptr: i32,
+             dst_cap: i32|
+             -> i32 {
+                if !caller.data_mut().require_cap(PluginCapability::ReadDisasm) {
+                    return -1;
+                }
+                if dst_cap <= 0 {
+                    return 0;
+                }
+                let json = query_disasm_json(
+                    &caller.data().document,
+                    va as u64,
+                    max_insns.max(1) as usize,
+                );
+                if json.len() > dst_cap as usize {
+                    return -2;
+                }
+                write_guest_bytes(&mut caller, dst_ptr, &json)
+            },
+        )
+        .map_err(|e| format!("Link zeus_read_disasm: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_read_ssa",
+            |mut caller: Caller<'_, SdkHostState>, va: i64, dst_ptr: i32, dst_cap: i32| -> i32 {
+                if !caller.data_mut().require_cap(PluginCapability::ReadSsa) {
+                    return -1;
+                }
+                if dst_cap <= 0 {
+                    return 0;
+                }
+                let doc = Arc::clone(&caller.data().document);
+                let types = Arc::clone(&caller.data().types);
+                let Ok(json) = query_ssa_json(&doc, &types, va as u64) else {
+                    return -3;
+                };
+                if json.len() > dst_cap as usize {
+                    return -2;
+                }
+                write_guest_bytes(&mut caller, dst_ptr, &json)
+            },
+        )
+        .map_err(|e| format!("Link zeus_read_ssa: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_add_comment",
+            |mut caller: Caller<'_, SdkHostState>, va: i64, ptr: i32, len: i32| -> i32 {
+                if !caller
+                    .data_mut()
+                    .require_cap(PluginCapability::WriteAnnotations)
+                {
+                    return -1;
+                }
+                let Some(buf) = read_guest_bytes(&mut caller, ptr, len) else {
+                    return -2;
+                };
+                if !caller.data_mut().record_output(buf.len())
+                    || !caller.data_mut().check_mutation_budget()
+                {
+                    return -3;
+                }
+                caller
+                    .data_mut()
+                    .mutations
+                    .push(ScriptMutation::SetComment {
+                        address: va as u64,
+                        note: String::from_utf8_lossy(&buf).into_owned(),
+                    });
+                0
+            },
+        )
+        .map_err(|e| format!("Link zeus_add_comment: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_rename_symbol",
+            |mut caller: Caller<'_, SdkHostState>, va: i64, ptr: i32, len: i32| -> i32 {
+                if !caller
+                    .data_mut()
+                    .require_cap(PluginCapability::WriteAnnotations)
+                {
+                    return -1;
+                }
+                let Some(buf) = read_guest_bytes(&mut caller, ptr, len) else {
+                    return -2;
+                };
+                if !caller.data_mut().record_output(buf.len())
+                    || !caller.data_mut().check_mutation_budget()
+                {
+                    return -3;
+                }
+                caller.data_mut().mutations.push(ScriptMutation::Rename {
+                    address: va as u64,
+                    name: String::from_utf8_lossy(&buf).into_owned(),
+                });
+                0
+            },
+        )
+        .map_err(|e| format!("Link zeus_rename_symbol: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_apply_patch",
+            |mut caller: Caller<'_, SdkHostState>,
+             file_off: i32,
+             bytes_ptr: i32,
+             bytes_len: i32,
+             desc_ptr: i32,
+             desc_len: i32|
+             -> i32 {
+                if !caller
+                    .data_mut()
+                    .require_cap(PluginCapability::WritePatches)
+                {
+                    return -1;
+                }
+                if file_off < 0 || bytes_len <= 0 {
+                    return -2;
+                }
+                let Some(patch_bytes) = read_guest_bytes(&mut caller, bytes_ptr, bytes_len) else {
+                    return -2;
+                };
+                let desc = read_guest_bytes(&mut caller, desc_ptr, desc_len)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_else(|| "wasm plugin patch".into());
+                if !caller
+                    .data_mut()
+                    .record_output(patch_bytes.len() + desc.len())
+                    || !caller.data_mut().check_mutation_budget()
+                {
+                    return -3;
+                }
+                caller
+                    .data_mut()
+                    .mutations
+                    .push(ScriptMutation::PatchBytes {
+                        file_offset: file_off as usize,
+                        address: None,
+                        bytes: patch_bytes,
+                        description: desc,
+                    });
+                0
+            },
+        )
+        .map_err(|e| format!("Link zeus_apply_patch: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_register_loader",
+            |mut caller: Caller<'_, SdkHostState>, json_ptr: i32, json_len: i32| -> i32 {
+                if !caller
+                    .data_mut()
+                    .require_cap(PluginCapability::RegisterLoader)
+                {
+                    return -1;
+                }
+                let Some(buf) = read_guest_bytes(&mut caller, json_ptr, json_len) else {
+                    return -2;
+                };
+                if !caller.data_mut().record_output(buf.len()) {
+                    return -3;
+                }
+                let Ok(img) = serde_json::from_slice::<CustomLoaderImage>(&buf) else {
+                    return -4;
+                };
+                caller.data_mut().loader_images.push(img);
+                0
+            },
+        )
+        .map_err(|e| format!("Link zeus_register_loader: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_emit_deobf_rule",
+            |mut caller: Caller<'_, SdkHostState>, va: i64, json_ptr: i32, json_len: i32| -> i32 {
+                if !caller
+                    .data_mut()
+                    .require_cap(PluginCapability::DeobfuscateIr)
+                {
+                    return -1;
+                }
+                let Some(buf) = read_guest_bytes(&mut caller, json_ptr, json_len) else {
+                    return -2;
+                };
+                if !caller.data_mut().record_output(buf.len()) {
+                    return -3;
+                }
+                let Ok(rule) = serde_json::from_slice::<DeobfRule>(&buf) else {
+                    return -4;
+                };
+                caller.data_mut().deobf_rules.push((va as u64, rule));
+                0
+            },
+        )
+        .map_err(|e| format!("Link zeus_emit_deobf_rule: {e}"))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "zeus_emit_ui_panel",
+            |mut caller: Caller<'_, SdkHostState>, json_ptr: i32, json_len: i32| -> i32 {
+                if !caller
+                    .data_mut()
+                    .require_cap(PluginCapability::RenderUiPanel)
+                {
+                    return -1;
+                }
+                let Some(buf) = read_guest_bytes(&mut caller, json_ptr, json_len) else {
+                    return -2;
+                };
+                if !caller.data_mut().record_output(buf.len()) {
+                    return -3;
+                }
+                let Ok(mut panel) = serde_json::from_slice::<PluginUiPanel>(&buf) else {
+                    return -4;
+                };
+                if panel.plugin.is_empty() {
+                    panel.plugin = caller.data().manifest.name.clone();
+                }
+                caller.data_mut().ui_panels.push(panel);
+                0
+            },
+        )
+        .map_err(|e| format!("Link zeus_emit_ui_panel: {e}"))?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_api::{PluginResourceLimits, PluginRole, build_analysis_from_loader_image};
+    use std::collections::BTreeSet;
 
     const PLUGIN: &str = r#"
     (module
@@ -209,5 +825,134 @@ mod tests {
     fn wasm_plugin_rejects_invalid_modules() {
         assert!(WasmPlugin::load(b"\0asm\x01\0\0\0\xff", DEFAULT_FUEL).is_err());
         assert!(WasmPlugin::load(b"(module (func (export", DEFAULT_FUEL).is_err());
+    }
+
+    #[test]
+    fn wasm_sdk_enforces_capabilities_memory_cap_abi_and_runs_loader_deobf_panel() {
+        let doc = Arc::new(Document::sample().unwrap());
+        let types = Arc::new(TypeLibrary::default());
+
+        // 1. Capability denial & allowed annotations/deobf/panel
+        let deobf_json = r#"{"kind":"opaque_branch","summary":"always true","branch_taken":true}"#;
+        let panel_json = r#"{"title":"Wasm Analyzer","widgets":[{"kind":"metric","label":"Rules","value":"1"}]}"#;
+        let sdk_wat = format!(
+            r#"
+        (module
+          (import "env" "zeus_add_comment" (func $comment (param i64 i32 i32) (result i32)))
+          (import "env" "zeus_apply_patch" (func $patch (param i32 i32 i32 i32 i32) (result i32)))
+          (import "env" "zeus_emit_deobf_rule" (func $deobf (param i64 i32 i32) (result i32)))
+          (import "env" "zeus_emit_ui_panel" (func $panel (param i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "wasm verified note")
+          (data (i32.const 64) "\90")
+          (data (i32.const 80) "no-cap patch")
+          (data (i32.const 128) "{deobf_esc}")
+          (data (i32.const 256) "{panel_esc}")
+          (func (export "zeus_abi_version") (result i32) (i32.const 2))
+          (func (export "run") (result i32)
+            (drop (call $comment (i64.const 4096) (i32.const 0) (i32.const 18)))
+            (drop (call $deobf (i64.const 4096) (i32.const 128) (i32.const {deobf_len})))
+            (drop (call $panel (i32.const 256) (i32.const {panel_len})))
+            ;; Attempt unauthorized patch: should return -1 and record denied capability
+            (call $patch (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 80) (i32.const 12))))
+        "#,
+            deobf_esc = deobf_json.replace('"', "\\\""),
+            deobf_len = deobf_json.len(),
+            panel_esc = panel_json.replace('"', "\\\""),
+            panel_len = panel_json.len(),
+        );
+
+        let manifest = PluginManifest {
+            abi_version: ZEUS_PLUGIN_ABI_VERSION,
+            name: "sdk-test".into(),
+            version: "1.0.0".into(),
+            role: PluginRole::Deobfuscator,
+            capabilities: BTreeSet::from([
+                PluginCapability::WriteAnnotations,
+                PluginCapability::DeobfuscateIr,
+                PluginCapability::RenderUiPanel,
+            ]),
+            limits: PluginResourceLimits::default(),
+        };
+        let res = WasmPluginHost::run(
+            sdk_wat.as_bytes(),
+            &manifest,
+            Arc::clone(&doc),
+            Arc::clone(&types),
+            "run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(res.return_value, Some(-1));
+        assert_eq!(res.denied_capabilities, vec!["write_patches"]);
+        assert_eq!(res.mutations.len(), 1);
+        assert_eq!(res.deobf_rules.len(), 1);
+        assert_eq!(res.ui_panels.len(), 1);
+
+        // 2. Linear memory limit rejected (100 pages = 6.4 MiB > 1 MiB cap)
+        let big_mem_wat = r#"(module (memory (export "memory") 100) (func (export "run") (result i32) (i32.const 0)))"#;
+        let mut tight = manifest.clone();
+        tight.limits.max_memory_bytes = 512 * 1024;
+        assert!(
+            WasmPluginHost::run(
+                big_mem_wat.as_bytes(),
+                &tight,
+                Arc::clone(&doc),
+                Arc::clone(&types),
+                "run",
+                &[],
+            )
+            .is_err()
+        );
+
+        // 3. ABI version mismatch rejected
+        let bad_abi_wat = r#"(module (func (export "zeus_abi_version") (result i32) (i32.const 1)) (func (export "run") (result i32) (i32.const 0)))"#;
+        let err = WasmPluginHost::run(
+            bad_abi_wat.as_bytes(),
+            &manifest,
+            Arc::clone(&doc),
+            Arc::clone(&types),
+            "run",
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("ABI version 1"), "{err}");
+
+        // 4. Custom loader plugin builds valid Analysis
+        let loader_json = r#"{"name":"zbin_seg","format":"ZBIN","architecture":"Arm64","entry":4096,"segments":[{"name":"text","virtual_address":4096,"file_offset":0,"file_size":8,"virtual_size":8,"executable":true,"data_hex":"400580d2c0035fd6"}],"symbols":[{"name":"zbin_entry","address":4096,"is_function":true}]}"#;
+        let loader_wat = format!(
+            r#"
+            (module
+              (import "env" "zeus_register_loader" (func $reg (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "{}")
+              (func (export "run") (result i32)
+                (call $reg (i32.const 0) (i32.const {}))))
+            "#,
+            loader_json.replace('"', "\\\""),
+            loader_json.len()
+        );
+        let loader_manifest = PluginManifest {
+            abi_version: ZEUS_PLUGIN_ABI_VERSION,
+            name: "zbin-loader".into(),
+            version: "1.0.0".into(),
+            role: PluginRole::Loader,
+            capabilities: BTreeSet::from([PluginCapability::RegisterLoader]),
+            limits: PluginResourceLimits::default(),
+        };
+        let lres = WasmPluginHost::run(
+            loader_wat.as_bytes(),
+            &loader_manifest,
+            doc,
+            types,
+            "run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(lres.return_value, Some(0));
+        assert_eq!(lres.loader_images.len(), 1);
+        let custom_analysis =
+            build_analysis_from_loader_image(&lres.loader_images[0], &[]).unwrap();
+        assert!(custom_analysis.function(4096).is_some());
     }
 }

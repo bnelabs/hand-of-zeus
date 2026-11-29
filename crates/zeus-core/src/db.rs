@@ -14,7 +14,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SCHEMA_VERSION: u32 = 1;
+pub const MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+
+fn default_mapping_revision() -> u64 {
+    1
+}
 
 const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const ANNOTATIONS: TableDefinition<u64, &str> = TableDefinition::new("annotations");
@@ -100,6 +105,10 @@ pub struct ProjectMeta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub banks: Vec<MemoryBank>,
     pub address: u64,
+    #[serde(default = "default_mapping_revision")]
+    pub mapping_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_version: Option<u32>,
 }
 
 /// Pure-Rust transactional project database (`.zeusdb`) backed by `redb`.
@@ -194,7 +203,7 @@ impl ZeusDb {
             .ok_or("Database is missing project metadata.")?;
         let meta: ProjectMeta = serde_json::from_str(raw.value())
             .map_err(|error| format!("Corrupt project metadata. {error}"))?;
-        if meta.schema_version != SCHEMA_VERSION {
+        if !(MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&meta.schema_version) {
             return Err(format!(
                 "Database schema version {} is unsupported.",
                 meta.schema_version
@@ -448,6 +457,8 @@ impl ZeusDb {
             firmware: project.firmware,
             banks: project.banks.clone(),
             address: project.address,
+            mapping_revision: 1,
+            project_version: Some(project.version),
         };
         let encoded_meta = serde_json::to_string(&meta).map_err(|error| error.to_string())?;
         let write = self
@@ -503,7 +514,7 @@ impl ZeusDb {
         }
         let annotations = self.all_annotations()?;
         Ok(Project {
-            version: 1,
+            version: meta.project_version.unwrap_or(1),
             binary: meta.binary,
             sample: meta.sample,
             sha256: meta.sha256,
@@ -578,5 +589,85 @@ mod tests {
             reopened.get_kv("yara.last_scan").unwrap().as_deref(),
             Some("0 matches")
         );
+    }
+
+    #[test]
+    fn mixed_version_zeusdb_reopens_v1_v2_and_rejects_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let v1_path = dir.path().join("legacy_v1.zeusdb");
+        let db1 = ZeusDb::create(&v1_path).unwrap();
+        let legacy_meta_json = serde_json::json!({
+            "schema_version": 1,
+            "binary": null,
+            "sample": "executable",
+            "sha256": "deadbeef",
+            "slice": 0,
+            "raw": null,
+            "firmware": null,
+            "banks": [],
+            "address": 4096
+        })
+        .to_string();
+        let write = db1.db.begin_write().unwrap();
+        {
+            let mut table = write.open_table(META).unwrap();
+            table.insert("project", legacy_meta_json.as_str()).unwrap();
+        }
+        write.commit().unwrap();
+        drop(db1);
+
+        let reopened_v1 = ZeusDb::open(&v1_path).unwrap();
+        let meta_v1 = reopened_v1.read_meta().unwrap();
+        assert_eq!(meta_v1.schema_version, 1);
+        assert_eq!(meta_v1.mapping_revision, 1);
+        assert_eq!(reopened_v1.export_project(None).unwrap().version, 1);
+
+        let v2_path = dir.path().join("modern_v2.zeusdb");
+        let db2 = ZeusDb::create(&v2_path).unwrap();
+        let project_v2 = Project {
+            version: 2,
+            binary: None,
+            sample: Some(Sample::Executable),
+            sha256: "cafebabe".into(),
+            slice: 0,
+            raw: None,
+            firmware: None,
+            banks: Vec::new(),
+            address: 0x2000,
+            annotations: BTreeMap::new(),
+        };
+        db2.import_project(&project_v2).unwrap();
+        drop(db2);
+
+        let reopened_v2 = ZeusDb::open(&v2_path).unwrap();
+        let meta_v2 = reopened_v2.read_meta().unwrap();
+        assert_eq!(meta_v2.schema_version, SCHEMA_VERSION);
+        assert_eq!(reopened_v2.export_project(None).unwrap().version, 2);
+
+        let bad_path = dir.path().join("future_v99.zeusdb");
+        let db_bad = ZeusDb::create(&bad_path).unwrap();
+        let future_meta_json = serde_json::json!({
+            "schema_version": 99,
+            "binary": null,
+            "sample": "executable",
+            "sha256": "deadbeef",
+            "slice": 0,
+            "raw": null,
+            "firmware": null,
+            "banks": [],
+            "address": 4096
+        })
+        .to_string();
+        let write = db_bad.db.begin_write().unwrap();
+        {
+            let mut table = write.open_table(META).unwrap();
+            table.insert("project", future_meta_json.as_str()).unwrap();
+        }
+        write.commit().unwrap();
+        drop(db_bad);
+
+        let err = ZeusDb::open(&bad_path).unwrap().read_meta().unwrap_err();
+        assert!(err.contains("99") && err.contains("unsupported"), "{err}");
     }
 }

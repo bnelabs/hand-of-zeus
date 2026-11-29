@@ -8,6 +8,7 @@ mod firmware_view;
 mod icon;
 mod inspector;
 mod keymap;
+mod m16_panel;
 mod nav_bar;
 mod overview;
 mod panels;
@@ -1676,6 +1677,7 @@ impl Zeus {
         self.bindiff_window(ctx);
         self.firmware_forensics_window(ctx);
         self.live_debugger_window(ctx);
+        self.m16_panel_window(ctx);
         self.search_window(ctx);
         self.workspace_dialog(ctx);
     }

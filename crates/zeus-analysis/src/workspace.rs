@@ -36,6 +36,10 @@ pub const WORKSPACE_DEOBF_KEY: &str = "workspace_m14_deobf_v1";
 pub const WORKSPACE_DYNAMIC_FEEDBACK_KEY: &str = "workspace_m15_dynamic_v1";
 pub const WORKSPACE_DUMPS_KEY: &str = "workspace_m15_dumps_v1";
 pub const WORKSPACE_TTD_KEY: &str = "workspace_m15_ttd_v1";
+pub const WORKSPACE_COLLAB_LOG_KEY: &str = "workspace_m16_collab_log_v1";
+pub const WORKSPACE_PLUGIN_PANELS_KEY: &str = "workspace_m16_plugin_panels_v1";
+pub const WORKSPACE_EVIDENCE_CHAIN_KEY: &str = "workspace_m16_evidence_chain_v1";
+pub const WORKSPACE_DEOBF_RULES_KEY: &str = "workspace_m16_deobf_rules_v1";
 
 const DEFAULT_REBASE_START: u64 = 0x2_0000_0000;
 const REBASE_ALIGN: u64 = 0x1_0000;
@@ -89,6 +93,10 @@ pub struct Workspace {
     pub m15_dynamic_feedback: serde_json::Value,
     pub m15_dumps: Vec<serde_json::Value>,
     pub m15_ttd_traces: Vec<serde_json::Value>,
+    pub m16_collab_log: Option<zeus_core::collab::CrdtLog>,
+    pub m16_plugin_panels: Vec<serde_json::Value>,
+    pub m16_evidence_chain: Option<zeus_core::evidence_chain::EvidenceChain>,
+    pub m16_deobf_rules: BTreeMap<(u64, String), zeus_core::collab::DeobfRule>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -160,6 +168,10 @@ impl Workspace {
             m15_dynamic_feedback: serde_json::Value::Null,
             m15_dumps: Vec::new(),
             m15_ttd_traces: Vec::new(),
+            m16_collab_log: None,
+            m16_plugin_panels: Vec::new(),
+            m16_evidence_chain: None,
+            m16_deobf_rules: BTreeMap::new(),
         };
         ws.auto_register_managed_from_image(1, &name, &origin);
         ws.link_managed_native_bridges(&[]);
@@ -168,6 +180,26 @@ impl Workspace {
 
     pub fn primary_id(&self) -> u32 {
         self.primary_id
+    }
+
+    pub fn ensure_collab_log(&mut self, peer_id: &str) -> &mut zeus_core::collab::CrdtLog {
+        let sample_sha = self.primary().analysis.hash.clone();
+        self.m16_collab_log.get_or_insert_with(|| {
+            zeus_core::collab::CrdtLog::new(
+                sample_sha,
+                if peer_id.trim().is_empty() {
+                    "local"
+                } else {
+                    peer_id
+                },
+            )
+        })
+    }
+
+    pub fn ensure_evidence_chain(&mut self) -> &mut zeus_core::evidence_chain::EvidenceChain {
+        let sample_sha = self.primary().analysis.hash.clone();
+        self.m16_evidence_chain
+            .get_or_insert_with(|| zeus_core::evidence_chain::EvidenceChain::new(sample_sha))
     }
 
     pub fn primary(&self) -> &MountedImage {
@@ -1962,6 +1994,28 @@ impl Workspace {
                 serde_json::to_string(&self.m15_ttd_traces).map_err(|e| e.to_string())?;
             db.set_kv(WORKSPACE_TTD_KEY, Some(&ttd_json))?;
         }
+        if let Some(ref collab_log) = self.m16_collab_log {
+            let collab_json = serde_json::to_string(collab_log).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_COLLAB_LOG_KEY, Some(&collab_json))?;
+        }
+        if !self.m16_plugin_panels.is_empty() {
+            let panels_json =
+                serde_json::to_string(&self.m16_plugin_panels).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_PLUGIN_PANELS_KEY, Some(&panels_json))?;
+        }
+        if let Some(ref chain) = self.m16_evidence_chain {
+            let chain_json = serde_json::to_string(chain).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_EVIDENCE_CHAIN_KEY, Some(&chain_json))?;
+        }
+        if !self.m16_deobf_rules.is_empty() {
+            let rules_vec: Vec<((u64, String), zeus_core::collab::DeobfRule)> = self
+                .m16_deobf_rules
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let rules_json = serde_json::to_string(&rules_vec).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_DEOBF_RULES_KEY, Some(&rules_json))?;
+        }
         Ok(())
     }
 
@@ -2163,6 +2217,27 @@ impl Workspace {
             let ttd: Vec<serde_json::Value> = serde_json::from_str(&raw_ttd)
                 .map_err(|e| format!("Corrupt workspace M15 TTD traces in .zeusdb: {e}"))?;
             self.m15_ttd_traces = ttd;
+        }
+        if let Some(raw_collab) = db.get_kv(WORKSPACE_COLLAB_LOG_KEY)? {
+            let log: zeus_core::collab::CrdtLog = serde_json::from_str(&raw_collab)
+                .map_err(|e| format!("Corrupt workspace M16 collab log in .zeusdb: {e}"))?;
+            self.m16_collab_log = Some(log);
+        }
+        if let Some(raw_panels) = db.get_kv(WORKSPACE_PLUGIN_PANELS_KEY)? {
+            let panels: Vec<serde_json::Value> = serde_json::from_str(&raw_panels)
+                .map_err(|e| format!("Corrupt workspace M16 plugin panels in .zeusdb: {e}"))?;
+            self.m16_plugin_panels = panels;
+        }
+        if let Some(raw_chain) = db.get_kv(WORKSPACE_EVIDENCE_CHAIN_KEY)? {
+            let chain: zeus_core::evidence_chain::EvidenceChain = serde_json::from_str(&raw_chain)
+                .map_err(|e| format!("Corrupt workspace M16 evidence chain in .zeusdb: {e}"))?;
+            self.m16_evidence_chain = Some(chain);
+        }
+        if let Some(raw_rules) = db.get_kv(WORKSPACE_DEOBF_RULES_KEY)? {
+            let rules_vec: Vec<((u64, String), zeus_core::collab::DeobfRule)> =
+                serde_json::from_str(&raw_rules)
+                    .map_err(|e| format!("Corrupt workspace M16 deobf rules in .zeusdb: {e}"))?;
+            self.m16_deobf_rules = rules_vec.into_iter().collect();
         }
         Ok(Some(manifest))
     }
@@ -2520,6 +2595,98 @@ mod tests {
         assert_eq!(manifest.images.len(), 2);
         assert_eq!(ws2.cross_xrefs().len(), 1);
         assert_eq!(ws2.cross_xrefs()[0].symbol.as_deref(), Some("_helper_fn"));
+    }
+
+    #[test]
+    fn m16_workspace_state_persists_to_zeusdb_and_reopens() {
+        let primary_bytes: std::sync::Arc<[u8]> =
+            std::sync::Arc::from(&[0xc0, 0x03, 0x5f, 0xd6][..]);
+        let primary = Analysis::analyze(
+            primary_bytes,
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Arm64,
+                base: 0x1000,
+                endian: Some(Endian::Little),
+            }),
+        )
+        .unwrap();
+        let mut ws = Workspace::from_analysis(
+            "main".into(),
+            None,
+            ImageOrigin::Memory {
+                label: "main".into(),
+            },
+            primary,
+        );
+        let sha = ws.primary().analysis.hash.clone();
+        ws.ensure_collab_log("alice").record_local(
+            1,
+            zeus_core::collab::MutationKind::SetComment {
+                address: 0x1000,
+                comment: "persisted note".into(),
+            },
+        );
+        ws.m16_plugin_panels.push(serde_json::json!({
+            "plugin": "demo",
+            "title": "Demo Panel",
+            "widgets": []
+        }));
+        ws.m16_deobf_rules.insert(
+            (0x1000, "opaque_branch".into()),
+            zeus_core::collab::DeobfRule {
+                kind: "opaque_branch".into(),
+                summary: "always true".into(),
+                branch_taken: Some(true),
+                formula: None,
+                evidence_hash: None,
+            },
+        );
+        ws.ensure_evidence_chain()
+            .append(zeus_core::evidence_chain::NewEvidenceRecord {
+                mapping_revision: 1,
+                hypothesis_kind: "opaque_predicate".into(),
+                location: Some("0x1000".into()),
+                claim: "always true".into(),
+                engine: "zeus_smt".into(),
+                status: zeus_core::evidence_chain::VerificationStatus::Verified,
+                bounds: zeus_core::evidence_chain::ExperimentBounds {
+                    max_steps: 1000,
+                    timeout_ms: 1000,
+                    steps_used: 1,
+                    elapsed_ms: 0,
+                },
+                inputs: serde_json::json!({}),
+                outputs: serde_json::json!({}),
+                witness: Some("ProvenTrue".into()),
+                committed: true,
+                committed_op_ids: vec![],
+            });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("m16_ws.zeusdb");
+        let db = ZeusDb::create(&db_path).unwrap();
+        ws.persist_to_zeusdb(&db).unwrap();
+        drop(db);
+
+        let mut ws2 = Workspace::from_analysis(
+            "main".into(),
+            None,
+            ImageOrigin::Memory {
+                label: "main".into(),
+            },
+            ws.primary().analysis.clone(),
+        );
+        ws2.restore_from_zeusdb_into(&db_path).unwrap();
+        assert_eq!(ws2.m16_collab_log.as_ref().unwrap().ops.len(), 1);
+        assert_eq!(ws2.m16_plugin_panels.len(), 1);
+        assert_eq!(ws2.m16_deobf_rules.len(), 1);
+        let chain_rep = ws2
+            .m16_evidence_chain
+            .as_ref()
+            .unwrap()
+            .verify_chain(&sha, Some(1));
+        assert!(chain_rep.valid, "{:?}", chain_rep.errors);
     }
 
     #[test]

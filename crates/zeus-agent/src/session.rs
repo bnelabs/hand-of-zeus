@@ -389,6 +389,9 @@ impl Session {
             "zeus_workspace" => {
                 stage("manage_workspace");
                 let args: suite_tools::WorkspaceArgs = inputs(arguments)?;
+                let save_out = (args.action == "save_project")
+                    .then(|| args.output.clone())
+                    .flatten();
                 let result = suite_tools::run_workspace(
                     &mut case.workspace,
                     &mut case.document,
@@ -396,9 +399,101 @@ impl Session {
                     args,
                     stage,
                 )?;
+                if let Some(out_path) = save_out {
+                    let db = ZeusDb::open(Path::new(&out_path))?;
+                    db.save_patches(&case.patches)?;
+                    let encoded_types =
+                        serde_json::to_string(&case.types).map_err(|e| e.to_string())?;
+                    db.set_kv(project::TYPE_LIBRARY_KEY, Some(&encoded_types))?;
+                    case.saved_types = Some(encoded_types);
+                    let mut meta = db.read_meta()?;
+                    meta.mapping_revision = case.revision;
+                    db.write_meta(&meta)?;
+                }
                 case.cached_code = None;
                 case.cached_ssa.clear();
                 Ok(result)
+            }
+            "zeus_collab" => {
+                stage("sync_collaboration");
+                let args: suite_tools::CollabArgs = inputs(arguments)?;
+                let mutates = matches!(
+                    args.action.as_str(),
+                    "record"
+                        | "apply_ops"
+                        | "import_jsonl"
+                        | "git_merge3"
+                        | "sync_pull"
+                        | "sync_bidirectional"
+                );
+                let res = suite_tools::run_collab(
+                    suite_tools::CollabContext {
+                        ws: &mut case.workspace,
+                        document: &mut case.document,
+                        notes: &mut case.draft.notes,
+                        types: &mut case.types,
+                        patches: &mut case.patches,
+                        original_bytes: &case.original_bytes,
+                        revision: &mut case.revision,
+                    },
+                    args,
+                )?;
+                if mutates {
+                    case.cached_code = None;
+                    case.cached_ssa.clear();
+                }
+                Ok(res)
+            }
+            "zeus_plugin" => {
+                stage("execute_plugin");
+                let args: suite_tools::PluginArgs = inputs(arguments)?;
+                let mutates = args.action != "list_panels";
+                let res = suite_tools::run_plugin(
+                    suite_tools::PluginContext {
+                        ws: &mut case.workspace,
+                        document: &mut case.document,
+                        notes: &mut case.draft.notes,
+                        types: &mut case.types,
+                        patches: &mut case.patches,
+                        original_bytes: &case.original_bytes,
+                        revision: &mut case.revision,
+                        cached_code: &mut case.cached_code,
+                    },
+                    args,
+                )?;
+                if mutates {
+                    case.cached_code = None;
+                    case.cached_ssa.clear();
+                }
+                Ok(res)
+            }
+            "zeus_verify" => {
+                stage("verify_hypothesis");
+                let args: crate::verify::VerifyArgs = inputs(arguments)?;
+                let resolved_addr = args
+                    .location
+                    .as_deref()
+                    .map(|loc| case.resolve(loc))
+                    .transpose()?;
+                if let Some(addr) = resolved_addr {
+                    case.prepare_function(addr);
+                }
+                let res = crate::verify::run_verify(
+                    crate::verify::VerifyContext {
+                        ws: &mut case.workspace,
+                        document: &mut case.document,
+                        notes: &mut case.draft.notes,
+                        types: &mut case.types,
+                        revision: case.revision,
+                        resolved_addr,
+                    },
+                    args,
+                )?;
+                if res["committed"].as_bool() == Some(true) {
+                    case.cached_code = None;
+                    case.cached_ssa.clear();
+                }
+                Ok(res)
             }
             "zeus_dsc" => {
                 stage("inspect_dyld_shared_cache");
@@ -624,8 +719,12 @@ impl Case {
         let mut patches = PatchLayer::new();
         let mut types = TypeLibrary::default();
         let mut saved_types = None;
+        let mut loaded_revision = 1u64;
         if let Some(path) = launch.project().filter(|path| project::is_zeusdb(path)) {
             let db = ZeusDb::open(path)?;
+            if let Ok(meta) = db.read_meta() {
+                loaded_revision = meta.mapping_revision.max(1);
+            }
             patches = db.load_patches()?;
             saved_types = db.get_kv(project::TYPE_LIBRARY_KEY)?;
             if let Some(raw) = saved_types.as_deref() {
@@ -688,6 +787,11 @@ impl Case {
                 dsc_session.record_stub_and_metadata_xrefs(&mut workspace, primary_id);
             }
         }
+        for (&addr, note) in &draft.notes {
+            if !note.label.is_empty() {
+                document.analysis.rename_symbol(addr, note.label.clone());
+            }
+        }
         suite_tools::sync_workspace_analysis_symbols(&workspace, &mut document.analysis);
         let _ = suite_tools::resolve_workspace_ifuncs_with_emu(
             &mut workspace,
@@ -705,7 +809,7 @@ impl Case {
             dsc,
             original_bytes,
             original,
-            revision: 1,
+            revision: loaded_revision,
             draft,
             drafts: Vec::new(),
             cached_code: None,
@@ -882,6 +986,12 @@ impl Case {
                 address,
                 &mut rendered,
             );
+            suite_tools::apply_m16_verified_overlays_to_decompile(
+                &self.workspace,
+                &img.analysis,
+                address,
+                &mut rendered,
+            );
             return Ok(rendered);
         }
         let use_deobf = args.deobfuscate.unwrap_or(false) || args.smt_solver.is_some();
@@ -910,6 +1020,12 @@ impl Case {
                 address,
                 &mut rendered,
             );
+            suite_tools::apply_m16_verified_overlays_to_decompile(
+                &self.workspace,
+                &self.document.analysis,
+                address,
+                &mut rendered,
+            );
             return Ok(rendered);
         }
         let cacheable = args.type_pack.is_none();
@@ -921,6 +1037,12 @@ impl Case {
             &entry.result,
         )?;
         suite_tools::apply_dynamic_feedback_to_decompile(
+            &self.workspace,
+            &self.document.analysis,
+            address,
+            &mut rendered,
+        );
+        suite_tools::apply_m16_verified_overlays_to_decompile(
             &self.workspace,
             &self.document.analysis,
             address,

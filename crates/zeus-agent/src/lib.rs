@@ -3,6 +3,7 @@ mod mcp;
 mod report;
 mod session;
 mod suite_tools;
+mod verify;
 
 use serde_json::{Value, json};
 use std::{
@@ -26,7 +27,8 @@ pub const CLI_USAGE: &str = "\
        zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]
        zeus metadata [--file | --project | --firmware] [--] [INPUT]
        zeus debug info
-       zeus debug gdb HOST:PORT [--regs] [--mem HEX:LEN] [--step] [--endian little|big]";
+       zeus debug gdb HOST:PORT [--regs] [--mem HEX:LEN] [--step] [--endian little|big]
+       zeus sync [--listen 127.0.0.1:23457] [--token SECRET] [--persist-dir DIR] [--self-test]";
 
 #[derive(Debug, Default)]
 struct Launch {
@@ -239,7 +241,7 @@ pub fn dispatch(command: &str, args: impl Iterator<Item = OsString>) -> Option<E
     match command {
         "--mcp" => Some(run(args)),
         "inspect" | "index" | "compare" | "tools" | "tool" | "run" | "report" | "metadata"
-        | "debug" => Some(cli(command, args)),
+        | "debug" | "sync" => Some(cli(command, args)),
         _ => None,
     }
 }
@@ -493,6 +495,61 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
                 _ => Err("Usage: zeus debug <info|gdb ...>".into()),
             }
         }
+        "sync" => {
+            let mut listen = "127.0.0.1:23457".to_owned();
+            let mut token: Option<String> = None;
+            let mut persist_dir: Option<PathBuf> = None;
+            let mut self_test = false;
+            while let Some(arg) = args.next() {
+                match arg.to_str() {
+                    Some("--listen") => {
+                        listen = args
+                            .next()
+                            .ok_or("Supply HOST:PORT after --listen.")?
+                            .into_string()
+                            .map_err(|_| "Expected UTF-8 HOST:PORT.")?;
+                    }
+                    Some("--token") => {
+                        token = Some(
+                            args.next()
+                                .ok_or("Supply SECRET after --token.")?
+                                .into_string()
+                                .map_err(|_| "Expected UTF-8 SECRET.")?,
+                        );
+                    }
+                    Some("--persist-dir") => {
+                        persist_dir = Some(PathBuf::from(
+                            args.next().ok_or("Supply DIR after --persist-dir.")?,
+                        ));
+                    }
+                    Some("--self-test") => self_test = true,
+                    Some(other) => return Err(format!("Unknown sync flag '{other}'.")),
+                    None => return Err("Expected UTF-8 sync flag.".into()),
+                }
+            }
+            if self_test {
+                let srv = zeus_core::collab::ZeusSyncServer::spawn(
+                    "127.0.0.1:0",
+                    token.clone(),
+                    persist_dir,
+                )?;
+                let client = zeus_core::collab::SyncClient::new(srv.url(), token);
+                let health = client.health()?;
+                let addr_str = srv.addr.to_string();
+                srv.shutdown();
+                Ok(CliOutput::Json(json!({
+                    "self_test": true,
+                    "addr": addr_str,
+                    "health": health,
+                })))
+            } else {
+                let srv = zeus_core::collab::ZeusSyncServer::spawn(&listen, token, persist_dir)?;
+                eprintln!("zeus sync listening on {}", srv.url());
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3600));
+                }
+            }
+        }
         _ => Err(CLI_USAGE.into()),
     }
 }
@@ -533,6 +590,9 @@ const TOOLS: &[&str] = &[
     "zeus_dsc",
     "zeus_managed",
     "zeus_deobf",
+    "zeus_collab",
+    "zeus_plugin",
+    "zeus_verify",
 ];
 
 fn tools_list(can_save: bool) -> Vec<Value> {
@@ -1149,6 +1209,87 @@ fn tools_list(can_save: bool) -> Vec<Value> {
             &["action"],
             false,
         ),
+        tool(
+            "zeus_collab",
+            "Multiplayer CRDT operation log, Git-friendly .zeuslog JSONL 3-way merge, conflict audit, and live HTTP/TCP delta sync against zeus-sync.",
+            json!({
+                "action": {"enum": ["status", "record", "apply_ops", "export_jsonl", "import_jsonl", "git_merge3", "conflicts", "project_state", "sync_push", "sync_pull", "sync_bidirectional"]},
+                "peer_id": {"type": "string"},
+                "mutation": {"type": "object", "additionalProperties": true},
+                "ops": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                "jsonl": {"type": "string"},
+                "base_jsonl": {"type": "string"},
+                "ours_jsonl": {"type": "string"},
+                "theirs_jsonl": {"type": "string"},
+                "apply": {"type": "boolean", "default": true},
+                "server_url": {"type": "string"},
+                "auth_token": {"type": "string"}
+            }),
+            &["action"],
+            false,
+        ),
+        tool(
+            "zeus_plugin",
+            "Run capability-gated Wasm (`wasmi`) or out-of-process JSON-RPC (`run_ipc`, e.g. Python/Z3) plugins supporting custom binary loaders, deobfuscators, annotations, and declarative UI panels.",
+            json!({
+                "action": {"enum": ["run_wasm", "run_ipc", "list_panels"]},
+                "name": {"type": "string"},
+                "abi_version": {"type": "integer", "minimum": 1},
+                "role": {"enum": ["loader", "deobfuscator", "analyzer", "ui_panel", "composite"]},
+                "capabilities": {"type": "array", "items": {"enum": ["read_memory", "read_disasm", "read_ssa", "write_annotations", "write_patches", "register_loader", "deobfuscate_ir", "render_ui_panel"]}},
+                "source": {"type": "string"},
+                "path": {"type": "string"},
+                "func": {"type": "string"},
+                "payload_hex": {"type": "string"},
+                "command": {"type": "array", "items": {"type": "string"}},
+                "plugin_args": {"type": "object", "additionalProperties": true},
+                "max_fuel": {"type": "integer", "minimum": 1},
+                "max_memory_bytes": {"type": "integer", "minimum": 1},
+                "max_output_bytes": {"type": "integer", "minimum": 1},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000},
+                "peer_id": {"type": "string"}
+            }),
+            &["action"],
+            false,
+        ),
+        tool(
+            "zeus_verify",
+            "Closed-loop autonomous verification engine: formulate hypotheses (decrypt_buffer, opaque_predicate, mba_equivalence, function_prototype, vm_semantic_equivalence), verify via bounded ZIR emulation/SMT/devirt, commit verified mutations atomically (fail-closed on inconclusive), and verify/export SHA-256 cryptographic evidence chains.",
+            json!({
+                "action": {"enum": ["hypothesize", "verify_chain", "list_evidence", "export_report"]},
+                "kind": {"enum": ["decrypt_buffer", "opaque_predicate", "mba_equivalence", "function_prototype", "vm_semantic_equivalence"]},
+                "location": location,
+                "claim": {"type": "string"},
+                "peer_id": {"type": "string"},
+                "max_steps": {"type": "integer", "minimum": 64, "maximum": 200000},
+                "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000},
+                "smt_solver": {"type": "string"},
+                "regs": {"type": "object", "additionalProperties": true},
+                "memory": {"type": "array", "items": {"type": "object", "properties": {"address": {"type": "string"}, "hex": {"type": "string"}}, "required": ["address", "hex"], "additionalProperties": false}},
+                "output_address": {"type": "string"},
+                "output_len": {"type": "integer", "minimum": 1, "maximum": 4096},
+                "expected_substring": {"type": "string"},
+                "expected_hex": {"type": "string"},
+                "function_name": {"type": "string"},
+                "expr": {"type": "string"},
+                "candidate_expr": {"type": "string"},
+                "width_bits": {"type": "integer", "minimum": 1, "maximum": 64},
+                "assumptions": {"type": "array", "items": {"type": "string"}},
+                "expected_result": {"type": "string"},
+                "c_header": {"type": "string"},
+                "test_inputs": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                "input_sets": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                "input_regs": {"type": "array", "items": {"type": "string"}},
+                "expected_outputs": {"type": "array", "items": {"type": "integer"}},
+                "chain": {"type": "object", "additionalProperties": true},
+                "expected_sample_sha256": {"type": "string"},
+                "expected_mapping_revision": {"type": "integer", "minimum": 1},
+                "strict_revision": {"type": "boolean"},
+                "format": {"enum": ["sarif", "markdown"]}
+            }),
+            &["action"],
+            false,
+        ),
     ];
     if can_save {
         tools.push(tool("zeus_save_findings", "Save a new project in the configured findings folder. The project holds this mapping and its draft notes.", json!({}), &[], false));
@@ -1557,6 +1698,110 @@ define token op(8) opc=(0,7);
             .into_value()
             .expect("json");
         assert_eq!(ttd_state["trace_id"], "intel_pt_1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m16_tools_are_registered_and_persist_to_zeusdb() {
+        let listed = tools_list(false);
+        for name in ["zeus_collab", "zeus_plugin", "zeus_verify"] {
+            assert!(listed.iter().any(|t| t["name"] == name), "missing {name}");
+            assert!(TOOLS.contains(&name), "TOOLS missing {name}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("zeus_m16_agent_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("m16_agent.zeusdb");
+
+        let mut session = session::Session::new(Launch {
+            input: None,
+            output_dir: None,
+            raw: None,
+            kind: InputKind::Auto,
+        });
+
+        let panel_json = r#"{"title":"M16 Unit Panel","widgets":[{"kind":"metric","label":"Status","value":"OK"}]}"#;
+        let wat = format!(
+            r#"
+            (module
+              (import "env" "zeus_emit_ui_panel" (func $panel (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "{panel_esc}")
+              (func (export "run") (result i32)
+                (call $panel (i32.const 0) (i32.const {panel_len}))))
+            "#,
+            panel_esc = panel_json.replace('"', "\\\""),
+            panel_len = panel_json.len(),
+        );
+        let plug = session
+            .call(
+                "zeus_plugin",
+                json!({
+                    "action": "run_wasm",
+                    "name": "m16-unit-plugin",
+                    "capabilities": ["render_ui_panel"],
+                    "source": wat,
+                }),
+                &mut |_| {},
+            )
+            .expect("run_wasm")
+            .into_value()
+            .expect("json");
+        assert_eq!(plug["return_value"], 0);
+        assert_eq!(plug["ui_panels"].as_array().map(Vec::len), Some(1));
+
+        let ver = session
+            .call(
+                "zeus_verify",
+                json!({
+                    "action": "hypothesize",
+                    "kind": "mba_equivalence",
+                    "expr": "(x ^ y) + 2 * (x & y)",
+                    "candidate_expr": "x + y",
+                    "width_bits": 32,
+                }),
+                &mut |_| {},
+            )
+            .expect("verify mba")
+            .into_value()
+            .expect("json");
+        assert_eq!(ver["status"], "verified");
+        assert_eq!(ver["committed"], true);
+
+        session
+            .call(
+                "zeus_workspace",
+                json!({"action": "save_project", "output": db_path.to_string_lossy()}),
+                &mut |_| {},
+            )
+            .expect("save_project");
+
+        let mut reopened = session::Session::new(Launch {
+            input: Some(db_path),
+            output_dir: None,
+            raw: None,
+            kind: InputKind::Project,
+        });
+        let panels = reopened
+            .call("zeus_plugin", json!({"action": "list_panels"}), &mut |_| {})
+            .expect("list_panels")
+            .into_value()
+            .expect("json");
+        assert_eq!(panels["count"], 1);
+
+        let chain = reopened
+            .call(
+                "zeus_verify",
+                json!({"action": "verify_chain", "strict_revision": true}),
+                &mut |_| {},
+            )
+            .expect("verify_chain")
+            .into_value()
+            .expect("json");
+        assert_eq!(chain["valid"], true);
+        assert_eq!(chain["entry_count"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

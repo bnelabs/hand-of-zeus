@@ -2,11 +2,17 @@
 
 use serde_json::{Value, json};
 use zeus_analysis::document::Document;
+use zeus_core::evidence_chain::{EvidenceChain, VerificationStatus};
 use zeus_firmware::{chi_square, triage_bytes};
 
 /// Generate a SARIF v2.1.0 JSON report combining YARA-X hits, `.zsig` signatures,
 /// and firmware/binary secret triage findings.
 pub fn generate_sarif(document: &Document) -> Value {
+    generate_sarif_with_evidence(document, None)
+}
+
+/// Generate a SARIF v2.1.0 JSON report including cryptographic autonomous verification evidence.
+pub fn generate_sarif_with_evidence(document: &Document, chain: Option<&EvidenceChain>) -> Value {
     let analysis = &document.analysis;
     let yara_hits = analysis.scan_yara_builtin().unwrap_or_default();
     let sig_hits = analysis.scan_signatures_builtin();
@@ -106,6 +112,56 @@ pub fn generate_sarif(document: &Document) -> Value {
         }));
     }
 
+    let mut chain_summary = json!(null);
+    if let Some(evidence) = chain {
+        let verification = evidence.verify_chain(&analysis.hash, None);
+        chain_summary = json!({
+            "valid": verification.valid,
+            "entry_count": verification.entry_count,
+            "head_hash": verification.head_hash,
+            "errors": verification.errors,
+        });
+        for entry in &evidence.entries {
+            let rule_id = format!("zeus/verify/{}", entry.hypothesis_kind);
+            if !rules
+                .iter()
+                .any(|r| r.get("id").and_then(Value::as_str) == Some(&rule_id))
+            {
+                rules.push(json!({
+                    "id": rule_id,
+                    "name": entry.hypothesis_kind,
+                    "shortDescription": { "text": format!("Autonomous verification: {}", entry.hypothesis_kind) }
+                }));
+            }
+            let level = match entry.status {
+                VerificationStatus::Verified => "note",
+                VerificationStatus::Refuted => "warning",
+                VerificationStatus::Inconclusive => "none",
+            };
+            results.push(json!({
+                "ruleId": rule_id,
+                "level": level,
+                "message": {
+                    "text": format!(
+                        "[{:?}] {} (engine={}, rev={}, entry_hash={})",
+                        entry.status, entry.claim, entry.engine, entry.mapping_revision, entry.entry_hash
+                    )
+                },
+                "properties": {
+                    "seq": entry.seq,
+                    "prev_hash": entry.prev_hash,
+                    "entry_hash": entry.entry_hash,
+                    "sample_sha256": entry.sample_sha256,
+                    "mapping_revision": entry.mapping_revision,
+                    "location": entry.location,
+                    "witness": entry.witness,
+                    "committed": entry.committed,
+                    "committed_op_ids": entry.committed_op_ids,
+                }
+            }));
+        }
+    }
+
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -131,7 +187,8 @@ pub fn generate_sarif(document: &Document) -> Value {
                 "instructions": analysis.instructions.len(),
                 "strings": analysis.strings.len(),
                 "chi_square": chi_square(&analysis.bytes),
-                "fingerprint": analysis.fingerprint
+                "fingerprint": analysis.fingerprint,
+                "evidence_chain": chain_summary
             }
         }]
     })
@@ -139,6 +196,14 @@ pub fn generate_sarif(document: &Document) -> Value {
 
 /// Generate a human-readable Markdown triage report for an analyzed document.
 pub fn generate_markdown(document: &Document) -> String {
+    generate_markdown_with_evidence(document, None)
+}
+
+/// Generate a Markdown triage report including verified autonomous evidence chains.
+pub fn generate_markdown_with_evidence(
+    document: &Document,
+    chain: Option<&EvidenceChain>,
+) -> String {
     let analysis = &document.analysis;
     let yara_hits = analysis.scan_yara_builtin().unwrap_or_default();
     let sig_hits = analysis.scan_signatures_builtin();
@@ -249,6 +314,35 @@ pub fn generate_markdown(document: &Document) -> String {
             ));
         }
         md.push('\n');
+    }
+
+    if let Some(evidence) = chain {
+        let verification = evidence.verify_chain(&analysis.hash, None);
+        md.push_str(&format!(
+            "## Autonomous Cryptographic Evidence Chain ({} entries, valid={})\n\n",
+            verification.entry_count, verification.valid
+        ));
+        md.push_str(&format!(
+            "- **Head Hash:** `{}`\n\n",
+            verification.head_hash
+        ));
+        if !evidence.entries.is_empty() {
+            md.push_str("| Seq | Kind | Status | Location | Engine | Rev | Entry Hash |\n");
+            md.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+            for entry in &evidence.entries {
+                md.push_str(&format!(
+                    "| {} | `{}` | `{:?}` | `{}` | `{}` | {} | `{}…` |\n",
+                    entry.seq,
+                    entry.hypothesis_kind,
+                    entry.status,
+                    entry.location.as_deref().unwrap_or("-"),
+                    entry.engine,
+                    entry.mapping_revision,
+                    &entry.entry_hash[..entry.entry_hash.len().min(16)],
+                ));
+            }
+            md.push('\n');
+        }
     }
 
     md

@@ -80,7 +80,7 @@ impl Project {
             fs::read(path).map_err(|error| format!("Could not read the project. {error}"))?;
         let mut project: Self = serde_json::from_slice(&data)
             .map_err(|error| format!("Invalid project file. {error}"))?;
-        if project.version != 1 {
+        if !(1..=2).contains(&project.version) {
             return Err(format!(
                 "Project version {} is unsupported.",
                 project.version

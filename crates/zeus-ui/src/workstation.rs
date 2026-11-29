@@ -71,6 +71,15 @@ pub(super) struct WorkstationState {
     pub svd_map: Option<Result<SvdMap, String>>,
     // M2: Live GDB RSP + Native OS Debugger
     pub live_debugger: debugger_panel::LiveDebuggerState,
+    // M16: Collaboration, Plugin UI Panels & Evidence Chains
+    pub show_m16_panel: bool,
+    pub collab_server_url: String,
+    pub collab_token: String,
+    pub collab_peer_id: String,
+    pub collab_status: Option<String>,
+    pub collab_log: Option<zeus_core::collab::CrdtLog>,
+    pub plugin_panels: Vec<zeus_script::PluginUiPanel>,
+    pub evidence_chain: Option<zeus_core::evidence_chain::EvidenceChain>,
 }
 
 impl Default for WorkstationState {
@@ -130,6 +139,14 @@ impl Default for WorkstationState {
             dts_output: None,
             svd_map: None,
             live_debugger: debugger_panel::LiveDebuggerState::default(),
+            show_m16_panel: false,
+            collab_server_url: "http://127.0.0.1:23457".into(),
+            collab_token: String::new(),
+            collab_peer_id: "desktop".into(),
+            collab_status: None,
+            collab_log: None,
+            plugin_panels: Vec::new(),
+            evidence_chain: None,
         }
     }
 }
@@ -164,6 +181,10 @@ impl WorkstationState {
         self.live_debugger.gdb_pc = None;
         self.live_debugger.gdb_mem_dump = None;
         self.live_debugger.native_mem_dump = None;
+        self.collab_status = None;
+        self.collab_log = None;
+        self.plugin_panels.clear();
+        self.evidence_chain = None;
     }
 }
 

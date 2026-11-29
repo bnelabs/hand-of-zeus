@@ -93,6 +93,9 @@ impl Zeus {
                     if menu_action(ui, "Firmware tree, DTB & SVD…", "", true) {
                         self.workstation.show_firmware_forensics_panel = true;
                     }
+                    if menu_action(ui, "Collaboration, Plugins & Evidence…", "", true) {
+                        self.workstation.show_m16_panel = true;
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     if menu_action(ui, "AI access settings…", "", true) {

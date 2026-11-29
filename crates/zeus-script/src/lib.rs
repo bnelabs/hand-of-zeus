@@ -2,11 +2,20 @@
 //!
 //! No external interpreter, runtime, or C library is required.
 
+pub mod ipc_plugin;
+pub mod plugin_api;
 pub mod rhai_engine;
 pub mod wasm_host;
 
+pub use ipc_plugin::run_ipc_plugin;
+pub use plugin_api::{
+    CustomLoaderImage, CustomLoaderSegment, CustomLoaderSymbol, DEFAULT_PLUGIN_FUEL,
+    DEFAULT_PLUGIN_MEMORY_BYTES, DEFAULT_PLUGIN_OUTPUT_BYTES, DEFAULT_PLUGIN_TIMEOUT_MS,
+    PluginCapability, PluginManifest, PluginResourceLimits, PluginRole, PluginRunResult,
+    PluginUiPanel, UiTreeNode, UiWidget, ZEUS_PLUGIN_ABI_VERSION, build_analysis_from_loader_image,
+};
 pub use rhai_engine::ZeusScript;
-pub use wasm_host::{DEFAULT_FUEL, WasmPlugin};
+pub use wasm_host::{DEFAULT_FUEL, WasmPlugin, WasmPluginHost};
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

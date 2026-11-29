@@ -1,5 +1,7 @@
 pub mod arch;
+pub mod collab;
 pub mod db;
+pub mod evidence_chain;
 pub mod mapping;
 pub mod memory;
 pub mod patch;

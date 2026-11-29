@@ -19,6 +19,10 @@ required-features = ["desktop"]
 name = "zeus-stub"
 path = "src/bin/zeus-stub.rs"
 
+[[bin]]
+name = "zeus-sync"
+path = "src/bin/zeus-sync.rs"
+
 [dependencies]
 serde_json.workspace = true
 zeus-agent.workspace = true

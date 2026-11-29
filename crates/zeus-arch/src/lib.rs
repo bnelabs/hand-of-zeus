@@ -5,6 +5,7 @@ pub mod encode;
 pub mod mips_avr;
 pub mod riscv;
 pub mod sleigh_registry;
+pub mod wasm;
 pub mod x86;
 
 pub use decode::{Decoder, Flow, Instruction, SleighPayload, immediate};

@@ -307,6 +307,25 @@ pub fn decode_mips(endian: Endian, bytes: &[u8], address: u64) -> Option<Instruc
             )
         }
         0x0f => ("lui", format!("{r_rt}, 0x{imm16:x}"), Flow::Linear, None),
+        0x10 => {
+            let sel = word & 0x7;
+            match rs {
+                0x00 => ("mfc0", format!("{r_rt}, ${rd}, {sel}"), Flow::Linear, None),
+                0x01 => ("dmfc0", format!("{r_rt}, ${rd}, {sel}"), Flow::Linear, None),
+                0x04 => ("mtc0", format!("{r_rt}, ${rd}, {sel}"), Flow::Linear, None),
+                0x05 => ("dmtc0", format!("{r_rt}, ${rd}, {sel}"), Flow::Linear, None),
+                0x10 => match funct {
+                    0x01 => ("tlbr", String::new(), Flow::Linear, None),
+                    0x02 => ("tlbwi", String::new(), Flow::Linear, None),
+                    0x06 => ("tlbwr", String::new(), Flow::Linear, None),
+                    0x08 => ("tlbp", String::new(), Flow::Linear, None),
+                    0x18 => ("eret", String::new(), Flow::Return, None),
+                    0x20 => ("wait", String::new(), Flow::Linear, None),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
         0x1a => (
             "ldl",
             format!("{r_rt}, {}", fmt_mem(r_rs, simm16)),

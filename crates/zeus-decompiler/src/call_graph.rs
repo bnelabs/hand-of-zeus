@@ -155,11 +155,34 @@ pub(crate) fn collect<'a>(
             .and_then(Result::ok)
         {
             remaining -= body.instructions.len();
-            let mut code = lift_blocks(
-                &function.name,
-                analysis.layout.architecture,
-                &body.graph.native_blocks(&body.instructions),
-            );
+            let mut code = if analysis.layout.architecture == zeus_core::arch::Architecture::Wasm
+                && body.instructions.iter().all(|ins| ins.sleigh.is_none())
+            {
+                let default_wasm = zeus_core::arch::WasmModuleInfo::default();
+                let wasm = analysis.layout.wasm.as_deref().unwrap_or(&default_wasm);
+                let slice = if let Some(wf) = wasm.func_by_va(function.start) {
+                    let start_idx = analysis
+                        .instructions
+                        .partition_point(|ins| ins.address < wf.va);
+                    let end_idx = analysis
+                        .instructions
+                        .partition_point(|ins| ins.address < wf.va.saturating_add(wf.size));
+                    if end_idx > start_idx {
+                        &analysis.instructions[start_idx..end_idx]
+                    } else {
+                        &body.instructions[..]
+                    }
+                } else {
+                    &body.instructions[..]
+                };
+                zeus_ir::lift_wasm_function(&function.name, function.start, slice, wasm)
+            } else {
+                lift_blocks(
+                    &function.name,
+                    analysis.layout.architecture,
+                    &body.graph.native_blocks(&body.instructions),
+                )
+            };
             let evidence = dispatch::resolve(&tables, function, &mut code, receiver, None);
             graph.virtual_calls.extend(evidence.virtual_calls);
             receivers.extend(evidence.receivers);

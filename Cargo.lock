@@ -6898,9 +6898,11 @@ dependencies = [
 name = "zeus-sleigh"
 version = "0.2.0"
 dependencies = [
+ "lz4_flex",
  "roxmltree",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "zeus-core",
 ]
 

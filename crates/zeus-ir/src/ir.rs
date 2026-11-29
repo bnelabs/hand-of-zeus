@@ -178,6 +178,8 @@ pub enum Op {
     UAddCarry,
     /// Insert a fixed-width slice at a bit offset into the old output value.
     InsertBits,
+    /// User-defined SLEIGH p-code op or runtime intrinsic (`note` carries `"pcodeop:<name>"`).
+    CallOther,
     Vector(crate::simd::VectorOp),
 }
 
@@ -225,6 +227,7 @@ impl Op {
                     | Self::CBranch
                     | Self::BranchInd
                     | Self::Return
+                    | Self::CallOther
                     | Self::X86Divide { .. }
                     | Self::X86InvalidOpcode
                     | Self::X86Breakpoint

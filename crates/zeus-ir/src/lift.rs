@@ -1,11 +1,12 @@
 mod arm64_flags;
+mod ext;
 mod vector;
 mod x86_flags;
 
 use crate::frame::{Frame, NativeBlock, intel_base, registers};
 use crate::ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
 use crate::ssa::compute_rpo;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zeus_arch::decode::{
     Flow, Instruction, immediate, signed_immediate as signed_imm, split_operands,
 };
@@ -83,6 +84,7 @@ fn lift_blocks_internal(
     {
         let mut lifted = Vec::with_capacity(insns.len());
         let mut last_cmp: Option<CmpState> = None;
+        let mut it_queue: VecDeque<VarNode> = VecDeque::new();
         let mut index = 0;
         while index < insns.len() {
             let insn = &insns[index];
@@ -141,6 +143,59 @@ fn lift_blocks_internal(
                 frame = frame.after(architecture, slot);
                 index += 2;
                 continue;
+            }
+            if architecture == Architecture::Thumb {
+                let mnem_low = insn.mnemonic.trim_end_matches(".w");
+                if ext::is_thumb_it_mnemonic(mnem_low) {
+                    let base_cond = insn.operands.trim().to_ascii_lowercase();
+                    let mut seq = 48u64;
+                    let true_var = next_temp(insn.address, &mut seq, 1);
+                    let (cmp_op, lhs, rhs, cmp_note) =
+                        condition_from_suffix(&base_cond, last_cmp.as_ref());
+                    lifted.push(ZirInsn {
+                        address: insn.address,
+                        op: cmp_op,
+                        output: Some(true_var.clone()),
+                        inputs: vec![lhs, rhs],
+                        note: cmp_note,
+                    });
+                    let inv_var = next_temp(insn.address, &mut seq, 1);
+                    lifted.push(ZirInsn {
+                        address: insn.address,
+                        op: Op::Eq,
+                        output: Some(inv_var.clone()),
+                        inputs: vec![true_var.clone(), VarNode::constant(0, 1)],
+                        note: None,
+                    });
+                    it_queue.push_back(true_var.clone());
+                    for &b in &mnem_low.as_bytes()[2..] {
+                        if b == b't' {
+                            it_queue.push_back(true_var.clone());
+                        } else {
+                            it_queue.push_back(inv_var.clone());
+                        }
+                    }
+                    lifted.push(ZirInsn {
+                        address: insn.address,
+                        op: Op::Nop,
+                        output: None,
+                        inputs: Vec::new(),
+                        note: Some("it_block".into()),
+                    });
+                    frame = frame.after(architecture, insn);
+                    index += 1;
+                    continue;
+                }
+                if let Some(it_cond) = it_queue.pop_front() {
+                    let mut it_cmp = last_cmp.clone();
+                    let mut inner = Vec::new();
+                    lift_instruction(architecture, insn, &mut it_cmp, frame, &mut inner);
+                    let mut seq = 48u64;
+                    ext::emit_thumb_predicated(insn.address, it_cond, inner, &mut seq, &mut lifted);
+                    frame = frame.after(architecture, insn);
+                    index += 1;
+                    continue;
+                }
             }
             let output = if x86 { &mut native_ops } else { &mut lifted };
             lift_instruction(architecture, insn, &mut last_cmp, frame, output);
@@ -268,9 +323,22 @@ fn split_sleigh_local_blocks(blocks: &mut Vec<ZirBlock>) {
     }
 
     for (orig_id, chunk_ids) in block_chunks.iter().enumerate() {
+        let mut consumed_targets = Vec::new();
         for (pos, &bid) in chunk_ids.iter().enumerate() {
             let next_bid = chunk_ids.get(pos + 1).copied();
             let mut new_succs = Vec::new();
+            let remaining_orig = || -> Vec<usize> {
+                let filtered: Vec<usize> = orig_succs[orig_id]
+                    .iter()
+                    .copied()
+                    .filter(|s| !consumed_targets.contains(s))
+                    .collect();
+                if filtered.is_empty() {
+                    orig_succs[orig_id].clone()
+                } else {
+                    filtered
+                }
+            };
             if let Some(last) = blocks[bid].insns.last_mut() {
                 if let Some(key) = parse_sleigh_marker(last.note.as_deref(), "__sleigh_lbr:") {
                     last.note = None;
@@ -285,7 +353,7 @@ fn split_sleigh_local_blocks(blocks: &mut Vec<ZirBlock>) {
                     if let Some(nb) = next_bid {
                         new_succs.push(nb);
                     } else {
-                        new_succs.extend(orig_succs[orig_id].iter().copied());
+                        new_succs.extend(remaining_orig());
                     }
                     if let Some(&(t_bid, t_addr)) = label_map.get(&key) {
                         if last.inputs.len() >= 2 {
@@ -295,15 +363,32 @@ fn split_sleigh_local_blocks(blocks: &mut Vec<ZirBlock>) {
                             new_succs.push(t_bid);
                         }
                     }
+                } else if last.op == Op::Branch && last.note.is_none() {
+                    let target_addr = last.inputs.first().map(|v| v.offset);
+                    if let Some(addr) = target_addr
+                        && let Some(&t_bid) = orig_succs[orig_id]
+                            .iter()
+                            .find(|&&s| blocks[s].start_address == addr)
+                    {
+                        consumed_targets.push(t_bid);
+                        new_succs.push(t_bid);
+                    } else if let Some(addr) = target_addr
+                        && let Some(t_bid) = blocks.iter().position(|b| b.start_address == addr)
+                    {
+                        consumed_targets.push(t_bid);
+                        new_succs.push(t_bid);
+                    } else {
+                        new_succs.extend(orig_succs[orig_id].iter().copied());
+                    }
                 } else if let Some(nb) = next_bid {
                     new_succs.push(nb);
                 } else {
-                    new_succs.extend(orig_succs[orig_id].iter().copied());
+                    new_succs.extend(remaining_orig());
                 }
             } else if let Some(nb) = next_bid {
                 new_succs.push(nb);
             } else {
-                new_succs.extend(orig_succs[orig_id].iter().copied());
+                new_succs.extend(remaining_orig());
             }
             blocks[bid].successors = new_succs;
         }
@@ -328,7 +413,8 @@ pub fn attach_call_arguments_with_varargs(
     callee_arities: &BTreeMap<u64, usize>,
     vararg_targets: &BTreeSet<u64>,
 ) {
-    if abi_regs.is_empty()
+    if func.architecture == Architecture::Wasm
+        || abi_regs.is_empty()
         || !func
             .blocks
             .iter()
@@ -671,6 +757,9 @@ fn parse_atom(arch: Architecture, text: &str) -> VarNode {
             })
         }
         Architecture::Arm64 => arm64_register_bytes(trimmed),
+        Architecture::RiscV32 | Architecture::RiscV64 => {
+            ext::riscv_reg_bytes(&trimmed.to_ascii_lowercase())
+        }
         _ => None,
     }
     .unwrap_or(w);
@@ -701,6 +790,12 @@ fn parse_fp_atom(arch: Architecture, text: &str, fp_bytes: u16) -> VarNode {
 pub(crate) fn canonical_reg_name(arch: Architecture, reg: &str) -> String {
     let lower = reg.trim().to_ascii_lowercase();
     match arch {
+        Architecture::RiscV32 | Architecture::RiscV64 => {
+            if let Some(canon) = ext::canonical_riscv_reg(&lower) {
+                return canon.into();
+            }
+            lower
+        }
         Architecture::X86 | Architecture::X86_64 => match lower.as_str() {
             "eax" | "ax" | "al" if arch == Architecture::X86_64 => "rax".into(),
             "ebx" | "bx" | "bl" if arch == Architecture::X86_64 => "rbx".into(),
@@ -1150,21 +1245,64 @@ fn lift_native_with_delay_slot(
                 inputs: vec![lhs, rhs],
                 note: cmp_note,
             });
-            lift_instruction(arch, slot, last_cmp, frame, out);
+            let is_mips_likely = matches!(arch, Architecture::Mips32 | Architecture::Mips64)
+                && matches!(
+                    mnem,
+                    "beql" | "bnel" | "blezl" | "bgtzl" | "bltzl" | "bgezl"
+                );
             let target_node = VarNode::constant(insn.target.unwrap_or(addr), w);
-            out.push(ZirInsn {
-                address: addr,
-                op: Op::CBranch,
-                output: None,
-                inputs: vec![cond_var, target_node],
-                note: None,
-            });
+            if is_mips_likely {
+                let not_cond = VarNode::temp((addr << 6).wrapping_add(62), 1);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Eq,
+                    output: Some(not_cond.clone()),
+                    inputs: vec![cond_var, VarNode::constant(0, 1)],
+                    note: None,
+                });
+                let key = (addr << 16) ^ 0x4D11;
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CBranch,
+                    output: None,
+                    inputs: vec![not_cond, VarNode::constant(key, 8)],
+                    note: Some(format!("__sleigh_lcbr:{key}")),
+                });
+                lift_instruction(arch, slot, last_cmp, frame, out);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Branch,
+                    output: None,
+                    inputs: vec![target_node],
+                    note: None,
+                });
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Nop,
+                    output: None,
+                    inputs: Vec::new(),
+                    note: Some(format!("__sleigh_label:{key}")),
+                });
+            } else {
+                lift_instruction(arch, slot, last_cmp, frame, out);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CBranch,
+                    output: None,
+                    inputs: vec![cond_var, target_node],
+                    note: None,
+                });
+            }
         }
         Flow::Call | Flow::Jump => {
             let mut pre_seq = 60u64;
             let saved_indirect = if insn.target.is_none() {
-                let raw_target = ops
-                    .first()
+                let target_op = if insn.flow == Flow::Call && ops.len() >= 2 {
+                    ops.last().copied()
+                } else {
+                    ops.first().copied()
+                };
+                let raw_target = target_op
                     .map(|op| {
                         eval_operand(
                             arch,
@@ -1194,6 +1332,25 @@ fn lift_native_with_delay_slot(
             } else {
                 None
             };
+            if insn.flow == Flow::Call
+                && matches!(arch, Architecture::Mips32 | Architecture::Mips64)
+            {
+                let link_reg = if mnem == "jalr" && ops.len() >= 2 {
+                    parse_atom(arch, ops[0])
+                } else {
+                    VarNode::reg("$ra", w)
+                };
+                let ret_pc = addr
+                    .wrapping_add(u64::from(insn.size))
+                    .wrapping_add(u64::from(slot.size));
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(link_reg),
+                    inputs: vec![VarNode::constant(ret_pc, w)],
+                    note: None,
+                });
+            }
             lift_instruction(arch, slot, last_cmp, frame, out);
             match (insn.flow, insn.target, saved_indirect) {
                 (Flow::Call, Some(target), _) => out.push(ZirInsn {
@@ -1691,7 +1848,7 @@ fn lift_instruction(
                 note: None,
             });
         }
-        "mult" | "multu" if ops.len() >= 2 => {
+        "mult" | "multu" | "dmult" | "dmultu" if ops.len() >= 2 => {
             let lhs = eval_operand(
                 arch,
                 addr,
@@ -1712,7 +1869,11 @@ fn lift_instruction(
                 frame,
                 out,
             );
-            let ext_op = if mnem == "mult" { Op::SExt } else { Op::ZExt };
+            let ext_op = if mnem.ends_with('u') {
+                Op::ZExt
+            } else {
+                Op::SExt
+            };
             let l64 = next_temp(addr, &mut seq, 8);
             let r64 = next_temp(addr, &mut seq, 8);
             let prod = next_temp(addr, &mut seq, 8);
@@ -1760,7 +1921,7 @@ fn lift_instruction(
                 note: None,
             });
         }
-        "div" | "divu"
+        "div" | "divu" | "ddiv" | "ddivu"
             if matches!(arch, Architecture::Mips32 | Architecture::Mips64) && ops.len() >= 2 =>
         {
             let lhs = eval_operand(
@@ -1783,10 +1944,10 @@ fn lift_instruction(
                 frame,
                 out,
             );
-            let (qop, rop) = if mnem == "div" {
-                (Op::SDiv, Op::SRem)
-            } else {
+            let (qop, rop) = if mnem.ends_with('u') {
                 (Op::UDiv, Op::URem)
+            } else {
+                (Op::SDiv, Op::SRem)
             };
             out.push(ZirInsn {
                 address: addr,
@@ -2066,7 +2227,7 @@ fn lift_instruction(
         }
         "ldr" | "ldrb" | "ldrh" | "ldur" | "ldurb" | "ldurh" | "ldrsw" | "ldursw" | "ldrsb"
         | "ldursb" | "ldrsh" | "ldursh" | "ldar" | "ldarb" | "ldarh" | "ldxr" | "ldaxr" | "lw"
-        | "ld" | "lwu" | "lh" | "lb" | "lbu" | "lhu"
+        | "ld" | "lwu" | "lh" | "lb" | "lbu" | "lhu" | "c.lw" | "c.ld"
             if ops.len() >= 2 =>
         {
             let dst = parse_atom(arch, ops[0]);
@@ -2075,8 +2236,9 @@ fn lift_instruction(
                 "ldrsb" | "ldursb" | "lb" => (1, true),
                 "ldrh" | "ldurh" | "ldarh" | "lhu" => (2, false),
                 "ldrsh" | "ldursh" | "lh" => (2, true),
-                "ldrsw" | "ldursw" | "lw" => (4, true),
+                "ldrsw" | "ldursw" | "lw" | "c.lw" => (4, true),
                 "lwu" => (4, false),
+                "c.ld" => (8, false),
                 _ => (dst.size, false),
             };
             let (addr_node, pre) =
@@ -2088,7 +2250,7 @@ fn lift_instruction(
             emit_post_index(arch, addr, ops[1], ops.get(2).copied(), out);
         }
         "str" | "strb" | "strh" | "stur" | "sturb" | "sturh" | "stlr" | "stlrb" | "stlrh"
-        | "sw" | "sd" | "sh" | "sb"
+        | "sw" | "sd" | "sh" | "sb" | "c.sw" | "c.sd"
             if ops.len() >= 2 =>
         {
             let mut val = parse_atom(arch, ops[0]);
@@ -2096,8 +2258,10 @@ fn lift_instruction(
                 val.size = 1;
             } else if matches!(mnem, "strh" | "sturh" | "stlrh" | "sh") {
                 val.size = 2;
-            } else if mnem == "sw" {
+            } else if matches!(mnem, "sw" | "c.sw") {
                 val.size = 4;
+            } else if mnem == "c.sd" {
+                val.size = 8;
             }
             let (addr_node, pre) =
                 mem_expr_ir(arch, addr, &mut seq, ops[1], insn.data_target, frame, out);
@@ -2923,19 +3087,20 @@ fn lift_instruction(
             arm64_flags::lift_shift(mnem, &ops, addr, &mut seq, out);
         }
         "add" | "adds" | "addi" | "addiu" | "addu" | "daddiu" | "daddu" | "addw" | "addiw"
-        | "c.addi" | "c.add" | "sub" | "subu" | "dsubu" | "subw" | "c.sub" | "mul" | "imul"
-        | "sdiv" | "udiv" | "rem" | "remu" | "and" | "ands" | "andi" | "or" | "orr" | "orrs"
-        | "ori" | "xor" | "eor" | "eors" | "xori" | "xorps" | "xorpd" | "pxor" | "shl" | "lsl"
-        | "sll" | "slli" | "shr" | "lsr" | "srl" | "srli" | "sar" | "asr" | "sra" | "srai"
-        | "fadd" | "fsub" | "fmul" | "fdiv" | "addss" | "addsd" | "subss" | "subsd" | "mulss"
-        | "mulsd" | "divss" | "divsd"
+        | "c.addi" | "c.add" | "sub" | "subu" | "dsubu" | "subw" | "c.sub" | "mul" | "muls"
+        | "imul" | "sdiv" | "udiv" | "rem" | "remu" | "and" | "ands" | "andi" | "c.and"
+        | "c.andi" | "or" | "orr" | "orrs" | "ori" | "c.or" | "xor" | "eor" | "eors" | "xori"
+        | "c.xor" | "xorps" | "xorpd" | "pxor" | "shl" | "lsl" | "lsls" | "sll" | "slli"
+        | "c.slli" | "shr" | "lsr" | "lsrs" | "srl" | "srli" | "c.srli" | "sar" | "asr"
+        | "asrs" | "sra" | "srai" | "c.srai" | "fadd" | "fsub" | "fmul" | "fdiv" | "addss"
+        | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd"
             if ops.len() >= 2 =>
         {
             let op = match mnem {
                 "add" | "adds" | "addi" | "addiu" | "addu" | "daddiu" | "daddu" | "addw"
                 | "addiw" | "c.addi" | "c.add" => Op::Add,
                 "sub" | "subu" | "dsubu" | "subw" | "c.sub" => Op::Sub,
-                "mul" | "imul" => Op::Mul,
+                "mul" | "muls" | "imul" => Op::Mul,
                 "sdiv" => Op::SDiv,
                 "udiv" => Op::UDiv,
                 "fadd" | "addss" | "addsd" => Op::FAdd,
@@ -2944,11 +3109,11 @@ fn lift_instruction(
                 "fdiv" | "divss" | "divsd" => Op::FDiv,
                 "rem" => Op::SRem,
                 "remu" => Op::URem,
-                "and" | "ands" | "andi" => Op::And,
-                "or" | "orr" | "orrs" | "ori" => Op::Or,
-                "xor" | "eor" | "eors" | "xori" | "xorps" | "xorpd" | "pxor" => Op::Xor,
-                "shl" | "lsl" | "sll" | "slli" => Op::Shl,
-                "shr" | "lsr" | "srl" | "srli" => Op::LShr,
+                "and" | "ands" | "andi" | "c.and" | "c.andi" => Op::And,
+                "or" | "orr" | "orrs" | "ori" | "c.or" => Op::Or,
+                "xor" | "eor" | "eors" | "xori" | "c.xor" | "xorps" | "xorpd" | "pxor" => Op::Xor,
+                "shl" | "lsl" | "lsls" | "sll" | "slli" | "c.slli" => Op::Shl,
+                "shr" | "lsr" | "lsrs" | "srl" | "srli" | "c.srli" => Op::LShr,
                 _ => Op::AShr,
             };
             let mut dst = parse_atom(arch, ops[0]);
@@ -3150,7 +3315,11 @@ fn lift_instruction(
             });
             let x86_flag_update = matches!(arch, Architecture::X86 | Architecture::X86_64)
                 && matches!(mnem, "add" | "sub" | "and" | "or" | "xor");
-            if matches!(mnem, "adds" | "ands" | "orrs" | "eors") || x86_flag_update {
+            if matches!(
+                mnem,
+                "adds" | "ands" | "orrs" | "eors" | "lsls" | "lsrs" | "asrs" | "muls"
+            ) || x86_flag_update
+            {
                 *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
             }
         }
@@ -3244,7 +3413,33 @@ fn lift_instruction(
                 *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
             }
         }
-        _ => out.push(unimplemented(insn)),
+        _ => {
+            if ext::try_lift_arch_ext(arch, insn, mnem, &ops, &mut seq, frame, out) {
+                return;
+            }
+            if matches!(arch, Architecture::Thumb | Architecture::Arm)
+                && let Some((base_mnem, cond_suf)) = ext::parse_arm_cond_suffix(mnem)
+            {
+                let mut inner_insn = insn.clone();
+                inner_insn.mnemonic = base_mnem.to_string();
+                let mut inner_cmp = last_cmp.clone();
+                let mut inner_ops = Vec::new();
+                lift_instruction(arch, &inner_insn, &mut inner_cmp, frame, &mut inner_ops);
+                let cond_var = next_temp(addr, &mut seq, 1);
+                let (cmp_op, lhs, rhs, cmp_note) =
+                    condition_from_suffix(cond_suf, last_cmp.as_ref());
+                out.push(ZirInsn {
+                    address: addr,
+                    op: cmp_op,
+                    output: Some(cond_var.clone()),
+                    inputs: vec![lhs, rhs],
+                    note: cmp_note,
+                });
+                ext::emit_thumb_predicated(addr, cond_var, inner_ops, &mut seq, out);
+                return;
+            }
+            out.push(unimplemented(insn));
+        }
     }
 }
 

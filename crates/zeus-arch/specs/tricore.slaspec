@@ -6,8 +6,9 @@ define space register type=register_space size=4;
 define register offset=0x00 size=4 [
     d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15
     a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15
-    psw
+    psw pcxi fcx lcx
 ];
+define pcodeop [ tricore_svlcx tricore_rslcx tricore_save_upper tricore_restore_upper ];
 
 # 16-bit instructions have bit 0 == 0
 define token op16(16)
@@ -31,11 +32,17 @@ define token op32(32)
     f_c = (28,31)
     f_op2_8 = (20,27)
     f_op2_7 = (21,27)
+    f_op2_6 = (22,27)
     f_op2_4 = (28,31)
     f_imm16 = (12,27) hex
     f_simm16 = (12,27) signed hex
     f_off10lo = (16,21)
     f_off10hi = (28,31)
+    f_bol_lo = (22,27)
+    f_bol_mid = (16,21)
+    f_bol_hi = (28,31)
+    f_pos = (16,20)
+    f_width = (23,27)
     f_disp24 = (8,31) signed hex
     f_disp15 = (16,30) signed hex
     f_op_b1 = (31,31)
@@ -60,7 +67,7 @@ attach variables [ sa_a sa_b fa_a fa_b fa_c ] [
 
 # 16-bit Core
 :nop is w16=0x0000 { }
-:ret is w16=0x9000 { return [d2]; }
+:ret is w16=0x9000 { tricore_restore_upper(); return [d2]; }
 
 :mov s_a, "#"s_c4 is op16_opc=0x82 & s_a & s_c4 { s_a = sext(s_c4:1); }
 :mov s_a, s_b    is op16_opc=0x02 & s_a & s_b  { s_a = s_b; }
@@ -105,10 +112,34 @@ tc_loop16: tgt is s_u4 [ tgt = inst_start + ((s_u4 - 16) * 2); ] { export tgt; }
 :mov.u f_c, "#"f_imm16  is op32_opc=0xBB & f_c & f_a=0 & f_imm16  { f_c = zext(f_imm16:2); }
 :movh f_c, "#"f_imm16   is op32_opc=0x7B & f_c & f_a=0 & f_imm16  { f_c = zext(f_imm16:2) << 16; }
 :movh.a fa_c, "#"f_imm16 is op32_opc=0x91 & fa_c & f_a=0 & f_imm16 { fa_c = zext(f_imm16:2) << 16; }
+:lea fa_a, "["fa_b"]"f_bol_lo is op32_opc=0xC5 & fa_a & fa_b & f_bol_lo & f_bol_mid & f_bol_hi {
+    local off:4 = (f_bol_hi << 12) | (f_bol_mid << 6) | f_bol_lo;
+    if ((off & 0x8000) == 0) goto <pos>;
+    off = off | 0xFFFF0000;
+    <pos>
+    fa_a = fa_b + off;
+}
 :addi f_c, f_a, "#"f_simm16 is op32_opc=0x1B & f_c & f_a & f_simm16 { f_c = f_a + sext(f_simm16:2); }
 :add  f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x00 & f_c & f_a & f_b { f_c = f_a + f_b; }
 :sub  f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x08 & f_c & f_a & f_b { f_c = f_a - f_b; }
 :mul  f_c, f_a, f_b is op32_opc=0x73 & f_op2_8=0x0A & f_c & f_a & f_b { f_c = f_a * f_b; }
+:madd f_c, f_a, f_b, f_d is op32_opc=0x03 & f_op2_4=0x0A & f_c & f_a & f_b & f_d { f_c = f_d + (f_a * f_b); }
+:extr.u f_c, f_a, "#"f_pos", #"f_width is op32_opc=0x37 & f_op2_8=0x00 & f_c & f_a & f_pos & f_width {
+    local mask:4 = (1 << f_width) - 1;
+    f_c = (f_a >> f_pos) & mask;
+}
+:dextr f_c, f_a, f_b, "#"f_pos is op32_opc=0x77 & f_c & f_a & f_b & f_pos {
+    local sh:4 = f_pos;
+    if (sh == 0) goto <zero_sh>;
+    f_c = (f_a << sh) | (f_b >> (32 - sh));
+    goto <done>;
+    <zero_sh>
+    f_c = f_a;
+    <done>
+}
+:svlcx is op32_opc=0x0D & f_op2_6=0x20 { tricore_svlcx(); }
+:rslcx is op32_opc=0x0D & f_op2_6=0x21 { tricore_rslcx(); }
+:ret   is op32_opc=0x0D & f_op2_6=0x08 { tricore_restore_upper(); return [d2]; }
 :and  f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x08 & f_c & f_a & f_b { f_c = f_a & f_b; }
 :or   f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x0A & f_c & f_a & f_b { f_c = f_a | f_b; }
 :xor  f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x0C & f_c & f_a & f_b { f_c = f_a ^ f_b; }
@@ -131,7 +162,7 @@ tc_loop16: tgt is s_u4 [ tgt = inst_start + ((s_u4 - 16) * 2); ] { export tgt; }
 tc_j32: tgt is f_disp24 [ tgt = inst_start + (f_disp24 * 2); ] { export tgt; }
 tc_b32: tgt is f_disp15 [ tgt = inst_start + (f_disp15 * 2); ] { export tgt; }
 :j tc_j32    is op32_opc=0x1D & tc_j32 { goto tc_j32; }
-:call tc_j32 is op32_opc=0x6D & tc_j32 { a11 = inst_next; call tc_j32; }
+:call tc_j32 is op32_opc=0x6D & tc_j32 { tricore_save_upper(); a11 = inst_next; call tc_j32; }
 :jeq f_a, f_b, tc_b32 is op32_opc=0x5F & f_op_b1=0 & f_a & f_b & tc_b32 { if (f_a == f_b) goto tc_b32; }
 :jne f_a, f_b, tc_b32 is op32_opc=0x5F & f_op_b1=1 & f_a & f_b & tc_b32 { if (f_a != f_b) goto tc_b32; }
 :jlt f_a, f_b, tc_b32 is op32_opc=0xDF & f_op_b1=0 & f_a & f_b & tc_b32 { if (f_a s< f_b) goto tc_b32; }

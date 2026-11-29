@@ -957,6 +957,10 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
             return Err("Truncated ELF program table.".into());
         }
     }
+    let mut saw_thumb_map = false;
+    let mut saw_arm_map = false;
+    let mut thumb_funcs = 0usize;
+    let mut arm_funcs = 0usize;
     for index in 1..count {
         let section = get_section(index).unwrap();
         let kind = section.u32(4).unwrap();
@@ -1027,6 +1031,13 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
             if label.is_empty() {
                 continue;
             }
+            if architecture == Architecture::Arm {
+                if label == "$t" || label.starts_with("$t.") {
+                    saw_thumb_map = true;
+                } else if label == "$a" || label.starts_with("$a.") {
+                    saw_arm_map = true;
+                }
+            }
             let info = record.data[if wide { 4 } else { 12 }];
             let section_index = record.u16(if wide { 6 } else { 14 }).unwrap() as usize;
             let value = record.word(if wide { 8 } else { 4 }, wide).unwrap();
@@ -1037,6 +1048,16 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
                 (_, 1) => SymbolKind::Data,
                 _ => continue,
             };
+            if architecture == Architecture::Arm
+                && symbol_kind == SymbolKind::Function
+                && section_index != 0
+            {
+                if (value & 1) == 1 {
+                    thumb_funcs += 1;
+                } else if value != 0 {
+                    arm_funcs += 1;
+                }
+            }
             let address = if symbol_kind == SymbolKind::Import {
                 None
             } else if relocatable {
@@ -1073,6 +1094,12 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
                 });
             }
         }
+    }
+    if architecture == Architecture::Arm
+        && !saw_arm_map
+        && (saw_thumb_map || (entry & 1) == 1 || (thumb_funcs > 0 && arm_funcs == 0))
+    {
+        layout.architecture = Architecture::Thumb;
     }
     if relocatable {
         apply_relocatable_elf_relocs(

@@ -197,6 +197,34 @@ pub fn overview(document: &Document, focus: u64) -> Value {
             "entropy_window_bytes": firmware.report.entropy_window,
             "scan_limited": firmware.report.limited
         })),
+        "wasm_module": layout.wasm.as_deref().map(|wasm| json!({
+            "types": wasm.types.len(),
+            "imports": wasm.imports.iter().map(|imp| json!({
+                "module": imp.module,
+                "name": imp.name,
+                "kind": format!("{:?}", imp.kind).to_lowercase(),
+                "type_idx": imp.type_idx,
+                "va": imp.va.map(|va| format!("0x{va:X}")),
+            })).collect::<Vec<_>>(),
+            "exports": wasm.exports.iter().map(|exp| json!({
+                "name": exp.name,
+                "kind": exp.kind,
+                "index": exp.index,
+            })).collect::<Vec<_>>(),
+            "tables": wasm.tables.iter().enumerate().map(|(i, tbl)| json!({
+                "index": i,
+                "min": tbl.min,
+                "max": tbl.max,
+                "populated_slots": tbl.entries.iter().filter(|e| e.is_some()).count(),
+            })).collect::<Vec<_>>(),
+            "memories": wasm.memories.iter().map(|mem| json!({
+                "min_pages": mem.min_pages,
+                "max_pages": mem.max_pages,
+            })).collect::<Vec<_>>(),
+            "globals": wasm.globals.len(),
+            "functions": wasm.functions.len(),
+            "start_func": wasm.start_func,
+        })),
         "next": if document.artifact.is_some() {
             "Use zeus_artifact to page through the indexed contents."
         } else if document.image_only() {

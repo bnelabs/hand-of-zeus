@@ -118,24 +118,77 @@ pub struct EmuResult {
     pub exception_events_truncated: bool,
     pub written_ranges: Vec<(u64, Vec<u8>)>,
     pub recovered_strings: Vec<(u64, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasi_stdout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasi_exit_code: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_value_returns: Vec<u64>,
 }
 
 pub const DEFAULT_HEAP_BASE: u64 = 0x6000_0000_0000;
 
 pub type CallStub = Arc<dyn Fn(&mut ZirEmulator) -> u64 + Send + Sync>;
 
-/// Lift any recognized function inside an `Analysis` into a `ZirFunction` CFG.
-pub fn lift_analysis_function(analysis: &Analysis, address: u64) -> Result<ZirFunction, String> {
+fn lift_analysis_fn_code(
+    analysis: &Analysis,
+    address: u64,
+    name: &str,
+    max_insns: usize,
+) -> Result<ZirFunction, String> {
+    if analysis.layout.architecture == Architecture::Wasm
+        && let Some(wasm) = analysis.layout.wasm.as_deref()
+        && let Some(wf) = wasm.func_by_va(address)
+    {
+        let start_idx = analysis
+            .instructions
+            .partition_point(|ins| ins.address < wf.va);
+        let end_idx = analysis
+            .instructions
+            .partition_point(|ins| ins.address < wf.va.saturating_add(wf.size));
+        if end_idx > start_idx
+            && analysis.instructions[start_idx..end_idx]
+                .iter()
+                .all(|ins| ins.sleigh.is_none())
+        {
+            return Ok(zeus_ir::lift_wasm_function(
+                name,
+                address,
+                &analysis.instructions[start_idx..end_idx],
+                wasm,
+            ));
+        }
+    }
     let function = analysis
         .function(address)
         .ok_or_else(|| format!("No recognized function at 0x{address:X}."))?;
-    let body = analysis.function_body(function, 24_000)?;
+    let body = analysis.function_body(function, max_insns)?;
+    if analysis.layout.architecture == Architecture::Wasm
+        && body.instructions.iter().all(|ins| ins.sleigh.is_none())
+    {
+        let default_wasm = zeus_core::arch::WasmModuleInfo::default();
+        let wasm = analysis.layout.wasm.as_deref().unwrap_or(&default_wasm);
+        return Ok(zeus_ir::lift_wasm_function(
+            name,
+            address,
+            &body.instructions,
+            wasm,
+        ));
+    }
     let blocks = body.graph.native_blocks(&body.instructions);
     Ok(lift_blocks(
         &function.name,
         analysis.layout.architecture,
         &blocks,
     ))
+}
+
+/// Lift any recognized function inside an `Analysis` into a `ZirFunction` CFG.
+pub fn lift_analysis_function(analysis: &Analysis, address: u64) -> Result<ZirFunction, String> {
+    let function = analysis
+        .function(address)
+        .ok_or_else(|| format!("No recognized function at 0x{address:X}."))?;
+    lift_analysis_fn_code(analysis, address, &function.name, 24_000)
 }
 
 struct LoadedFunction {
@@ -153,10 +206,18 @@ impl LoadedFunction {
         track_call_sites: bool,
         epoch: u64,
     ) -> Result<Self, String> {
-        let graph = zeus_analysis::analysis::Graph::from_rows(instructions, &[], 0, 3_000)
-            .map_err(str::to_owned)?;
-        let blocks = graph.native_blocks(instructions);
-        let code = lift_blocks(name, architecture, &blocks);
+        let code = if architecture == Architecture::Wasm
+            && instructions.iter().all(|ins| ins.sleigh.is_none())
+        {
+            let default_wasm = zeus_core::arch::WasmModuleInfo::default();
+            let entry = instructions.first().map_or(0, |i| i.address);
+            zeus_ir::lift_wasm_function(name, entry, instructions, &default_wasm)
+        } else {
+            let graph = zeus_analysis::analysis::Graph::from_rows(instructions, &[], 0, 3_000)
+                .map_err(str::to_owned)?;
+            let blocks = graph.native_blocks(instructions);
+            lift_blocks(name, architecture, &blocks)
+        };
         let blocks = code
             .blocks
             .iter()
@@ -203,8 +264,31 @@ impl LoadedFunction {
         } else {
             return Err(format!("No recognized function at 0x{address:X}."));
         };
-        let blocks = body.graph.native_blocks(&body.instructions);
-        let code = lift_blocks(name, analysis.layout.architecture, &blocks);
+        let code = if analysis.layout.architecture == Architecture::Wasm
+            && body.instructions.iter().all(|ins| ins.sleigh.is_none())
+        {
+            let default_wasm = zeus_core::arch::WasmModuleInfo::default();
+            let wasm = analysis.layout.wasm.as_deref().unwrap_or(&default_wasm);
+            if let Some(wf) = wasm.func_by_va(address) {
+                let start_idx = analysis
+                    .instructions
+                    .partition_point(|ins| ins.address < wf.va);
+                let end_idx = analysis
+                    .instructions
+                    .partition_point(|ins| ins.address < wf.va.saturating_add(wf.size));
+                let slice = if end_idx > start_idx {
+                    &analysis.instructions[start_idx..end_idx]
+                } else {
+                    &body.instructions[..]
+                };
+                zeus_ir::lift_wasm_function(name, address, slice, wasm)
+            } else {
+                zeus_ir::lift_wasm_function(name, address, &body.instructions, wasm)
+            }
+        } else {
+            let blocks = body.graph.native_blocks(&body.instructions);
+            lift_blocks(name, analysis.layout.architecture, &blocks)
+        };
         let blocks = code
             .blocks
             .iter()
@@ -311,6 +395,7 @@ struct CallFrame {
     caller_sp: Option<u64>,
     windows: Option<windows_seh::Registers>,
     posix_saved: Option<posix_runtime::SavedRegs>,
+    saved_wasm_locals: BTreeMap<String, u64>,
 }
 
 enum ReturnDestination {
@@ -335,6 +420,9 @@ impl CallFrame {
         emu.temp_high_halves = std::mem::take(&mut self.saved_temp_high_halves);
         emu.temp_upper_lanes = std::mem::take(&mut self.saved_temp_upper_lanes);
         emu.entry_sp = self.entry_sp;
+        if !self.saved_wasm_locals.is_empty() {
+            emu.restore_wasm_locals(std::mem::take(&mut self.saved_wasm_locals));
+        }
     }
 
     fn unwind_to(emu: &mut ZirEmulator, callers: &mut Vec<Self>, depth: usize) {
@@ -363,6 +451,22 @@ pub struct ZirEmulator {
     register_upper_lanes: BTreeMap<String, [u64; 6]>,
     temp_upper_lanes: BTreeMap<u64, [u64; 6]>,
     pub sve_vl_bytes: u16,
+    rv_vl: Option<u64>,
+    rv_sew_bytes: u16,
+    rv_lmul_x8: u16,
+    rv_reservation: Option<u64>,
+    xtensa_win_stack: Vec<(u8, [u64; 16], u64)>,
+    xtensa_last_retw: Option<(u8, u64)>,
+    tricore_csa_upper: Vec<[u64; 16]>,
+    tricore_csa_lower: Vec<[u64; 16]>,
+    wasm_module: Option<zeus_core::arch::WasmModuleInfo>,
+    wasm_globals: Vec<u64>,
+    wasm_memory_pages: u32,
+    wasm_memory_max_pages: Option<u32>,
+    wasi_stdout: Vec<u8>,
+    wasi_args: Vec<String>,
+    wasi_exit_code: Option<u32>,
+    wasm_multi_returns: Vec<u64>,
     windows_funclet_depth: usize,
     x86_trap_flag: bool,
     x86_resume_flag: bool,
@@ -462,6 +566,22 @@ impl ZirEmulator {
             register_upper_lanes: BTreeMap::new(),
             temp_upper_lanes: BTreeMap::new(),
             sve_vl_bytes: 32,
+            rv_vl: None,
+            rv_sew_bytes: 4,
+            rv_lmul_x8: 8,
+            rv_reservation: None,
+            xtensa_win_stack: Vec::new(),
+            xtensa_last_retw: None,
+            tricore_csa_upper: Vec::new(),
+            tricore_csa_lower: Vec::new(),
+            wasm_module: None,
+            wasm_globals: Vec::new(),
+            wasm_memory_pages: 1,
+            wasm_memory_max_pages: None,
+            wasi_stdout: Vec::new(),
+            wasi_args: vec!["program.wasm".to_owned()],
+            wasi_exit_code: None,
+            wasm_multi_returns: Vec::new(),
             windows_funclet_depth: 0,
             x86_trap_flag: false,
             x86_resume_flag: false,
@@ -504,6 +624,162 @@ impl ZirEmulator {
 
     pub(crate) fn reset_frame(&mut self) {
         self.entry_sp = None;
+    }
+
+    fn take_wasm_locals(&mut self) -> BTreeMap<String, u64> {
+        if self.architecture != Architecture::Wasm {
+            return BTreeMap::new();
+        }
+        let keys: Vec<String> = self
+            .cpu
+            .registers
+            .keys()
+            .filter(|k| k.starts_with('l') && k[1..].chars().all(|c| c.is_ascii_digit()))
+            .cloned()
+            .collect();
+        let mut saved = BTreeMap::new();
+        for k in keys {
+            if let Some(v) = self.cpu.registers.remove(&k) {
+                saved.insert(k, v);
+            }
+        }
+        saved
+    }
+
+    fn restore_wasm_locals(&mut self, saved: BTreeMap<String, u64>) {
+        let keys: Vec<String> = self
+            .cpu
+            .registers
+            .keys()
+            .filter(|k| k.starts_with('l') && k[1..].chars().all(|c| c.is_ascii_digit()))
+            .cloned()
+            .collect();
+        for k in keys {
+            self.cpu.registers.remove(&k);
+        }
+        self.cpu.registers.extend(saved);
+    }
+
+    fn wasm_check_bounds(&self, addr: u64, size: usize) -> Result<(), EmuStopReason> {
+        if self.architecture == Architecture::Wasm && self.wasm_module.is_some() {
+            let mem_limit = u64::from(self.wasm_memory_pages).saturating_mul(65_536);
+            let end = addr.checked_add(size as u64);
+            if end.is_none_or(|e| e > mem_limit) {
+                return Err(EmuStopReason::Halted(format!(
+                    "wasm trap: out of bounds memory access at 0x{addr:X} (size {size}, limit 0x{mem_limit:X})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_wasi_import(&mut self, module: &str, name: &str) -> Result<u64, EmuStopReason> {
+        let _ = module;
+        match name {
+            "fd_write" => {
+                let fd = self.get_reg("r0") as u32;
+                let iovs = u64::from(self.get_reg("r1") as u32);
+                let iovs_len = (self.get_reg("r2") as u32).min(1024);
+                let nwritten_ptr = u64::from(self.get_reg("r3") as u32);
+                if fd != 1 && fd != 2 {
+                    return Ok(8); // EBADF
+                }
+                self.wasm_check_bounds(iovs, (iovs_len as usize) * 8)?;
+                self.wasm_check_bounds(nwritten_ptr, 4)?;
+                let mut total = 0u32;
+                for i in 0..iovs_len {
+                    let slot = iovs + u64::from(i) * 8;
+                    let buf_ptr = u64::from(self.read_int(slot, 4) as u32);
+                    let buf_len = self.read_int(slot + 4, 4) as u32;
+                    let blen = buf_len as usize;
+                    self.wasm_check_bounds(buf_ptr, blen)?;
+                    if blen > 0 {
+                        let data = self.read_memory(buf_ptr, blen.min(1024 * 1024));
+                        if self.wasi_stdout.len() < 1024 * 1024 {
+                            self.wasi_stdout.extend_from_slice(&data);
+                        }
+                        total = total.saturating_add(buf_len);
+                    }
+                }
+                self.write_memory(nwritten_ptr, &total.to_le_bytes());
+                Ok(0)
+            }
+            "fd_read" => {
+                let nread_ptr = u64::from(self.get_reg("r3") as u32);
+                self.wasm_check_bounds(nread_ptr, 4)?;
+                self.write_memory(nread_ptr, &0u32.to_le_bytes());
+                Ok(0)
+            }
+            "fd_close" | "fd_fdstat_get" | "fd_prestat_get" | "fd_prestat_dir_name" => Ok(0),
+            "fd_seek" => {
+                let newoff_ptr = u64::from(self.get_reg("r3") as u32);
+                self.wasm_check_bounds(newoff_ptr, 8)?;
+                self.write_memory(newoff_ptr, &0u64.to_le_bytes());
+                Ok(0)
+            }
+            "args_sizes_get" => {
+                let argc_ptr = u64::from(self.get_reg("r0") as u32);
+                let buf_sz_ptr = u64::from(self.get_reg("r1") as u32);
+                self.wasm_check_bounds(argc_ptr, 4)?;
+                self.wasm_check_bounds(buf_sz_ptr, 4)?;
+                let argc = self.wasi_args.len() as u32;
+                let total_sz: u32 = self
+                    .wasi_args
+                    .iter()
+                    .map(|a| (a.len() as u32).saturating_add(1))
+                    .sum();
+                self.write_memory(argc_ptr, &argc.to_le_bytes());
+                self.write_memory(buf_sz_ptr, &total_sz.to_le_bytes());
+                Ok(0)
+            }
+            "args_get" => {
+                let mut argv_ptr = u64::from(self.get_reg("r0") as u32);
+                let mut buf_ptr = u64::from(self.get_reg("r1") as u32);
+                let args = self.wasi_args.clone();
+                for arg in args {
+                    self.wasm_check_bounds(argv_ptr, 4)?;
+                    self.wasm_check_bounds(buf_ptr, arg.len() + 1)?;
+                    self.write_memory(argv_ptr, &(buf_ptr as u32).to_le_bytes());
+                    self.write_memory(buf_ptr, arg.as_bytes());
+                    self.write_memory(buf_ptr + arg.len() as u64, &[0]);
+                    argv_ptr += 4;
+                    buf_ptr += (arg.len() + 1) as u64;
+                }
+                Ok(0)
+            }
+            "environ_sizes_get" => {
+                let c_ptr = u64::from(self.get_reg("r0") as u32);
+                let sz_ptr = u64::from(self.get_reg("r1") as u32);
+                self.wasm_check_bounds(c_ptr, 4)?;
+                self.wasm_check_bounds(sz_ptr, 4)?;
+                self.write_memory(c_ptr, &0u32.to_le_bytes());
+                self.write_memory(sz_ptr, &0u32.to_le_bytes());
+                Ok(0)
+            }
+            "environ_get" => Ok(0),
+            "clock_time_get" => {
+                let time_ptr = u64::from(self.get_reg("r2") as u32);
+                self.wasm_check_bounds(time_ptr, 8)?;
+                self.write_memory(time_ptr, &1_000_000u64.to_le_bytes());
+                Ok(0)
+            }
+            "random_get" => {
+                let buf = u64::from(self.get_reg("r0") as u32);
+                let len = (self.get_reg("r1") as u32).min(65_536) as usize;
+                self.wasm_check_bounds(buf, len)?;
+                let fill: Vec<u8> = (0..len)
+                    .map(|i| ((i.wrapping_mul(17)).wrapping_add(5)) as u8)
+                    .collect();
+                self.write_memory(buf, &fill);
+                Ok(0)
+            }
+            "proc_exit" => {
+                let code = self.get_reg("r0") as u32;
+                self.wasi_exit_code = Some(code);
+                Err(EmuStopReason::Exited(code))
+            }
+            _ => Ok(0),
+        }
     }
 
     fn invalidate_flags(&mut self) {
@@ -1833,6 +2109,1213 @@ impl ZirEmulator {
         Some(StepControl::Next)
     }
 
+    fn ppc_spr_name(raw_spr: u64) -> String {
+        let num = ((raw_spr & 0x1F) << 5) | ((raw_spr >> 5) & 0x1F);
+        match num {
+            1 => "xer".to_owned(),
+            8 => "lr".to_owned(),
+            9 => "ctr".to_owned(),
+            22 => "dec".to_owned(),
+            26 => "srr0".to_owned(),
+            27 => "srr1".to_owned(),
+            63 => "ivpr".to_owned(),
+            268 => "tbl".to_owned(),
+            269 => "tbu".to_owned(),
+            272 => "sprg0".to_owned(),
+            273 => "sprg1".to_owned(),
+            274 => "sprg2".to_owned(),
+            275 => "sprg3".to_owned(),
+            1008 => "hid0".to_owned(),
+            _ => format!("spr_{num}"),
+        }
+    }
+
+    fn vec128_to_bytes(endian: Endian, words: [u64; 8]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        match endian {
+            Endian::Little => {
+                out[0..8].copy_from_slice(&words[0].to_le_bytes());
+                out[8..16].copy_from_slice(&words[1].to_le_bytes());
+            }
+            Endian::Big => {
+                out[0..8].copy_from_slice(&words[0].to_be_bytes());
+                out[8..16].copy_from_slice(&words[1].to_be_bytes());
+            }
+        }
+        out
+    }
+
+    fn bytes_to_vec128(endian: Endian, bytes: [u8; 16]) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let lo: [u8; 8] = bytes[0..8].try_into().expect("8 bytes");
+        let hi: [u8; 8] = bytes[8..16].try_into().expect("8 bytes");
+        match endian {
+            Endian::Little => {
+                out[0] = u64::from_le_bytes(lo);
+                out[1] = u64::from_le_bytes(hi);
+            }
+            Endian::Big => {
+                out[0] = u64::from_be_bytes(lo);
+                out[1] = u64::from_be_bytes(hi);
+            }
+        }
+        out
+    }
+
+    fn rvv_vec_node(node: &VarNode) -> VarNode {
+        let mut wide = node.clone();
+        if wide.space == Space::Register {
+            wide.size = 64;
+        }
+        wide
+    }
+
+    fn rv_vlen_bytes(&self) -> usize {
+        usize::from(self.sve_vl_bytes.clamp(16, 64))
+    }
+
+    fn rv_active_elems(&self, sew_bytes: usize) -> usize {
+        let sew = sew_bytes.max(1);
+        let vlen = self.rv_vlen_bytes();
+        let vlmax = ((vlen * usize::from(self.rv_lmul_x8)) / (sew * 8)).clamp(1, 64 / sew);
+        self.rv_vl
+            .map_or(vlmax, |v| usize::try_from(v).unwrap_or(vlmax))
+            .min(vlmax)
+    }
+
+    fn rv_get_lane(words: &[u64; 8], idx: usize, sew_bytes: usize) -> u64 {
+        let bit_off = idx * sew_bytes * 8;
+        let word = bit_off / 64;
+        if word >= 8 {
+            return 0;
+        }
+        let shift = bit_off % 64;
+        let mask = if sew_bytes >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (sew_bytes * 8)) - 1
+        };
+        (words[word] >> shift) & mask
+    }
+
+    fn rv_set_lane(words: &mut [u64; 8], idx: usize, sew_bytes: usize, val: u64) {
+        let bit_off = idx * sew_bytes * 8;
+        let word = bit_off / 64;
+        if word >= 8 {
+            return;
+        }
+        let shift = bit_off % 64;
+        let mask = if sew_bytes >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (sew_bytes * 8)) - 1
+        };
+        words[word] = (words[word] & !(mask << shift)) | ((val & mask) << shift);
+    }
+
+    fn rv_csr_name(csr: u64) -> String {
+        match csr {
+            0x300 => "mstatus".to_owned(),
+            0x301 => "misa".to_owned(),
+            0x304 => "mie".to_owned(),
+            0x305 => "mtvec".to_owned(),
+            0x340 => "mscratch".to_owned(),
+            0x341 => "mepc".to_owned(),
+            0x342 => "mcause".to_owned(),
+            0x343 => "mtval".to_owned(),
+            0xC00 => "cycle".to_owned(),
+            0xC01 => "time".to_owned(),
+            0xC02 => "instret".to_owned(),
+            0xC20 => "vl".to_owned(),
+            0xC21 => "vtype".to_owned(),
+            0xC22 => "vlenb".to_owned(),
+            _ => format!("csr_{csr}"),
+        }
+    }
+
+    fn exec_callother(&mut self, insn: &ZirInsn) -> StepControl {
+        let op_name = insn
+            .note
+            .as_deref()
+            .and_then(|n| n.strip_prefix("pcodeop:"))
+            .or(insn.note.as_deref())
+            .unwrap_or("pcodeop");
+
+        let write_out = |emu: &mut Self, value: u64| -> StepControl {
+            if let Some(out) = &insn.output
+                && let Err(stop) = emu.try_write_var(out, value)
+            {
+                return StepControl::Stop(stop);
+            }
+            StepControl::Next
+        };
+
+        match op_name {
+            "ppc_mfspr" => {
+                let raw_spr = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let name = Self::ppc_spr_name(raw_spr);
+                let val = self.get_reg(&name);
+                return write_out(self, val);
+            }
+            "ppc_mtspr" => {
+                let raw_spr = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let val = match insn.inputs.get(1) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let name = Self::ppc_spr_name(raw_spr);
+                self.set_reg(&name, val);
+                return StepControl::Next;
+            }
+            "ppc_sc" | "arm_svc" | "sh_trapa" | "rv_ecall" | "rv_ebreak" | "mips_syscall"
+            | "mips_break" | "mips_tlbr" | "mips_tlbwi" | "mips_tlbwr" | "mips_tlbp" => {
+                return StepControl::Next;
+            }
+            "vmx_lvx" => {
+                let ea = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val & !0xFu64,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => return StepControl::Next,
+                };
+                if let Err(stop) = self.check_win_access(ea, 16, windows_seh::WinAccess::Read) {
+                    return StepControl::Stop(stop);
+                }
+                let words = self.read_words_vec(ea, 16);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_vec512(out, words)
+                {
+                    return StepControl::Stop(stop);
+                }
+                return StepControl::Next;
+            }
+            "vmx_stvx" => {
+                let vs_node = match insn.inputs.first() {
+                    Some(n) => n,
+                    None => return StepControl::Next,
+                };
+                let words = match self.try_read_vec512(vs_node) {
+                    Ok(w) => w,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let ea = match insn.inputs.get(1) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val & !0xFu64,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => return StepControl::Next,
+                };
+                if let Err(stop) = self.check_win_access(ea, 16, windows_seh::WinAccess::Write) {
+                    return StepControl::Stop(stop);
+                }
+                self.write_words_vec(ea, 16, &words);
+                return StepControl::Next;
+            }
+            "vmx_vspltisw" => {
+                let simm = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val as i64 as i32 as u32,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let mut out_bytes = [0u8; 16];
+                let lane_bytes = match self.endian {
+                    Endian::Big => simm.to_be_bytes(),
+                    Endian::Little => simm.to_le_bytes(),
+                };
+                for chunk in out_bytes.as_chunks_mut::<4>().0 {
+                    chunk.copy_from_slice(&lane_bytes);
+                }
+                let words = Self::bytes_to_vec128(self.endian, out_bytes);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_vec512(out, words)
+                {
+                    return StepControl::Stop(stop);
+                }
+                return StepControl::Next;
+            }
+            "vmx_vaddubm" | "vmx_vadduwm" | "vmx_vsubuwm" | "vmx_vand" | "vmx_vor" | "vmx_vxor"
+            | "vmx_vperm" => {
+                let Some(in0) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let Some(in1) = insn.inputs.get(1) else {
+                    return StepControl::Next;
+                };
+                let va = match self.try_read_vec512(in0) {
+                    Ok(w) => Self::vec128_to_bytes(self.endian, w),
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let vb = match self.try_read_vec512(in1) {
+                    Ok(w) => Self::vec128_to_bytes(self.endian, w),
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let mut out_bytes = [0u8; 16];
+                match op_name {
+                    "vmx_vaddubm" => {
+                        for i in 0..16 {
+                            out_bytes[i] = va[i].wrapping_add(vb[i]);
+                        }
+                    }
+                    "vmx_vadduwm" | "vmx_vsubuwm" => {
+                        let is_sub = op_name == "vmx_vsubuwm";
+                        for i in (0..16).step_by(4) {
+                            let a_arr: [u8; 4] = va[i..i + 4].try_into().expect("4 bytes");
+                            let b_arr: [u8; 4] = vb[i..i + 4].try_into().expect("4 bytes");
+                            let (a, b) = match self.endian {
+                                Endian::Big => {
+                                    (u32::from_be_bytes(a_arr), u32::from_be_bytes(b_arr))
+                                }
+                                Endian::Little => {
+                                    (u32::from_le_bytes(a_arr), u32::from_le_bytes(b_arr))
+                                }
+                            };
+                            let res = if is_sub {
+                                a.wrapping_sub(b)
+                            } else {
+                                a.wrapping_add(b)
+                            };
+                            let res_bytes = match self.endian {
+                                Endian::Big => res.to_be_bytes(),
+                                Endian::Little => res.to_le_bytes(),
+                            };
+                            out_bytes[i..i + 4].copy_from_slice(&res_bytes);
+                        }
+                    }
+                    "vmx_vand" => {
+                        for i in 0..16 {
+                            out_bytes[i] = va[i] & vb[i];
+                        }
+                    }
+                    "vmx_vor" => {
+                        for i in 0..16 {
+                            out_bytes[i] = va[i] | vb[i];
+                        }
+                    }
+                    "vmx_vxor" => {
+                        for i in 0..16 {
+                            out_bytes[i] = va[i] ^ vb[i];
+                        }
+                    }
+                    "vmx_vperm" => {
+                        let Some(in2) = insn.inputs.get(2) else {
+                            return StepControl::Next;
+                        };
+                        let vc = match self.try_read_vec512(in2) {
+                            Ok(w) => Self::vec128_to_bytes(self.endian, w),
+                            Err(stop) => return StepControl::Stop(stop),
+                        };
+                        let mut cat = [0u8; 32];
+                        cat[0..16].copy_from_slice(&va);
+                        cat[16..32].copy_from_slice(&vb);
+                        for i in 0..16 {
+                            out_bytes[i] = cat[(vc[i] & 0x1F) as usize];
+                        }
+                    }
+                    _ => {}
+                }
+                let words = Self::bytes_to_vec128(self.endian, out_bytes);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_vec512(out, words)
+                {
+                    return StepControl::Stop(stop);
+                }
+                return StepControl::Next;
+            }
+            "mips_clz" | "mips_clo" => {
+                let x = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val as u32,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let count = if op_name == "mips_clz" {
+                    x.leading_zeros()
+                } else {
+                    x.leading_ones()
+                };
+                return write_out(self, u64::from(count));
+            }
+            "rv_mulhsu" => {
+                let a = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let b = match insn.inputs.get(1) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let prod = ((a as i64 as i128).wrapping_mul(u128::from(b) as i128) >> 64) as u64;
+                return write_out(self, prod);
+            }
+            "rv_lr_w" | "rv_lr_d" => {
+                let ptr = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => return StepControl::Next,
+                };
+                let bytes = if op_name == "rv_lr_w" { 4 } else { 8 };
+                if let Err(stop) = self.check_win_access(ptr, bytes, windows_seh::WinAccess::Read) {
+                    return StepControl::Stop(stop);
+                }
+                self.rv_reservation = Some(ptr);
+                let raw = self.read_int(ptr, bytes as u16);
+                let val = if bytes == 4 {
+                    raw as i32 as i64 as u64
+                } else {
+                    raw
+                };
+                return write_out(self, val);
+            }
+            "rv_sc_w" | "rv_sc_d" => {
+                let ptr = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => return StepControl::Next,
+                };
+                let val = match insn.inputs.get(1) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let bytes = if op_name == "rv_sc_w" { 4 } else { 8 };
+                let ok = self.rv_reservation == Some(ptr);
+                self.rv_reservation = None;
+                if ok {
+                    if let Err(stop) =
+                        self.check_win_access(ptr, bytes, windows_seh::WinAccess::Write)
+                    {
+                        return StepControl::Stop(stop);
+                    }
+                    self.write_int(ptr, val, bytes as u16);
+                    return write_out(self, 0);
+                }
+                return write_out(self, 1);
+            }
+            s if s.starts_with("rv_amo") => {
+                let is_word = s.ends_with("_w");
+                let bytes = if is_word { 4 } else { 8 };
+                let ptr = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => return StepControl::Next,
+                };
+                let rhs = match insn.inputs.get(1) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                if let Err(stop) = self.check_win_access(ptr, bytes, windows_seh::WinAccess::Read) {
+                    return StepControl::Stop(stop);
+                }
+                if let Err(stop) = self.check_win_access(ptr, bytes, windows_seh::WinAccess::Write)
+                {
+                    return StepControl::Stop(stop);
+                }
+                let raw_old = self.read_int(ptr, bytes as u16);
+                let old_sext = if is_word {
+                    raw_old as i32 as i64 as u64
+                } else {
+                    raw_old
+                };
+                let rhs_sext = if is_word {
+                    rhs as i32 as i64 as u64
+                } else {
+                    rhs
+                };
+                let new_val = if s.starts_with("rv_amoswap") {
+                    rhs
+                } else if s.starts_with("rv_amoadd") {
+                    old_sext.wrapping_add(rhs_sext)
+                } else if s.starts_with("rv_amoxor") {
+                    old_sext ^ rhs_sext
+                } else if s.starts_with("rv_amoand") {
+                    old_sext & rhs_sext
+                } else if s.starts_with("rv_amoor") {
+                    old_sext | rhs_sext
+                } else if s.starts_with("rv_amominu") {
+                    if is_word {
+                        u64::from((raw_old as u32).min(rhs as u32))
+                    } else {
+                        raw_old.min(rhs)
+                    }
+                } else if s.starts_with("rv_amomaxu") {
+                    if is_word {
+                        u64::from((raw_old as u32).max(rhs as u32))
+                    } else {
+                        raw_old.max(rhs)
+                    }
+                } else if s.starts_with("rv_amomin") {
+                    if is_word {
+                        ((raw_old as i32).min(rhs as i32)) as i64 as u64
+                    } else {
+                        (old_sext as i64).min(rhs_sext as i64) as u64
+                    }
+                } else if s.starts_with("rv_amomax") {
+                    if is_word {
+                        ((raw_old as i32).max(rhs as i32)) as i64 as u64
+                    } else {
+                        (old_sext as i64).max(rhs_sext as i64) as u64
+                    }
+                } else {
+                    rhs
+                };
+                self.write_int(ptr, new_val, bytes as u16);
+                return write_out(self, old_sext);
+            }
+            "rv_fcvt_s_d" => {
+                let raw = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let f = f64::from_bits(raw) as f32;
+                return write_out(self, u64::from(f.to_bits()));
+            }
+            "rv_fcvt_d_s" => {
+                let raw = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val as u32,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let d = f64::from(f32::from_bits(raw));
+                return write_out(self, d.to_bits());
+            }
+            "rv_csrrw" | "rv_csrrs" | "rv_csrrc" | "rv_csrrwi" | "rv_csrrsi" | "rv_csrrci" => {
+                let csr_id = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let src = match insn.inputs.get(1) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let name = Self::rv_csr_name(csr_id);
+                let old = match csr_id {
+                    0xC20 => self.rv_vl.unwrap_or(0),
+                    0xC22 => (self.rv_vlen_bytes() / 8) as u64,
+                    _ => self.get_reg(&name),
+                };
+                let next = if op_name.starts_with("rv_csrrw") {
+                    Some(src)
+                } else if op_name.starts_with("rv_csrrs") {
+                    (src != 0).then_some(old | src)
+                } else {
+                    (src != 0).then_some(old & !src)
+                };
+                if let Some(v) = next {
+                    self.set_reg(&name, v);
+                }
+                return write_out(self, old);
+            }
+            "rvv_vsetvli" | "rvv_vsetivli" | "rvv_vsetvl" => {
+                let avl = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let (sew, lmul_x8) = if op_name == "rvv_vsetvl" {
+                    let vtype = match insn.inputs.get(1) {
+                        Some(v) => match self.try_read_var(v) {
+                            Ok(val) => val,
+                            Err(stop) => return StepControl::Stop(stop),
+                        },
+                        None => 0,
+                    };
+                    let vsew = (vtype >> 3) & 0x7;
+                    let sew_b = match vsew {
+                        0 => 1u16,
+                        1 => 2,
+                        2 => 4,
+                        3 => 8,
+                        _ => 4,
+                    };
+                    let lmul = match vtype & 0x7 {
+                        0 => 8u16,
+                        1 => 16,
+                        2 => 32,
+                        3 => 64,
+                        5 => 1,
+                        6 => 2,
+                        7 => 4,
+                        _ => 8,
+                    };
+                    (sew_b, lmul)
+                } else {
+                    let sew = insn
+                        .inputs
+                        .get(1)
+                        .and_then(|v| self.try_read_var(v).ok())
+                        .unwrap_or(4)
+                        .clamp(1, 8) as u16;
+                    let lmul = insn
+                        .inputs
+                        .get(2)
+                        .and_then(|v| self.try_read_var(v).ok())
+                        .unwrap_or(8)
+                        .clamp(1, 64) as u16;
+                    (sew, lmul)
+                };
+                self.rv_sew_bytes = sew;
+                self.rv_lmul_x8 = lmul_x8;
+                let vlen = self.rv_vlen_bytes();
+                let vlmax = ((vlen * usize::from(lmul_x8)) / (usize::from(sew) * 8)).max(1) as u64;
+                let vl = avl.min(vlmax);
+                self.rv_vl = Some(vl);
+                self.set_reg("vl", vl);
+                if let Some(out) = &insn.output {
+                    let is_zero = out
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| matches!(n, "zero" | "x0"));
+                    if !is_zero && let Err(stop) = self.try_write_var(out, vl) {
+                        return StepControl::Stop(stop);
+                    }
+                }
+                return StepControl::Next;
+            }
+            "rvv_vle8" | "rvv_vle16" | "rvv_vle32" | "rvv_vle64" => {
+                let elem_bytes = match op_name {
+                    "rvv_vle8" => 1usize,
+                    "rvv_vle16" => 2,
+                    "rvv_vle32" => 4,
+                    _ => 8,
+                };
+                let ptr = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => return StepControl::Next,
+                };
+                let elems = self.rv_active_elems(elem_bytes);
+                let total_bytes = (elems * elem_bytes).min(64);
+                if total_bytes > 0 {
+                    if let Err(stop) =
+                        self.check_win_access(ptr, total_bytes, windows_seh::WinAccess::Read)
+                    {
+                        return StepControl::Stop(stop);
+                    }
+                    let words = self.read_words_vec(ptr, total_bytes);
+                    if let Some(out) = &insn.output {
+                        let wide = Self::rvv_vec_node(out);
+                        if let Err(stop) = self.try_write_vec512(&wide, words) {
+                            return StepControl::Stop(stop);
+                        }
+                    }
+                }
+                return StepControl::Next;
+            }
+            "rvv_vse8" | "rvv_vse16" | "rvv_vse32" | "rvv_vse64" => {
+                let elem_bytes = match op_name {
+                    "rvv_vse8" => 1usize,
+                    "rvv_vse16" => 2,
+                    "rvv_vse32" => 4,
+                    _ => 8,
+                };
+                let Some(vs_node) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let wide = Self::rvv_vec_node(vs_node);
+                let words = match self.try_read_vec512(&wide) {
+                    Ok(w) => w,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let ptr = match insn.inputs.get(1) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => return StepControl::Next,
+                };
+                let elems = self.rv_active_elems(elem_bytes);
+                let total_bytes = (elems * elem_bytes).min(64);
+                if total_bytes > 0 {
+                    if let Err(stop) =
+                        self.check_win_access(ptr, total_bytes, windows_seh::WinAccess::Write)
+                    {
+                        return StepControl::Stop(stop);
+                    }
+                    self.write_words_vec(ptr, total_bytes, &words);
+                }
+                return StepControl::Next;
+            }
+            "rvv_vadd_vv" | "rvv_vadd_vx" | "rvv_vadd_vi" | "rvv_vsub_vv" | "rvv_vsub_vx"
+            | "rvv_vmul_vv" | "rvv_vmul_vx" | "rvv_vxor_vv" | "rvv_vxor_vx" | "rvv_vxor_vi"
+            | "rvv_vand_vv" | "rvv_vand_vx" | "rvv_vand_vi" | "rvv_vor_vv" | "rvv_vor_vx"
+            | "rvv_vor_vi" | "rvv_vredsum_vs" => {
+                let sew = usize::from(self.rv_sew_bytes).clamp(1, 8);
+                let elems = self.rv_active_elems(sew);
+                let Some(in0) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let Some(in1) = insn.inputs.get(1) else {
+                    return StepControl::Next;
+                };
+                let vs2 = match self.try_read_vec512(&Self::rvv_vec_node(in0)) {
+                    Ok(w) => w,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let is_vv = op_name.ends_with("_vv") || op_name == "rvv_vredsum_vs";
+                let (vs1_vec, scalar) = if is_vv {
+                    let w = match self.try_read_vec512(&Self::rvv_vec_node(in1)) {
+                        Ok(w) => w,
+                        Err(stop) => return StepControl::Stop(stop),
+                    };
+                    (w, 0)
+                } else {
+                    let s = match self.try_read_var(in1) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    };
+                    ([0u64; 8], s)
+                };
+                let mask = if sew >= 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (sew * 8)) - 1
+                };
+                let mut out_words = [0u64; 8];
+                if op_name == "rvv_vredsum_vs" {
+                    let mut acc = Self::rv_get_lane(&vs1_vec, 0, sew);
+                    for i in 0..elems {
+                        acc = acc.wrapping_add(Self::rv_get_lane(&vs2, i, sew)) & mask;
+                    }
+                    Self::rv_set_lane(&mut out_words, 0, sew, acc);
+                } else {
+                    for i in 0..elems {
+                        let a = Self::rv_get_lane(&vs2, i, sew);
+                        let b = if is_vv {
+                            Self::rv_get_lane(&vs1_vec, i, sew)
+                        } else {
+                            scalar & mask
+                        };
+                        let r = if op_name.starts_with("rvv_vadd_") {
+                            a.wrapping_add(b)
+                        } else if op_name.starts_with("rvv_vsub_") {
+                            a.wrapping_sub(b)
+                        } else if op_name.starts_with("rvv_vmul_") {
+                            a.wrapping_mul(b)
+                        } else if op_name.starts_with("rvv_vxor_") {
+                            a ^ b
+                        } else if op_name.starts_with("rvv_vand_") {
+                            a & b
+                        } else {
+                            a | b
+                        };
+                        Self::rv_set_lane(&mut out_words, i, sew, r & mask);
+                    }
+                }
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_vec512(&Self::rvv_vec_node(out), out_words)
+                {
+                    return StepControl::Stop(stop);
+                }
+                return StepControl::Next;
+            }
+            "rvv_vmv_v_v" | "rvv_vmv_v_x" | "rvv_vmv_v_i" | "rvv_vmv_x_s" | "rvv_vmv_s_x" => {
+                let sew = usize::from(self.rv_sew_bytes).clamp(1, 8);
+                let elems = self.rv_active_elems(sew);
+                let Some(in0) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                match op_name {
+                    "rvv_vmv_v_v" => {
+                        let words = match self.try_read_vec512(&Self::rvv_vec_node(in0)) {
+                            Ok(w) => w,
+                            Err(stop) => return StepControl::Stop(stop),
+                        };
+                        if let Some(out) = &insn.output
+                            && let Err(stop) =
+                                self.try_write_vec512(&Self::rvv_vec_node(out), words)
+                        {
+                            return StepControl::Stop(stop);
+                        }
+                    }
+                    "rvv_vmv_v_x" | "rvv_vmv_v_i" => {
+                        let val = match self.try_read_var(in0) {
+                            Ok(v) => v,
+                            Err(stop) => return StepControl::Stop(stop),
+                        };
+                        let mut out_words = [0u64; 8];
+                        for i in 0..elems {
+                            Self::rv_set_lane(&mut out_words, i, sew, val);
+                        }
+                        if let Some(out) = &insn.output
+                            && let Err(stop) =
+                                self.try_write_vec512(&Self::rvv_vec_node(out), out_words)
+                        {
+                            return StepControl::Stop(stop);
+                        }
+                    }
+                    "rvv_vmv_x_s" => {
+                        let words = match self.try_read_vec512(&Self::rvv_vec_node(in0)) {
+                            Ok(w) => w,
+                            Err(stop) => return StepControl::Stop(stop),
+                        };
+                        let raw = Self::rv_get_lane(&words, 0, sew);
+                        let sext = match sew {
+                            1 => raw as i8 as i64 as u64,
+                            2 => raw as i16 as i64 as u64,
+                            4 => raw as i32 as i64 as u64,
+                            _ => raw,
+                        };
+                        return write_out(self, sext);
+                    }
+                    "rvv_vmv_s_x" => {
+                        let val = match self.try_read_var(in0) {
+                            Ok(v) => v,
+                            Err(stop) => return StepControl::Stop(stop),
+                        };
+                        let mut out_words = [0u64; 8];
+                        Self::rv_set_lane(&mut out_words, 0, sew, val);
+                        if let Some(out) = &insn.output
+                            && let Err(stop) =
+                                self.try_write_vec512(&Self::rvv_vec_node(out), out_words)
+                        {
+                            return StepControl::Stop(stop);
+                        }
+                    }
+                    _ => {}
+                }
+                return StepControl::Next;
+            }
+            "xtensa_call_win" => {
+                let inc = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u8;
+                let mut saved = [0u64; 16];
+                for (i, slot) in saved.iter_mut().enumerate() {
+                    *slot = self.get_reg(&format!("a{i}"));
+                }
+                let caller_sp = saved[1];
+                self.xtensa_win_stack.push((inc, saved, caller_sp));
+                let shift = usize::from(inc);
+                for i in 0..16 {
+                    let val = if i + shift < 16 { saved[i + shift] } else { 0 };
+                    self.set_reg(&format!("a{i}"), val);
+                }
+                if saved.get(1 + shift).copied().unwrap_or(0) == 0 {
+                    self.set_reg("a1", caller_sp);
+                }
+                return StepControl::Next;
+            }
+            "xtensa_entry" => {
+                let fs = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let base_sp = self
+                    .xtensa_win_stack
+                    .last()
+                    .map(|w| w.2)
+                    .unwrap_or_else(|| self.get_reg("a1"));
+                self.set_reg("a1", base_sp.wrapping_sub(fs));
+                return StepControl::Next;
+            }
+            "xtensa_retw" => {
+                if let Some((inc, mut caller_a, _)) = self.xtensa_win_stack.pop() {
+                    let callee_ret = self.get_reg("a2");
+                    let slot = usize::from(inc) + 2;
+                    if slot < 16 {
+                        caller_a[slot] = callee_ret;
+                    }
+                    for (i, &val) in caller_a.iter().enumerate() {
+                        self.set_reg(&format!("a{i}"), val);
+                    }
+                    self.xtensa_last_retw = Some((inc, callee_ret));
+                }
+                return StepControl::Next;
+            }
+            "tricore_save_upper" => {
+                let regs = [
+                    "a10", "a11", "a12", "a13", "a14", "a15", "d8", "d9", "d10", "d11", "d12",
+                    "d13", "d14", "d15", "pcxi", "psw",
+                ];
+                let mut saved = [0u64; 16];
+                for (i, name) in regs.iter().enumerate() {
+                    saved[i] = self.get_reg(name);
+                }
+                self.tricore_csa_upper.push(saved);
+                return StepControl::Next;
+            }
+            "tricore_restore_upper" => {
+                if let Some(saved) = self.tricore_csa_upper.pop() {
+                    let regs = [
+                        "a10", "a11", "a12", "a13", "a14", "a15", "d8", "d9", "d10", "d11", "d12",
+                        "d13", "d14", "d15", "pcxi", "psw",
+                    ];
+                    for (i, name) in regs.iter().enumerate() {
+                        self.set_reg(name, saved[i]);
+                    }
+                }
+                return StepControl::Next;
+            }
+            "tricore_svlcx" => {
+                let regs = [
+                    "a2", "a3", "a4", "a5", "a6", "a7", "d0", "d1", "d2", "d3", "d4", "d5", "d6",
+                    "d7", "pcxi", "a11",
+                ];
+                let mut saved = [0u64; 16];
+                for (i, name) in regs.iter().enumerate() {
+                    saved[i] = self.get_reg(name);
+                }
+                self.tricore_csa_lower.push(saved);
+                return StepControl::Next;
+            }
+            "tricore_rslcx" => {
+                if let Some(saved) = self.tricore_csa_lower.pop() {
+                    let regs = [
+                        "a2", "a3", "a4", "a5", "a6", "a7", "d0", "d1", "d2", "d3", "d4", "d5",
+                        "d6", "d7", "pcxi", "a11",
+                    ];
+                    for (i, name) in regs.iter().enumerate() {
+                        self.set_reg(name, saved[i]);
+                    }
+                }
+                return StepControl::Next;
+            }
+            "wasm_unreachable" => {
+                return StepControl::Stop(EmuStopReason::Halted(format!(
+                    "wasm trap: unreachable at 0x{:X}",
+                    insn.address
+                )));
+            }
+            "wasm_global_get" => {
+                let idx = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as usize;
+                let val = self.wasm_globals.get(idx).copied().unwrap_or(0);
+                return write_out(self, val);
+            }
+            "wasm_global_set" => {
+                let idx = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as usize;
+                let val = match insn.inputs.get(1) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                if let Some(slot) = self.wasm_globals.get_mut(idx) {
+                    *slot = val;
+                }
+                return StepControl::Next;
+            }
+            "wasm_memory_size" => {
+                return write_out(self, u64::from(self.wasm_memory_pages));
+            }
+            "wasm_memory_grow" => {
+                let delta = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let old = self.wasm_memory_pages;
+                let limit = self.wasm_memory_max_pages.unwrap_or(65_536).min(65_536);
+                let ret = if let Some(new_pages) = old.checked_add(delta)
+                    && new_pages <= limit
+                {
+                    self.wasm_memory_pages = new_pages;
+                    u64::from(old)
+                } else {
+                    u64::from(u32::MAX)
+                };
+                return write_out(self, ret);
+            }
+            "wasm_memory_copy" => {
+                let dst = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32 as u64;
+                let src = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32 as u64;
+                let len = insn
+                    .inputs
+                    .get(2)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32 as usize;
+                if let Err(stop) = self.wasm_check_bounds(src, len) {
+                    return StepControl::Stop(stop);
+                }
+                if let Err(stop) = self.wasm_check_bounds(dst, len) {
+                    return StepControl::Stop(stop);
+                }
+                if len > 0 {
+                    let bytes = self.read_memory(src, len);
+                    self.write_memory(dst, &bytes);
+                }
+                return StepControl::Next;
+            }
+            "wasm_memory_fill" => {
+                let dst = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32 as u64;
+                let val = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u8;
+                let len = insn
+                    .inputs
+                    .get(2)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32 as usize;
+                if let Err(stop) = self.wasm_check_bounds(dst, len) {
+                    return StepControl::Stop(stop);
+                }
+                if len > 0 {
+                    self.write_memory(dst, &vec![val; len.min(16 * 1024 * 1024)]);
+                }
+                return StepControl::Next;
+            }
+            "wasm_i32_clz" | "wasm_i32_ctz" | "wasm_i32_popcnt" => {
+                let v = insn
+                    .inputs
+                    .first()
+                    .and_then(|n| self.try_read_var(n).ok())
+                    .unwrap_or(0) as u32;
+                let r = match op_name {
+                    "wasm_i32_clz" => v.leading_zeros(),
+                    "wasm_i32_ctz" => v.trailing_zeros(),
+                    _ => v.count_ones(),
+                };
+                return write_out(self, u64::from(r));
+            }
+            "wasm_i64_clz" | "wasm_i64_ctz" | "wasm_i64_popcnt" => {
+                let v = insn
+                    .inputs
+                    .first()
+                    .and_then(|n| self.try_read_var(n).ok())
+                    .unwrap_or(0);
+                let r = match op_name {
+                    "wasm_i64_clz" => u64::from(v.leading_zeros()),
+                    "wasm_i64_ctz" => u64::from(v.trailing_zeros()),
+                    _ => u64::from(v.count_ones()),
+                };
+                return write_out(self, r);
+            }
+            "wasm_i32_rotl" | "wasm_i32_rotr" => {
+                let a = insn
+                    .inputs
+                    .first()
+                    .and_then(|n| self.try_read_var(n).ok())
+                    .unwrap_or(0) as u32;
+                let b = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|n| self.try_read_var(n).ok())
+                    .unwrap_or(0) as u32;
+                let r = if op_name == "wasm_i32_rotl" {
+                    a.rotate_left(b)
+                } else {
+                    a.rotate_right(b)
+                };
+                return write_out(self, u64::from(r));
+            }
+            "wasm_i64_rotl" | "wasm_i64_rotr" => {
+                let a = insn
+                    .inputs
+                    .first()
+                    .and_then(|n| self.try_read_var(n).ok())
+                    .unwrap_or(0);
+                let b = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|n| self.try_read_var(n).ok())
+                    .unwrap_or(0) as u32;
+                let r = if op_name == "wasm_i64_rotl" {
+                    a.rotate_left(b)
+                } else {
+                    a.rotate_right(b)
+                };
+                return write_out(self, r);
+            }
+            "wasm_ref_is_null" => {
+                let v = insn
+                    .inputs
+                    .first()
+                    .and_then(|n| self.try_read_var(n).ok())
+                    .unwrap_or(0);
+                return write_out(self, u64::from(v == u64::MAX));
+            }
+            "wasm_f32_abs" | "wasm_f32_neg" | "wasm_f32_ceil" | "wasm_f32_floor"
+            | "wasm_f32_trunc" | "wasm_f32_nearest" | "wasm_f32_sqrt" => {
+                let f = f32::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                );
+                let r = match op_name {
+                    "wasm_f32_abs" => f.abs(),
+                    "wasm_f32_neg" => -f,
+                    "wasm_f32_ceil" => f.ceil(),
+                    "wasm_f32_floor" => f.floor(),
+                    "wasm_f32_trunc" => f.trunc(),
+                    "wasm_f32_nearest" => f.round_ties_even(),
+                    _ => f.sqrt(),
+                };
+                return write_out(self, u64::from(r.to_bits()));
+            }
+            "wasm_f64_abs" | "wasm_f64_neg" | "wasm_f64_ceil" | "wasm_f64_floor"
+            | "wasm_f64_trunc" | "wasm_f64_nearest" | "wasm_f64_sqrt" => {
+                let f = f64::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                );
+                let r = match op_name {
+                    "wasm_f64_abs" => f.abs(),
+                    "wasm_f64_neg" => -f,
+                    "wasm_f64_ceil" => f.ceil(),
+                    "wasm_f64_floor" => f.floor(),
+                    "wasm_f64_trunc" => f.trunc(),
+                    "wasm_f64_nearest" => f.round_ties_even(),
+                    _ => f.sqrt(),
+                };
+                return write_out(self, r.to_bits());
+            }
+            "wasm_f32_demote_f64" => {
+                let f = f64::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                ) as f32;
+                return write_out(self, u64::from(f.to_bits()));
+            }
+            "wasm_f64_promote_f32" => {
+                let d = f64::from(f32::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                ));
+                return write_out(self, d.to_bits());
+            }
+            "wasm_f32_eq" | "wasm_f32_ne" | "wasm_f32_lt" | "wasm_f32_gt" | "wasm_f32_le"
+            | "wasm_f32_ge" => {
+                let a = f32::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                );
+                let b = f32::from_bits(
+                    insn.inputs
+                        .get(1)
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                );
+                let c = match op_name {
+                    "wasm_f32_eq" => a == b,
+                    "wasm_f32_ne" => a != b,
+                    "wasm_f32_lt" => a < b,
+                    "wasm_f32_gt" => a > b,
+                    "wasm_f32_le" => a <= b,
+                    _ => a >= b,
+                };
+                return write_out(self, u64::from(c));
+            }
+            "wasm_f64_eq" | "wasm_f64_ne" | "wasm_f64_lt" | "wasm_f64_gt" | "wasm_f64_le"
+            | "wasm_f64_ge" => {
+                let a = f64::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                );
+                let b = f64::from_bits(
+                    insn.inputs
+                        .get(1)
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                );
+                let c = match op_name {
+                    "wasm_f64_eq" => a == b,
+                    "wasm_f64_ne" => a != b,
+                    "wasm_f64_lt" => a < b,
+                    "wasm_f64_gt" => a > b,
+                    "wasm_f64_le" => a <= b,
+                    _ => a >= b,
+                };
+                return write_out(self, u64::from(c));
+            }
+            _ => {}
+        }
+
+        if let Some(out) = &insn.output
+            && out.size <= 8
+            && let Err(stop) = self.try_write_var(out, 0)
+        {
+            return StepControl::Stop(stop);
+        }
+        StepControl::Next
+    }
+
     /// Execute one ZIR instruction, returning `Ok(StepControl)`.
     pub(crate) fn exec_insn(
         &mut self,
@@ -1881,6 +3364,9 @@ impl ZirEmulator {
                 address: insn.address,
                 zero_divisor: value == 0,
             });
+        }
+        if insn.op == Op::CallOther {
+            return self.exec_callother(insn);
         }
         if matches!(insn.op, Op::Vector(_))
             || insn
@@ -1937,7 +3423,9 @@ impl ZirEmulator {
                 "Unsupported execution of an abstract clobber at 0x{:x}",
                 insn.address,
             ))),
-            Op::Vector(_) | Op::X86Divide { .. } => unreachable!("handled before scalar execution"),
+            Op::CallOther | Op::Vector(_) | Op::X86Divide { .. } => {
+                unreachable!("handled before scalar execution")
+            }
             Op::Unimplemented => {
                 self.unlifted_steps += 1;
                 StepControl::Next
@@ -2009,6 +3497,9 @@ impl ZirEmulator {
                     .first()
                     .map(|n| self.resolve_address(n))
                     .unwrap_or(0);
+                if let Err(stop) = self.wasm_check_bounds(addr, usize::from(out_size)) {
+                    return StepControl::Stop(stop);
+                }
                 if let Err(stop) =
                     self.check_win_access(addr, usize::from(out_size), windows_seh::WinAccess::Read)
                 {
@@ -2027,6 +3518,9 @@ impl ZirEmulator {
                     let addr = self.resolve_address(&insn.inputs[0]);
                     let val_node = &insn.inputs[1];
                     let val = in1();
+                    if let Err(stop) = self.wasm_check_bounds(addr, usize::from(val_node.size)) {
+                        return StepControl::Stop(stop);
+                    }
                     if let Err(stop) = self.check_win_access(
                         addr,
                         usize::from(val_node.size),
@@ -2057,21 +3551,51 @@ impl ZirEmulator {
             }
             Op::UDiv => {
                 let d = in1();
+                if self.architecture == Architecture::Wasm && d == 0 {
+                    return StepControl::Stop(EmuStopReason::Halted(
+                        "wasm trap: integer divide by zero".into(),
+                    ));
+                }
                 self.write_arith(insn, in0().checked_div(d).unwrap_or(0))
             }
             Op::URem => {
                 let d = in1();
+                if self.architecture == Architecture::Wasm && d == 0 {
+                    return StepControl::Stop(EmuStopReason::Halted(
+                        "wasm trap: integer divide by zero".into(),
+                    ));
+                }
                 self.write_arith(insn, in0().checked_rem(d).unwrap_or(0))
             }
             Op::SDiv => {
                 let a = sign_extend(in0(), out_size);
                 let b = sign_extend(in1(), out_size);
+                if self.architecture == Architecture::Wasm {
+                    if b == 0 {
+                        return StepControl::Stop(EmuStopReason::Halted(
+                            "wasm trap: integer divide by zero".into(),
+                        ));
+                    }
+                    let overflow =
+                        (out_size == 4 && (in0() as i32) == i32::MIN && (in1() as i32) == -1)
+                            || (out_size != 4 && a == i64::MIN && b == -1);
+                    if overflow {
+                        return StepControl::Stop(EmuStopReason::Halted(
+                            "wasm trap: integer overflow".into(),
+                        ));
+                    }
+                }
                 let res = if b == 0 { 0 } else { a.wrapping_div(b) as u64 };
                 self.write_arith(insn, res)
             }
             Op::SRem => {
                 let a = sign_extend(in0(), out_size);
                 let b = sign_extend(in1(), out_size);
+                if self.architecture == Architecture::Wasm && b == 0 {
+                    return StepControl::Stop(EmuStopReason::Halted(
+                        "wasm trap: integer divide by zero".into(),
+                    ));
+                }
                 let res = if b == 0 { 0 } else { a.wrapping_rem(b) as u64 };
                 self.write_arith(insn, res)
             }
@@ -2258,6 +3782,21 @@ impl ZirEmulator {
                 StepControl::Next
             }
             Op::Return => {
+                if self.architecture == Architecture::Xtensa
+                    && let Some((_, ret_val)) = self.xtensa_last_retw.take()
+                {
+                    return StepControl::Stop(EmuStopReason::Returned(ret_val));
+                }
+                if self.architecture == Architecture::Wasm
+                    && let Some(cnt) = insn
+                        .note
+                        .as_deref()
+                        .and_then(|n| n.strip_prefix("wasm_returns:"))
+                        .and_then(|s| s.parse::<usize>().ok())
+                {
+                    self.wasm_multi_returns =
+                        (0..cnt).map(|i| self.get_reg(&format!("r{i}"))).collect();
+                }
                 let ret = match insn.inputs.first() {
                     Some(v) => match self.try_read_var(v) {
                         Ok(val) => val,
@@ -2301,6 +3840,9 @@ impl ZirEmulator {
     pub fn run_function(&mut self, func: &ZirFunction) -> EmuResult {
         self.exception_events.clear();
         self.exception_events_truncated = false;
+        self.wasi_stdout.clear();
+        self.wasi_exit_code = None;
+        self.wasm_multi_returns.clear();
         self.ssa_mode = func.is_ssa;
         self.ssa_values.clear();
         if func.blocks.is_empty() {
@@ -2563,6 +4105,26 @@ impl ZirEmulator {
             .start;
         self.exception_events.clear();
         self.exception_events_truncated = false;
+        self.wasi_stdout.clear();
+        self.wasi_exit_code = None;
+        self.wasm_multi_returns.clear();
+        if analysis.layout.architecture == Architecture::Wasm
+            && let Some(wasm) = analysis.layout.wasm.as_deref()
+        {
+            if self.backing.is_none() {
+                self.backing = Some(AddressSpace::from_source(
+                    analysis.bytes.clone(),
+                    &analysis.layout,
+                ));
+            }
+            self.wasm_module = Some(wasm.clone());
+            self.wasm_globals = wasm.globals.iter().map(|g| g.init_value).collect();
+            self.wasm_memory_pages = wasm.memories.first().map_or(1, |m| m.min_pages.max(1));
+            self.wasm_memory_max_pages = wasm.memories.first().and_then(|m| m.max_pages);
+        } else {
+            self.wasm_module = None;
+            self.wasm_globals.clear();
+        }
         self.windows_modules = modules
             .iter()
             .map(|module| {
@@ -3182,6 +4744,7 @@ impl ZirEmulator {
                         saved_temp_upper_lanes: std::mem::take(&mut emu.temp_upper_lanes),
                         entry_sp: emu.entry_sp,
                         return_to: ReturnDestination::CppCatch(catch),
+                        saved_wasm_locals: BTreeMap::new(),
                     });
                     emu.entry_sp = Some(sp);
                     return Ok((address, funcs[&address].code.entry, 0));
@@ -3690,6 +5253,63 @@ impl ZirEmulator {
                         continue;
                     }
                     let mut target = resolved_target;
+                    if self.architecture == Architecture::Wasm
+                        && let Some(wasm) = self.wasm_module.clone()
+                    {
+                        if insn.op == Op::CallInd
+                            && let Some(rest) = insn
+                                .note
+                                .as_deref()
+                                .and_then(|n| n.strip_prefix("wasm_call_indirect:"))
+                        {
+                            let mut parts = rest.split(':');
+                            let tbl_idx = parts
+                                .next()
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            let type_idx = parts
+                                .next()
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or(0);
+                            let slot = target as u32 as usize;
+                            let Some(table) = wasm.tables.get(tbl_idx) else {
+                                break EmuStopReason::Halted("wasm trap: undefined table".into());
+                            };
+                            let Some(entry) = table.entries.get(slot) else {
+                                break EmuStopReason::Halted("wasm trap: undefined element".into());
+                            };
+                            let Some(fidx) = *entry else {
+                                break EmuStopReason::Halted(
+                                    "wasm trap: uninitialized element".into(),
+                                );
+                            };
+                            if wasm.func_type_idx(fidx) != Some(type_idx) {
+                                break EmuStopReason::Halted(
+                                    "wasm trap: indirect call type mismatch".into(),
+                                );
+                            }
+                            let Some(va) = wasm.func_va(fidx) else {
+                                break EmuStopReason::Halted("wasm trap: undefined element".into());
+                            };
+                            self.indirect_observations.push((insn.address, va));
+                            target = va;
+                        }
+                        if let Some(imp) = wasm.import_by_va(target) {
+                            match self.exec_wasi_import(&imp.module, &imp.name) {
+                                Ok(ret_val) => {
+                                    if let Some(out) = &insn.output {
+                                        self.write_var(out, ret_val);
+                                    } else {
+                                        self.set_reg("r0", ret_val);
+                                    }
+                                    last_insn_addr = None;
+                                    insn_idx += 1;
+                                    continue;
+                                }
+                                Err(stop) => break stop,
+                            }
+                        }
+                    }
                     let resume_pc = cur_func.return_pcs.get(&insn.address).copied();
                     let effective_win_import = windows
                         .and_then(|rt| rt.import(target))
@@ -4457,6 +6077,7 @@ impl ZirEmulator {
                             caller_sp,
                             windows: before,
                             posix_saved,
+                            saved_wasm_locals: self.take_wasm_locals(),
                         });
                         self.entry_sp = Some(self.get_reg(stack_register(self.architecture)));
                         cur_func_addr = target;
@@ -4559,6 +6180,7 @@ impl ZirEmulator {
                                 caller_sp,
                                 windows: None,
                                 posix_saved,
+                                saved_wasm_locals: BTreeMap::new(),
                             });
                             self.entry_sp = Some(self.get_reg(stack_register(self.architecture)));
                             trap_armed = false;
@@ -4672,6 +6294,7 @@ impl ZirEmulator {
                                 caller_sp: Some(caller_sp),
                                 windows: Some(before),
                                 posix_saved: None,
+                                saved_wasm_locals: BTreeMap::new(),
                             });
                             self.entry_sp = Some(sp);
                             cur_func_addr = target;
@@ -4697,6 +6320,7 @@ impl ZirEmulator {
                             caller_sp: Some(caller_sp),
                             windows: Some(before),
                             posix_saved: None,
+                            saved_wasm_locals: BTreeMap::new(),
                         });
                         self.entry_sp = Some(sp);
                         trap_armed = false;
@@ -4846,9 +6470,24 @@ impl ZirEmulator {
                         },
                         None => self.get_reg(self.return_register_name()),
                     };
+                    let xtensa_retw = if self.architecture == Architecture::Xtensa {
+                        self.xtensa_last_retw.take()
+                    } else {
+                        None
+                    };
+                    let xtensa_saved_a2 = xtensa_retw.map(|_| self.get_reg("a2"));
                     let frame = call_stack.pop().expect("checked non-empty");
                     match resume(self, frame, &mut call_stack, &mut funcs, ret) {
                         Ok(next) => {
+                            if let Some((inc, ret_val)) = xtensa_retw {
+                                if let Some(saved_a2) = xtensa_saved_a2 {
+                                    self.set_reg("a2", saved_a2);
+                                }
+                                let slot = usize::from(inc) + 2;
+                                if slot < 16 {
+                                    self.set_reg(&format!("a{slot}"), ret_val);
+                                }
+                            }
                             last_insn_addr = None;
                             (cur_func_addr, block_id, insn_idx) = next;
                         }
@@ -5908,6 +7547,13 @@ impl ZirEmulator {
             exception_events_truncated: self.exception_events_truncated,
             written_ranges,
             recovered_strings,
+            wasi_stdout: if self.wasi_stdout.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&self.wasi_stdout).into_owned())
+            },
+            wasi_exit_code: self.wasi_exit_code,
+            multi_value_returns: self.wasm_multi_returns.clone(),
         }
     }
 
@@ -7847,5 +9493,442 @@ mod tests {
         assert_eq!(loop_body(16), 66);
         assert_eq!(loop_body(32), 66);
         assert_eq!(loop_body(64), 66);
+    }
+
+    fn decode_seq(
+        arch: Architecture,
+        endian: Endian,
+        base: u64,
+        bytes: &[u8],
+    ) -> Vec<zeus_arch::decode::Instruction> {
+        let mut dec = zeus_arch::decode::Decoder::new(arch, endian).expect("decoder");
+        let mut insns = Vec::new();
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let va = base + off as u64;
+            let insn = dec
+                .decode_one(&bytes[off..], va)
+                .unwrap_or_else(|| panic!("decode failed at +0x{off:x} for {arch:?}"));
+            let step = usize::from(insn.size).max(1);
+            insns.push(insn);
+            off += step;
+        }
+        insns
+    }
+
+    #[test]
+    fn n2_pillar2_thumb2_it_block_and_ppc_spr_vmx_and_rvv() {
+        // 1. Thumb-2 IT block: cmp r0, r1; ite eq; addeq r0, r0, r2; subne r0, r0, r2; bx lr
+        let thumb_bytes = [
+            0x88, 0x42, // cmp r0, r1
+            0x0C, 0xBF, // ite eq
+            0x80, 0x18, // addeq r0, r0, r2
+            0x80, 0x1A, // subne r0, r0, r2
+            0x70, 0x47, // bx lr
+        ];
+        let thumb_insns = decode_seq(Architecture::Thumb, Endian::Little, 0x1000, &thumb_bytes);
+        let thumb_cfg = [(0x1000u64, &thumb_insns[..], Vec::new())];
+        let thumb_zir = lift_blocks("thumb_it", Architecture::Thumb, &thumb_cfg);
+
+        let mut emu_eq = ZirEmulator::new(Architecture::Thumb, Endian::Little);
+        emu_eq.set_reg("r0", 15);
+        emu_eq.set_reg("r1", 15);
+        emu_eq.set_reg("r2", 7);
+        let res_eq = emu_eq.run_function(&thumb_zir);
+        assert_eq!(res_eq.unlifted_steps, 0, "{res_eq:?}");
+        assert_eq!(res_eq.return_value, 22);
+
+        let mut emu_ne = ZirEmulator::new(Architecture::Thumb, Endian::Little);
+        emu_ne.set_reg("r0", 15);
+        emu_ne.set_reg("r1", 99);
+        emu_ne.set_reg("r2", 7);
+        let res_ne = emu_ne.run_function(&thumb_zir);
+        assert_eq!(res_ne.unlifted_steps, 0, "{res_ne:?}");
+        assert_eq!(res_ne.return_value, 8);
+
+        // 2. PowerPC64 SPR (sprg0=272) + AltiVec VMX (vspltisw + vadduwm)
+        let ppc_bytes = [
+            0x7C, 0x70, 0x43, 0xA6, // mtspr 272, r3
+            0x7C, 0x90, 0x42, 0xA6, // mfspr r4, 272
+            0x10, 0x23, 0x03, 0x8C, // vspltisw v1, 3
+            0x10, 0x41, 0x08, 0x80, // vadduwm v2, v1, v1
+            0x4E, 0x80, 0x00, 0x20, // blr
+        ];
+        let ppc_insns = decode_seq(Architecture::PowerPc64, Endian::Big, 0x2000, &ppc_bytes);
+        let ppc_cfg = [(0x2000u64, &ppc_insns[..], Vec::new())];
+        let ppc_zir = lift_blocks("ppc_vmx", Architecture::PowerPc64, &ppc_cfg);
+        let mut ppc_emu = ZirEmulator::new(Architecture::PowerPc64, Endian::Big);
+        ppc_emu.set_reg("r3", 0xABCD_1234);
+        let ppc_res = ppc_emu.run_function(&ppc_zir);
+        assert_eq!(ppc_res.unlifted_steps, 0, "{ppc_res:?}");
+        assert_eq!(ppc_emu.get_reg("r4"), 0xABCD_1234);
+        assert_eq!(ppc_emu.get_reg("sprg0"), 0xABCD_1234);
+        let v2_words = ppc_emu
+            .try_read_vec512(&VarNode::reg("v2", 16))
+            .expect("read v2");
+        assert_eq!(v2_words[0], 0x0000_0006_0000_0006);
+        assert_eq!(v2_words[1], 0x0000_0006_0000_0006);
+
+        // 3. RISC-V RV64GCV across VLEN=128 (16B) and VLEN=256 (32B)
+        let rvv_bytes = [
+            0xD7, 0xF2, 0x05, 0x0D, // vsetvli t0, a1, e32, m1
+            0x87, 0x60, 0x05, 0x02, // vle32.v v1, (a0)
+            0xD7, 0x40, 0x16, 0x02, // vadd.vx v1, v1, a2
+            0x57, 0x21, 0x10, 0x02, // vredsum.vs v2, v1, v0
+            0x57, 0x25, 0x20, 0x42, // vmv.x.s a0, v2
+            0x67, 0x80, 0x00, 0x00, // ret
+        ];
+        let rvv_insns = decode_seq(Architecture::RiscV64, Endian::Little, 0x3000, &rvv_bytes);
+        let rvv_cfg = [(0x3000u64, &rvv_insns[..], Vec::new())];
+        let rvv_zir = lift_blocks("rvv_sum", Architecture::RiscV64, &rvv_cfg);
+        let run_rvv = |vlen_bytes: u16, n: u64| -> u64 {
+            let mut emu = ZirEmulator::new(Architecture::RiscV64, Endian::Little)
+                .with_sve_vl_bytes(vlen_bytes);
+            let arr_ptr = 0x4000_0000u64;
+            let mut data = Vec::new();
+            for i in 1u32..=8 {
+                data.extend_from_slice(&i.to_le_bytes());
+            }
+            emu.seed_memory(arr_ptr, &data);
+            emu.set_reg("a0", arr_ptr);
+            emu.set_reg("a1", n);
+            emu.set_reg("a2", 10);
+            let res = emu.run_function(&rvv_zir);
+            assert_eq!(res.unlifted_steps, 0, "vlen={vlen_bytes}: {res:?}");
+            res.return_value
+        };
+        assert_eq!(run_rvv(16, 4), 11 + 12 + 13 + 14);
+        assert_eq!(run_rvv(32, 8), (11..=18).sum::<u64>());
+    }
+
+    #[test]
+    fn n2_pillar2_mips_xtensa_tricore_superh() {
+        // 1. MIPS32 likely branch (beql), delay slot nullification, clz, mtc0/mfc0
+        let mips_bytes = [
+            0x20, 0x10, 0x82, 0x70, // 0x1000: clz $v0, $a0
+            0x04, 0x00, 0x85, 0x50, // 0x1004: beql $a0, $a1, 0x1018 (off +4+16 => 0x1018)
+            0x63, 0x00, 0x02, 0x24, // 0x1008: addiu $v0, $zero, 99 (likely slot)
+            0x00, 0x60, 0x84, 0x40, // 0x100c: mtc0 $a0, $12, 0
+            0x00, 0x60, 0x02, 0x40, // 0x1010: mfc0 $v0, $12, 0
+            0x00, 0x00, 0x00, 0x00, // 0x1014: nop
+            0x08, 0x00, 0xE0, 0x03, // 0x1018: jr $ra
+            0x00, 0x00, 0x00, 0x00, // 0x101c: nop
+        ];
+        let mut mips_insns = decode_seq(Architecture::Mips32, Endian::Little, 0x1000, &mips_bytes);
+        if let Some(insn) = mips_insns.iter_mut().find(|i| i.address == 0x1004) {
+            insn.target = Some(0x1018);
+        }
+        let m_b0 = &mips_insns[0..3]; // 0x1000..0x100c (clz, beql, slot)
+        let m_b1 = &mips_insns[3..6]; // 0x100c..0x1018
+        let m_b2 = &mips_insns[6..8]; // 0x1018..0x1020
+        let mips_cfg = [
+            (0x1000u64, m_b0, vec![2usize, 1usize]),
+            (0x100Cu64, m_b1, vec![2usize]),
+            (0x1018u64, m_b2, Vec::new()),
+        ];
+        let mips_zir = lift_blocks("mips_cp0_beql", Architecture::Mips32, &mips_cfg);
+
+        // Taken: beql executes slot (v0 = 99), jumps to 0x1018 jr $ra -> returns 99
+        let mut mips_taken = ZirEmulator::new(Architecture::Mips32, Endian::Little);
+        mips_taken.set_reg("$a0", 0x00FF_0000);
+        mips_taken.set_reg("$a1", 0x00FF_0000);
+        let mt_res = mips_taken.run_function(&mips_zir);
+        assert_eq!(mt_res.unlifted_steps, 0, "{mt_res:?}");
+        assert_eq!(mt_res.return_value, 99);
+
+        // Not taken: beql nullifies slot, runs mtc0/mfc0 -> returns 0x00FF_0000
+        let mut mips_skip = ZirEmulator::new(Architecture::Mips32, Endian::Little);
+        mips_skip.set_reg("$a0", 0x00FF_0000);
+        mips_skip.set_reg("$a1", 1);
+        let ms_res = mips_skip.run_function(&mips_zir);
+        assert_eq!(ms_res.unlifted_steps, 0, "{ms_res:?}");
+        assert_eq!(ms_res.return_value, 0x00FF_0000);
+
+        // 2. SuperH: mac.l @r4+, @r5+; trapa #1; rts; (delay slot) sts macl, r0
+        let sh_bytes = [
+            0x4F, 0x05, // mac.l @r4+, @r5+
+            0x01, 0xC3, // trapa #1
+            0x0B, 0x00, // rts
+            0x1A, 0x00, // sts macl, r0 (delay slot)
+        ];
+        let sh_insns = decode_seq(Architecture::SuperH, Endian::Little, 0x2000, &sh_bytes);
+        let sh_cfg = [(0x2000u64, &sh_insns[..], Vec::new())];
+        let sh_zir = lift_blocks("sh_mac_delay", Architecture::SuperH, &sh_cfg);
+        let mut sh_emu = ZirEmulator::new(Architecture::SuperH, Endian::Little);
+        sh_emu.seed_memory(0x10000, &6i32.to_le_bytes());
+        sh_emu.seed_memory(0x10010, &7i32.to_le_bytes());
+        sh_emu.set_reg("r4", 0x10000);
+        sh_emu.set_reg("r5", 0x10010);
+        let sh_res = sh_emu.run_function(&sh_zir);
+        assert_eq!(sh_res.unlifted_steps, 0, "{sh_res:?}");
+        assert_eq!(sh_res.return_value, 42);
+        assert_eq!(sh_emu.get_reg("r4"), 0x10004);
+
+        // 3. TriCore: svlcx; mov d2, #7; rslcx; ret (rslcx restores d2 to pre-svlcx value)
+        let tc_bytes = [
+            0x0D, 0x00, 0x00, 0x08, // svlcx
+            0x82, 0x72, // mov d2, #7
+            0x0D, 0x00, 0x40, 0x08, // rslcx
+            0x00, 0x90, // ret
+        ];
+        let tc_insns = decode_seq(Architecture::TriCore, Endian::Little, 0x3000, &tc_bytes);
+        let tc_cfg = [(0x3000u64, &tc_insns[..], Vec::new())];
+        let tc_zir = lift_blocks("tc_csa", Architecture::TriCore, &tc_cfg);
+        let mut tc_emu = ZirEmulator::new(Architecture::TriCore, Endian::Little);
+        tc_emu.set_reg("d2", 0x55AA);
+        let tc_res = tc_emu.run_function(&tc_zir);
+        assert_eq!(tc_res.unlifted_steps, 0, "{tc_res:?}");
+        assert_eq!(tc_res.return_value, 0x55AA);
+
+        // 4. Xtensa windowed call8 / entry / retw.n across caller & callee images
+        let caller_bytes = [
+            0xE5, 0x0F, 0x00, // 0x4000_0000: call8 0x4000_0100
+            0x0D, 0xF0, // 0x4000_0003: ret.n (returns caller's own a2)
+        ];
+        let callee_bytes = [
+            0x36, 0x01, 0x04, // 0x4000_0100: entry a1, 32
+            0xAB, 0x22, // 0x4000_0103: addi.n a2, a2, 10
+            0x1D, 0xF0, // 0x4000_0105: retw.n
+        ];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&caller_bytes);
+        let callee_off = raw.len();
+        raw.extend_from_slice(&callee_bytes);
+        let mut layout =
+            zeus_core::arch::Layout::new("Raw", Architecture::Xtensa, Endian::Little, 32);
+        layout.slice = 0..raw.len();
+        layout.entry = Some(0x4000_0000);
+        layout.sections.push(zeus_core::arch::Section {
+            group: String::new(),
+            name: ".text.caller".into(),
+            address: 0x4000_0000,
+            size: caller_bytes.len() as u64,
+            offset: 0,
+            file_size: caller_bytes.len(),
+            writable: false,
+            executable: true,
+            data: None,
+        });
+        layout.sections.push(zeus_core::arch::Section {
+            group: String::new(),
+            name: ".text.callee".into(),
+            address: 0x4000_0100,
+            size: callee_bytes.len() as u64,
+            offset: callee_off,
+            file_size: callee_bytes.len(),
+            writable: false,
+            executable: true,
+            data: None,
+        });
+        layout.function_starts = vec![0x4000_0000, 0x4000_0100];
+        let analysis =
+            zeus_analysis::analysis::Analysis::with_layout(Arc::from(raw), layout, &mut |_| {});
+        let mut xt_emu = ZirEmulator::new(Architecture::Xtensa, Endian::Little);
+        xt_emu.set_reg("a2", 99);
+        xt_emu.set_reg("a10", 5);
+        let xt_res = xt_emu
+            .run_with_images(&analysis, &[], 0x4000_0000, 16, false)
+            .expect("xtensa run");
+        assert_eq!(xt_res.unlifted_steps, 0, "{xt_res:?}");
+        // Caller's own a2 remained 99 while callee returned 5 + 10 = 15 in caller's a10!
+        assert_eq!(xt_res.return_value, 99);
+        assert_eq!(xt_emu.get_reg("a10"), 15);
+    }
+
+    #[test]
+    fn n2_pillar3_wasm_wasi_structured_traps_multivalue_and_call_indirect() {
+        let wat_src = r#"
+        (module
+          (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+          (type $unary (func (param i32) (result i32)))
+          (type $binary (func (param i32 i32) (result i32)))
+          (type $pair (func (param i32 i32) (result i32 i32)))
+          (memory (export "memory") 1 4)
+          (global $counter (mut i32) (i32.const 10))
+          (table 4 funcref)
+          (data (i32.const 64) "Hi!\n")
+          (elem (i32.const 0) func $add_one $sum_two $sub_two)
+
+          (func $add_one (type $unary) (param i32) (result i32)
+            local.get 0
+            i32.const 1
+            i32.add)
+
+          (func $sum_two (type $binary) (param i32 i32) (result i32)
+            local.get 0
+            local.get 1
+            i32.add)
+
+          (func $sub_two (type $binary) (param i32 i32) (result i32)
+            local.get 0
+            local.get 1
+            i32.sub)
+
+          ;; Multi-value + structured loop/if + global + call_indirect (type $binary)
+          (func (export "dispatch_and_pair") (type $pair) (param i32 i32) (result i32 i32)
+            (local $acc i32)
+            (local $i i32)
+            (local.set $acc (global.get $counter))
+            (loop $lp
+              (if (i32.lt_s (local.get $i) (local.get 1))
+                (then
+                  (local.set $acc
+                    (i32.add (local.get $acc)
+                      (call_indirect (type $binary) (local.get 0) (local.get $i) (i32.const 1))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $lp))))
+            (global.set $counter (local.get $acc))
+            (local.get $acc)
+            (call_indirect (type $unary) (local.get 0) (i32.const 0)))
+
+          ;; Type mismatch indirect call trap: slot 0 is $unary, called with $binary
+          (func (export "bad_indirect") (result i32)
+            (call_indirect (type $binary) (i32.const 5) (i32.const 6) (i32.const 0)))
+
+          ;; Bulk memory fill + copy + OOB trap test
+          (func (export "bulk_mem") (param i32) (result i32)
+            (memory.fill (i32.const 128) (i32.const 0x41) (i32.const 4))
+            (memory.copy (i32.const 256) (i32.const 128) (i32.const 4))
+            (i32.load (local.get 0)))
+
+          ;; Div by zero & unreachable traps
+          (func (export "trap_div") (param i32) (result i32)
+            (i32.div_s (i32.const 10) (local.get 0)))
+
+          (func (export "trap_unreachable") (result i32)
+            unreachable)
+
+          ;; WASI fd_write + args_sizes_get + proc_exit
+          (func (export "wasi_main") (result i32)
+            (local $rc i32)
+            ;; iovec at 512: { ptr=64, len=4 }
+            (i32.store (i32.const 512) (i32.const 64))
+            (i32.store (i32.const 516) (i32.const 4))
+            (local.set $rc (call $fd_write (i32.const 1) (i32.const 512) (i32.const 1) (i32.const 520)))
+            (drop (call $args_sizes_get (i32.const 524) (i32.const 528)))
+            (call $proc_exit (i32.const 7))
+            (local.get $rc))
+        )
+        "#;
+        let wasm_bytes = wat::parse_str(wat_src).expect("parse wat");
+        let analysis =
+            zeus_analysis::analysis::Analysis::analyze(Arc::from(wasm_bytes), None, None)
+                .expect("analyze wasm");
+
+        let wasm = analysis.layout.wasm.as_deref().expect("wasm metadata");
+        assert_eq!(wasm.imported_func_count, 3);
+        assert_eq!(wasm.tables.len(), 1);
+        assert_eq!(
+            wasm.tables[0].entries,
+            vec![Some(3), Some(4), Some(5), None]
+        );
+        // Type-filtered call_indirect candidates: $binary = type 1 matches $sum_two (slot 1) & $sub_two (slot 2), NOT $add_one (slot 0)
+        let binary_cands = wasm.call_indirect_candidates(0, 1);
+        assert_eq!(binary_cands.len(), 2);
+
+        let find_export = |name: &str| {
+            analysis
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing wasm export {name}"))
+                .start
+        };
+
+        // 1. Multi-value + structured loop/if + global + call_indirect
+        // r0 = 3, r1 = 2 -> iter 0: 3+0=3, iter 1: 3+1=4 => acc = 10 + 3 + 4 = 17, second result = add_one(3) = 4
+        let dispatch_va = find_export("dispatch_and_pair");
+        let add_one_va = wasm.functions[0].va;
+        let sum_two_va = wasm.functions[1].va;
+        let sub_two_va = wasm.functions[2].va;
+        let refs_out = analysis
+            .query_references(false, dispatch_va..=dispatch_va + 128)
+            .expect("query references");
+        let calls_from_dispatch: Vec<u64> = refs_out
+            .iter()
+            .filter(|r| r.kind == zeus_analysis::analysis::ReferenceKind::Call)
+            .map(|r| r.to)
+            .collect();
+        assert!(calls_from_dispatch.contains(&sum_two_va));
+        assert!(calls_from_dispatch.contains(&sub_two_va));
+        assert!(calls_from_dispatch.contains(&add_one_va));
+        let mut emu = ZirEmulator::new(Architecture::Wasm, Endian::Little);
+        emu.set_reg("r0", 3);
+        emu.set_reg("r1", 2);
+        let res = emu
+            .run_with_images(&analysis, &[], dispatch_va, 16, false)
+            .expect("dispatch_and_pair");
+        assert_eq!(res.unlifted_steps, 0, "{res:?}");
+        assert_eq!(res.multi_value_returns, vec![17, 4], "{res:?}");
+
+        // 2. Indirect call type mismatch trap
+        let bad_ind_va = find_export("bad_indirect");
+        let mut emu_bad = ZirEmulator::new(Architecture::Wasm, Endian::Little);
+        let res_bad = emu_bad
+            .run_with_images(&analysis, &[], bad_ind_va, 16, false)
+            .expect("bad_indirect");
+        assert!(
+            matches!(&res_bad.stop_reason, EmuStopReason::Halted(msg) if msg.contains("type mismatch")),
+            "{res_bad:?}"
+        );
+
+        // 3. Bulk memory (fill+copy -> 0x41414141) and OOB trap
+        let bulk_va = find_export("bulk_mem");
+        let mut emu_bulk = ZirEmulator::new(Architecture::Wasm, Endian::Little);
+        emu_bulk.set_reg("r0", 256);
+        let res_bulk = emu_bulk
+            .run_with_images(&analysis, &[], bulk_va, 16, false)
+            .expect("bulk_mem");
+        assert_eq!(res_bulk.unlifted_steps, 0, "{res_bulk:?}");
+        assert_eq!(res_bulk.return_value, 0x4141_4141);
+
+        let mut emu_oob = ZirEmulator::new(Architecture::Wasm, Endian::Little);
+        emu_oob.set_reg("r0", 0x1_0000); // 1 page = 65536 -> OOB!
+        let res_oob = emu_oob
+            .run_with_images(&analysis, &[], bulk_va, 16, false)
+            .expect("oob");
+        assert!(
+            matches!(&res_oob.stop_reason, EmuStopReason::Halted(msg) if msg.contains("out of bounds")),
+            "{res_oob:?}"
+        );
+
+        // 4. Div by zero & unreachable traps
+        let div_va = find_export("trap_div");
+        let mut emu_div = ZirEmulator::new(Architecture::Wasm, Endian::Little);
+        emu_div.set_reg("r0", 0);
+        let res_div = emu_div
+            .run_with_images(&analysis, &[], div_va, 16, false)
+            .expect("trap_div");
+        assert!(
+            matches!(&res_div.stop_reason, EmuStopReason::Halted(msg) if msg.contains("divide by zero")),
+            "{res_div:?}"
+        );
+
+        let unreach_va = find_export("trap_unreachable");
+        let mut emu_unr = ZirEmulator::new(Architecture::Wasm, Endian::Little);
+        let res_unr = emu_unr
+            .run_with_images(&analysis, &[], unreach_va, 16, false)
+            .expect("trap_unreachable");
+        assert!(
+            matches!(&res_unr.stop_reason, EmuStopReason::Halted(msg) if msg.contains("unreachable")),
+            "{res_unr:?}"
+        );
+
+        // 5. WASI Preview1 hooks: fd_write, args_sizes_get, proc_exit
+        let wasi_va = find_export("wasi_main");
+        let mut emu_wasi = ZirEmulator::new(Architecture::Wasm, Endian::Little);
+        let res_wasi = emu_wasi
+            .run_with_images(&analysis, &[], wasi_va, 16, false)
+            .expect("wasi_main");
+        assert_eq!(res_wasi.unlifted_steps, 0, "{res_wasi:?}");
+        assert_eq!(res_wasi.stop_reason, EmuStopReason::Exited(7));
+        assert_eq!(res_wasi.wasi_exit_code, Some(7));
+        assert_eq!(res_wasi.wasi_stdout.as_deref(), Some("Hi!\n"));
+        let nwritten = u32::from_le_bytes(emu_wasi.read_memory(520, 4).try_into().unwrap());
+        let argc = u32::from_le_bytes(emu_wasi.read_memory(524, 4).try_into().unwrap());
+        assert_eq!(nwritten, 4);
+        assert_eq!(argc, 1);
     }
 }

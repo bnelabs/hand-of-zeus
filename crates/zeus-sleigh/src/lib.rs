@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod cache;
 mod engine;
 mod parser;
 mod sla_xml;
@@ -8,9 +9,10 @@ mod sla_xml;
 pub use ast::{
     AttachKind, BinOp, BranchTarget, CmpOp, ConstructorDef, ContextAction, ContextExpr,
     DisplayPiece, FieldDef, MacroDef, PatternExpr, PcodeExpr, PcodeLhs, PcodeStmt, RegisterDef,
-    SleighDecoded, SleighFlow, SleighLifted, SleighPcodeOp, SleighSpace, SleighSpec, SleighVar,
-    SpaceDef, SpaceKind, TokenDef, UnaryOp,
+    SleighDecoded, SleighFlow, SleighLifted, SleighPcodeOp, SleighSourceBundle, SleighSpace,
+    SleighSpec, SleighVar, SpaceDef, SpaceKind, TokenDef, UnaryOp,
 };
+pub use cache::{ZslaMeta, compute_source_digest, digest_hex};
 pub use engine::SleighEngine;
 
 impl SleighEngine {
@@ -25,6 +27,26 @@ impl SleighEngine {
     ) -> Result<Self, String> {
         let spec = parser::parse_slaspec(source, Some(resolver))?;
         Ok(Self::from_spec(spec))
+    }
+
+    pub fn from_slaspec_file(
+        path: &std::path::Path,
+        include_dirs: &[std::path::PathBuf],
+    ) -> Result<(Self, SleighSourceBundle), String> {
+        let (spec, bundle) = parser::parse_slaspec_file(path, include_dirs)?;
+        Ok((Self::from_spec(spec), bundle))
+    }
+
+    pub fn to_zsla(&self, source_digest: [u8; 32]) -> Result<Vec<u8>, String> {
+        cache::encode_zsla(&self.spec, source_digest)
+    }
+
+    pub fn from_zsla(
+        bytes: &[u8],
+        expected_digest: Option<[u8; 32]>,
+    ) -> Result<(Self, ZslaMeta), String> {
+        let (spec, meta) = cache::decode_zsla(bytes, expected_digest)?;
+        Ok((Self::from_spec(spec), meta))
     }
 
     pub fn from_sla_xml(xml: &str) -> Result<Self, String> {
@@ -302,5 +324,118 @@ define token op32(32) w32=(0,31);
                 .any(|op| matches!(op, SleighPcodeOp::SExt { output, .. } if output.size == 8))
         );
         assert!(signed.ops.iter().any(|op| matches!(op, SleighPcodeOp::Mul { output, lhs, rhs } if output.size == 8 && lhs.size == 8 && rhs.size == 8)));
+    }
+
+    #[test]
+    fn upstream_ghidra_syntax_and_zsla_cache_roundtrip_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("zeus_sleigh_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("inc")).unwrap();
+
+        let inc_sinc = r##"
+@define HAS_EXT 1
+define register offset=0x00 size=4 [ r0, r1, r2, r3, sp, lr, flags ];
+define register offset=0x40 size=4 [ ctxreg ];
+define bitrange zf=flags[0,1], nf=flags[1,1];
+define context ctxreg (
+    tmode = (0,0) noflow,
+    phase = (1,2)
+);
+define pcodeop [ sys_trap, custom_hash ];
+define token op16(16)
+    opc = (8,15)
+    rd = (4,7)
+    rs = (0,3)
+;
+attach variables [ rd, rs ] [ r0, r1, r2, r3, sp, lr, _, _ ];
+macro set_flags(val) {
+    local tmp:4 = val;
+    if (tmp == 0) goto <zero>;
+    zf = 0;
+    goto <done>;
+    <zero>
+    zf = 1;
+    <done>
+    nf = (tmp s< 0);
+}
+"##;
+        let root_slaspec = r##"
+@define WORD_SZ 4
+define endian=little;
+define alignment=2;
+define space ram type=ram_space size=$(WORD_SZ) default;
+define space register type=register_space size=4;
+@include "inc/defs.sinc"
+@if defined(HAS_EXT) && (WORD_SZ == 4)
+sub_imm: val is rs [ val = rs + 10; ] { export *[const]:4 val; }
+@elif defined(OTHER)
+sub_imm: val is rs [ val = rs; ] { export *[const]:4 val; }
+@else
+sub_imm: val is rs [ val = 0; ] { export *[const]:4 val; }
+@endif
+
+:add_twice rd, sub_imm is opc=0x10 & rd & sub_imm [ phase = (phase + 1) & 3; globalset(inst_next, phase); ] {
+    rd = rd + sub_imm;
+    set_flags(rd);
+    set_flags(rd);
+}
+:trap_op rd is opc=0x20 & rd & rs=0 [ tmode = 1; ] {
+    rd = custom_hash(rd);
+    sys_trap(rd);
+}
+:tmode_only is opc=0x21 & rd=0 & rs=0 & tmode=1 {
+    r0 = 42;
+}
+"##;
+        std::fs::write(dir.join("inc/defs.sinc"), inc_sinc).unwrap();
+        let root_path = dir.join("root.slaspec");
+        std::fs::write(&root_path, root_slaspec).unwrap();
+
+        let (eng, bundle) = SleighEngine::from_slaspec_file(&root_path, &[]).unwrap();
+        assert_eq!(bundle.includes, vec!["inc/defs.sinc"]);
+        assert!(eng.spec.bitranges.contains_key("zf"));
+
+        // Cycle detection
+        std::fs::write(dir.join("cyc_a.slaspec"), "@include \"cyc_b.sinc\"\n").unwrap();
+        std::fs::write(dir.join("cyc_b.sinc"), "@include \"cyc_a.slaspec\"\n").unwrap();
+        let cyc_err = SleighEngine::from_slaspec_file(&dir.join("cyc_a.slaspec"), &[])
+            .err()
+            .unwrap();
+        assert!(cyc_err.contains("circular @include"), "{cyc_err}");
+
+        // Two macro invocations in one constructor + const export + globalset
+        let add = eng.lift_result(&[0x12, 0x10], 0x1000, None, 0).unwrap();
+        assert_eq!(add.decoded.mnemonic, "add_twice");
+        assert!(!add.decoded.global_context_sets.is_empty());
+        assert_eq!(add.decoded.context_out, 2); // phase=1 at bits (1,2)
+
+        // noflow: trap_op sets tmode=1 in context_out, tmode_only clears unmodified noflow bit
+        let trap = eng.lift_result(&[0x00, 0x20], 0x2000, None, 0).unwrap();
+        assert_eq!(trap.decoded.context_out & 1, 1);
+        assert!(trap.ops.iter().any(|op| matches!(op, SleighPcodeOp::UserOp { name, output: Some(_), .. } if name == "custom_hash")));
+        assert!(trap.ops.iter().any(|op| matches!(op, SleighPcodeOp::UserOp { name, output: None, .. } if name == "sys_trap")));
+        let tm = eng.decode(&[0x00, 0x21], 0x2002, None, 1).unwrap();
+        assert_eq!(tm.context_out & 1, 0);
+
+        // .zsla round-trip & fail-closed checks
+        let blob = eng.to_zsla(bundle.sha256).unwrap();
+        let (reloaded, meta) = SleighEngine::from_zsla(&blob, Some(bundle.sha256)).unwrap();
+        assert_eq!(meta.format_version, 1);
+        let add2 = reloaded
+            .lift_result(&[0x12, 0x10], 0x1000, None, 0)
+            .unwrap();
+        assert_eq!(add2.ops, add.ops);
+
+        // Corrupted trailer must fail closed
+        let mut bad = blob.clone();
+        bad[10] ^= 0xFF;
+        assert!(SleighEngine::from_zsla(&bad, None).is_err());
+
+        // Digest mismatch must fail closed
+        let mut wrong_digest = bundle.sha256;
+        wrong_digest[0] ^= 1;
+        assert!(SleighEngine::from_zsla(&blob, Some(wrong_digest)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -158,6 +158,9 @@ impl Decoder {
         if bytes.is_empty() {
             return None;
         }
+        if self.custom_sleigh.is_none() && self.architecture == Architecture::Wasm {
+            return crate::wasm::decode_one(bytes, address);
+        }
         if let Some(engine) = self
             .custom_sleigh
             .as_deref()

@@ -1004,7 +1004,8 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                     }
                 },
                 "max_steps": {"type": "integer", "minimum": 1, "maximum": 2000000},
-                "sve_vl_bytes": {"type": "integer", "enum": [16, 32, 64], "description": "Optional ARM64 SVE vector length in bytes (16=128-bit, 32=256-bit default, 64=512-bit)."},
+                "sve_vl_bytes": {"type": "integer", "enum": [16, 32, 64], "description": "Optional ARM64 SVE / RISC-V RVV vector length in bytes (16=128-bit, 32=256-bit default, 64=512-bit)."},
+                "vlen_bytes": {"type": "integer", "enum": [16, 32, 64], "description": "Optional vector length alias in bytes (16=128-bit, 32=256-bit default, 64=512-bit)."},
                 "modules": {
                     "type": "array",
                     "maxItems": zeus_dynamic::MAX_WINDOWS_MODULES,
@@ -1114,16 +1115,28 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_sleigh_compile",
-            "Compile a pure-Rust SLEIGH .slaspec or .sla XML specification and optionally decode and lift hex bytes into ZIR.",
+            "Compile a pure-Rust SLEIGH .slaspec or .sla XML specification (with optional @include resolution and .zsla binary cache save/load in disk or .zeusdb) and optionally decode and lift hex bytes into ZIR.",
             json!({
                 "source": {"type": "string"},
-                "format": {"enum": ["slaspec", "sla_xml"], "default": "slaspec"},
+                "path": {"type": "string", "description": "Path to a root .slaspec file (supports relative @include resolution)."},
+                "include_dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Additional include search directories for @include directives."
+                },
+                "format": {"enum": ["slaspec", "sla_xml", "zsla"], "default": "slaspec"},
+                "save_zsla": {"type": "string", "description": "Optional path to write compiled .zsla binary cache."},
+                "zsla_path": {"type": "string", "description": "Optional path to load a compiled .zsla binary cache."},
+                "db_path": {"type": "string", "description": "Optional .zeusdb path for persisting/loading .zsla cache blobs."},
+                "cache_key": {"type": "string", "description": "Cache key inside .zeusdb zsla_cache table."},
+                "expected_sha256": {"type": "string", "description": "Optional 64-char hex source SHA-256 digest to verify against .zsla cache."},
+                "verify_digest": {"type": "boolean", "default": false, "description": "When loading .zsla alongside path, verify source SHA-256 matches the current files on disk."},
                 "hex": {"type": "string", "description": "Optional hex bytes to decode and lift."},
                 "address": {"type": "string", "description": "Optional 0x-prefixed start address."},
                 "endian": {"enum": ["little", "big"]},
                 "context": {"type": "integer", "minimum": 0}
             }),
-            &["source"],
+            &[],
             true,
         ),
         tool(
@@ -1499,12 +1512,11 @@ define token op(8) opc=(0,7);
 :ret  is opc=0xc3 { return [r0]; }
 "#;
         let compiled = suite_tools::run_sleigh_compile(suite_tools::SleighCompileArgs {
-            source: spec.into(),
+            source: Some(spec.into()),
             format: Some("slaspec".into()),
             hex: Some("90 c3".into()),
             address: Some("0x1000".into()),
-            endian: None,
-            context: None,
+            ..Default::default()
         })
         .expect("sleigh compile tool");
         assert_eq!(compiled["instructions"].as_array().map(Vec::len), Some(2));

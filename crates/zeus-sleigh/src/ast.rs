@@ -278,6 +278,8 @@ pub struct SleighSpec {
     pub context_noflow: BTreeMap<String, bool>,
     pub attachments: BTreeMap<String, AttachKind>,
     pub pcode_ops: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bitranges: BTreeMap<String, (String, u16, u16)>,
     pub macros: BTreeMap<String, MacroDef>,
     pub tables: BTreeMap<String, Vec<ConstructorDef>>,
 }
@@ -297,10 +299,18 @@ impl Default for SleighSpec {
             context_noflow: BTreeMap::new(),
             attachments: BTreeMap::new(),
             pcode_ops: Vec::new(),
+            bitranges: BTreeMap::new(),
             macros: BTreeMap::new(),
             tables: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SleighSourceBundle {
+    pub root: String,
+    pub includes: Vec<String>,
+    pub sha256: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -628,6 +638,14 @@ pub struct SleighDecoded {
     pub data_target: Option<u64>,
     pub delay_slots: u8,
     pub context_out: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_context_sets: Vec<(u64, u32, u32)>,
+}
+
+impl SleighPcodeOp {
+    pub fn is_callother(&self) -> bool {
+        matches!(self, Self::UserOp { .. })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

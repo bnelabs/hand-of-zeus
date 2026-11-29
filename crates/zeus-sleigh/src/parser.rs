@@ -1,5 +1,7 @@
 use crate::ast::*;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::cache::compute_source_digest;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use zeus_core::arch::Endian;
 
 pub type IncludeResolver<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -8,22 +10,223 @@ pub fn parse_slaspec(
     source: &str,
     resolver: Option<IncludeResolver<'_>>,
 ) -> Result<SleighSpec, String> {
-    let mut macros = BTreeMap::<String, String>::new();
-    let expanded = preprocess(source, &mut macros, resolver, 0)?;
+    let mut defines = BTreeMap::<String, String>::new();
+    let mut active_stack = vec!["<inline>".to_string()];
+    let mut collected = Vec::<(String, String)>::new();
+    let expanded = preprocess_with_stack(
+        "<inline>",
+        source,
+        &mut defines,
+        resolver,
+        &mut active_stack,
+        &mut collected,
+        0,
+    )?;
     let mut spec = SleighSpec::default();
     let mut parser = Parser::new(&expanded);
     parser.parse_file(&mut spec, None)?;
     Ok(spec)
 }
 
-fn preprocess(
+pub fn parse_slaspec_file(
+    path: &Path,
+    include_dirs: &[PathBuf],
+) -> Result<(SleighSpec, SleighSourceBundle), String> {
+    let canonical_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let root_source = std::fs::read_to_string(&canonical_root)
+        .map_err(|e| format!("Could not read SLEIGH spec '{}': {e}", path.display()))?;
+    let root_name = canonical_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("root.slaspec")
+        .to_string();
+
+    let mut defines = BTreeMap::<String, String>::new();
+    let mut active_stack = vec![canonical_root.to_string_lossy().into_owned()];
+    let mut collected = Vec::<(String, String)>::new();
+    let expanded = preprocess_fs(
+        &canonical_root,
+        &root_source,
+        include_dirs,
+        &mut defines,
+        &mut active_stack,
+        &mut collected,
+        0,
+    )?;
+
+    let mut spec = SleighSpec::default();
+    let mut parser = Parser::new(&expanded);
+    parser.parse_file(&mut spec, None)?;
+
+    let sha256 = compute_source_digest(&root_name, &root_source, &collected);
+    let includes = collected.into_iter().map(|(name, _)| name).collect();
+    let bundle = SleighSourceBundle {
+        root: root_name,
+        includes,
+        sha256,
+    };
+    Ok((spec, bundle))
+}
+
+fn resolve_include_fs(
+    current_file: &Path,
+    inc_path: &str,
+    include_dirs: &[PathBuf],
+) -> Option<(PathBuf, String)> {
+    let mut candidates = Vec::new();
+    if let Some(parent) = current_file.parent() {
+        candidates.push(parent.join(inc_path));
+    }
+    for dir in include_dirs {
+        candidates.push(dir.join(inc_path));
+    }
+    let rel = PathBuf::from(inc_path);
+    if rel.is_absolute() {
+        candidates.insert(0, rel);
+    }
+    for cand in candidates {
+        if cand.is_file()
+            && let Ok(text) = std::fs::read_to_string(&cand)
+        {
+            let canon = std::fs::canonicalize(&cand).unwrap_or(cand);
+            return Some((canon, text));
+        }
+    }
+    None
+}
+
+fn preprocess_fs(
+    current_file: &Path,
+    source: &str,
+    include_dirs: &[PathBuf],
+    defines: &mut BTreeMap<String, String>,
+    active_stack: &mut Vec<String>,
+    collected: &mut Vec<(String, String)>,
+    depth: usize,
+) -> Result<String, String> {
+    let file_label = current_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown");
+    preprocess_core(
+        file_label,
+        source,
+        defines,
+        depth,
+        &mut |inc_path, line_no, defines, active_stack, collected, next_depth| {
+            let Some((resolved_path, inc_text)) =
+                resolve_include_fs(current_file, inc_path, include_dirs)
+            else {
+                return Err(format!(
+                    "{file_label}:{line_no}: could not resolve @include \"{inc_path}\""
+                ));
+            };
+            let key = resolved_path.to_string_lossy().into_owned();
+            if active_stack.contains(&key) {
+                let mut chain = active_stack.clone();
+                chain.push(key);
+                return Err(format!(
+                    "{file_label}:{line_no}: circular @include detected: {}",
+                    chain.join(" -> ")
+                ));
+            }
+            if !collected.iter().any(|(k, _)| k == inc_path) {
+                collected.push((inc_path.to_string(), inc_text.clone()));
+            }
+            active_stack.push(key);
+            let res = preprocess_fs(
+                &resolved_path,
+                &inc_text,
+                include_dirs,
+                defines,
+                active_stack,
+                collected,
+                next_depth,
+            );
+            active_stack.pop();
+            res
+        },
+        active_stack,
+        collected,
+    )
+}
+
+fn preprocess_with_stack(
+    file_label: &str,
     source: &str,
     defines: &mut BTreeMap<String, String>,
     resolver: Option<IncludeResolver<'_>>,
+    active_stack: &mut Vec<String>,
+    collected: &mut Vec<(String, String)>,
     depth: usize,
 ) -> Result<String, String> {
+    preprocess_core(
+        file_label,
+        source,
+        defines,
+        depth,
+        &mut |inc_path, line_no, defines, active_stack, collected, next_depth| {
+            let resolver = resolver.ok_or_else(|| {
+                format!(
+                    "{file_label}:{line_no}: @include \"{inc_path}\" requires an include resolver"
+                )
+            })?;
+            if active_stack.iter().any(|entry| entry == inc_path) {
+                let mut chain = active_stack.clone();
+                chain.push(inc_path.to_string());
+                return Err(format!(
+                    "{file_label}:{line_no}: circular @include detected: {}",
+                    chain.join(" -> ")
+                ));
+            }
+            let inc = resolver(inc_path).ok_or_else(|| {
+                format!("{file_label}:{line_no}: could not resolve @include \"{inc_path}\"")
+            })?;
+            if !collected.iter().any(|(k, _)| k == inc_path) {
+                collected.push((inc_path.to_string(), inc.clone()));
+            }
+            active_stack.push(inc_path.to_string());
+            let res = preprocess_with_stack(
+                inc_path,
+                &inc,
+                defines,
+                Some(resolver),
+                active_stack,
+                collected,
+                next_depth,
+            );
+            active_stack.pop();
+            res
+        },
+        active_stack,
+        collected,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preprocess_core<F>(
+    file_label: &str,
+    source: &str,
+    defines: &mut BTreeMap<String, String>,
+    depth: usize,
+    include_fn: &mut F,
+    active_stack: &mut Vec<String>,
+    collected: &mut Vec<(String, String)>,
+) -> Result<String, String>
+where
+    F: FnMut(
+        &str,
+        usize,
+        &mut BTreeMap<String, String>,
+        &mut Vec<String>,
+        &mut Vec<(String, String)>,
+        usize,
+    ) -> Result<String, String>,
+{
     if depth > 16 {
-        return Err("SLEIGH @include recursion depth exceeded.".into());
+        return Err(format!(
+            "{file_label}: SLEIGH @include recursion depth exceeded."
+        ));
     }
     let mut out = String::with_capacity(source.len());
     let mut cond_stack: Vec<(bool, bool)> = Vec::new(); // (currently_active, any_branch_taken)
@@ -41,7 +244,7 @@ fn preprocess(
                 "ifdef" => {
                     let name = parts
                         .next()
-                        .ok_or_else(|| format!("Line {line_no}: @ifdef missing symbol"))?;
+                        .ok_or_else(|| format!("{file_label}:{line_no}: @ifdef missing symbol"))?;
                     let parent = is_active(&cond_stack);
                     let taken = parent && defines.contains_key(name);
                     cond_stack.push((taken, taken));
@@ -49,7 +252,7 @@ fn preprocess(
                 "ifndef" => {
                     let name = parts
                         .next()
-                        .ok_or_else(|| format!("Line {line_no}: @ifndef missing symbol"))?;
+                        .ok_or_else(|| format!("{file_label}:{line_no}: @ifndef missing symbol"))?;
                     let parent = is_active(&cond_stack);
                     let taken = parent && !defines.contains_key(name);
                     cond_stack.push((taken, taken));
@@ -62,17 +265,16 @@ fn preprocess(
                 }
                 "elif" => {
                     let rest = directive.strip_prefix("elif").unwrap_or("").trim();
-                    let Some((active, already_taken)) = cond_stack.pop() else {
-                        return Err(format!("Line {line_no}: unexpected @elif"));
+                    let Some((_, already_taken)) = cond_stack.pop() else {
+                        return Err(format!("{file_label}:{line_no}: unexpected @elif"));
                     };
-                    let _ = active;
                     let parent = is_active(&cond_stack);
                     let taken = parent && !already_taken && eval_preproc_cond(rest, defines);
                     cond_stack.push((taken, already_taken || taken));
                 }
                 "else" => {
                     let Some((_, already_taken)) = cond_stack.pop() else {
-                        return Err(format!("Line {line_no}: unexpected @else"));
+                        return Err(format!("{file_label}:{line_no}: unexpected @else"));
                     };
                     let parent = is_active(&cond_stack);
                     let taken = parent && !already_taken;
@@ -80,17 +282,20 @@ fn preprocess(
                 }
                 "endif" => {
                     if cond_stack.pop().is_none() {
-                        return Err(format!("Line {line_no}: unexpected @endif"));
+                        return Err(format!("{file_label}:{line_no}: unexpected @endif"));
                     }
                 }
                 "define" if is_active(&cond_stack) => {
                     let rest = directive.strip_prefix("define").unwrap_or("").trim();
                     let (name, val) = match rest.split_once(char::is_whitespace) {
-                        Some((n, v)) => (n.trim(), v.trim().trim_matches('"').to_string()),
+                        Some((n, v)) => {
+                            let expanded_v = expand_macros(v.trim(), defines);
+                            (n.trim(), expanded_v.trim().trim_matches('"').to_string())
+                        }
                         None => (rest, "1".to_string()),
                     };
                     if name.is_empty() {
-                        return Err(format!("Line {line_no}: @define missing name"));
+                        return Err(format!("{file_label}:{line_no}: @define missing name"));
                     }
                     defines.insert(name.to_string(), val);
                 }
@@ -101,14 +306,16 @@ fn preprocess(
                 }
                 "include" if is_active(&cond_stack) => {
                     let rest = directive.strip_prefix("include").unwrap_or("").trim();
-                    let path = rest.trim_matches('"');
-                    let resolver = resolver.ok_or_else(|| {
-                        format!("Line {line_no}: @include \"{path}\" requires an include resolver")
-                    })?;
-                    let inc = resolver(path).ok_or_else(|| {
-                        format!("Line {line_no}: could not resolve @include \"{path}\"")
-                    })?;
-                    let expanded_inc = preprocess(&inc, defines, Some(resolver), depth + 1)?;
+                    let expanded_rest = expand_macros(rest, defines);
+                    let inc_path = expanded_rest.trim().trim_matches('"');
+                    let expanded_inc = include_fn(
+                        inc_path,
+                        line_no,
+                        defines,
+                        active_stack,
+                        collected,
+                        depth + 1,
+                    )?;
                     out.push_str(&expanded_inc);
                     out.push('\n');
                 }
@@ -131,60 +338,240 @@ fn preprocess(
         out.push('\n');
     }
     if !cond_stack.is_empty() {
-        return Err("Unterminated @ifdef/@ifndef/@if block.".into());
+        return Err(format!(
+            "{file_label}: Unterminated @ifdef/@ifndef/@if block."
+        ));
     }
     Ok(out)
 }
 
 fn eval_preproc_cond(expr: &str, defines: &BTreeMap<String, String>) -> bool {
-    let trimmed = expr.trim();
-    if let Some((lhs, rhs)) = trimmed.split_once("==") {
-        let lval = expand_macros(lhs.trim(), defines);
-        let rval = expand_macros(rhs.trim(), defines);
-        return lval.trim().trim_matches('"') == rval.trim().trim_matches('"');
+    let mut parser = PreprocCondParser {
+        src: expr.trim(),
+        pos: 0,
+        defines,
+    };
+    parser.parse_or()
+}
+
+struct PreprocCondParser<'a> {
+    src: &'a str,
+    pos: usize,
+    defines: &'a BTreeMap<String, String>,
+}
+
+impl<'a> PreprocCondParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
     }
-    if let Some((lhs, rhs)) = trimmed.split_once("!=") {
-        let lval = expand_macros(lhs.trim(), defines);
-        let rval = expand_macros(rhs.trim(), defines);
-        return lval.trim().trim_matches('"') != rval.trim().trim_matches('"');
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.rest().chars().next() {
+            if ch.is_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
     }
-    if let Some(inner) = trimmed
-        .strip_prefix("defined(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return defines.contains_key(inner.trim());
+
+    fn eat_str(&mut self, s: &str) -> bool {
+        self.skip_ws();
+        if self.rest().starts_with(s) {
+            self.pos += s.len();
+            true
+        } else {
+            false
+        }
     }
-    defines
-        .get(trimmed)
-        .is_some_and(|v| v != "0" && !v.is_empty())
+
+    fn parse_or(&mut self) -> bool {
+        let mut lhs = self.parse_and();
+        while self.eat_str("||") {
+            let rhs = self.parse_and();
+            lhs = lhs || rhs;
+        }
+        lhs
+    }
+
+    fn parse_and(&mut self) -> bool {
+        let mut lhs = self.parse_unary();
+        while self.eat_str("&&") {
+            let rhs = self.parse_unary();
+            lhs = lhs && rhs;
+        }
+        lhs
+    }
+
+    fn parse_unary(&mut self) -> bool {
+        self.skip_ws();
+        if self.rest().starts_with('!') && !self.rest().starts_with("!=") {
+            self.pos += 1;
+            return !self.parse_unary();
+        }
+        if self.eat_str("(") {
+            let val = self.parse_or();
+            let _ = self.eat_str(")");
+            return val;
+        }
+        self.parse_cmp()
+    }
+
+    fn parse_cmp(&mut self) -> bool {
+        let lhs = self.parse_atom();
+        self.skip_ws();
+        let op = if self.eat_str("==") {
+            Some("==")
+        } else if self.eat_str("!=") {
+            Some("!=")
+        } else if self.eat_str("<=") {
+            Some("<=")
+        } else if self.eat_str(">=") {
+            Some(">=")
+        } else if self.eat_str("<") {
+            Some("<")
+        } else if self.eat_str(">") {
+            Some(">")
+        } else {
+            None
+        };
+        if let Some(op) = op {
+            let rhs = self.parse_atom();
+            return match op {
+                "==" => lhs == rhs,
+                "!=" => lhs != rhs,
+                _ => match (parse_preproc_int(&lhs), parse_preproc_int(&rhs)) {
+                    (Some(a), Some(b)) => match op {
+                        "<=" => a <= b,
+                        ">=" => a >= b,
+                        "<" => a < b,
+                        ">" => a > b,
+                        _ => false,
+                    },
+                    _ => match op {
+                        "<=" => lhs <= rhs,
+                        ">=" => lhs >= rhs,
+                        "<" => lhs < rhs,
+                        ">" => lhs > rhs,
+                        _ => false,
+                    },
+                },
+            };
+        }
+        if let Some(n) = parse_preproc_int(&lhs) {
+            n != 0
+        } else {
+            !lhs.is_empty() && lhs != "0" && lhs != "false"
+        }
+    }
+
+    fn parse_atom(&mut self) -> String {
+        self.skip_ws();
+        let rest = self.rest();
+        if let Some(after) = rest.strip_prefix("defined") {
+            let after_ws = after.trim_start();
+            if let Some(inner) = after_ws.strip_prefix('(')
+                && let Some(end) = inner.find(')')
+            {
+                let sym = inner[..end].trim();
+                let consumed = rest.len() - inner[end + 1..].len();
+                self.pos += consumed;
+                return if self.defines.contains_key(sym) {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                };
+            }
+        }
+        if let Some(after_q) = rest.strip_prefix('"') {
+            self.pos += 1;
+            let mut s = String::new();
+            for (i, ch) in after_q.char_indices() {
+                if ch == '"' {
+                    self.pos += i + 1;
+                    return expand_macros(&s, self.defines);
+                }
+                s.push(ch);
+            }
+            self.pos = self.src.len();
+            return expand_macros(&s, self.defines);
+        }
+        if let Some(after_d) = rest.strip_prefix("$(")
+            && let Some(end) = after_d.find(')')
+        {
+            let key = after_d[..end].trim();
+            self.pos += 2 + end + 1;
+            return self
+                .defines
+                .get(key)
+                .map(|v| expand_macros(v, self.defines))
+                .unwrap_or_default();
+        }
+        let start = self.pos;
+        while let Some(ch) = self.rest().chars().next() {
+            if ch.is_whitespace() || matches!(ch, '(' | ')' | '=' | '!' | '<' | '>' | '&' | '|') {
+                break;
+            }
+            self.pos += ch.len_utf8();
+        }
+        let tok = self.src[start..self.pos].trim();
+        if let Some(val) = self.defines.get(tok) {
+            expand_macros(val, self.defines)
+        } else if parse_preproc_int(tok).is_some() {
+            tok.to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn parse_preproc_int(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<i64>().ok()
+    }
 }
 
 fn expand_macros(line: &str, defines: &BTreeMap<String, String>) -> String {
     if !line.contains("$(") {
         return line.to_string();
     }
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(pos) = rest.find("$(") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 2..];
-        if let Some(end) = after.find(')') {
-            let key = after[..end].trim();
-            if let Some(val) = defines.get(key) {
-                out.push_str(val);
+    let mut current = line.to_string();
+    for _ in 0..16 {
+        if !current.contains("$(") {
+            break;
+        }
+        let mut out = String::with_capacity(current.len());
+        let mut rest = current.as_str();
+        let mut changed = false;
+        while let Some(pos) = rest.find("$(") {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + 2..];
+            if let Some(end) = after.find(')') {
+                let key = after[..end].trim();
+                if let Some(val) = defines.get(key) {
+                    out.push_str(val);
+                    changed = true;
+                } else {
+                    out.push_str("$(");
+                    out.push_str(key);
+                    out.push(')');
+                }
+                rest = &after[end + 1..];
             } else {
                 out.push_str("$(");
-                out.push_str(key);
-                out.push(')');
+                rest = after;
             }
-            rest = &after[end + 1..];
-        } else {
-            out.push_str("$(");
-            rest = after;
+        }
+        out.push_str(rest);
+        current = out;
+        if !changed {
+            break;
         }
     }
-    out.push_str(rest);
-    out
+    current
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -396,6 +783,7 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     tokens: Vec<Tok>,
+    macro_seq: u64,
 }
 
 impl<'a> Parser<'a> {
@@ -404,6 +792,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             tokens: Vec::new(),
+            macro_seq: 1,
         }
     }
 
@@ -597,6 +986,10 @@ impl<'a> Parser<'a> {
                 self.expect_sym("[")?;
                 let mut cur_offset = offset;
                 while !self.eat_sym("]") {
+                    let _ = self.eat_sym(",");
+                    if self.eat_sym("]") {
+                        break;
+                    }
                     let reg_name = self.expect_ident()?;
                     if reg_name != "_" {
                         spec.registers.insert(
@@ -677,7 +1070,20 @@ impl<'a> Parser<'a> {
             }
             "context" => {
                 let _reg = self.expect_ident()?;
+                let paren = self.eat_sym("(");
                 while !self.eat_sym(";") {
+                    if paren && self.eat_sym(")") {
+                        self.expect_sym(";")?;
+                        break;
+                    }
+                    let _ = self.eat_sym(",");
+                    if paren && self.eat_sym(")") {
+                        self.expect_sym(";")?;
+                        break;
+                    }
+                    if !paren && self.eat_sym(";") {
+                        break;
+                    }
                     let fname = self.expect_ident()?;
                     self.expect_sym("=")?;
                     self.expect_sym("(")?;
@@ -718,9 +1124,30 @@ impl<'a> Parser<'a> {
                     );
                 }
             }
+            "bitrange" => {
+                while !self.eat_sym(";") {
+                    let _ = self.eat_sym(",");
+                    if self.eat_sym(";") {
+                        break;
+                    }
+                    let alias = self.expect_ident()?;
+                    self.expect_sym("=")?;
+                    let reg = self.expect_ident()?;
+                    self.expect_sym("[")?;
+                    let bit_off = self.expect_num()? as u16;
+                    self.expect_sym(",")?;
+                    let bit_len = self.expect_num()? as u16;
+                    self.expect_sym("]")?;
+                    spec.bitranges.insert(alias, (reg, bit_off, bit_len));
+                }
+            }
             "pcodeop" => {
                 if self.eat_sym("[") {
                     while !self.eat_sym("]") {
+                        let _ = self.eat_sym(",");
+                        if self.eat_sym("]") {
+                            break;
+                        }
                         spec.pcode_ops.push(self.expect_ident()?);
                     }
                 } else {
@@ -746,6 +1173,10 @@ impl<'a> Parser<'a> {
         self.expect_sym("[")?;
         let mut fields = Vec::new();
         while !self.eat_sym("]") {
+            let _ = self.eat_sym(",");
+            if self.eat_sym("]") {
+                break;
+            }
             fields.push(self.expect_ident()?);
         }
         self.expect_sym("[")?;
@@ -753,6 +1184,10 @@ impl<'a> Parser<'a> {
             "variables" => {
                 let mut regs = Vec::new();
                 while !self.eat_sym("]") {
+                    let _ = self.eat_sym(",");
+                    if self.eat_sym("]") {
+                        break;
+                    }
                     let r = self.expect_ident()?;
                     regs.push((r != "_").then_some(r));
                 }
@@ -761,6 +1196,10 @@ impl<'a> Parser<'a> {
             "values" => {
                 let mut vals = Vec::new();
                 while !self.eat_sym("]") {
+                    let _ = self.eat_sym(",");
+                    if self.eat_sym("]") {
+                        break;
+                    }
                     if self.eat_ident("_") {
                         vals.push(None);
                     } else {
@@ -772,6 +1211,10 @@ impl<'a> Parser<'a> {
             "names" => {
                 let mut names = Vec::new();
                 while !self.eat_sym("]") {
+                    let _ = self.eat_sym(",");
+                    if self.eat_sym("]") {
+                        break;
+                    }
                     match self.next() {
                         Some(Tok::Str(s)) => names.push(Some(s)),
                         Some(Tok::Ident(s)) if s == "_" => names.push(None),
@@ -1046,19 +1489,47 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_ctx_or(&mut self) -> Result<ContextExpr, String> {
-        let mut lhs = self.parse_ctx_and()?;
+        let mut lhs = self.parse_ctx_xor()?;
         while self.eat_sym("|") {
-            let rhs = self.parse_ctx_and()?;
+            let rhs = self.parse_ctx_xor()?;
             lhs = ContextExpr::Binary(BinOp::Or, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
+    fn parse_ctx_xor(&mut self) -> Result<ContextExpr, String> {
+        let mut lhs = self.parse_ctx_and()?;
+        while self.eat_sym("^") {
+            let rhs = self.parse_ctx_and()?;
+            lhs = ContextExpr::Binary(BinOp::Xor, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
     fn parse_ctx_and(&mut self) -> Result<ContextExpr, String> {
-        let mut lhs = self.parse_ctx_add()?;
+        let mut lhs = self.parse_ctx_shift()?;
         while self.eat_sym("&") {
-            let rhs = self.parse_ctx_add()?;
+            let rhs = self.parse_ctx_shift()?;
             lhs = ContextExpr::Binary(BinOp::And, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_ctx_shift(&mut self) -> Result<ContextExpr, String> {
+        let mut lhs = self.parse_ctx_add()?;
+        loop {
+            if self.eat_sym("<<") {
+                let rhs = self.parse_ctx_add()?;
+                lhs = ContextExpr::Binary(BinOp::Shl, Box::new(lhs), Box::new(rhs));
+            } else if self.eat_sym(">>") {
+                let rhs = self.parse_ctx_add()?;
+                lhs = ContextExpr::Binary(BinOp::LShr, Box::new(lhs), Box::new(rhs));
+            } else if self.eat_sym("s>>") {
+                let rhs = self.parse_ctx_add()?;
+                lhs = ContextExpr::Binary(BinOp::AShr, Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
         }
         Ok(lhs)
     }
@@ -1081,9 +1552,19 @@ impl<'a> Parser<'a> {
 
     fn parse_ctx_mul(&mut self) -> Result<ContextExpr, String> {
         let mut lhs = self.parse_ctx_atom()?;
-        while self.eat_sym("*") {
-            let rhs = self.parse_ctx_atom()?;
-            lhs = ContextExpr::Binary(BinOp::Mul, Box::new(lhs), Box::new(rhs));
+        loop {
+            if self.eat_sym("*") {
+                let rhs = self.parse_ctx_atom()?;
+                lhs = ContextExpr::Binary(BinOp::Mul, Box::new(lhs), Box::new(rhs));
+            } else if self.eat_sym("/") {
+                let rhs = self.parse_ctx_atom()?;
+                lhs = ContextExpr::Binary(BinOp::UDiv, Box::new(lhs), Box::new(rhs));
+            } else if self.eat_sym("%") {
+                let rhs = self.parse_ctx_atom()?;
+                lhs = ContextExpr::Binary(BinOp::URem, Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
         }
         Ok(lhs)
     }
@@ -1097,6 +1578,12 @@ impl<'a> Parser<'a> {
         if self.eat_sym("-") {
             return Ok(ContextExpr::Unary(
                 UnaryOp::Neg,
+                Box::new(self.parse_ctx_atom()?),
+            ));
+        }
+        if self.eat_sym("~") {
+            return Ok(ContextExpr::Unary(
+                UnaryOp::Not,
                 Box::new(self.parse_ctx_atom()?),
             ));
         }
@@ -1122,10 +1609,28 @@ impl<'a> Parser<'a> {
             } = &stmt
                 && let Some(mac) = spec.macros.get(name)
             {
-                stmts.extend(expand_macro_body(mac, args)?);
-            } else {
-                stmts.push(stmt);
+                stmts.extend(expand_macro_body(mac, args, &mut self.macro_seq, spec, 0)?);
+                continue;
             }
+            if let PcodeStmt::Assign {
+                dst:
+                    PcodeLhs::Sym {
+                        name,
+                        size: Some(sz),
+                    },
+                ..
+            } = &stmt
+                && !spec.registers.contains_key(name)
+                && !stmts
+                    .iter()
+                    .any(|s| matches!(s, PcodeStmt::LocalDecl { name: n, .. } if n == name))
+            {
+                stmts.push(PcodeStmt::LocalDecl {
+                    name: name.clone(),
+                    size: *sz,
+                });
+            }
+            stmts.push(stmt);
         }
         Ok(stmts)
     }
@@ -1618,7 +2123,19 @@ fn pattern_specificity(pat: &PatternExpr, spec: &SleighSpec) -> u32 {
     }
 }
 
-fn expand_macro_body(mac: &MacroDef, args: &[PcodeExpr]) -> Result<Vec<PcodeStmt>, String> {
+fn expand_macro_body(
+    mac: &MacroDef,
+    args: &[PcodeExpr],
+    macro_seq: &mut u64,
+    spec: &SleighSpec,
+    depth: usize,
+) -> Result<Vec<PcodeStmt>, String> {
+    if depth > 16 {
+        return Err(format!(
+            "Macro '{}' expansion recursion depth exceeded",
+            mac.name
+        ));
+    }
     if mac.params.len() != args.len() {
         return Err(format!(
             "Macro '{}' expected {} arguments, got {}",
@@ -1627,38 +2144,74 @@ fn expand_macro_body(mac: &MacroDef, args: &[PcodeExpr]) -> Result<Vec<PcodeStmt
             args.len()
         ));
     }
+    let inv_id = *macro_seq;
+    *macro_seq += 1;
+
     let map: BTreeMap<&str, &PcodeExpr> = mac
         .params
         .iter()
         .map(String::as_str)
         .zip(args.iter())
         .collect();
-    let mut locals = BTreeSet::new();
+    let mut local_map = BTreeMap::<String, String>::new();
+    let mut label_map = BTreeMap::<String, String>::new();
     for s in &mac.body {
-        if let PcodeStmt::LocalDecl { name, .. } = s {
-            locals.insert(name.as_str());
+        match s {
+            PcodeStmt::LocalDecl { name, .. } if !map.contains_key(name.as_str()) => {
+                local_map
+                    .entry(name.clone())
+                    .or_insert_with(|| format!("__m{inv_id}_{name}"));
+            }
+            PcodeStmt::Label(lbl) => {
+                label_map
+                    .entry(lbl.clone())
+                    .or_insert_with(|| format!("__m{inv_id}_{lbl}"));
+            }
+            _ => {}
         }
     }
-    Ok(mac
-        .body
-        .iter()
-        .map(|stmt| subst_stmt(stmt, &map, &locals))
-        .collect())
+
+    let mut out = Vec::with_capacity(mac.body.len());
+    for stmt in &mac.body {
+        let substituted = subst_stmt(stmt, &map, &local_map, &label_map);
+        if let PcodeStmt::UserOp {
+            name,
+            dst: None,
+            args: nested_args,
+        } = &substituted
+            && let Some(nested_mac) = spec.macros.get(name)
+        {
+            out.extend(expand_macro_body(
+                nested_mac,
+                nested_args,
+                macro_seq,
+                spec,
+                depth + 1,
+            )?);
+            continue;
+        }
+        out.push(substituted);
+    }
+    Ok(out)
 }
 
 fn subst_stmt(
     stmt: &PcodeStmt,
     map: &BTreeMap<&str, &PcodeExpr>,
-    _locals: &BTreeSet<&str>,
+    locals: &BTreeMap<String, String>,
+    labels: &BTreeMap<String, String>,
 ) -> PcodeStmt {
     match stmt {
         PcodeStmt::LocalDecl { name, size } => PcodeStmt::LocalDecl {
-            name: name.clone(),
+            name: locals.get(name).cloned().unwrap_or_else(|| name.clone()),
             size: *size,
         },
+        PcodeStmt::Label(lbl) => {
+            PcodeStmt::Label(labels.get(lbl).cloned().unwrap_or_else(|| lbl.clone()))
+        }
         PcodeStmt::Assign { dst, expr } => PcodeStmt::Assign {
-            dst: subst_lhs(dst, map),
-            expr: subst_expr(expr, map),
+            dst: subst_lhs(dst, map, locals),
+            expr: subst_expr(expr, map, locals),
         },
         PcodeStmt::Store {
             space,
@@ -1668,41 +2221,57 @@ fn subst_stmt(
         } => PcodeStmt::Store {
             space: space.clone(),
             size: *size,
-            addr: subst_expr(addr, map),
-            val: subst_expr(val, map),
+            addr: subst_expr(addr, map, locals),
+            val: subst_expr(val, map, locals),
         },
-        PcodeStmt::Branch(t) => PcodeStmt::Branch(subst_target(t, map)),
+        PcodeStmt::Branch(t) => PcodeStmt::Branch(subst_target(t, map, locals, labels)),
         PcodeStmt::CBranch { cond, target } => PcodeStmt::CBranch {
-            cond: subst_expr(cond, map),
-            target: subst_target(target, map),
+            cond: subst_expr(cond, map, locals),
+            target: subst_target(target, map, locals, labels),
         },
-        PcodeStmt::BranchInd(e) => PcodeStmt::BranchInd(subst_expr(e, map)),
-        PcodeStmt::Call(t) => PcodeStmt::Call(subst_target(t, map)),
-        PcodeStmt::CallInd(e) => PcodeStmt::CallInd(subst_expr(e, map)),
-        PcodeStmt::Return(e) => PcodeStmt::Return(e.as_ref().map(|x| subst_expr(x, map))),
-        PcodeStmt::Export(e) => PcodeStmt::Export(subst_expr(e, map)),
+        PcodeStmt::BranchInd(e) => PcodeStmt::BranchInd(subst_expr(e, map, locals)),
+        PcodeStmt::Call(t) => PcodeStmt::Call(subst_target(t, map, locals, labels)),
+        PcodeStmt::CallInd(e) => PcodeStmt::CallInd(subst_expr(e, map, locals)),
+        PcodeStmt::Return(e) => PcodeStmt::Return(e.as_ref().map(|x| subst_expr(x, map, locals))),
+        PcodeStmt::Export(e) => PcodeStmt::Export(subst_expr(e, map, locals)),
         PcodeStmt::UserOp { name, dst, args } => PcodeStmt::UserOp {
             name: name.clone(),
-            dst: dst.as_ref().map(|l| subst_lhs(l, map)),
-            args: args.iter().map(|a| subst_expr(a, map)).collect(),
+            dst: dst.as_ref().map(|l| subst_lhs(l, map, locals)),
+            args: args.iter().map(|a| subst_expr(a, map, locals)).collect(),
         },
         other => other.clone(),
     }
 }
 
-fn subst_target(target: &BranchTarget, map: &BTreeMap<&str, &PcodeExpr>) -> BranchTarget {
+fn subst_target(
+    target: &BranchTarget,
+    map: &BTreeMap<&str, &PcodeExpr>,
+    locals: &BTreeMap<String, String>,
+    labels: &BTreeMap<String, String>,
+) -> BranchTarget {
     match target {
-        BranchTarget::Direct(e) => BranchTarget::Direct(subst_expr(e, map)),
-        BranchTarget::LocalLabel(l) => BranchTarget::LocalLabel(l.clone()),
+        BranchTarget::Direct(e) => BranchTarget::Direct(subst_expr(e, map, locals)),
+        BranchTarget::LocalLabel(l) => {
+            BranchTarget::LocalLabel(labels.get(l).cloned().unwrap_or_else(|| l.clone()))
+        }
     }
 }
 
-fn subst_lhs(lhs: &PcodeLhs, map: &BTreeMap<&str, &PcodeExpr>) -> PcodeLhs {
+fn subst_lhs(
+    lhs: &PcodeLhs,
+    map: &BTreeMap<&str, &PcodeExpr>,
+    locals: &BTreeMap<String, String>,
+) -> PcodeLhs {
     match lhs {
         PcodeLhs::Sym { name, size } => {
             if let Some(PcodeExpr::Sym(rep)) = map.get(name.as_str()) {
                 PcodeLhs::Sym {
                     name: rep.clone(),
+                    size: *size,
+                }
+            } else if let Some(renamed) = locals.get(name) {
+                PcodeLhs::Sym {
+                    name: renamed.clone(),
                     size: *size,
                 }
             } else {
@@ -1720,6 +2289,12 @@ fn subst_lhs(lhs: &PcodeLhs, map: &BTreeMap<&str, &PcodeExpr>) -> PcodeLhs {
                     bit_offset: *bit_offset,
                     bit_len: *bit_len,
                 }
+            } else if let Some(renamed) = locals.get(name) {
+                PcodeLhs::BitSlice {
+                    name: renamed.clone(),
+                    bit_offset: *bit_offset,
+                    bit_len: *bit_len,
+                }
             } else {
                 lhs.clone()
             }
@@ -1727,38 +2302,50 @@ fn subst_lhs(lhs: &PcodeLhs, map: &BTreeMap<&str, &PcodeExpr>) -> PcodeLhs {
     }
 }
 
-fn subst_expr(expr: &PcodeExpr, map: &BTreeMap<&str, &PcodeExpr>) -> PcodeExpr {
+fn subst_expr(
+    expr: &PcodeExpr,
+    map: &BTreeMap<&str, &PcodeExpr>,
+    locals: &BTreeMap<String, String>,
+) -> PcodeExpr {
     match expr {
-        PcodeExpr::Sym(name) => map
-            .get(name.as_str())
-            .map_or_else(|| expr.clone(), |rep| (*rep).clone()),
+        PcodeExpr::Sym(name) => {
+            if let Some(rep) = map.get(name.as_str()) {
+                (*rep).clone()
+            } else if let Some(renamed) = locals.get(name) {
+                PcodeExpr::Sym(renamed.clone())
+            } else {
+                expr.clone()
+            }
+        }
         PcodeExpr::BitSlice {
             expr,
             bit_offset,
             bit_len,
         } => PcodeExpr::BitSlice {
-            expr: Box::new(subst_expr(expr, map)),
+            expr: Box::new(subst_expr(expr, map, locals)),
             bit_offset: *bit_offset,
             bit_len: *bit_len,
         },
         PcodeExpr::Trunc { expr, bytes } => PcodeExpr::Trunc {
-            expr: Box::new(subst_expr(expr, map)),
+            expr: Box::new(subst_expr(expr, map, locals)),
             bytes: *bytes,
         },
         PcodeExpr::Load { space, size, addr } => PcodeExpr::Load {
             space: space.clone(),
             size: *size,
-            addr: Box::new(subst_expr(addr, map)),
+            addr: Box::new(subst_expr(addr, map, locals)),
         },
-        PcodeExpr::Unary(op, inner) => PcodeExpr::Unary(*op, Box::new(subst_expr(inner, map))),
+        PcodeExpr::Unary(op, inner) => {
+            PcodeExpr::Unary(*op, Box::new(subst_expr(inner, map, locals)))
+        }
         PcodeExpr::Binary(op, l, r) => PcodeExpr::Binary(
             *op,
-            Box::new(subst_expr(l, map)),
-            Box::new(subst_expr(r, map)),
+            Box::new(subst_expr(l, map, locals)),
+            Box::new(subst_expr(r, map, locals)),
         ),
         PcodeExpr::CallIntrinsic { name, args } => PcodeExpr::CallIntrinsic {
             name: name.clone(),
-            args: args.iter().map(|a| subst_expr(a, map)).collect(),
+            args: args.iter().map(|a| subst_expr(a, map, locals)).collect(),
         },
         other => other.clone(),
     }

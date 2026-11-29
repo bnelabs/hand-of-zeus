@@ -8,6 +8,11 @@ pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Inst
     if let Some(pc_rel) = decode_pc_relative_addr(arch, bytes, address) {
         return Some(pc_rel);
     }
+    if arch == Architecture::Thumb
+        && let Some(extra) = decode_thumb2_extra(bytes, address)
+    {
+        return Some(extra);
+    }
 
     let decoder = match arch {
         Architecture::Thumb => InstDecoder::default_thumb(),
@@ -288,4 +293,267 @@ fn classify_armv7_flow(
         Opcode::CBZ | Opcode::CBNZ => Flow::Conditional,
         _ => Flow::Linear,
     }
+}
+
+fn thumb_reg_name(idx: u16) -> String {
+    match idx {
+        13 => "sp".to_string(),
+        14 => "lr".to_string(),
+        15 => "pc".to_string(),
+        _ => format!("r{idx}"),
+    }
+}
+
+fn thumb_sysm_name(sysm: u16) -> String {
+    match sysm {
+        0 => "apsr".to_string(),
+        1 => "iapsr".to_string(),
+        2 => "eapsr".to_string(),
+        3 => "xpsr".to_string(),
+        5 => "ipsr".to_string(),
+        6 => "epsr".to_string(),
+        7 => "iepsr".to_string(),
+        8 => "msp".to_string(),
+        9 => "psp".to_string(),
+        16 => "primask".to_string(),
+        17 => "basepri".to_string(),
+        18 => "basepri_max".to_string(),
+        19 => "faultmask".to_string(),
+        20 => "control".to_string(),
+        _ => format!("sysm_{sysm}"),
+    }
+}
+
+fn arm_cond_name(cond: u8) -> &'static str {
+    match cond & 0xF {
+        0 => "eq",
+        1 => "ne",
+        2 => "hs",
+        3 => "lo",
+        4 => "mi",
+        5 => "pl",
+        6 => "vs",
+        7 => "vc",
+        8 => "hi",
+        9 => "ls",
+        10 => "ge",
+        11 => "lt",
+        12 => "gt",
+        13 => "le",
+        _ => "al",
+    }
+}
+
+fn decode_thumb2_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
+    let hw0 = u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?);
+
+    // 16-bit IT block: 1011 1111 firstcond[7:4] mask[3:0] (mask != 0)
+    if (hw0 & 0xFF00) == 0xBF00 && (hw0 & 0x000F) != 0 {
+        let firstcond = ((hw0 >> 4) & 0x0F) as u8;
+        let mask = (hw0 & 0x0F) as u8;
+        let trailing = mask.trailing_zeros() as usize;
+        let count = 4 - trailing;
+        let mut mnem = String::from("it");
+        let fc_lsb = firstcond & 1;
+        for i in 1..count {
+            let bit = 4 - i;
+            if ((mask >> bit) & 1) == fc_lsb {
+                mnem.push('t');
+            } else {
+                mnem.push('e');
+            }
+        }
+        return Some(Instruction {
+            address,
+            size: 2,
+            mnemonic: mnem,
+            operands: arm_cond_name(firstcond).to_string(),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    // 16-bit CBZ / CBNZ: 1011 op 0 i 1 imm5[4:0] Rn[2:0]
+    if (hw0 & 0xF500) == 0xB100 {
+        let is_nz = ((hw0 >> 11) & 1) == 1;
+        let i_bit = u64::from((hw0 >> 9) & 1);
+        let imm5 = u64::from((hw0 >> 3) & 0x1F);
+        let rn = hw0 & 0x7;
+        let target = address
+            .wrapping_add(4)
+            .wrapping_add((i_bit << 6) | (imm5 << 1));
+        return Some(Instruction {
+            address,
+            size: 2,
+            mnemonic: if is_nz { "cbnz" } else { "cbz" }.into(),
+            operands: format!("r{rn}, 0x{target:x}"),
+            flow: Flow::Conditional,
+            target: Some(target),
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    // 16-bit CPSIE / CPSID: 1011 0110 011 im 00 i f
+    if (hw0 & 0xFFE0) == 0xB660 && (hw0 & 0x000C) == 0 {
+        let disable = ((hw0 >> 4) & 1) == 1;
+        let mut flags = String::new();
+        if (hw0 & 0x2) != 0 {
+            flags.push('i');
+        }
+        if (hw0 & 0x1) != 0 {
+            flags.push('f');
+        }
+        return Some(Instruction {
+            address,
+            size: 2,
+            mnemonic: if disable { "cpsid" } else { "cpsie" }.into(),
+            operands: flags,
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    // 16-bit SVC #imm8: 1101 1111 imm8
+    if (hw0 & 0xFF00) == 0xDF00 {
+        let imm8 = hw0 & 0xFF;
+        return Some(Instruction {
+            address,
+            size: 2,
+            mnemonic: "svc".into(),
+            operands: format!("#0x{imm8:x}"),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    // 32-bit Thumb-2 encodings
+    if bytes.len() < 4 {
+        return None;
+    }
+    let hw1 = u16::from_le_bytes(bytes.get(2..4)?.try_into().ok()?);
+
+    // TBB / TBH: 1110 1000 1101 Rn | 1111 0000 000 H Rm
+    if (hw0 & 0xFFF0) == 0xE8D0 && (hw1 & 0xFFE0) == 0xF000 {
+        let rn = thumb_reg_name(hw0 & 0xF);
+        let rm = thumb_reg_name(hw1 & 0xF);
+        let is_h = ((hw1 >> 4) & 1) == 1;
+        return Some(Instruction {
+            address,
+            size: 4,
+            mnemonic: if is_h { "tbh" } else { "tbb" }.into(),
+            operands: if is_h {
+                format!("[{rn}, {rm}, lsl #1]")
+            } else {
+                format!("[{rn}, {rm}]")
+            },
+            flow: Flow::Jump,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    // UBFX / SBFX: 1111 0 0 11 x 10 0 Rn | 0 imm3 Rd imm2 0 widthm1
+    if ((hw0 & 0xFFF0) == 0xF3C0 || (hw0 & 0xFFF0) == 0xF340) && (hw1 & 0x8020) == 0 {
+        let unsigned = (hw0 & 0x0080) != 0;
+        let rn = thumb_reg_name(hw0 & 0xF);
+        let rd = thumb_reg_name((hw1 >> 8) & 0xF);
+        let lsb = (((hw1 >> 12) & 0x7) << 2) | ((hw1 >> 6) & 0x3);
+        let width = (hw1 & 0x1F) + 1;
+        return Some(Instruction {
+            address,
+            size: 4,
+            mnemonic: if unsigned { "ubfx" } else { "sbfx" }.into(),
+            operands: format!("{rd}, {rn}, #{lsb}, #{width}"),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    // BFI / BFC: 1111 0 0 11 0 11 0 Rn | 0 imm3 Rd imm2 0 msb
+    if (hw0 & 0xFFF0) == 0xF360 && (hw1 & 0x8020) == 0 {
+        let rn_idx = hw0 & 0xF;
+        let rd = thumb_reg_name((hw1 >> 8) & 0xF);
+        let lsb = (((hw1 >> 12) & 0x7) << 2) | ((hw1 >> 6) & 0x3);
+        let msb = hw1 & 0x1F;
+        if msb >= lsb {
+            let width = msb - lsb + 1;
+            if rn_idx == 15 {
+                return Some(Instruction {
+                    address,
+                    size: 4,
+                    mnemonic: "bfc".into(),
+                    operands: format!("{rd}, #{lsb}, #{width}"),
+                    flow: Flow::Linear,
+                    target: None,
+                    data_target: None,
+                    delay_slots: 0,
+                    sleigh: None,
+                });
+            }
+            let rn = thumb_reg_name(rn_idx);
+            return Some(Instruction {
+                address,
+                size: 4,
+                mnemonic: "bfi".into(),
+                operands: format!("{rd}, {rn}, #{lsb}, #{width}"),
+                flow: Flow::Linear,
+                target: None,
+                data_target: None,
+                delay_slots: 0,
+                sleigh: None,
+            });
+        }
+    }
+
+    // MRS Rd, sysreg: 1111 0011 1110 1111 | 1000 Rd sysm[7:0]
+    if hw0 == 0xF3EF && (hw1 & 0xF000) == 0x8000 {
+        let rd = thumb_reg_name((hw1 >> 8) & 0xF);
+        let sysm = thumb_sysm_name(hw1 & 0xFF);
+        return Some(Instruction {
+            address,
+            size: 4,
+            mnemonic: "mrs".into(),
+            operands: format!("{rd}, {sysm}"),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    // MSR sysreg, Rn: 1111 0011 1000 Rn | 1000 mask 0000/sysm[7:0]
+    if (hw0 & 0xFFF0) == 0xF380 && (hw1 & 0xF000) == 0x8000 {
+        let rn = thumb_reg_name(hw0 & 0xF);
+        let sysm = thumb_sysm_name(hw1 & 0xFF);
+        return Some(Instruction {
+            address,
+            size: 4,
+            mnemonic: "msr".into(),
+            operands: format!("{sysm}, {rn}"),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    None
 }

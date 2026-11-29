@@ -13,6 +13,7 @@ struct MatchEnv<'a> {
     token_values: BTreeMap<String, i64>,
     subtables: BTreeMap<String, MatchEnv<'a>>,
     context_out: u32,
+    global_context_sets: Vec<(u64, u32, u32)>,
 }
 
 #[derive(Clone)]
@@ -92,7 +93,7 @@ impl SleighEngine {
         let size =
             u8::try_from(matched.byte_len).map_err(|_| "Instruction too long".to_string())?;
         let inst_next = address.wrapping_add(u64::from(size));
-        self.resolve_computed_symbols(&mut matched, address, inst_next);
+        self.resolve_computed_symbols(&mut matched, address, inst_next, initial_context);
         let inst_next2 = if bytes.len() > matched.byte_len {
             let next_len = self
                 .match_table(
@@ -130,6 +131,25 @@ impl SleighEngine {
         }
 
         let (flow, target, data_target) = summarize_flow(&ctx.ops, inst_next);
+        let mut seq_context_out = matched.context_out;
+        let mut assigned_fields = Vec::new();
+        collect_assigned_ctx_fields(&matched, &mut assigned_fields);
+        for (fname, &noflow) in &self.spec.context_noflow {
+            if noflow
+                && !assigned_fields.iter().any(|f| f == fname)
+                && let Some(def) = self.spec.context_fields.get(fname)
+            {
+                let width = def.bit_len();
+                let mask = if width >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << width) - 1
+                };
+                seq_context_out &= !(mask << def.bit_start);
+            }
+        }
+        let mut global_context_sets = Vec::new();
+        collect_global_context_sets(&matched, &mut global_context_sets);
         Ok(SleighLifted {
             decoded: SleighDecoded {
                 address,
@@ -140,7 +160,8 @@ impl SleighEngine {
                 target,
                 data_target,
                 delay_slots: ctx.delay_slots,
-                context_out: matched.context_out,
+                context_out: seq_context_out,
+                global_context_sets,
             },
             ops: ctx.ops,
         })
@@ -194,6 +215,7 @@ impl SleighEngine {
                 token_values: BTreeMap::new(),
                 subtables: BTreeMap::new(),
                 context_out: context,
+                global_context_sets: Vec::new(),
             }),
             PatternExpr::BitConstraint {
                 token,
@@ -223,6 +245,7 @@ impl SleighEngine {
                     token_values,
                     subtables: BTreeMap::new(),
                     context_out: context,
+                    global_context_sets: Vec::new(),
                 })
             }
             PatternExpr::ContextConstraint { field, op, value } => {
@@ -239,6 +262,7 @@ impl SleighEngine {
                     token_values,
                     subtables: BTreeMap::new(),
                     context_out: context,
+                    global_context_sets: Vec::new(),
                 })
             }
             PatternExpr::SubtableRef {
@@ -263,6 +287,7 @@ impl SleighEngine {
                     token_values: BTreeMap::new(),
                     subtables,
                     context_out: ctx_out,
+                    global_context_sets: Vec::new(),
                 })
             }
             PatternExpr::And(lhs, rhs) => {
@@ -305,16 +330,64 @@ impl SleighEngine {
         }
     }
 
-    fn resolve_computed_symbols(&self, env: &mut MatchEnv<'_>, inst_start: u64, inst_next: u64) {
+    fn resolve_computed_symbols(
+        &self,
+        env: &mut MatchEnv<'_>,
+        inst_start: u64,
+        inst_next: u64,
+        initial_context: u32,
+    ) {
         for sub in env.subtables.values_mut() {
-            self.resolve_computed_symbols(sub, inst_start, inst_next);
+            self.resolve_computed_symbols(sub, inst_start, inst_next, initial_context);
         }
         for action in &env.ctor.context_actions {
-            if let ContextAction::Assign { field, expr } = action
-                && !self.spec.context_fields.contains_key(field)
-                && let Some(val) = eval_ctx_expr(expr, env, inst_start, inst_next)
-            {
-                env.token_values.insert(field.clone(), val);
+            match action {
+                ContextAction::Assign { field, expr } => {
+                    if let Some(val) = eval_ctx_expr(
+                        expr,
+                        env,
+                        &self.spec.context_fields,
+                        initial_context,
+                        inst_start,
+                        inst_next,
+                    ) {
+                        if let Some(def) = self.spec.context_fields.get(field) {
+                            let width = def.bit_len();
+                            let mask = if width >= 32 {
+                                u32::MAX
+                            } else {
+                                (1u32 << width) - 1
+                            };
+                            env.context_out &= !(mask << def.bit_start);
+                            env.context_out |= ((val as u32) & mask) << def.bit_start;
+                        } else {
+                            env.token_values.insert(field.clone(), val);
+                        }
+                    }
+                }
+                ContextAction::GlobalSet { addr_sym, field } => {
+                    let target_addr = match addr_sym.as_str() {
+                        "inst_start" => Some(inst_start),
+                        "inst_next" => Some(inst_next),
+                        other => {
+                            lookup_ctx_sym(other, env, &self.spec.context_fields, env.context_out)
+                                .map(|v| v as u64)
+                        }
+                    };
+                    if let (Some(addr), Some(def)) =
+                        (target_addr, self.spec.context_fields.get(field))
+                    {
+                        let width = def.bit_len();
+                        let mask = if width >= 32 {
+                            u32::MAX
+                        } else {
+                            (1u32 << width) - 1
+                        };
+                        let shifted_mask = mask << def.bit_start;
+                        let val = env.context_out & shifted_mask;
+                        env.global_context_sets.push((addr, shifted_mask, val));
+                    }
+                }
             }
         }
     }
@@ -325,10 +398,12 @@ impl SleighEngine {
         env: &MatchEnv<'_>,
         mut ctx: u32,
     ) -> u32 {
+        let initial_ctx = ctx;
         for action in actions {
             if let ContextAction::Assign { field, expr } = action
                 && let Some(def) = self.spec.context_fields.get(field)
-                && let Some(val) = eval_ctx_expr(expr, env, 0, 0)
+                && let Some(val) =
+                    eval_ctx_expr(expr, env, &self.spec.context_fields, initial_ctx, 0, 0)
             {
                 let width = def.bit_len();
                 let mask = if width >= 32 {
@@ -485,10 +560,35 @@ impl SleighEngine {
                     ctx.ops.push(SleighPcodeOp::DelaySlot(*n));
                 }
                 PcodeStmt::Export(expr) => {
-                    if let PcodeExpr::Load { size, addr, .. } = expr {
-                        let addr_v =
-                            self.eval_expr(addr, None, env, &sub_exports, &sub_mem_exports, ctx)?;
-                        ctx.exported_ref = Some((addr_v, *size));
+                    if let PcodeExpr::Load { space, size, addr } = expr {
+                        if space == "const" {
+                            let mut v = self.eval_expr(
+                                addr,
+                                Some(*size),
+                                env,
+                                &sub_exports,
+                                &sub_mem_exports,
+                                ctx,
+                            )?;
+                            if v.size != *size {
+                                v = coerce_size(v, *size, &mut ctx.next_temp, &mut ctx.ops);
+                            }
+                            ctx.exported = Some(v);
+                        } else {
+                            let addr_v = self.eval_expr(
+                                addr,
+                                None,
+                                env,
+                                &sub_exports,
+                                &sub_mem_exports,
+                                ctx,
+                            )?;
+                            ctx.exported_ref = Some((addr_v, *size));
+                        }
+                    } else if let PcodeExpr::Sym(name) = expr
+                        && let Some(mref) = sub_mem_exports.get(name)
+                    {
+                        ctx.exported_ref = Some(mref.clone());
                     } else {
                         let var =
                             self.eval_expr(expr, None, env, &sub_exports, &sub_mem_exports, ctx)?;
@@ -674,6 +774,9 @@ impl SleighEngine {
         {
             return Some(reg.size);
         }
+        if let Some((_, _, bit_len)) = self.spec.bitranges.get(name) {
+            return Some((*bit_len).div_ceil(8).max(1));
+        }
         self.spec.registers.get(name).map(|reg| reg.size)
     }
 
@@ -696,6 +799,19 @@ impl SleighEngine {
                     ctx.ops.push(SleighPcodeOp::Store {
                         addr: addr.clone(),
                         value: rhs,
+                    });
+                    return Ok(());
+                }
+                if let Some((reg_name, bit_off, bit_len)) = self.spec.bitranges.get(name)
+                    && let Some(reg_def) = self.spec.registers.get(reg_name)
+                {
+                    let reg = SleighVar::reg(reg_def.name.clone(), reg_def.offset, reg_def.size);
+                    ctx.ops.push(SleighPcodeOp::InsertBits {
+                        output: reg.clone(),
+                        prev: reg,
+                        value: rhs,
+                        bit_offset: *bit_off,
+                        bit_len: *bit_len,
                     });
                     return Ok(());
                 }
@@ -850,6 +966,20 @@ impl SleighEngine {
                             }
                         }
                         return Ok(SleighVar::constant(val as u64, self.spec.pointer_bytes));
+                    }
+                    if let Some((reg_name, bit_off, bit_len)) = self.spec.bitranges.get(name)
+                        && let Some(reg_def) = self.spec.registers.get(reg_name)
+                    {
+                        let reg =
+                            SleighVar::reg(reg_def.name.clone(), reg_def.offset, reg_def.size);
+                        let out = alloc_temp(ctx, (*bit_len).div_ceil(8).max(1));
+                        ctx.ops.push(SleighPcodeOp::ExtractBits {
+                            output: out.clone(),
+                            input: reg,
+                            bit_offset: *bit_off,
+                            bit_len: *bit_len,
+                        });
+                        return Ok(out);
                     }
                     if let Some(reg) = self.spec.registers.get(name) {
                         return Ok(SleighVar::reg(reg.name.clone(), reg.offset, reg.size));
@@ -1357,7 +1487,7 @@ impl SleighEngine {
                 Ok(out)
             }
             _ => {
-                let out = alloc_temp(ctx, self.spec.pointer_bytes);
+                let out = alloc_temp(ctx, size_hint.unwrap_or(self.spec.pointer_bytes));
                 ctx.ops.push(SleighPcodeOp::UserOp {
                     name: name.to_string(),
                     output: Some(out.clone()),
@@ -1482,9 +1612,49 @@ fn cmp_i64(lhs: i64, op: CmpOp, rhs: i64) -> bool {
     }
 }
 
+fn collect_assigned_ctx_fields(env: &MatchEnv<'_>, out: &mut Vec<String>) {
+    for sub in env.subtables.values() {
+        collect_assigned_ctx_fields(sub, out);
+    }
+    for action in &env.ctor.context_actions {
+        if let ContextAction::Assign { field, .. } = action {
+            out.push(field.clone());
+        }
+    }
+}
+
+fn collect_global_context_sets(env: &MatchEnv<'_>, out: &mut Vec<(u64, u32, u32)>) {
+    for sub in env.subtables.values() {
+        collect_global_context_sets(sub, out);
+    }
+    out.extend(env.global_context_sets.iter().copied());
+}
+
+fn lookup_ctx_sym(
+    name: &str,
+    env: &MatchEnv<'_>,
+    context_fields: &BTreeMap<String, FieldDef>,
+    context: u32,
+) -> Option<i64> {
+    if let Some(val) = env.token_values.get(name).copied() {
+        return Some(val);
+    }
+    for sub in env.subtables.values() {
+        if let Some(val) = lookup_ctx_sym(name, sub, context_fields, context) {
+            return Some(val);
+        }
+    }
+    if let Some(def) = context_fields.get(name) {
+        return Some(extract_field(u64::from(context), def));
+    }
+    None
+}
+
 fn eval_ctx_expr(
     expr: &ContextExpr,
     env: &MatchEnv<'_>,
+    context_fields: &BTreeMap<String, FieldDef>,
+    context: u32,
     inst_start: u64,
     inst_next: u64,
 ) -> Option<i64> {
@@ -1493,10 +1663,10 @@ fn eval_ctx_expr(
         ContextExpr::Sym(s) => match s.as_str() {
             "inst_start" => Some(inst_start as i64),
             "inst_next" => Some(inst_next as i64),
-            _ => env.token_values.get(s).copied(),
+            _ => lookup_ctx_sym(s, env, context_fields, context),
         },
         ContextExpr::Unary(op, inner) => {
-            let v = eval_ctx_expr(inner, env, inst_start, inst_next)?;
+            let v = eval_ctx_expr(inner, env, context_fields, context, inst_start, inst_next)?;
             Some(match op {
                 UnaryOp::Neg => -v,
                 UnaryOp::Not => !v,
@@ -1504,17 +1674,20 @@ fn eval_ctx_expr(
             })
         }
         ContextExpr::Binary(op, l, r) => {
-            let lv = eval_ctx_expr(l, env, inst_start, inst_next)?;
-            let rv = eval_ctx_expr(r, env, inst_start, inst_next)?;
+            let lv = eval_ctx_expr(l, env, context_fields, context, inst_start, inst_next)?;
+            let rv = eval_ctx_expr(r, env, context_fields, context, inst_start, inst_next)?;
             Some(match op {
                 BinOp::Add => lv.wrapping_add(rv),
                 BinOp::Sub => lv.wrapping_sub(rv),
                 BinOp::Mul => lv.wrapping_mul(rv),
+                BinOp::UDiv => (lv as u64).checked_div(rv as u64)? as i64,
+                BinOp::URem => (lv as u64).checked_rem(rv as u64)? as i64,
                 BinOp::And => lv & rv,
                 BinOp::Or => lv | rv,
                 BinOp::Xor => lv ^ rv,
                 BinOp::Shl => lv.wrapping_shl(rv as u32),
                 BinOp::LShr => ((lv as u64).wrapping_shr(rv as u32)) as i64,
+                BinOp::AShr => lv.wrapping_shr(rv as u32),
                 _ => return None,
             })
         }

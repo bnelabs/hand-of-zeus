@@ -26,6 +26,7 @@ const ANNOTATIONS: TableDefinition<u64, &str> = TableDefinition::new("annotation
 const PATCHES: TableDefinition<u64, &str> = TableDefinition::new("patches");
 const TYPES: TableDefinition<&str, &str> = TableDefinition::new("types");
 const KV: TableDefinition<&str, &str> = TableDefinition::new("kv");
+const ZSLA_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("zsla_cache");
 const CODE_BODIES: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("code_bodies");
 
 mod index;
@@ -164,6 +165,9 @@ impl ZeusDb {
             write
                 .open_table(KV)
                 .map_err(|error| format!("Could not initialize kv table. {error}"))?;
+            write
+                .open_table(ZSLA_CACHE)
+                .map_err(|error| format!("Could not initialize zsla_cache table. {error}"))?;
         }
         write
             .commit()
@@ -443,6 +447,71 @@ impl ZeusDb {
             .get(key)
             .map_err(|error| format!("Could not read kv entry. {error}"))?
             .map(|v| v.value().to_owned()))
+    }
+
+    pub fn set_zsla_blob(&self, key: &str, blob: Option<&[u8]>) -> Result<(), String> {
+        let write = self
+            .db
+            .begin_write()
+            .map_err(|error| format!("Could not begin write transaction. {error}"))?;
+        {
+            let mut table = write
+                .open_table(ZSLA_CACHE)
+                .map_err(|error| format!("Could not open zsla_cache table. {error}"))?;
+            match blob {
+                Some(bytes) => {
+                    table
+                        .insert(key, bytes)
+                        .map_err(|error| format!("Could not store .zsla cache entry. {error}"))?;
+                }
+                None => {
+                    table
+                        .remove(key)
+                        .map_err(|error| format!("Could not remove .zsla cache entry. {error}"))?;
+                }
+            }
+        }
+        write
+            .commit()
+            .map_err(|error| format!("Could not commit .zsla cache entry. {error}"))
+    }
+
+    pub fn get_zsla_blob(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let read = self
+            .db
+            .begin_read()
+            .map_err(|error| format!("Could not begin read transaction. {error}"))?;
+        let table = match read.open_table(ZSLA_CACHE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(format!("Could not open zsla_cache table. {error}")),
+        };
+        Ok(table
+            .get(key)
+            .map_err(|error| format!("Could not read .zsla cache entry. {error}"))?
+            .map(|v| v.value().to_vec()))
+    }
+
+    pub fn list_zsla_keys(&self) -> Result<Vec<String>, String> {
+        let read = self
+            .db
+            .begin_read()
+            .map_err(|error| format!("Could not begin read transaction. {error}"))?;
+        let table = match read.open_table(ZSLA_CACHE) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(format!("Could not open zsla_cache table. {error}")),
+        };
+        let mut keys = Vec::new();
+        for entry in table
+            .iter()
+            .map_err(|error| format!("Could not iterate zsla_cache table. {error}"))?
+        {
+            let (k, _) =
+                entry.map_err(|error| format!("Could not read zsla_cache key. {error}"))?;
+            keys.push(k.value().to_owned());
+        }
+        Ok(keys)
     }
 
     /// Atomically import a legacy `.zeus.json` Project into `.zeusdb`.

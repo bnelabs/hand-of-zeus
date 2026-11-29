@@ -11,6 +11,7 @@ define register offset=0x60 size=4 [
     fr0 fr1 fr2 fr3 fr4 fr5 fr6 fr7 fr8 fr9 fr10 fr11 fr12 fr13 fr14 fr15
 ];
 define register offset=0xA0 size=1 [ sr_t ];
+define pcodeop [ sh_trapa ];
 
 define token op16(16)
     w16 = (0,15) hex
@@ -96,6 +97,22 @@ lit_l: ea is disp8_u [ ea = ((inst_start + 4) & 0xFFFFFFFC) + (disp8_u * 4); ] {
 :not rm, rn        is top4=6 & rn & rm & lo4=7 { rn = ~rm; }
 :tst rm, rn        is top4=2 & rn & rm & lo4=8 { sr_t = ((rn & rm) == 0); }
 :mul.l rm, rn      is top4=0 & rn & rm & lo4=7 { macl = rn * rm; }
+:mac.l "@"rm"+,@"rn"+" is top4=0 & rn & rm & lo4=15 {
+    local prod:8 = sext(*:4 rm) * sext(*:4 rn);
+    local acc:8 = (zext(mach) << 32) | zext(macl);
+    acc = acc + prod;
+    macl = acc:4;
+    mach = (acc >> 32):4;
+    rm = rm + 4;
+    rn = rn + 4;
+}
+:mac.w "@"rm"+,@"rn"+" is top4=4 & rn & rm & lo4=15 {
+    local prod:4 = sext(*:2 rm) * sext(*:2 rn);
+    macl = macl + prod;
+    rm = rm + 2;
+    rn = rn + 2;
+}
+:trapa "#"uimm8 is top4=12 & rn=3 & uimm8 { sh_trapa(uimm8); }
 :mulu.w rm, rn     is top4=2 & rn & rm & lo4=14 { macl = zext(rn:2) * zext(rm:2); }
 :muls.w rm, rn     is top4=2 & rn & rm & lo4=15 { macl = sext(rn:2) * sext(rm:2); }
 

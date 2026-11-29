@@ -7,8 +7,18 @@ define register offset=0x00 size=8 [
     r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
     r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
     lr ctr xer
+    msr srr0 srr1 sprg0 sprg1 sprg2 sprg3 dec tbl tbu hid0 ivpr
 ];
-define register offset=0x120 size=4 [ cr ];
+define register offset=0x180 size=4 [ cr ];
+define register offset=0x200 size=16 [
+    v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15
+    v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31
+];
+define pcodeop [
+    ppc_mfspr ppc_mtspr ppc_sc
+    vmx_lvx vmx_stvx vmx_vaddubm vmx_vadduwm vmx_vsubuwm
+    vmx_vxor vmx_vand vmx_vor vmx_vspltisw vmx_vperm
+];
 
 define token op32(32)
     w32 = (0,31) hex
@@ -22,9 +32,17 @@ define token op32(32)
     sh6_hi = (1,1)
     rc_bit = (0,0)
     xo10 = (1,10)
+    xo11 = (0,10)
     xo9 = (1,9)
+    xo6 = (0,5)
     xo4 = (2,5)
     xo3 = (2,4)
+    vd = (21,25)
+    vs = (21,25)
+    va = (16,20)
+    vb = (11,15)
+    vc = (6,10)
+    vsimm5 = (16,20) signed
     ds14 = (2,15) signed hex
     ds_sub = (0,1)
     simm16 = (0,15) signed hex
@@ -46,6 +64,10 @@ define token op32(32)
 attach variables [ rd rs ra rb ] [
     r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
     r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+];
+attach variables [ vd vs va vb vc ] [
+    v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15
+    v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31
 ];
 
 macro set_cr0(v) {
@@ -252,10 +274,59 @@ macro build_rlw_mask(mb_v, me_v, out) {
 :stbx rs, ra, rb is op=31 & xo10=215 & rs & ra!=0 & rb { *:1 (ra + rb) = rs:1; }
 :sthx rs, ra, rb is op=31 & xo10=407 & rs & ra!=0 & rb { *:2 (ra + rb) = rs:2; }
 
-:mflr rd  is op=31 & xo10=339 & rd & spr=256 { rd = lr; }
-:mtlr rs  is op=31 & xo10=467 & rs & spr=256 { lr = rs; }
-:mfctr rd is op=31 & xo10=339 & rd & spr=288 { rd = ctr; }
-:mtctr rs is op=31 & xo10=467 & rs & spr=288 { ctr = rs; }
+:mfxer rd   is op=31 & xo10=339 & rd & spr=32  { rd = xer; }
+:mtxer rs   is op=31 & xo10=467 & rs & spr=32  { xer = rs; }
+:mflr rd    is op=31 & xo10=339 & rd & spr=256 { rd = lr; }
+:mtlr rs    is op=31 & xo10=467 & rs & spr=256 { lr = rs; }
+:mfctr rd   is op=31 & xo10=339 & rd & spr=288 { rd = ctr; }
+:mtctr rs   is op=31 & xo10=467 & rs & spr=288 { ctr = rs; }
+:mftbl rd   is op=31 & xo10=339 & rd & spr=392 { rd = tbl; }
+:mttbl rs   is op=31 & xo10=467 & rs & spr=392 { tbl = rs; }
+:mftbu rd   is op=31 & xo10=339 & rd & spr=424 { rd = tbu; }
+:mttbu rs   is op=31 & xo10=467 & rs & spr=424 { tbu = rs; }
+:mfsprg0 rd is op=31 & xo10=339 & rd & spr=520 { rd = sprg0; }
+:mtsprg0 rs is op=31 & xo10=467 & rs & spr=520 { sprg0 = rs; }
+:mfsprg1 rd is op=31 & xo10=339 & rd & spr=552 { rd = sprg1; }
+:mtsprg1 rs is op=31 & xo10=467 & rs & spr=552 { sprg1 = rs; }
+:mfsprg2 rd is op=31 & xo10=339 & rd & spr=584 { rd = sprg2; }
+:mtsprg2 rs is op=31 & xo10=467 & rs & spr=584 { sprg2 = rs; }
+:mfsprg3 rd is op=31 & xo10=339 & rd & spr=616 { rd = sprg3; }
+:mtsprg3 rs is op=31 & xo10=467 & rs & spr=616 { sprg3 = rs; }
+:mfhid0 rd  is op=31 & xo10=339 & rd & spr=543 { rd = hid0; }
+:mthid0 rs  is op=31 & xo10=467 & rs & spr=543 { hid0 = rs; }
+:mfdec rd   is op=31 & xo10=339 & rd & spr=704 { rd = dec; }
+:mtdec rs   is op=31 & xo10=467 & rs & spr=704 { dec = rs; }
+:mfsrr0 rd  is op=31 & xo10=339 & rd & spr=832 { rd = srr0; }
+:mtsrr0 rs  is op=31 & xo10=467 & rs & spr=832 { srr0 = rs; }
+:mfsrr1 rd  is op=31 & xo10=339 & rd & spr=864 { rd = srr1; }
+:mtsrr1 rs  is op=31 & xo10=467 & rs & spr=864 { srr1 = rs; }
+:mfivpr rd  is op=31 & xo10=339 & rd & spr=993 { rd = ivpr; }
+:mtivpr rs  is op=31 & xo10=467 & rs & spr=993 { ivpr = rs; }
+:mfspr rd, spr is op=31 & xo10=339 & rd & spr { rd = ppc_mfspr(spr); }
+:mtspr spr, rs is op=31 & xo10=467 & rs & spr { ppc_mtspr(spr, rs); }
+:mfmsr rd   is op=31 & xo10=83  & rd & ra=0 & rb=0 { rd = msr; }
+:mtmsr rs   is op=31 & xo10=146 & rs & ra=0 & rb=0 { msr = rs; }
+:mtmsrd rs  is op=31 & xo10=178 & rs & ra=0 & rb=0 { msr = rs; }
+:mfcr rd    is op=31 & xo10=19  & rd & ra=0 & rb=0 { rd = zext(cr); }
+:rfi        is op=19 & xo10=50  & rd=0 & ra=0 & rb=0 { msr = srr1; return [r3]; }
+:rfid       is op=19 & xo10=18  & rd=0 & ra=0 & rb=0 { msr = srr1; return [r3]; }
+:isync      is op=19 & xo10=150 & rd=0 & ra=0 & rb=0 { }
+:sync       is op=31 & xo10=598 & rd=0 & ra=0 & rb=0 { }
+:sc         is op=17 { ppc_sc(r0); }
+
+# AltiVec / VMX (128-bit vector)
+:lvx vd, ra, rb     is op=31 & xo10=103 & vd & ra!=0 & rb { vd = vmx_lvx(ra + rb); }
+:lvx vd, "0,"rb     is op=31 & xo10=103 & vd & ra=0  & rb { vd = vmx_lvx(rb); }
+:stvx vs, ra, rb    is op=31 & xo10=231 & vs & ra!=0 & rb { vmx_stvx(vs, ra + rb); }
+:stvx vs, "0,"rb    is op=31 & xo10=231 & vs & ra=0  & rb { vmx_stvx(vs, rb); }
+:vaddubm vd, va, vb is op=4 & xo11=0    & vd & va & vb { vd = vmx_vaddubm(va, vb); }
+:vadduwm vd, va, vb is op=4 & xo11=128  & vd & va & vb { vd = vmx_vadduwm(va, vb); }
+:vsubuwm vd, va, vb is op=4 & xo11=1152 & vd & va & vb { vd = vmx_vsubuwm(va, vb); }
+:vand vd, va, vb    is op=4 & xo11=1028 & vd & va & vb { vd = vmx_vand(va, vb); }
+:vor vd, va, vb     is op=4 & xo11=1156 & vd & va & vb { vd = vmx_vor(va, vb); }
+:vxor vd, va, vb    is op=4 & xo11=1220 & vd & va & vb { vd = vmx_vxor(va, vb); }
+:vspltisw vd, vsimm5 is op=4 & xo11=908 & vd & vsimm5 { vd = vmx_vspltisw(sext(vsimm5:1)); }
+:vperm vd, va, vb, vc is op=4 & xo6=43 & vd & va & vb & vc { vd = vmx_vperm(va, vb, vc); }
 
 b_rel: tgt is li24 [ tgt = inst_start + (li24 * 4); ] { export tgt; }
 bc_rel: tgt is bd14 [ tgt = inst_start + (bd14 * 4); ] { export tgt; }

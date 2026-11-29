@@ -189,8 +189,49 @@ pub fn decompile_ssa_with_pipeline(
     let abi_regs = param_registers(conv);
     let catch_scopes = exceptions::catch_scopes(exception_sites.as_deref().unwrap_or(&[]));
     let transfers = exceptions::frame_transfers(&catch_scopes, &raw_blocks);
-    let mut lifted =
-        lift_blocks_with_frame_transfers(&function.name, arch, &raw_blocks, &transfers);
+    let mut lifted = if arch == zeus_core::arch::Architecture::Wasm
+        && raw_blocks
+            .iter()
+            .flat_map(|b| b.1.iter())
+            .all(|ins| ins.sleigh.is_none())
+    {
+        let default_wasm = zeus_core::arch::WasmModuleInfo::default();
+        let wasm = analysis.layout.wasm.as_deref().unwrap_or(&default_wasm);
+        if let Some(wf) = wasm.func_by_va(function.start) {
+            let start_idx = analysis
+                .instructions
+                .partition_point(|ins| ins.address < wf.va);
+            let end_idx = analysis
+                .instructions
+                .partition_point(|ins| ins.address < wf.va.saturating_add(wf.size));
+            if end_idx > start_idx {
+                zeus_ir::lift_wasm_function(
+                    &function.name,
+                    function.start,
+                    &analysis.instructions[start_idx..end_idx],
+                    wasm,
+                )
+            } else {
+                let mut flat: Vec<_> = raw_blocks
+                    .iter()
+                    .flat_map(|b| b.1.iter().cloned())
+                    .collect();
+                flat.sort_by_key(|ins| ins.address);
+                flat.dedup_by_key(|ins| ins.address);
+                zeus_ir::lift_wasm_function(&function.name, function.start, &flat, wasm)
+            }
+        } else {
+            let mut flat: Vec<_> = raw_blocks
+                .iter()
+                .flat_map(|b| b.1.iter().cloned())
+                .collect();
+            flat.sort_by_key(|ins| ins.address);
+            flat.dedup_by_key(|ins| ins.address);
+            zeus_ir::lift_wasm_function(&function.name, function.start, &flat, wasm)
+        }
+    } else {
+        lift_blocks_with_frame_transfers(&function.name, arch, &raw_blocks, &transfers)
+    };
     let protected_calls = exceptions::add_catch_edges(&mut lifted, &catch_scopes);
     let mut calls = call_graph::collect(analysis, function, &mut lifted, abi_regs, lookup_sig);
     calls.classify_prototypes(&lifted, library, conv);
@@ -4338,11 +4379,35 @@ impl<'a> Emitter<'a> {
                     };
                     return Some((line, LineKind::Statement));
                 }
+                let cand_comment = insn
+                    .note
+                    .as_deref()
+                    .and_then(|n| n.strip_prefix("wasm_call_indirect:"))
+                    .and_then(|rest| {
+                        let mut parts = rest.split(':');
+                        let tbl = parts.next()?.parse::<u32>().ok()?;
+                        let ty = parts.next()?.parse::<u32>().ok()?;
+                        let wasm = self.analysis.layout.wasm.as_deref()?;
+                        let names: Vec<String> = wasm
+                            .call_indirect_candidates(tbl, ty)
+                            .into_iter()
+                            .filter_map(|(_, va)| self.analysis.display_name(va).map(identifier))
+                            .collect();
+                        (!names.is_empty())
+                            .then(|| format!(" /* candidates: {} */", names.join(", ")))
+                    })
+                    .unwrap_or_default();
                 let line = match (keep_lhs, out) {
                     (true, Some(dst)) => {
-                        format!("{dst} = call_indirect({target}, [{}]);", args.join(", "))
+                        format!(
+                            "{dst} = call_indirect({target}, [{}]);{cand_comment}",
+                            args.join(", ")
+                        )
                     }
-                    _ => format!("call_indirect({target}, [{}]);", args.join(", ")),
+                    _ => format!(
+                        "call_indirect({target}, [{}]);{cand_comment}",
+                        args.join(", ")
+                    ),
                 };
                 Some((line, LineKind::Review))
             }
@@ -4401,6 +4466,44 @@ impl<'a> Emitter<'a> {
                 let dst = out?;
                 let value = insn.note.as_deref()?;
                 Some((format!("{dst} = {value};"), LineKind::Statement))
+            }
+            Op::CallOther => {
+                let raw_name = insn
+                    .note
+                    .as_deref()
+                    .and_then(|n| n.strip_prefix("pcodeop:"))
+                    .or(insn.note.as_deref())
+                    .unwrap_or("pcodeop");
+                if raw_name == "wasm_unreachable" {
+                    return Some((
+                        "__builtin_trap(); // wasm unreachable".into(),
+                        LineKind::Control,
+                    ));
+                }
+                let mapped_name = match raw_name {
+                    "wasm_memory_copy" => "memcpy",
+                    "wasm_memory_fill" => "memset",
+                    other => other,
+                };
+                let args: Vec<String> = (0..insn.inputs.len())
+                    .map(|slot| strip_outer_parens(&arg(slot)).to_owned())
+                    .collect();
+                let call_expr = format!("{}({})", identifier(mapped_name), args.join(", "));
+                let keep_lhs = insn.output.as_ref().is_some_and(|v| {
+                    v.is_ssa_trackable()
+                        && v.version > 0
+                        && self
+                            .use_counts
+                            .get(&(v.space, v.offset, v.version))
+                            .copied()
+                            .unwrap_or(0)
+                            > 0
+                });
+                let line = match (keep_lhs, out) {
+                    (true, Some(dst)) => format!("{dst} = {call_expr};"),
+                    _ => format!("{call_expr};"),
+                };
+                Some((line, LineKind::Statement))
             }
             Op::CBranch | Op::Nop => None,
         }

@@ -1335,6 +1335,8 @@ pub(crate) struct EmulateArgs {
     pub max_steps: Option<u64>,
     #[serde(default)]
     pub sve_vl_bytes: Option<u16>,
+    #[serde(default)]
+    pub vlen_bytes: Option<u16>,
     pub write_page: Option<evidence::Page>,
     pub exception_page: Option<evidence::Page>,
 }
@@ -1409,7 +1411,7 @@ pub(crate) fn run_emulate(document: &Document, address: u64, args: EmulateArgs) 
         }
         load_windows_modules(&document.analysis, &args.modules)?
     };
-    let res = if let Some(vl) = args.sve_vl_bytes {
+    let res = if let Some(vl) = args.sve_vl_bytes.or(args.vlen_bytes) {
         zeus_dynamic::emu::emulate_analysis_function_with_options(
             &document.analysis,
             &modules,
@@ -1449,6 +1451,15 @@ pub(crate) fn run_emulate(document: &Document, address: u64, args: EmulateArgs) 
         })).collect::<Vec<_>>(),
         "written_ranges_count": res.written_ranges.len()
     });
+    if let Some(stdout) = &res.wasi_stdout {
+        result["wasi_stdout"] = json!(stdout);
+    }
+    if let Some(code) = res.wasi_exit_code {
+        result["wasi_exit_code"] = json!(code);
+    }
+    if !res.multi_value_returns.is_empty() {
+        result["multi_value_returns"] = json!(res.multi_value_returns);
+    }
     if !modules.is_empty() {
         result["modules"] = json!(
             modules
@@ -2117,12 +2128,29 @@ pub(crate) fn run_map_bank(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SleighCompileArgs {
-    pub source: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub include_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub format: Option<String>,
+    #[serde(default)]
+    pub save_zsla: Option<PathBuf>,
+    #[serde(default)]
+    pub zsla_path: Option<PathBuf>,
+    #[serde(default)]
+    pub db_path: Option<PathBuf>,
+    #[serde(default)]
+    pub cache_key: Option<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub verify_digest: Option<bool>,
     #[serde(default)]
     pub hex: Option<String>,
     #[serde(default)]
@@ -2133,17 +2161,119 @@ pub(crate) struct SleighCompileArgs {
     pub context: Option<u32>,
 }
 
+fn parse_sha256_hex_32(hex_str: &str) -> Result<[u8; 32], String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return Err("expected_sha256 must be 64 hex characters.".into());
+    }
+    let bytes = decode_hex_bytes(trimmed)?;
+    bytes
+        .try_into()
+        .map_err(|_| "expected_sha256 must decode to 32 bytes.".to_string())
+}
+
 pub(crate) fn run_sleigh_compile(args: SleighCompileArgs) -> ToolResult {
     let format = args.format.as_deref().unwrap_or("slaspec");
-    let engine = match format {
-        "slaspec" => zeus_sleigh::SleighEngine::from_slaspec(&args.source)?,
-        "sla_xml" => zeus_sleigh::SleighEngine::from_sla_xml(&args.source)?,
-        other => {
-            return Err(format!(
-                "Unknown SLEIGH format '{other}' (use 'slaspec' or 'sla_xml')."
-            ));
+    let expected_digest = args
+        .expected_sha256
+        .as_deref()
+        .map(parse_sha256_hex_32)
+        .transpose()?;
+
+    let t0 = std::time::Instant::now();
+    let mut cache_hit = false;
+    let mut includes: Vec<String> = Vec::new();
+    let source_sha256: Option<[u8; 32]>;
+    let mut zsla_bytes: Option<usize> = None;
+
+    let engine = if format == "zsla"
+        || (args.source.is_none()
+            && args.path.is_none()
+            && (args.zsla_path.is_some() || (args.db_path.is_some() && args.cache_key.is_some())))
+    {
+        let blob = if let Some(zp) = args.zsla_path.as_deref() {
+            std::fs::read(zp)
+                .map_err(|e| format!("Could not read .zsla cache '{}': {e}", zp.display()))?
+        } else if let (Some(db_path), Some(key)) =
+            (args.db_path.as_deref(), args.cache_key.as_deref())
+        {
+            let db = zeus_core::db::ZeusDb::open(db_path)?;
+            db.get_zsla_blob(key)?
+                .ok_or_else(|| format!("No .zsla cache entry '{key}' in .zeusdb."))?
+        } else {
+            return Err("Loading .zsla requires zsla_path or db_path + cache_key.".into());
+        };
+        let verify_against = if args.verify_digest.unwrap_or(false)
+            && let Some(path) = args.path.as_deref()
+        {
+            let (_, bundle) =
+                zeus_sleigh::SleighEngine::from_slaspec_file(path, &args.include_dirs)?;
+            Some(bundle.sha256)
+        } else {
+            expected_digest
+        };
+        let (eng, meta) = zeus_sleigh::SleighEngine::from_zsla(&blob, verify_against)?;
+        cache_hit = true;
+        zsla_bytes = Some(blob.len());
+        source_sha256 = Some(parse_sha256_hex_32(&meta.source_digest_hex)?);
+        eng
+    } else if let Some(path) = args.path.as_deref() {
+        let (eng, bundle) = zeus_sleigh::SleighEngine::from_slaspec_file(path, &args.include_dirs)?;
+        includes = bundle.includes;
+        source_sha256 = Some(bundle.sha256);
+        eng
+    } else if let Some(source) = args.source.as_deref() {
+        match format {
+            "slaspec" => {
+                let eng = zeus_sleigh::SleighEngine::from_slaspec(source)?;
+                source_sha256 = Some(zeus_sleigh::compute_source_digest("<inline>", source, &[]));
+                eng
+            }
+            "sla_xml" => {
+                let eng = zeus_sleigh::SleighEngine::from_sla_xml(source)?;
+                source_sha256 = Some(zeus_sleigh::compute_source_digest("<xml>", source, &[]));
+                eng
+            }
+            other => {
+                return Err(format!(
+                    "Unknown SLEIGH format '{other}' (use 'slaspec', 'sla_xml', or 'zsla')."
+                ));
+            }
         }
+    } else {
+        return Err(
+            "zeus_sleigh_compile requires 'source', 'path', 'zsla_path', or 'db_path' + 'cache_key'."
+                .into(),
+        );
     };
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if !cache_hit
+        && (args.save_zsla.is_some() || (args.db_path.is_some() && args.cache_key.is_some()))
+    {
+        let digest = source_sha256.unwrap_or([0u8; 32]);
+        let blob = engine.to_zsla(digest)?;
+        zsla_bytes = Some(blob.len());
+        if let Some(out_path) = args.save_zsla.as_deref() {
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Could not create directory for '{}': {e}",
+                        out_path.display()
+                    )
+                })?;
+            }
+            std::fs::write(out_path, &blob)
+                .map_err(|e| format!("Could not write .zsla '{}': {e}", out_path.display()))?;
+        }
+        if let (Some(db_path), Some(key)) = (args.db_path.as_deref(), args.cache_key.as_deref()) {
+            let db = zeus_core::db::ZeusDb::open_or_create(db_path)?;
+            db.set_zsla_blob(key, Some(&blob))?;
+        }
+    }
+
     let endian = match args
         .endian
         .as_deref()
@@ -2157,6 +2287,7 @@ pub(crate) fn run_sleigh_compile(args: SleighCompileArgs) -> ToolResult {
     };
     let mut instructions = Vec::new();
     let mut zir_insns = Vec::new();
+    let mut global_context_sets = Vec::new();
     if let Some(hex_str) = args.hex.as_deref() {
         let cleaned: String = hex_str.chars().filter(|c| !c.is_whitespace()).collect();
         if !cleaned.len().is_multiple_of(2) {
@@ -2184,6 +2315,13 @@ pub(crate) fn run_sleigh_compile(args: SleighCompileArgs) -> ToolResult {
                 break;
             };
             ctx = lifted.decoded.context_out;
+            for &(gaddr, gmask, gval) in &lifted.decoded.global_context_sets {
+                global_context_sets.push(json!({
+                    "address": format!("0x{gaddr:X}"),
+                    "mask": format!("0x{gmask:X}"),
+                    "value": format!("0x{gval:X}"),
+                }));
+            }
             let sz = usize::from(lifted.decoded.size).max(1);
             zeus_ir::sleigh::lower_sleigh_ops(
                 zeus_core::arch::Architecture::Other(0),
@@ -2197,6 +2335,17 @@ pub(crate) fn run_sleigh_compile(args: SleighCompileArgs) -> ToolResult {
             off += sz;
         }
     }
+    let constructors: usize = engine.spec.tables.values().map(Vec::len).sum();
+    let zir_ops: Vec<Value> = zir_insns
+        .iter()
+        .map(|z| {
+            json!({
+                "address": format!("0x{:X}", z.address),
+                "op": format!("{:?}", z.op),
+                "note": z.note,
+            })
+        })
+        .collect();
     Ok(json!({
         "endian": endian,
         "alignment": engine.spec.alignment,
@@ -2204,8 +2353,17 @@ pub(crate) fn run_sleigh_compile(args: SleighCompileArgs) -> ToolResult {
         "registers": engine.spec.registers.len(),
         "tokens": engine.spec.tokens.len(),
         "tables": engine.spec.tables.len(),
+        "constructors": constructors,
+        "pcode_ops": engine.spec.pcode_ops,
+        "includes": includes,
+        "cache_hit": cache_hit,
+        "load_ms": load_ms,
+        "source_sha256": source_sha256.map(|d| zeus_sleigh::digest_hex(&d)),
+        "zsla_bytes": zsla_bytes,
+        "global_context_sets": global_context_sets,
         "instructions": instructions,
         "zir_count": zir_insns.len(),
+        "zir_ops": zir_ops,
     }))
 }
 

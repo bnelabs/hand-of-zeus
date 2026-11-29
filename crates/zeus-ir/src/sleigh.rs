@@ -611,8 +611,7 @@ pub fn lower_sleigh_ops(
                     .iter()
                     .map(|v| map_var(arch, addr, v, seq, temps))
                     .collect();
-                let op = if dst.is_some() { Op::Clobber } else { Op::Nop };
-                emit(op, dst, args, Some(format!("pcodeop:{name}")));
+                emit(Op::CallOther, dst, args, Some(format!("pcodeop:{name}")));
             }
         }
     }

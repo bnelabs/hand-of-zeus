@@ -270,7 +270,12 @@ fn is_pure_hir_op(op: Op) -> bool {
     !op.has_side_effects()
         && !matches!(
             op,
-            Op::Call | Op::CallInd | Op::Unimplemented | Op::X86InvalidOpcode | Op::X86Breakpoint
+            Op::Call
+                | Op::CallInd
+                | Op::CallOther
+                | Op::Unimplemented
+                | Op::X86InvalidOpcode
+                | Op::X86Breakpoint
         )
 }
 

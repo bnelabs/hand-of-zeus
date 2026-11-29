@@ -144,6 +144,21 @@ int MessageBoxW(void *hWnd, const uint16_t *lpText, const uint16_t *lpCaption, u
 uint32_t GetLastError(void);
 void *HeapAlloc(void *hHeap, uint32_t dwFlags, size_t dwBytes);
 int HeapFree(void *hHeap, uint32_t dwFlags, void *lpMem);
+int fd_write(int fd, const void *iovs, int iovs_len, int *nwritten);
+int fd_read(int fd, void *iovs, int iovs_len, int *nread);
+int fd_close(int fd);
+int fd_seek(int fd, long offset, int whence, long *newoffset);
+int fd_fdstat_get(int fd, void *stat);
+int fd_prestat_get(int fd, void *prestat);
+int fd_prestat_dir_name(int fd, char *path, int path_len);
+int args_sizes_get(int *argc, int *argv_buf_size);
+int args_get(char **argv, char *argv_buf);
+int environ_sizes_get(int *environc, int *environ_buf_size);
+int environ_get(char **environ, char *environ_buf);
+int clock_time_get(int id, long precision, long *time);
+int random_get(void *buf, int buf_len);
+void proc_exit(int code);
+int path_open(int dirfd, int dirflags, const char *path, int path_len, int oflags, long fs_rights_base, long fs_rights_inheriting, int fdflags, int *opened_fd);
 "#;
 
 static BUILTIN_MAP: OnceLock<BTreeMap<String, FunctionSignature>> = OnceLock::new();
@@ -166,7 +181,10 @@ pub fn normalize_symbol_name(name: &str) -> &str {
         .or_else(|| s.strip_suffix("$INODE64"))
         .unwrap_or(s);
     let s = s
-        .strip_prefix("__imp_")
+        .strip_prefix("wasi_snapshot_preview1.")
+        .or_else(|| s.strip_prefix("wasi_unstable."))
+        .or_else(|| s.strip_prefix("env."))
+        .or_else(|| s.strip_prefix("__imp_"))
         .or_else(|| s.strip_prefix("imp_"))
         .unwrap_or(s);
     s.strip_prefix('_').unwrap_or(s)

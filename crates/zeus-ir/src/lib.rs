@@ -13,6 +13,7 @@ pub mod sleigh;
 pub mod smt;
 pub mod ssa;
 pub mod structured;
+pub mod wasm_lift;
 pub mod x86;
 
 pub use ir::{Op, Space, VarNode, X86Repeat, X86StringOp, ZirBlock, ZirFunction, ZirInsn};
@@ -23,3 +24,4 @@ pub use lift::{
 pub use middle::{MemorySsa, MiddleIr};
 pub use opt::{OptStats, optimize};
 pub use ssa::{DomTree, eliminate_phis, to_ssa};
+pub use wasm_lift::lift_wasm_function;

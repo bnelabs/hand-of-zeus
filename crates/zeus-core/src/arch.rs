@@ -312,6 +312,154 @@ pub struct DebugIdentity {
     pub pe_pdb_path: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum WasmValType {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+    FuncRef,
+    ExternRef,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WasmFuncType {
+    pub params: Vec<WasmValType>,
+    pub results: Vec<WasmValType>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum WasmImportKind {
+    Function,
+    Table,
+    Memory,
+    Global,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WasmImport {
+    pub module: String,
+    pub name: String,
+    pub kind: WasmImportKind,
+    pub type_idx: u32,
+    pub func_idx: Option<u32>,
+    pub va: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WasmTable {
+    pub min: u32,
+    pub max: Option<u32>,
+    pub entries: Vec<Option<u32>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WasmMemory {
+    pub min_pages: u32,
+    pub max_pages: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WasmGlobal {
+    pub val_type: WasmValType,
+    pub mutable: bool,
+    pub init_value: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WasmExport {
+    pub name: String,
+    pub kind: u8,
+    pub index: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WasmFuncInfo {
+    pub func_idx: u32,
+    pub type_idx: u32,
+    pub va: u64,
+    pub size: u64,
+    pub locals: Vec<WasmValType>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Default, Serialize, Deserialize)]
+pub struct WasmModuleInfo {
+    pub types: Vec<WasmFuncType>,
+    pub imports: Vec<WasmImport>,
+    pub imported_func_count: u32,
+    pub tables: Vec<WasmTable>,
+    pub memories: Vec<WasmMemory>,
+    pub globals: Vec<WasmGlobal>,
+    pub exports: Vec<WasmExport>,
+    pub start_func: Option<u32>,
+    pub functions: Vec<WasmFuncInfo>,
+    pub data_count: Option<u32>,
+}
+
+impl WasmModuleInfo {
+    pub fn func_va(&self, func_idx: u32) -> Option<u64> {
+        if func_idx < self.imported_func_count {
+            self.imports
+                .iter()
+                .find(|imp| imp.kind == WasmImportKind::Function && imp.func_idx == Some(func_idx))
+                .and_then(|imp| imp.va)
+        } else {
+            let def_idx = usize::try_from(func_idx - self.imported_func_count).ok()?;
+            self.functions.get(def_idx).map(|f| f.va)
+        }
+    }
+
+    pub fn func_type_idx(&self, func_idx: u32) -> Option<u32> {
+        if func_idx < self.imported_func_count {
+            self.imports
+                .iter()
+                .find(|imp| imp.kind == WasmImportKind::Function && imp.func_idx == Some(func_idx))
+                .map(|imp| imp.type_idx)
+        } else {
+            let def_idx = usize::try_from(func_idx - self.imported_func_count).ok()?;
+            self.functions.get(def_idx).map(|f| f.type_idx)
+        }
+    }
+
+    pub fn func_type(&self, type_idx: u32) -> Option<&WasmFuncType> {
+        usize::try_from(type_idx)
+            .ok()
+            .and_then(|i| self.types.get(i))
+    }
+
+    pub fn func_by_va(&self, va: u64) -> Option<&WasmFuncInfo> {
+        self.functions.iter().find(|f| f.va == va)
+    }
+
+    pub fn import_by_va(&self, va: u64) -> Option<&WasmImport> {
+        self.imports
+            .iter()
+            .find(|imp| imp.kind == WasmImportKind::Function && imp.va == Some(va))
+    }
+
+    pub fn call_indirect_candidates(&self, table_idx: u32, type_idx: u32) -> Vec<(u32, u64)> {
+        let Some(table) = usize::try_from(table_idx)
+            .ok()
+            .and_then(|i| self.tables.get(i))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (slot, entry) in table.entries.iter().enumerate() {
+            if let Some(fidx) = *entry
+                && self.func_type_idx(fidx) == Some(type_idx)
+                && let Some(va) = self.func_va(fidx)
+                && let Ok(slot_u32) = u32::try_from(slot)
+            {
+                out.push((slot_u32, va));
+            }
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub format: &'static str,
@@ -362,6 +510,7 @@ pub struct Layout {
     pub slice_index: usize,
     pub raw: Option<RawOptions>,
     pub banks: Vec<MemoryBank>,
+    pub wasm: Option<Box<WasmModuleInfo>>,
 }
 
 impl Layout {
@@ -410,6 +559,7 @@ impl Layout {
             slice_index: 0,
             raw: None,
             banks: Vec::new(),
+            wasm: None,
         }
     }
 

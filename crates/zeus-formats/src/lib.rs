@@ -9,3 +9,4 @@ pub mod minidump;
 pub mod patch_export;
 pub mod rebuild;
 pub mod swift_demangle;
+pub mod wasm;

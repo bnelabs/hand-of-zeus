@@ -244,7 +244,16 @@ impl Analysis {
                                 }
                                 complete
                             } else {
-                                dec.section(sec_bytes, section.address, per_section_cap, &mut local)
+                                let ok = dec.section(
+                                    sec_bytes,
+                                    section.address,
+                                    per_section_cap,
+                                    &mut local,
+                                );
+                                if layout.architecture == Architecture::Wasm {
+                                    finalize_wasm_section_insns(&mut local, layout.wasm.as_deref());
+                                }
+                                ok
                             }
                         })
                         .unwrap_or(false);
@@ -2364,6 +2373,22 @@ pub(crate) fn collect_references(instructions: &[Instruction], layout: &Layout) 
                 kind,
             });
         }
+        if instruction.flow == Flow::Call
+            && layout.architecture == Architecture::Wasm
+            && instruction.mnemonic == "call_indirect"
+            && let Some(wasm) = layout.wasm.as_deref()
+        {
+            let (type_idx, table_idx) = parse_wasm_call_indirect(&instruction.operands);
+            for (_, cand_va) in wasm.call_indirect_candidates(table_idx, type_idx) {
+                if layout.section(cand_va).is_some() {
+                    references.push(Reference {
+                        from: address,
+                        to: cand_va,
+                        kind: ReferenceKind::Call,
+                    });
+                }
+            }
+        }
         let mut data_target = instruction.data_target;
         if layout.architecture == Architecture::Arm64 {
             let mut operands = instruction.operands.split(',').map(str::trim);
@@ -2401,6 +2426,48 @@ pub(crate) fn collect_references(instructions: &[Instruction], layout: &Layout) 
     references.sort_unstable();
     references.dedup();
     references
+}
+
+fn parse_wasm_call_indirect(operands: &str) -> (u32, u32) {
+    let mut tidx = 0u32;
+    let mut table = 0u32;
+    for part in operands.split(',') {
+        let p = part.trim();
+        if let Some(v) = p.strip_prefix("type=") {
+            tidx = v.trim().parse::<u32>().unwrap_or(0);
+        } else if let Some(v) = p.strip_prefix("table=") {
+            table = v.trim().parse::<u32>().unwrap_or(0);
+        }
+    }
+    (tidx, table)
+}
+
+fn finalize_wasm_section_insns(
+    insns: &mut [Instruction],
+    wasm: Option<&zeus_core::arch::WasmModuleInfo>,
+) {
+    let mut depth = 0usize;
+    for insn in insns {
+        match insn.mnemonic.as_str() {
+            "block" | "loop" | "if" => depth = depth.saturating_add(1),
+            "end" => {
+                if depth > 0 {
+                    depth -= 1;
+                    insn.flow = Flow::Linear;
+                } else {
+                    insn.flow = Flow::Return;
+                }
+            }
+            "call" => {
+                if let Some(w) = wasm
+                    && let Ok(fidx) = insn.operands.trim().parse::<u32>()
+                {
+                    insn.target = w.func_va(fidx);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn parse_operand_addr(insn: &Instruction) -> Option<u64> {

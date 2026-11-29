@@ -117,6 +117,8 @@ pub enum Op {
     Add,
     Sub,
     Mul,
+    UMulH,
+    SMulH,
     UDiv,
     SDiv,
     URem,
@@ -204,6 +206,10 @@ impl Op {
                 | Self::Call
                 | Self::CallInd
                 | Self::Unimplemented
+                | Self::Vector(
+                    crate::simd::VectorOp::MaskedStore { .. }
+                        | crate::simd::VectorOp::CompressStore { .. }
+                )
                 | Self::X86String {
                     op: X86StringOp::Movs | X86StringOp::Stos,
                     ..

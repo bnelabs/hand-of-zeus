@@ -9,8 +9,10 @@ description = "Parallel static analysis, control-flow, cross-references, .zsig s
 aho-corasick.workspace = true
 memchr.workspace = true
 rayon.workspace = true
+redb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 yara-x.workspace = true
 zeus-android.workspace = true
 zeus-arch.workspace = true
@@ -19,6 +21,3 @@ zeus-dotnet.workspace = true
 zeus-firmware.workspace = true
 zeus-formats.workspace = true
 zeus-types.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

@@ -299,12 +299,23 @@ impl Session {
                 let revision = case.revision;
                 let result = suite_tools::run_signatures(
                     &mut case.document,
+                    &mut case.draft.notes,
+                    &mut case.types,
                     &mut case.revision,
                     &mut case.cached_code,
                     args,
                 );
                 if revision != case.revision {
                     case.cached_ssa.clear();
+                    for (&addr, note) in &case.draft.notes {
+                        if !note.label.is_empty() {
+                            case.workspace
+                                .primary_mut()
+                                .analysis
+                                .rename_symbol(addr, note.label.clone());
+                        }
+                    }
+                    case.refresh_type_views();
                 }
                 result
             }

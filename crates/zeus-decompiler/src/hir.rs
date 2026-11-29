@@ -156,6 +156,11 @@ pub enum Region {
     While {
         test: Predicate,
     },
+    For {
+        init: String,
+        test: Predicate,
+        step: String,
+    },
     DoWhile,
     Switch {
         selector: ExprId,
@@ -211,6 +216,7 @@ impl Region {
         match self {
             Self::If { test } => format!("if ({}) {{", test.text),
             Self::While { test } => format!("while ({}) {{", test.text),
+            Self::For { init, test, step } => format!("for ({init}; {}; {step}) {{", test.text),
             Self::DoWhile => "do {".into(),
             Self::Switch { text, .. } => format!("switch ({text}) {{"),
             Self::Case {
@@ -648,7 +654,9 @@ impl StatementKind {
                 header, post_test, ..
             } => {
                 match header {
-                    Region::If { test } | Region::While { test } => visit(&mut test.expression),
+                    Region::If { test } | Region::While { test } | Region::For { test, .. } => {
+                        visit(&mut test.expression)
+                    }
                     Region::Switch { selector, .. } => visit(selector),
                     Region::DoWhile
                     | Region::Case { .. }

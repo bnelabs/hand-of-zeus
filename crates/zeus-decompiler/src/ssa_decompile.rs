@@ -194,6 +194,7 @@ pub fn decompile_ssa_with_pipeline(
     let protected_calls = exceptions::add_catch_edges(&mut lifted, &catch_scopes);
     let mut calls = call_graph::collect(analysis, function, &mut lifted, abi_regs, lookup_sig);
     calls.classify_prototypes(&lifted, library, conv);
+    prune_noreturn_fallthrough(&mut lifted, &calls.noreturn, &protected_calls);
     let debug_void: BTreeSet<_> = std::iter::once(function.start)
         .chain(calls.arities.keys().copied())
         .filter(|address| {
@@ -322,6 +323,7 @@ pub fn decompile_ssa_with_pipeline(
             optimize(&mut zir);
         }
     }
+    zeus_ir::frame::split_stack_slot_webs(&mut zir);
     let inferred_types =
         native_types::infer(function.start, &zir, conv, known_signature, &calls, library);
     let floating = floating_registers(conv);
@@ -361,6 +363,7 @@ pub fn decompile_ssa_with_pipeline(
     eliminate_phis(&mut zir);
     let after = zir.instruction_count();
     let dom = DomTree::compute(&zir);
+    let decision_switches = switches::recover_decision_trees(&zir, &dom, &switches);
 
     let mut param_map: BTreeMap<String, String> = BTreeMap::new();
     let mut param_structs: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
@@ -464,6 +467,8 @@ pub fn decompile_ssa_with_pipeline(
         catch_scopes: &catch_scopes,
         inlined_exception_scopes: BTreeSet::new(),
         switches: &switches,
+        decision_switches: &decision_switches,
+        virtual_calls: &calls.virtual_calls,
         param_map,
         struct_fields: local_structs,
         ssa_names,
@@ -567,6 +572,15 @@ pub fn decompile_ssa_with_pipeline(
     let mut lines = hir.render();
 
     // Keep only local variables actually referenced in the post-cleanup output
+    let split_stack_bases: BTreeSet<String> = raw_local_vars
+        .iter()
+        .filter_map(|v| {
+            v.key
+                .starts_with("local_")
+                .then(|| v.key.split_once("_w").map(|(base, _)| base.to_owned()))
+                .flatten()
+        })
+        .collect();
     let mut active_locals = Vec::new();
     let mut declarations = Vec::new();
     let mut declaration_lines = Vec::new();
@@ -577,7 +591,11 @@ pub fn decompile_ssa_with_pipeline(
             .iter()
             .any(|l| line_uses_ident(&l.text, &info.display_name));
         if appeared {
-            if seen_decl.insert(info.display_name.clone()) && !info.key.starts_with("local_") {
+            let is_split_web = info.key.starts_with("local_")
+                && (info.key.contains("_w") || split_stack_bases.contains(&info.key));
+            if seen_decl.insert(info.display_name.clone())
+                && (!info.key.starts_with("local_") || is_split_web)
+            {
                 let text = format_c_decl(&info.c_type, &info.display_name);
                 declaration_lines.push(crate::Line {
                     address: func_start_addr,
@@ -726,6 +744,7 @@ pub fn decompile_zir_function(
     let protected_calls = BTreeMap::new();
     let catch_scopes = Vec::new();
     let switches = BTreeMap::new();
+    let decision_switches = BTreeMap::new();
     let unresolved_call_orders = BTreeSet::new();
 
     let mut ctx = Emitter {
@@ -737,6 +756,8 @@ pub fn decompile_zir_function(
         catch_scopes: &catch_scopes,
         inlined_exception_scopes: BTreeSet::new(),
         switches: &switches,
+        decision_switches: &decision_switches,
+        virtual_calls: &calls.virtual_calls,
         param_map,
         struct_fields: local_structs,
         ssa_names,
@@ -1126,12 +1147,65 @@ fn struct_fields_from_c_type_str(
     struct_fields_for_type(&ty, &tmp, ptr_bytes)
 }
 
+fn prune_noreturn_fallthrough(
+    lifted: &mut ZirFunction,
+    noreturn: &BTreeSet<u64>,
+    protected_calls: &BTreeMap<u64, exceptions::CatchEdge>,
+) {
+    if noreturn.is_empty() {
+        return;
+    }
+    let mut cleared = Vec::new();
+    for block in &mut lifted.blocks {
+        let Some(cut_idx) = block.insns.iter().position(|insn| {
+            insn.op == Op::Call
+                && !protected_calls.contains_key(&insn.address)
+                && insn
+                    .inputs
+                    .first()
+                    .is_some_and(|t| t.space == Space::Constant && noreturn.contains(&t.offset))
+        }) else {
+            continue;
+        };
+        if block.insns[cut_idx].note.is_none() {
+            block.insns[cut_idx].note = Some("noreturn".into());
+        }
+        // Keep a trailing synthetic Return if tail-call, otherwise prune unreachable fallthrough
+        let keep_end = if block
+            .insns
+            .get(cut_idx + 1)
+            .is_some_and(|i| i.op == Op::Return)
+            && block.insns[cut_idx].note.as_deref() == Some("tail call")
+        {
+            cut_idx + 2
+        } else {
+            cut_idx + 1
+        };
+        block.insns.truncate(keep_end);
+        let old_succs = std::mem::take(&mut block.successors);
+        for succ in old_succs {
+            cleared.push((block.id, succ));
+        }
+    }
+    for (from, to) in cleared {
+        if let Some(target) = lifted.blocks.get_mut(to) {
+            target.predecessors.retain(|&p| p != from);
+        }
+    }
+}
+
 fn stack_slot_name(signed_off: i64) -> String {
     if signed_off < 0 {
         format!("local_{:x}", signed_off.unsigned_abs())
     } else {
         format!("arg_stack_{:x}", signed_off as u64)
     }
+}
+
+fn stack_node_name(node: &VarNode) -> String {
+    node.name
+        .clone()
+        .unwrap_or_else(|| stack_slot_name(node.offset as i64))
 }
 
 fn is_frame_or_sp_name(name: &str) -> bool {
@@ -1215,7 +1289,7 @@ fn collect_stack_addrs(zir: &ZirFunction) -> BTreeMap<SsaKey, (i64, String)> {
                         let src = &insn.inputs[0];
                         if insn.note.as_deref() == Some("addr_of") && src.space == Space::Stack {
                             let signed = src.offset as i64;
-                            map.insert(out_key, (signed, stack_slot_name(signed)));
+                            map.insert(out_key, (signed, stack_node_name(src)));
                             changed = true;
                         } else if src.is_ssa_trackable()
                             && src.version > 0
@@ -1524,13 +1598,89 @@ fn build_var_coalesce_map(
         }
     }
 
-    // Also include overridden stack locals if user customized any `local_XX`
+    // Also include stack locals (inferring per-web types and applying user overrides)
+    let mut stack_web_types: BTreeMap<String, String> = BTreeMap::new();
+    for block in &zir.blocks {
+        for insn in &block.insns {
+            match insn.op {
+                Op::Store => {
+                    if let (Some(ptr), Some(val)) = (insn.inputs.first(), insn.inputs.get(1))
+                        && ptr.space == Space::Stack
+                    {
+                        let sname = stack_node_name(ptr);
+                        let inferred = if val.is_ssa_trackable() && val.version > 0 {
+                            inferred_types
+                                .known_storage((val.space, val.offset, val.version))
+                                .and_then(render_type_name)
+                        } else {
+                            None
+                        };
+                        let ty = inferred.unwrap_or_else(|| match val.size {
+                            1 => "uint8_t".to_owned(),
+                            2 => "uint16_t".to_owned(),
+                            4 => {
+                                if val.is_ssa_trackable()
+                                    && val.version > 0
+                                    && key_fp.contains(&(val.space, val.offset, val.version))
+                                {
+                                    "float".to_owned()
+                                } else {
+                                    "int32_t".to_owned()
+                                }
+                            }
+                            16 => "uint128_t".to_owned(),
+                            _ => {
+                                if val.is_ssa_trackable()
+                                    && val.version > 0
+                                    && key_fp.contains(&(val.space, val.offset, val.version))
+                                {
+                                    "double".to_owned()
+                                } else {
+                                    "int64_t".to_owned()
+                                }
+                            }
+                        });
+                        stack_web_types.entry(sname).or_insert(ty);
+                    }
+                }
+                Op::Load => {
+                    if let (Some(ptr), Some(out)) = (insn.inputs.first(), insn.output.as_ref())
+                        && ptr.space == Space::Stack
+                    {
+                        let sname = stack_node_name(ptr);
+                        let inferred = if out.is_ssa_trackable() && out.version > 0 {
+                            inferred_types
+                                .known_storage((out.space, out.offset, out.version))
+                                .and_then(render_type_name)
+                        } else {
+                            None
+                        };
+                        if let Some(ty) = inferred {
+                            stack_web_types.insert(sname, ty);
+                        } else {
+                            stack_web_types.entry(sname).or_insert_with(|| {
+                                match out.size {
+                                    1 => "uint8_t",
+                                    2 => "uint16_t",
+                                    4 => "int32_t",
+                                    16 => "uint128_t",
+                                    _ => "int64_t",
+                                }
+                                .to_owned()
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut seen_stack_names = BTreeSet::new();
     for block in &zir.blocks {
         for insn in &block.insns {
             for node in insn.inputs.iter().chain(insn.output.iter()) {
                 if node.space == Space::Stack {
-                    let sname = stack_slot_name(node.offset as i64);
+                    let sname = stack_node_name(node);
                     if seen_stack_names.insert(sname.clone()) {
                         let ov = local_overrides.and_then(|m| m.get(&sname));
                         let display_name = ov
@@ -1544,7 +1694,12 @@ fn build_var_coalesce_map(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
-                            .unwrap_or_else(|| "int64_t".to_owned());
+                            .unwrap_or_else(|| {
+                                stack_web_types
+                                    .get(&sname)
+                                    .cloned()
+                                    .unwrap_or_else(|| "int64_t".to_owned())
+                            });
                         if let Some(fields) =
                             struct_fields_from_c_type_str(&c_type, types, ptr_bytes)
                         {
@@ -1614,6 +1769,8 @@ fn is_pure_foldable(op: Op) -> bool {
             | Op::Add
             | Op::Sub
             | Op::Mul
+            | Op::UMulH
+            | Op::SMulH
             | Op::UDiv
             | Op::SDiv
             | Op::URem
@@ -1765,6 +1922,8 @@ struct Emitter<'a> {
     catch_scopes: &'a [exceptions::CatchScope<'a>],
     inlined_exception_scopes: BTreeSet<usize>,
     switches: &'a BTreeMap<u64, switches::Switch>,
+    decision_switches: &'a BTreeMap<usize, switches::DecisionTreeSwitch>,
+    virtual_calls: &'a [VirtualCall],
     param_map: BTreeMap<String, String>,
     struct_fields: BTreeMap<String, BTreeMap<u64, String>>,
     ssa_names: BTreeMap<SsaKey, String>,
@@ -2309,6 +2468,95 @@ impl<'a> Emitter<'a> {
             return merge;
         }
 
+        if let Some(dtree) = self.decision_switches.get(&bid) {
+            self.emitted.extend(dtree.interior_blocks.iter().copied());
+            let sel = strip_outer_parens(&self.var_to_fold_expr(&dtree.selector).as_value_str())
+                .to_owned();
+            let selector = self.operand_expression(block.start_address, &dtree.selector);
+            let mut targets: Vec<usize> = dtree.cases.keys().copied().collect();
+            if let Some(def) = dtree.default {
+                targets.push(def);
+            }
+            let merge = self
+                .find_multi_merge(bid, &targets, stop_at)
+                .or_else(|| self.find_linear_switch_exit(bid, &targets, stop_at));
+
+            let mut arms: Vec<(usize, u64, &[i64], bool)> = dtree
+                .cases
+                .iter()
+                .map(|(&succ, vals)| {
+                    (
+                        succ,
+                        self.zir.blocks[succ].start_address,
+                        vals.as_slice(),
+                        false,
+                    )
+                })
+                .collect();
+            if let Some(def) = dtree.default {
+                arms.push((def, self.zir.blocks[def].start_address, &[], true));
+            }
+            arms.sort_by_key(|(_, _, vals, is_def)| (*is_def, vals.first().copied()));
+
+            let term_addr = block
+                .insns
+                .last()
+                .map_or(block.start_address, |i| i.address);
+            self.emit_body(bid, indent, true);
+            self.open(
+                term_addr,
+                indent,
+                Region::Switch {
+                    selector,
+                    text: sel,
+                    bounds: dtree.bounds.clone(),
+                },
+            );
+            let outer_switch = self.switch_loop_depth.replace(self.loop_exit_stack.len());
+            for (succ, case_addr, values, is_default) in arms {
+                self.open(
+                    case_addr,
+                    indent + 1,
+                    Region::Case {
+                        values: values.to_vec(),
+                        target: case_addr,
+                        is_default,
+                    },
+                );
+                let arm_start = self.events.len();
+                if Some(succ) == merge {
+                    // Break transfers control to common merge point.
+                } else if self.active_loops.contains(&succ)
+                    || self.current_loop_exit() == Some(succ)
+                {
+                    self.push_edge_jump(succ, indent + 2);
+                } else if self.emitted.contains(&succ) || !self.dom.dominates(bid, succ) {
+                    self.statement(
+                        case_addr,
+                        indent + 2,
+                        StatementKind::Jump {
+                            jump: Jump::Block(succ),
+                        },
+                    );
+                } else {
+                    self.emit_region(succ, merge, Some(succ), indent + 2);
+                }
+                let ends_with_jump = self.events.len() > arm_start
+                    && self.events.last().is_some_and(Event::terminates);
+                if !ends_with_jump {
+                    self.statement(
+                        case_addr,
+                        indent + 2,
+                        StatementKind::Jump { jump: Jump::Break },
+                    );
+                }
+                self.close(case_addr, indent + 1);
+            }
+            self.switch_loop_depth = outer_switch;
+            self.close(term_addr, indent);
+            return merge;
+        }
+
         // Case 3: Two-way conditional branch (`if` / `if-else` / early-exit guard)
         if block.successors.len() == 2 {
             let guard = self.guard_chain(bid, stop_at);
@@ -2549,13 +2797,22 @@ impl<'a> Emitter<'a> {
         let b = &self.zir.blocks[right];
         if a.predecessors.len() != 1
             || b.predecessors.len() != 1
-            || a.successors.len() != 1
             || a.successors != b.successors
             || self.loops.contains_key(&left)
             || self.loops.contains_key(&right)
             || self.emitted.contains(&left)
             || self.emitted.contains(&right)
         {
+            return false;
+        }
+        if a.successors.is_empty() {
+            return a.insns.len() == 1
+                && b.insns.len() == 1
+                && a.insns[0].op == Op::Return
+                && b.insns[0].op == Op::Return
+                && a.insns[0].inputs == b.insns[0].inputs;
+        }
+        if a.successors.len() != 1 {
             return false;
         }
         // Phi lowering can split two edges to the same block. They can share a guard arm
@@ -3146,7 +3403,7 @@ impl<'a> Emitter<'a> {
     fn var_to_fold_expr(&self, var: &VarNode) -> FoldExpr {
         if var.space == Space::Stack {
             return FoldExpr::StackSlot {
-                name: self.resolve_stack_name(stack_slot_name(var.offset as i64)),
+                name: self.resolve_stack_name(stack_node_name(var)),
             };
         }
         if var.is_ssa_trackable()
@@ -3280,6 +3537,8 @@ impl<'a> Emitter<'a> {
             | Op::Arm64Condition(_)
             | Op::X86Flags(_)
             | Op::X86Condition(_)
+            | Op::UMulH
+            | Op::SMulH
             | Op::UAddCarry
             | Op::InsertBits
             | Op::Vector(_) => Some(FoldExpr::Text(format_ir_intrinsic(
@@ -3529,7 +3788,11 @@ impl<'a> Emitter<'a> {
         let last_idx = insns.len().saturating_sub(1);
         let is_exit_block = insns.last().is_some_and(|i| i.op == Op::Return);
 
+        let mut skip_until = 0usize;
         for (idx, insn) in insns.iter().enumerate() {
+            if idx < skip_until {
+                continue;
+            }
             if insn.op == Op::Nop {
                 continue;
             }
@@ -3540,6 +3803,29 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             if inline_defs.contains(&idx) || self.is_boilerplate_insn(bid, is_exit_block, insn) {
+                continue;
+            }
+            if insn.op == Op::Store
+                && let Some((consumed, call_text)) =
+                    self.try_fold_memory_idiom(insns, idx, &folded_inputs)
+            {
+                let res = None;
+                self.statement(
+                    insn.address,
+                    indent,
+                    StatementKind::Instruction {
+                        instruction: HirInstruction {
+                            op: Op::Call,
+                            note: Some("folded_memory_idiom".into()),
+                            result: res,
+                            operands: Vec::new(),
+                            text: call_text,
+                            needs_review: false,
+                            line_kind: LineKind::Statement,
+                        },
+                    },
+                );
+                skip_until = idx + consumed;
                 continue;
             }
 
@@ -3594,6 +3880,159 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
+    }
+
+    fn pointer_bytes(&self) -> u64 {
+        u64::from(self.zir.architecture.bits() / 8).max(4)
+    }
+
+    fn try_fold_memory_idiom(
+        &self,
+        insns: &[ZirInsn],
+        start: usize,
+        folded: &FoldedInputs,
+    ) -> Option<(usize, String)> {
+        let extract_ptr = |idx: usize, slot: usize| -> Option<(String, i64)> {
+            let var = insns.get(idx)?.inputs.get(slot)?;
+            if var.space == Space::Stack {
+                return None;
+            }
+            if let Some(val) = folded.get(&(idx, slot)) {
+                match &val.display {
+                    FoldExpr::FieldBase {
+                        param,
+                        offset,
+                        index: None,
+                        ..
+                    } => return Some((param.clone(), *offset as i64)),
+                    FoldExpr::StackSlot { .. } => return None,
+                    _ => {}
+                }
+            }
+            let text = folded
+                .get(&(idx, slot))
+                .map(FoldedValue::as_value_str)
+                .unwrap_or_else(|| self.var_to_fold_expr(var).as_value_str());
+            parse_base_plus_offset(strip_outer_parens(&text))
+        };
+
+        let parse_fill_byte = |v: &VarNode| -> Option<u8> {
+            if v.space != Space::Constant || !matches!(v.size, 1 | 2 | 4 | 8 | 16) {
+                return None;
+            }
+            let b0 = (v.offset & 0xff) as u8;
+            let bytes = v.size.min(8);
+            for i in 1..bytes {
+                if ((v.offset >> (i * 8)) & 0xff) as u8 != b0 {
+                    return None;
+                }
+            }
+            Some(b0)
+        };
+
+        let extract_load_src = |idx: usize| -> Option<(String, i64)> {
+            let text = folded
+                .get(&(idx, 1))
+                .map(FoldedValue::as_value_str)
+                .unwrap_or_else(|| {
+                    insns
+                        .get(idx)
+                        .and_then(|i| i.inputs.get(1))
+                        .map(|v| self.var_to_fold_expr(v).as_value_str())
+                        .unwrap_or_default()
+                });
+            let inner = text.trim().strip_prefix('*')?;
+            let inner = inner
+                .trim()
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(inner)
+                .trim();
+            // Strip optional cast like `(uint64_t *)(...)` or `(int64_t *)...`
+            let ptr_expr = if let Some(rest) = inner.strip_prefix('(')
+                && let Some((_, after_cast)) = rest.split_once("*)")
+            {
+                strip_outer_parens(after_cast.trim())
+            } else {
+                strip_outer_parens(inner)
+            };
+            parse_base_plus_offset(ptr_expr)
+        };
+
+        let (dst_base, dst_start) = extract_ptr(start, 0)?;
+        let first_val = insns[start].inputs.get(1)?;
+        let first_size = i64::from(first_val.size);
+        if !matches!(first_size, 4 | 8 | 16 | 32) {
+            return None;
+        }
+
+        // 1. Try memset fold (consecutive stores of identical repeated byte >= 16 bytes)
+        if let Some(fill_byte) = parse_fill_byte(first_val) {
+            let mut end_off = dst_start + first_size;
+            let mut count = 1usize;
+            while let Some(next) = insns.get(start + count) {
+                if next.op != Op::Store {
+                    break;
+                }
+                let Some((nb, noff)) = extract_ptr(start + count, 0) else {
+                    break;
+                };
+                let Some(nv) = next.inputs.get(1) else {
+                    break;
+                };
+                if nb != dst_base || noff != end_off || parse_fill_byte(nv) != Some(fill_byte) {
+                    break;
+                }
+                end_off += i64::from(nv.size);
+                count += 1;
+            }
+            let total = end_off - dst_start;
+            if count >= 2 && total >= 16 {
+                let dst_expr = format_base_plus_offset(&dst_base, dst_start);
+                return Some((
+                    count,
+                    format!("memset({dst_expr}, 0x{fill_byte:02X}, {total});"),
+                ));
+            }
+        }
+
+        // 2. Try memcpy fold (consecutive stores from contiguous loads >= 16 bytes)
+        if let Some((src_base, src_start)) = extract_load_src(start)
+            && src_base != dst_base
+        {
+            let mut end_dst = dst_start + first_size;
+            let mut end_src = src_start + first_size;
+            let mut count = 1usize;
+            while let Some(next) = insns.get(start + count) {
+                if next.op != Op::Store {
+                    break;
+                }
+                let Some((nb, noff)) = extract_ptr(start + count, 0) else {
+                    break;
+                };
+                let Some((sb, soff)) = extract_load_src(start + count) else {
+                    break;
+                };
+                let Some(nv) = next.inputs.get(1) else {
+                    break;
+                };
+                if nb != dst_base || noff != end_dst || sb != src_base || soff != end_src {
+                    break;
+                }
+                let sz = i64::from(nv.size);
+                end_dst += sz;
+                end_src += sz;
+                count += 1;
+            }
+            let total = end_dst - dst_start;
+            if count >= 2 && total >= 16 {
+                let dst_expr = format_base_plus_offset(&dst_base, dst_start);
+                let src_expr = format_base_plus_offset(&src_base, src_start);
+                return Some((count, format!("memcpy({dst_expr}, {src_expr}, {total});")));
+            }
+        }
+
+        None
     }
 
     fn is_boilerplate_insn(&self, bid: usize, is_exit_block: bool, insn: &ZirInsn) -> bool {
@@ -3752,6 +4191,8 @@ impl<'a> Emitter<'a> {
             | Op::X86Flags(_)
             | Op::X86Condition(_)
             | Op::X86Divide { .. }
+            | Op::UMulH
+            | Op::SMulH
             | Op::UAddCarry
             | Op::InsertBits
             | Op::Vector(_) => {
@@ -3835,7 +4276,25 @@ impl<'a> Emitter<'a> {
                 } else {
                     ""
                 };
-                let call_expr = format!("{callee}({}){abi_order}", args.join(", "));
+                let call_expr = if insn.note.as_deref() == Some("resolved virtual call")
+                    && let Some(vc) = self
+                        .virtual_calls
+                        .iter()
+                        .find(|vc| vc.address == insn.address)
+                    && let Some(recv) = args.first()
+                {
+                    let method = raw_name.map(identifier).unwrap_or_else(|| {
+                        format!("slot_{}", vc.slot / self.pointer_bytes().max(1))
+                    });
+                    format!(
+                        "{recv}->vptr->{}::{method}({}) /* +0x{:X} */",
+                        vc.class,
+                        args.join(", "),
+                        vc.slot
+                    )
+                } else {
+                    format!("{callee}({}){abi_order}", args.join(", "))
+                };
                 let keep_lhs = insn.output.as_ref().is_some_and(|v| {
                     v.is_ssa_trackable()
                         && v.version > 0
@@ -3867,6 +4326,18 @@ impl<'a> Emitter<'a> {
                             .unwrap_or(0)
                             > 0
                 });
+                if let Some((recv, slot)) = detect_vtable_call_expr(
+                    &target,
+                    args.first().map(String::as_str),
+                    self.pointer_bytes(),
+                ) {
+                    let call_expr = format!("{recv}->vptr->slot_{slot}({})", args.join(", "));
+                    let line = match (keep_lhs, out) {
+                        (true, Some(dst)) => format!("{dst} = {call_expr};"),
+                        _ => format!("{call_expr};"),
+                    };
+                    return Some((line, LineKind::Statement));
+                }
                 let line = match (keep_lhs, out) {
                     (true, Some(dst)) => {
                         format!("{dst} = call_indirect({target}, [{}]);", args.join(", "))
@@ -3937,7 +4408,7 @@ impl<'a> Emitter<'a> {
 
     fn fmt_var(&self, var: &VarNode) -> String {
         if var.space == Space::Stack {
-            let sname = self.resolve_stack_name(stack_slot_name(var.offset as i64));
+            let sname = self.resolve_stack_name(stack_node_name(var));
             return format!("&{sname}");
         }
         if var.space == Space::Constant {
@@ -4283,27 +4754,115 @@ fn format_x86_string(
     repeat: zeus_ir::X86Repeat,
     elem_bytes: u8,
 ) -> String {
-    let prefix = match repeat {
-        zeus_ir::X86Repeat::None => "",
-        zeus_ir::X86Repeat::Rep => "rep_",
-        zeus_ir::X86Repeat::Repe => "repe_",
-        zeus_ir::X86Repeat::Repne => "repne_",
-    };
-    let stem = match op {
-        zeus_ir::X86StringOp::Movs => "movs",
-        zeus_ir::X86StringOp::Stos => "stos",
-        zeus_ir::X86StringOp::Lods => "lods",
-        zeus_ir::X86StringOp::Scas => "scas",
-        zeus_ir::X86StringOp::Cmps => "cmps",
-    };
-    let suffix = match elem_bytes {
-        1 => "b",
-        2 => "w",
-        4 => "d",
-        8 => "q",
-        _ => "",
-    };
-    format!("{prefix}{stem}{suffix}();")
+    match (op, repeat) {
+        (zeus_ir::X86StringOp::Movs, zeus_ir::X86Repeat::Rep) => {
+            format!("memcpy(rdi, rsi, rcx * {elem_bytes});")
+        }
+        (zeus_ir::X86StringOp::Stos, zeus_ir::X86Repeat::Rep) => {
+            format!("memset(rdi, al, rcx * {elem_bytes});")
+        }
+        (zeus_ir::X86StringOp::Cmps, zeus_ir::X86Repeat::Repe | zeus_ir::X86Repeat::Repne) => {
+            format!("memcmp(rdi, rsi, rcx * {elem_bytes});")
+        }
+        (zeus_ir::X86StringOp::Scas, zeus_ir::X86Repeat::Repe | zeus_ir::X86Repeat::Repne) => {
+            format!("memchr_scan(rdi, al, rcx * {elem_bytes});")
+        }
+        _ => {
+            let prefix = match repeat {
+                zeus_ir::X86Repeat::None => "",
+                zeus_ir::X86Repeat::Rep => "rep_",
+                zeus_ir::X86Repeat::Repe => "repe_",
+                zeus_ir::X86Repeat::Repne => "repne_",
+            };
+            let stem = match op {
+                zeus_ir::X86StringOp::Movs => "movs",
+                zeus_ir::X86StringOp::Stos => "stos",
+                zeus_ir::X86StringOp::Lods => "lods",
+                zeus_ir::X86StringOp::Scas => "scas",
+                zeus_ir::X86StringOp::Cmps => "cmps",
+            };
+            let suffix = match elem_bytes {
+                1 => "b",
+                2 => "w",
+                4 => "d",
+                8 => "q",
+                _ => "",
+            };
+            format!("{prefix}{stem}{suffix}();")
+        }
+    }
+}
+
+fn detect_vtable_call_expr<'a>(
+    target: &str,
+    first_arg: Option<&'a str>,
+    ptr_bytes: u64,
+) -> Option<(&'a str, u64)> {
+    let recv = first_arg?.trim();
+    if recv.is_empty() {
+        return None;
+    }
+    let clean = strip_outer_parens(target.trim());
+    // Pattern: `*((uint64_t *)(*(uint64_t *)recv + off))` or `*(...*(recv)...)`
+    if !clean.contains(recv) || !clean.starts_with('*') {
+        return None;
+    }
+    // Count pointer dereferences: at least 2 (`vptr = *this`, `fn = *(vptr + off)`)
+    if clean.matches('*').count() < 2 {
+        return None;
+    }
+    let inner_off = clean
+        .rsplit_once(" + ")
+        .and_then(|(_, tail)| {
+            let num = tail.trim_end_matches([')', ' ']);
+            if let Some(hex) = num.strip_prefix("0x").or_else(|| num.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                num.parse::<u64>().ok()
+            }
+        })
+        .unwrap_or(0);
+    let slot = inner_off / ptr_bytes.max(4);
+    Some((recv, slot))
+}
+
+fn parse_base_plus_offset(expr: &str) -> Option<(String, i64)> {
+    let trimmed = expr.trim();
+    if let Some((base, off_str)) = trimmed.rsplit_once(" + ") {
+        let off = parse_c_int(off_str)?;
+        return Some((base.trim().to_owned(), off));
+    }
+    if let Some((base, off_str)) = trimmed.rsplit_once(" - ") {
+        let off = parse_c_int(off_str)?;
+        return Some((base.trim().to_owned(), -off));
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !trimmed.is_empty()
+    {
+        return Some((trimmed.to_owned(), 0));
+    }
+    None
+}
+
+fn parse_c_int(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<i64>().ok()
+    }
+}
+
+fn format_base_plus_offset(base: &str, offset: i64) -> String {
+    if offset == 0 {
+        base.to_owned()
+    } else if offset > 0 {
+        format!("(char *){base} + {offset}")
+    } else {
+        format!("(char *){base} - {}", offset.unsigned_abs())
+    }
 }
 
 fn format_ir_intrinsic(insn: &ZirInsn, inputs: impl Iterator<Item = String>) -> String {
@@ -4318,6 +4877,8 @@ fn format_ir_intrinsic(insn: &ZirInsn, inputs: impl Iterator<Item = String>) -> 
             insn.inputs[0].size * 8,
         ),
         Op::UAddCarry => format!("carry_out_u{}", insn.inputs[0].size * 8),
+        Op::UMulH => format!("umulh_u{}", insn.inputs[0].size * 8),
+        Op::SMulH => format!("smulh_i{}", insn.inputs[0].size * 8),
         Op::InsertBits => format!("insert_{}_bits", usize::from(insn.inputs[1].size) * 8),
         Op::Vector(operation) => operation.name(),
         _ => unreachable!("expected a ZIR intrinsic"),

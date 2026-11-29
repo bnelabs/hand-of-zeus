@@ -27,7 +27,7 @@ pub fn canonical_register(name: &str) -> String {
     {
         match prefix {
             "w" if index <= 30 => return format!("x{index}"),
-            "b" | "h" | "s" | "d" | "q" | "v" if index <= 31 => return format!("v{index}"),
+            "b" | "h" | "s" | "d" | "q" | "v" | "z" if index <= 31 => return format!("v{index}"),
             _ => {}
         }
     }
@@ -123,18 +123,18 @@ pub enum Condition {
 impl Condition {
     pub(crate) fn from_suffix(suffix: &str) -> Option<Self> {
         Some(match suffix {
-            "eq" => Self::Eq,
-            "ne" => Self::Ne,
-            "cs" | "hs" => Self::Hs,
-            "cc" | "lo" => Self::Lo,
-            "mi" => Self::Mi,
-            "pl" => Self::Pl,
+            "eq" | "none" => Self::Eq,
+            "ne" | "any" => Self::Ne,
+            "cs" | "hs" | "nlast" => Self::Hs,
+            "cc" | "lo" | "last" => Self::Lo,
+            "mi" | "first" => Self::Mi,
+            "pl" | "nfirst" => Self::Pl,
             "vs" => Self::Vs,
             "vc" => Self::Vc,
-            "hi" => Self::Hi,
-            "ls" => Self::Ls,
-            "ge" => Self::Ge,
-            "lt" => Self::Lt,
+            "hi" | "pmore" => Self::Hi,
+            "ls" | "plast" => Self::Ls,
+            "ge" | "tcont" => Self::Ge,
+            "lt" | "tstop" => Self::Lt,
             "gt" => Self::Gt,
             "le" => Self::Le,
             "al" | "nv" => Self::Always,

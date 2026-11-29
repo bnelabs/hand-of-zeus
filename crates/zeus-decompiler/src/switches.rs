@@ -1,8 +1,8 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use zeus_analysis::analysis::Analysis;
-use zeus_core::arch::Endian;
-use zeus_ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
+use zeus_core::arch::{Architecture, Endian};
+use zeus_ir::{DomTree, Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
 
 type Key = (Space, u64, u32);
 
@@ -298,11 +298,17 @@ impl Evaluation<'_> {
         if key(value) == self.index {
             if value.size > self.index_bytes
                 && (self.index_bytes != 4
-                    || self
-                        .definitions
-                        .get(&self.index)
-                        .and_then(|definition| definition.output.as_ref())
-                        .is_none_or(|output| output.size != 4))
+                    || (self.index.2 != 0
+                        && self
+                            .definitions
+                            .get(&self.index)
+                            .and_then(|definition| definition.output.as_ref())
+                            .is_none_or(|output| output.size != 4))
+                    || (self.index.2 == 0
+                        && !matches!(
+                            self.analysis.layout.architecture,
+                            Architecture::Arm64 | Architecture::X86_64
+                        )))
             {
                 // A comparison of the low word says nothing about the source register's high bits.
                 return None;
@@ -331,6 +337,13 @@ impl Evaluation<'_> {
                     Op::Mul => a.wrapping_mul(b),
                     Op::Shl => a.checked_shl(u32::try_from(b).ok()?)?,
                     Op::LShr => a.checked_shr(u32::try_from(b).ok()?)?,
+                    Op::AShr => {
+                        let shift = u32::try_from(b).ok()?;
+                        if shift >= 64 {
+                            return None;
+                        }
+                        (signed(a, width) >> shift) as u64
+                    }
                     _ => return None,
                 }
             }
@@ -380,6 +393,279 @@ fn signed(value: u64, bytes: u16) -> i64 {
         4 => i64::from(value as i32),
         _ => value as i64,
     }
+}
+
+pub(crate) struct DecisionTreeSwitch {
+    pub selector: VarNode,
+    pub bounds: Bounds,
+    pub cases: BTreeMap<usize, Vec<i64>>,
+    pub default: Option<usize>,
+    pub interior_blocks: BTreeSet<usize>,
+}
+
+fn unwrap_decision_var<'a>(
+    defs: &BTreeMap<Key, &'a ZirInsn>,
+    mut v: &'a VarNode,
+) -> (&'a VarNode, i128) {
+    let mut bias = 0i128;
+    for _ in 0..6 {
+        if let Some(insn) = defs.get(&key(v)) {
+            match insn.op {
+                Op::Copy | Op::ZExt | Op::SExt | Op::Trunc if insn.inputs.len() == 1 => {
+                    v = &insn.inputs[0];
+                    continue;
+                }
+                Op::Sub if insn.inputs.len() == 2 && insn.inputs[1].space == Space::Constant => {
+                    bias += i128::from(signed(insn.inputs[1].offset, insn.inputs[1].size));
+                    v = &insn.inputs[0];
+                    continue;
+                }
+                Op::Add if insn.inputs.len() == 2 && insn.inputs[1].space == Space::Constant => {
+                    bias -= i128::from(signed(insn.inputs[1].offset, insn.inputs[1].size));
+                    v = &insn.inputs[0];
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        break;
+    }
+    (v, bias)
+}
+
+#[derive(Clone, Copy)]
+enum CmpBranchKind {
+    Eq(i128),
+    Ne(i128),
+    Lt(i128),
+    Le(i128),
+    Gt(i128),
+    Ge(i128),
+}
+
+fn extract_decision_cmp<'a>(
+    defs: &BTreeMap<Key, &'a ZirInsn>,
+    block: &'a ZirBlock,
+) -> Option<(&'a VarNode, CmpBranchKind, usize, usize)> {
+    let cbr = block.insns.last().filter(|i| i.op == Op::CBranch)?;
+    let [fallthrough, taken] = block.successors.as_slice() else {
+        return None;
+    };
+    if fallthrough == taken {
+        return None;
+    }
+    let cond = defs.get(&key(cbr.inputs.first()?))?;
+    let [lhs, rhs] = cond.inputs.as_slice() else {
+        return None;
+    };
+    let is_unsigned = matches!(cond.op, Op::ULt | Op::ULe);
+    let const_val = |v: &VarNode| -> Option<i128> {
+        if v.space != Space::Constant {
+            return None;
+        }
+        if is_unsigned {
+            Some(i128::from(mask(v.offset, v.size)))
+        } else {
+            Some(i128::from(signed(v.offset, v.size)))
+        }
+    };
+    let (var_node, cval, swapped) = if let Some(c) = const_val(rhs) {
+        (lhs, c, false)
+    } else {
+        (rhs, const_val(lhs)?, true)
+    };
+    let (root, bias) = unwrap_decision_var(defs, var_node);
+    if root.space == Space::Constant {
+        return None;
+    }
+    let target_c = cval.checked_add(bias)?;
+    let kind = match (cond.op, swapped) {
+        (Op::Eq, _) => CmpBranchKind::Eq(target_c),
+        (Op::Ne, _) => CmpBranchKind::Ne(target_c),
+        (Op::SLt | Op::ULt, false) => CmpBranchKind::Lt(target_c),
+        (Op::SLt | Op::ULt, true) => CmpBranchKind::Gt(target_c),
+        (Op::SLe | Op::ULe, false) => CmpBranchKind::Le(target_c),
+        (Op::SLe | Op::ULe, true) => CmpBranchKind::Ge(target_c),
+        _ => return None,
+    };
+    Some((root, kind, *taken, *fallthrough))
+}
+
+fn split_interval(lo: i128, hi: i128, kind: CmpBranchKind) -> ((i128, i128), (i128, i128)) {
+    match kind {
+        CmpBranchKind::Eq(c) => {
+            let t = if c >= lo && c <= hi { (c, c) } else { (1, 0) };
+            let f = if c == lo {
+                (lo.saturating_add(1), hi)
+            } else if c == hi {
+                (lo, hi.saturating_sub(1))
+            } else {
+                (lo, hi)
+            };
+            (t, f)
+        }
+        CmpBranchKind::Ne(c) => {
+            let f = if c >= lo && c <= hi { (c, c) } else { (1, 0) };
+            let t = if c == lo {
+                (lo.saturating_add(1), hi)
+            } else if c == hi {
+                (lo, hi.saturating_sub(1))
+            } else {
+                (lo, hi)
+            };
+            (t, f)
+        }
+        CmpBranchKind::Lt(c) => ((lo, hi.min(c - 1)), (lo.max(c), hi)),
+        CmpBranchKind::Le(c) => ((lo, hi.min(c)), (lo.max(c + 1), hi)),
+        CmpBranchKind::Gt(c) => ((lo.max(c + 1), hi), (lo, hi.min(c))),
+        CmpBranchKind::Ge(c) => ((lo.max(c), hi), (lo, hi.min(c - 1))),
+    }
+}
+
+fn is_pure_decision_block(block: &ZirBlock) -> bool {
+    let len = block.insns.len();
+    if len == 0 {
+        return false;
+    }
+    block.insns[..len - 1].iter().all(|insn| {
+        !insn.op.has_side_effects()
+            && !matches!(
+                insn.op,
+                Op::Load | Op::Call | Op::CallInd | Op::Unimplemented
+            )
+    })
+}
+
+/// Recover compiler-emitted binary-search or chained `if/else` decision trees (`>= 4` constant
+/// cases on the same SSA variable) into structured `Switch` statements.
+pub(crate) fn recover_decision_trees(
+    function: &ZirFunction,
+    dom: &DomTree,
+    jump_switches: &BTreeMap<u64, Switch>,
+) -> BTreeMap<usize, DecisionTreeSwitch> {
+    let definitions: BTreeMap<_, _> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insns)
+        .filter_map(|insn| {
+            let output = insn.output.as_ref()?;
+            (output.version != 0).then_some((key(output), insn))
+        })
+        .collect();
+    let jump_blocks: BTreeSet<usize> = jump_switches
+        .values()
+        .flat_map(|s| [s.guard_block, s.dispatch_block])
+        .collect();
+
+    let mut result = BTreeMap::new();
+    let mut consumed_globally = BTreeSet::new();
+
+    for block in &function.blocks {
+        let head = block.id;
+        if jump_blocks.contains(&head) || consumed_globally.contains(&head) {
+            continue;
+        }
+        // Do not swallow natural loop headers (blocks with a back-edge predecessor).
+        if block.predecessors.iter().any(|&p| dom.dominates(head, p)) {
+            continue;
+        }
+        let Some((root_var, kind, taken, fall)) = extract_decision_cmp(&definitions, block) else {
+            continue;
+        };
+        let root_k = key(root_var);
+        let init_lo = i128::from(i64::MIN);
+        let init_hi = i128::from(i64::MAX);
+
+        let mut interior = BTreeSet::from([head]);
+        let mut cases: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
+        let mut defaults: BTreeSet<usize> = BTreeSet::new();
+        let mut work = Vec::new();
+        let (t_int, f_int) = split_interval(init_lo, init_hi, kind);
+        work.push((taken, t_int.0, t_int.1));
+        work.push((fall, f_int.0, f_int.1));
+
+        let mut aborted = false;
+        while let Some((node, lo, hi)) = work.pop() {
+            if lo > hi {
+                continue;
+            }
+            if lo == hi {
+                let Ok(val) = i64::try_from(lo) else {
+                    aborted = true;
+                    break;
+                };
+                cases.entry(node).or_default().push(val);
+                continue;
+            }
+            let b = &function.blocks[node];
+            if node != head
+                && !interior.contains(&node)
+                && interior.len() < 64
+                && dom.dominates(head, node)
+                && b.predecessors.len() == 1
+                && is_pure_decision_block(b)
+                && let Some((v2, k2, t2, f2)) = extract_decision_cmp(&definitions, b)
+                && key(v2) == root_k
+            {
+                interior.insert(node);
+                let (ti, fi) = split_interval(lo, hi, k2);
+                work.push((t2, ti.0, ti.1));
+                work.push((f2, fi.0, fi.1));
+            } else {
+                defaults.insert(node);
+            }
+        }
+        if aborted || interior.len() < 2 {
+            continue;
+        }
+        // Ensure no case target was also treated as an interior decision node, and default is unique (or absent).
+        if defaults.len() > 1 || cases.keys().any(|t| interior.contains(t)) {
+            continue;
+        }
+        let default = defaults.into_iter().next();
+        if let Some(def) = default {
+            if interior.contains(&def) {
+                continue;
+            }
+            // Remove case entries that merely branch to the default block? No, keep explicit cases unless identical.
+            cases.remove(&def);
+        }
+        let total_cases: usize = cases.values().map(Vec::len).sum();
+        if total_cases < 4 || cases.len() < 2 {
+            continue;
+        }
+        let mut all_vals: Vec<i64> = cases.values().flatten().copied().collect();
+        all_vals.sort_unstable();
+        for list in cases.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let bounds = Bounds {
+            guard: block
+                .insns
+                .last()
+                .map_or(block.start_address, |i| i.address),
+            table: block.start_address,
+            entry_bytes: 0,
+            first_case: all_vals[0],
+            last_case: *all_vals.last().unwrap(),
+            index_bits: root_var.size * 8,
+            out_of_range_target: default.map_or(0, |d| function.blocks[d].start_address),
+        };
+        consumed_globally.extend(interior.iter().copied());
+        result.insert(
+            head,
+            DecisionTreeSwitch {
+                selector: root_var.clone(),
+                bounds,
+                cases,
+                default,
+                interior_blocks: interior,
+            },
+        );
+    }
+
+    result
 }
 
 #[cfg(test)]

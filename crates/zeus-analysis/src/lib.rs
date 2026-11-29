@@ -6,6 +6,8 @@ pub mod dsc_loader;
 pub mod flirt;
 pub mod index;
 pub mod signatures;
+pub mod symbol_resolver;
+pub mod warp;
 pub mod workspace;
 pub mod yara;
 

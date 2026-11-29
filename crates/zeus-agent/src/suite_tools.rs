@@ -23,6 +23,7 @@ use zeus_core::{
     collab::{CrdtLog, CrdtOp, DeobfRule, MutationKind, ProjectedState, SyncClient, git_merge3},
     memory::AddressSpace,
     patch::PatchLayer,
+    project::Annotation,
     workspace::{CrossImageXref, CrossXrefKind, ImageOrigin},
 };
 use zeus_decompiler::{
@@ -93,6 +94,8 @@ pub(crate) fn run_yara(document: &Document, args: YaraArgs) -> ToolResult {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SignaturesArgs {
     #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
     pub pattern: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
@@ -104,14 +107,135 @@ pub(crate) struct SignaturesArgs {
     pub flirt: Option<bool>,
     #[serde(default)]
     pub apply_flirt: Option<bool>,
+    #[serde(default)]
+    pub pack_path: Option<String>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub apply: Option<bool>,
+    #[serde(default)]
+    pub min_confidence: Option<f64>,
+    #[serde(default)]
+    pub symbol_dirs: Vec<String>,
+    #[serde(default)]
+    pub allow_network: Option<bool>,
 }
 
 pub(crate) fn run_signatures(
     document: &mut Arc<Document>,
+    notes: &mut BTreeMap<u64, Annotation>,
+    types: &mut TypeLibrary,
     revision: &mut u64,
     cached_code: &mut Option<(u64, Result<zeus_decompiler::Pseudocode, &'static str>)>,
     args: SignaturesArgs,
 ) -> ToolResult {
+    match args.action.as_deref().unwrap_or("scan") {
+        "warp_build" => {
+            let out = args
+                .pack_path
+                .as_deref()
+                .ok_or("Provide `pack_path` output path for action='warp_build'.")?;
+            if args.inputs.is_empty() {
+                return Err("Provide `inputs` paths for action='warp_build'.".into());
+            }
+            let input_paths: Vec<PathBuf> = args.inputs.iter().map(PathBuf::from).collect();
+            let header_text = if let Some(h) = args.header.as_deref() {
+                let p = Path::new(h);
+                if p.is_file() {
+                    Some(
+                        std::fs::read_to_string(p)
+                            .map_err(|e| format!("Failed reading header `{h}`: {e}"))?,
+                    )
+                } else {
+                    Some(h.to_owned())
+                }
+            } else {
+                None
+            };
+            let report = zeus_analysis::warp::build_warp_pack(
+                &input_paths,
+                Path::new(out),
+                header_text.as_deref(),
+            )?;
+            return serde_json::to_value(report).map_err(|e| e.to_string());
+        }
+        "warp_match" => {
+            let pack = args
+                .pack_path
+                .as_deref()
+                .ok_or("Provide `pack_path` for action='warp_match'.")?;
+            let min_conf = args.min_confidence.unwrap_or(0.80);
+            let report = zeus_analysis::warp::match_warp_pack(
+                &document.analysis,
+                Path::new(pack),
+                min_conf,
+            )?;
+            let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            if args.apply.unwrap_or(false) {
+                let doc_mut = Arc::make_mut(document);
+                let applied = zeus_analysis::warp::apply_warp_matches(
+                    &mut doc_mut.analysis,
+                    types,
+                    &report,
+                    min_conf,
+                );
+                for (addr, sym_name) in &applied.applied {
+                    notes.entry(*addr).or_default().label = sym_name.clone();
+                }
+                if applied.renamed_count > 0 || applied.prototypes_imported > 0 {
+                    *revision += 1;
+                    *cached_code = None;
+                }
+                value["applied"] = serde_json::to_value(applied).map_err(|e| e.to_string())?;
+            }
+            return Ok(value);
+        }
+        "resolve_symbols" => {
+            let dirs: Vec<PathBuf> = args.symbol_dirs.iter().map(PathBuf::from).collect();
+            if dirs.is_empty() {
+                return Err(
+                    "Provide `symbol_dirs` local directories for action='resolve_symbols'.".into(),
+                );
+            }
+            let allow_network = args.allow_network.unwrap_or(false);
+            let cfg = zeus_analysis::symbol_resolver::SymbolResolverConfig {
+                search_dirs: dirs,
+                allow_network,
+            };
+            let report =
+                zeus_analysis::symbol_resolver::resolve_offline_symbols(&document.analysis, &cfg)?;
+            let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            if args.apply.unwrap_or(false) {
+                let doc_mut = Arc::make_mut(document);
+                let applied = zeus_analysis::symbol_resolver::apply_resolved_symbols(
+                    &mut doc_mut.analysis,
+                    types,
+                    &report,
+                );
+                for (addr, sym_name) in &applied.applied {
+                    notes.entry(*addr).or_default().label = sym_name.clone();
+                }
+                if applied.renamed_count > 0
+                    || applied.prototypes_imported > 0
+                    || applied.types_imported > 0
+                {
+                    *revision += 1;
+                    *cached_code = None;
+                }
+                value["applied"] = serde_json::to_value(applied).map_err(|e| e.to_string())?;
+            }
+            return Ok(value);
+        }
+        "scan" => {}
+        other => {
+            return Err(format!(
+                "Unknown zeus_signatures action '{other}'; expected 'scan', 'warp_build', 'warp_match', or 'resolve_symbols'."
+            ));
+        }
+    }
+
     let limit = args.max_hits.unwrap_or(256).clamp(1, 2048);
     let hits = if let Some(pat) = args.pattern.as_deref() {
         let rule = SignatureRule::parse(args.name.as_deref().unwrap_or("custom"), "custom", pat)?;
@@ -146,6 +270,13 @@ pub(crate) fn run_signatures(
             .analysis
             .apply_flirt_names(&flirt_hits);
         if flirt_applied > 0 {
+            for hit in &flirt_hits {
+                if let Some(f) = document.analysis.function(hit.address)
+                    && f.name == hit.matched_symbol
+                {
+                    notes.entry(hit.address).or_default().label = hit.matched_symbol.clone();
+                }
+            }
             *revision += 1;
             *cached_code = None;
         }
@@ -1202,6 +1333,8 @@ pub(crate) struct EmulateArgs {
     pub dependency_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub max_steps: Option<u64>,
+    #[serde(default)]
+    pub sve_vl_bytes: Option<u16>,
     pub write_page: Option<evidence::Page>,
     pub exception_page: Option<evidence::Page>,
 }
@@ -1276,19 +1409,32 @@ pub(crate) fn run_emulate(document: &Document, address: u64, args: EmulateArgs) 
         }
         load_windows_modules(&document.analysis, &args.modules)?
     };
-    let emulate = if args.load_dependencies {
-        emulate_analysis_function_with_loader
+    let res = if let Some(vl) = args.sve_vl_bytes {
+        zeus_dynamic::emu::emulate_analysis_function_with_options(
+            &document.analysis,
+            &modules,
+            address,
+            &regs,
+            &mem,
+            max_steps,
+            args.load_dependencies,
+            Some(vl),
+        )?
     } else {
-        emulate_analysis_function_with_modules
+        let emulate = if args.load_dependencies {
+            emulate_analysis_function_with_loader
+        } else {
+            emulate_analysis_function_with_modules
+        };
+        emulate(
+            &document.analysis,
+            &modules,
+            address,
+            &regs,
+            &mem,
+            max_steps,
+        )?
     };
-    let res = emulate(
-        &document.analysis,
-        &modules,
-        address,
-        &regs,
-        &mem,
-        max_steps,
-    )?;
     let mut result = json!({
         "stop_reason": res.stop_reason,
         "return_value": format!("0x{:X}", res.return_value),

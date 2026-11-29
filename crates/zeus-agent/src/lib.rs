@@ -26,6 +26,8 @@ pub const CLI_USAGE: &str = "\
        zeus run SCRIPT [--func NAME] [--file | --project | --firmware] [--] [INPUT]
        zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]
        zeus metadata [--file | --project | --firmware] [--] [INPUT]
+       zeus siggen INPUT... --output PACK.zsigpack [--header HEADER.h]
+       zeus siggen --match PACK.zsigpack [--apply] [--min-confidence F] [--save-project NEW.zeusdb] [--] INPUT
        zeus debug info
        zeus debug gdb HOST:PORT [--regs] [--mem HEX:LEN] [--step] [--endian little|big]
        zeus sync [--listen 127.0.0.1:23457] [--token SECRET] [--persist-dir DIR] [--self-test]";
@@ -241,7 +243,7 @@ pub fn dispatch(command: &str, args: impl Iterator<Item = OsString>) -> Option<E
     match command {
         "--mcp" => Some(run(args)),
         "inspect" | "index" | "compare" | "tools" | "tool" | "run" | "report" | "metadata"
-        | "debug" | "sync" => Some(cli(command, args)),
+        | "siggen" | "debug" | "sync" => Some(cli(command, args)),
         _ => None,
     }
 }
@@ -550,8 +552,141 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
                 }
             }
         }
+        "siggen" => run_siggen_cli(args),
         _ => Err(CLI_USAGE.into()),
     }
+}
+
+fn run_siggen_cli(args: impl Iterator<Item = OsString>) -> Result<CliOutput, String> {
+    let mut output: Option<PathBuf> = None;
+    let mut match_pack: Option<PathBuf> = None;
+    let mut header_path: Option<PathBuf> = None;
+    let mut save_project: Option<PathBuf> = None;
+    let mut apply = false;
+    let mut min_conf = 0.80f64;
+    let mut positional: Vec<String> = Vec::new();
+    let mut options = true;
+    let mut iter = args;
+    while let Some(arg) = iter.next() {
+        let s = arg.to_str();
+        if options && s == Some("--") {
+            options = false;
+            continue;
+        }
+        if options {
+            match s {
+                Some("--output" | "-o") => {
+                    let v = iter.next().ok_or("Supply pack path after --output.")?;
+                    output = Some(PathBuf::from(v));
+                    continue;
+                }
+                Some("--match" | "-m") => {
+                    let v = iter.next().ok_or("Supply pack path after --match.")?;
+                    match_pack = Some(PathBuf::from(v));
+                    continue;
+                }
+                Some("--header") => {
+                    let v = iter.next().ok_or("Supply C header path after --header.")?;
+                    header_path = Some(PathBuf::from(v));
+                    continue;
+                }
+                Some("--save-project") => {
+                    let v = iter
+                        .next()
+                        .ok_or("Supply .zeusdb path after --save-project.")?;
+                    save_project = Some(PathBuf::from(v));
+                    continue;
+                }
+                Some("--apply") => {
+                    apply = true;
+                    continue;
+                }
+                Some("--min-confidence") => {
+                    let v = iter
+                        .next()
+                        .and_then(|x| x.into_string().ok())
+                        .ok_or("Supply numeric threshold after --min-confidence.")?;
+                    min_conf = v
+                        .parse::<f64>()
+                        .map_err(|_| format!("Invalid --min-confidence '{v}'."))?;
+                    continue;
+                }
+                Some(flag) if flag.starts_with('-') => {
+                    return Err(format!("Unknown siggen flag '{flag}'."));
+                }
+                _ => {}
+            }
+        }
+        let text = arg
+            .into_string()
+            .map_err(|_| "Input paths must be valid UTF-8.")?;
+        positional.push(text);
+    }
+
+    if let Some(pack_path) = match_pack {
+        let target_arg = positional
+            .pop()
+            .ok_or("Supply a target binary after --match PACK.zsigpack.")?;
+        if !positional.is_empty() {
+            return Err("Pass a single target binary when matching a WARP pack.".into());
+        }
+        let launch = Launch {
+            input: Some(PathBuf::from(&target_arg)),
+            kind: InputKind::File,
+            ..Launch::default()
+        };
+        let mut doc = (*session::Session::new(launch).open_document(&mut |_| {})?).clone();
+        let report = zeus_analysis::warp::match_warp_pack(&doc.analysis, &pack_path, min_conf)?;
+        let mut out = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        if apply || save_project.is_some() {
+            let mut types = zeus_types::TypeLibrary::default();
+            let applied = zeus_analysis::warp::apply_warp_matches(
+                &mut doc.analysis,
+                &mut types,
+                &report,
+                min_conf,
+            );
+            out["applied"] = serde_json::to_value(&applied).map_err(|e| e.to_string())?;
+            if let Some(proj_path) = save_project {
+                let mut notes: std::collections::BTreeMap<u64, zeus_core::project::Annotation> =
+                    std::collections::BTreeMap::new();
+                for (addr, sym_name) in &applied.applied {
+                    notes.entry(*addr).or_default().label = sym_name.clone();
+                }
+                let project = doc.project(doc.start_address(), notes);
+                zeus_analysis::index::build_project_index(
+                    &doc,
+                    &project,
+                    None,
+                    &proj_path,
+                    &mut |_| {},
+                )?;
+                let encoded_types = serde_json::to_string(&types).map_err(|e| e.to_string())?;
+                let db = zeus_core::db::ZeusDb::open(&proj_path)?;
+                db.set_kv(zeus_core::project::TYPE_LIBRARY_KEY, Some(&encoded_types))?;
+                out["project"] = json!(proj_path);
+            }
+        }
+        return Ok(CliOutput::Json(out));
+    }
+
+    let out_path = output.ok_or("Supply --output PACK.zsigpack or --match PACK.zsigpack.")?;
+    if positional.is_empty() {
+        return Err("Supply at least one input (.a, .o, or binary) to siggen.".into());
+    }
+    let header_src = if let Some(hp) = header_path {
+        Some(
+            std::fs::read_to_string(&hp)
+                .map_err(|e| format!("Failed reading header `{}`: {e}", hp.display()))?,
+        )
+    } else {
+        None
+    };
+    let inputs: Vec<PathBuf> = positional.into_iter().map(PathBuf::from).collect();
+    let report = zeus_analysis::warp::build_warp_pack(&inputs, &out_path, header_src.as_deref())?;
+    Ok(CliOutput::Json(
+        serde_json::to_value(report).map_err(|e| e.to_string())?,
+    ))
 }
 
 const TOOLS: &[&str] = &[
@@ -764,14 +899,22 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_signatures",
-            "Match masked byte signatures (.zsig) and optional IDA FLIRT .pat function signatures, and return language/compiler/packer/mitigation fingerprints.",
+            "Match masked byte signatures (.zsig), FLIRT .pat signatures, build/match WARP v2 structural packs (.zsigpack), or resolve offline symbol artifacts (.dSYM, ELF build-id, PE PDB).",
             json!({
+                "action": {"enum": ["scan", "warp_build", "warp_match", "resolve_symbols"], "default": "scan", "description": "Operation mode."},
                 "pattern": {"type": "string", "description": "Optional masked hex signature such as '55 48 89 E5 ?? ??'."},
                 "name": {"type": "string"},
                 "max_hits": {"type": "integer", "minimum": 1, "maximum": 2048},
                 "pat_source": {"type": "string", "description": "Optional IDA FLIRT .pat text signature database to match against functions."},
                 "flirt": {"type": "boolean", "description": "Set true to match the built-in FLIRT .pat database."},
-                "apply_flirt": {"type": "boolean", "description": "Rename unnamed sub_*/fn_* functions from matched FLIRT symbols."}
+                "apply_flirt": {"type": "boolean", "description": "Rename unnamed sub_*/fn_* functions from matched FLIRT symbols."},
+                "pack_path": {"type": "string", "description": "Path to .zsigpack v2 file for warp_build or warp_match."},
+                "inputs": {"type": "array", "items": {"type": "string"}, "description": "Input .a/.o/binary paths for action='warp_build'."},
+                "header": {"type": "string", "description": "Optional C header text or file path with prototypes for action='warp_build'."},
+                "apply": {"type": "boolean", "description": "Apply matched WARP names/prototypes or resolved debug symbols to the session."},
+                "min_confidence": {"type": "number", "minimum": 0.5, "maximum": 0.99, "description": "Minimum WARP confidence score (default 0.80)."},
+                "symbol_dirs": {"type": "array", "items": {"type": "string"}, "description": "Local directories for offline .dSYM / .debug / .pdb lookup."},
+                "allow_network": {"type": "boolean", "default": false, "description": "Offline-first default false."}
             }),
             &[],
             false,
@@ -861,6 +1004,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                     }
                 },
                 "max_steps": {"type": "integer", "minimum": 1, "maximum": 2000000},
+                "sve_vl_bytes": {"type": "integer", "enum": [16, 32, 64], "description": "Optional ARM64 SVE vector length in bytes (16=128-bit, 32=256-bit default, 64=512-bit)."},
                 "modules": {
                     "type": "array",
                     "maxItems": zeus_dynamic::MAX_WINDOWS_MODULES,

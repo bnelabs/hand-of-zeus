@@ -146,6 +146,18 @@ pub fn operand_width(operand: &str) -> Option<u16> {
         "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp" => Some(32),
         "rax" | "rbx" | "rcx" | "rdx" | "rsi" | "rdi" | "rbp" | "rsp" => Some(64),
         _ => {
+            if let Some(rest) = operand.strip_prefix('k')
+                && rest.parse::<u8>().is_ok_and(|n| n < 8)
+            {
+                return Some(64);
+            }
+            for (prefix, bits) in [("xmm", 128), ("ymm", 256), ("zmm", 512)] {
+                if let Some(rest) = operand.strip_prefix(prefix)
+                    && rest.parse::<u8>().is_ok_and(|n| n < 32)
+                {
+                    return Some(bits);
+                }
+            }
             let register = operand.strip_prefix('r')?;
             let digits = register
                 .find(|ch: char| !ch.is_ascii_digit())

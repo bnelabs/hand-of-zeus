@@ -298,6 +298,20 @@ pub struct DscPacMeta {
     pub slide_version: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macho_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elf_build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pe_pdb_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pe_pdb_age: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pe_pdb_path: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub format: &'static str,
@@ -342,6 +356,7 @@ pub struct Layout {
     pub pe_unwind_info: BTreeMap<u64, u64>,
     /// Entry addresses referenced by validated Win64 C exception tables.
     pub pe_seh_funclets: Vec<u64>,
+    pub debug_identity: DebugIdentity,
     pub slice: Range<usize>,
     pub slices: Vec<Slice>,
     pub slice_index: usize,
@@ -389,6 +404,7 @@ impl Layout {
             pe_base_relocations: None,
             pe_unwind_info: BTreeMap::new(),
             pe_seh_funclets: Vec::new(),
+            debug_identity: DebugIdentity::default(),
             slice: 0..0,
             slices: Vec::new(),
             slice_index: 0,

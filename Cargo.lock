@@ -6723,6 +6723,7 @@ dependencies = [
  "aho-corasick",
  "memchr",
  "rayon",
+ "redb",
  "serde",
  "serde_json",
  "tempfile",

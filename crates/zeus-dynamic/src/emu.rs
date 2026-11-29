@@ -14,6 +14,7 @@ use zeus_core::arch::{Architecture, Endian};
 use zeus_core::mapping::BankController;
 use zeus_core::memory::AddressSpace;
 use zeus_ir::arm64::{UNKNOWN_NZCV, canonical_register as arm64_register};
+use zeus_ir::simd::{VectorOp, sve_pattern_count};
 use zeus_ir::{Op, Space, VarNode, ZirFunction, ZirInsn, lift_blocks};
 
 #[path = "posix_runtime.rs"]
@@ -97,9 +98,9 @@ pub struct EmuSnapshot {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub temp_high_halves: BTreeMap<u64, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub register_upper_lanes: BTreeMap<String, [u64; 2]>,
+    pub register_upper_lanes: BTreeMap<String, [u64; 6]>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub temp_upper_lanes: BTreeMap<u64, [u64; 2]>,
+    pub temp_upper_lanes: BTreeMap<u64, [u64; 6]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -304,7 +305,7 @@ struct CallFrame {
     return_to: ReturnDestination,
     saved_temps: BTreeMap<u64, u64>,
     saved_temp_high_halves: BTreeMap<u64, u64>,
-    saved_temp_upper_lanes: BTreeMap<u64, [u64; 2]>,
+    saved_temp_upper_lanes: BTreeMap<u64, [u64; 6]>,
     entry_sp: Option<u64>,
     resume_pc: Option<u64>,
     caller_sp: Option<u64>,
@@ -359,8 +360,9 @@ pub struct ZirEmulator {
     temps: BTreeMap<u64, u64>,
     register_high_halves: BTreeMap<String, u64>,
     temp_high_halves: BTreeMap<u64, u64>,
-    register_upper_lanes: BTreeMap<String, [u64; 2]>,
-    temp_upper_lanes: BTreeMap<u64, [u64; 2]>,
+    register_upper_lanes: BTreeMap<String, [u64; 6]>,
+    temp_upper_lanes: BTreeMap<u64, [u64; 6]>,
+    pub sve_vl_bytes: u16,
     windows_funclet_depth: usize,
     x86_trap_flag: bool,
     x86_resume_flag: bool,
@@ -459,6 +461,7 @@ impl ZirEmulator {
             temp_high_halves: BTreeMap::new(),
             register_upper_lanes: BTreeMap::new(),
             temp_upper_lanes: BTreeMap::new(),
+            sve_vl_bytes: 32,
             windows_funclet_depth: 0,
             x86_trap_flag: false,
             x86_resume_flag: false,
@@ -547,6 +550,16 @@ impl ZirEmulator {
 
     pub fn with_max_steps(mut self, max_steps: u64) -> Self {
         self.max_steps = max_steps.max(1);
+        self
+    }
+
+    pub fn with_sve_vl_bytes(mut self, vl_bytes: u16) -> Self {
+        self.sve_vl_bytes = match vl_bytes {
+            16 | 32 | 64 => vl_bytes,
+            v if v < 24 => 16,
+            v if v < 48 => 32,
+            _ => 64,
+        };
         self
     }
 
@@ -915,23 +928,6 @@ impl ZirEmulator {
         Ok(())
     }
 
-    fn try_read_vector_value(&mut self, node: &VarNode) -> Result<u128, EmuStopReason> {
-        if node.size < 16 {
-            return Ok(u128::from(self.try_read_var(node)?));
-        }
-        match node.space {
-            Space::Stack => {
-                let addr = self.stack_address(node.offset);
-                self.check_win_access(addr, 16, windows_seh::WinAccess::Read)?;
-            }
-            Space::Ram => {
-                self.check_win_access(node.offset, 16, windows_seh::WinAccess::Read)?;
-            }
-            _ => {}
-        }
-        Ok(self.read_vector_value(node))
-    }
-
     fn try_write_vector_value(&mut self, node: &VarNode, value: u128) -> Result<(), EmuStopReason> {
         if node.size < 16 {
             return self.try_write_var(node, value as u64);
@@ -947,46 +943,6 @@ impl ZirEmulator {
             _ => {}
         }
         self.write_vector_value(node, value);
-        Ok(())
-    }
-
-    fn try_read_upper_lane(&mut self, node: &VarNode) -> Result<u128, EmuStopReason> {
-        if node.size != 32 {
-            return Ok(0);
-        }
-        match node.space {
-            Space::Stack => {
-                let addr = self.stack_address(node.offset).wrapping_add(16);
-                self.check_win_access(addr, 16, windows_seh::WinAccess::Read)?;
-            }
-            Space::Ram => {
-                self.check_win_access(
-                    node.offset.wrapping_add(16),
-                    16,
-                    windows_seh::WinAccess::Read,
-                )?;
-            }
-            _ => {}
-        }
-        Ok(self.read_upper_lane(node))
-    }
-
-    fn try_write_upper_lane(&mut self, node: &VarNode, value: u128) -> Result<(), EmuStopReason> {
-        match node.space {
-            Space::Stack => {
-                let addr = self.stack_address(node.offset).wrapping_add(16);
-                self.check_win_access(addr, 16, windows_seh::WinAccess::Write)?;
-            }
-            Space::Ram => {
-                self.check_win_access(
-                    node.offset.wrapping_add(16),
-                    16,
-                    windows_seh::WinAccess::Write,
-                )?;
-            }
-            _ => {}
-        }
-        self.write_upper_lane(node, value);
         Ok(())
     }
 
@@ -1050,6 +1006,7 @@ impl ZirEmulator {
                             .is_some_and(|n| n.parse::<u8>().is_ok());
                     if arm_vector {
                         self.register_high_halves.remove(&key);
+                        self.register_upper_lanes.remove(&key);
                         self.cpu.registers.insert(key, masked);
                     } else if node.size == 1 {
                         // Preserve upper bytes for 8-bit register writes (e.g., `al`, `dl`)
@@ -1178,17 +1135,6 @@ impl ZirEmulator {
         self.write_memory(address, &raw);
     }
 
-    fn read_quad(&self, address: u64) -> u128 {
-        let mut bytes = [0u8; 16];
-        for (offset, byte) in bytes.iter_mut().enumerate() {
-            *byte = self.read_byte(address.wrapping_add(offset as u64));
-        }
-        match self.endian {
-            Endian::Little => u128::from_le_bytes(bytes),
-            Endian::Big => u128::from_be_bytes(bytes),
-        }
-    }
-
     fn write_quad(&mut self, address: u64, value: u128) {
         self.write_memory(
             address,
@@ -1199,21 +1145,38 @@ impl ZirEmulator {
         );
     }
 
-    fn read_vector_value(&self, node: &VarNode) -> u128 {
+    pub(super) fn read_vector_value(&self, node: &VarNode) -> u128 {
         if node.size < 16 {
             return u128::from(self.read_var(node));
         }
-        let high = match node.space {
-            Space::Stack => return self.read_quad(self.stack_address(node.offset)),
-            Space::Ram => return self.read_quad(node.offset),
-            Space::Register => node
-                .name
-                .as_ref()
-                .and_then(|n| self.register_high_halves.get(n)),
-            Space::Temp => self.temp_high_halves.get(&node.offset),
-            Space::Constant => None,
-        };
-        u128::from(self.read_var(node)) | (u128::from(high.copied().unwrap_or(0)) << 64)
+        match node.space {
+            Space::Stack => {
+                let w = self.read_words_vec(self.stack_address(node.offset), 16);
+                u128::from(w[0]) | (u128::from(w[1]) << 64)
+            }
+            Space::Ram => {
+                let w = self.read_words_vec(node.offset, 16);
+                u128::from(w[0]) | (u128::from(w[1]) << 64)
+            }
+            Space::Register => {
+                let high = node
+                    .name
+                    .as_deref()
+                    .map(|n| canonical_reg(self.architecture, n))
+                    .and_then(|k| self.register_high_halves.get(&k).copied())
+                    .unwrap_or(0);
+                u128::from(self.read_var(node)) | (u128::from(high) << 64)
+            }
+            Space::Temp => {
+                let high = self
+                    .temp_high_halves
+                    .get(&node.offset)
+                    .copied()
+                    .unwrap_or(0);
+                u128::from(self.read_var(node)) | (u128::from(high) << 64)
+            }
+            Space::Constant => u128::from(node.offset),
+        }
     }
 
     fn write_vector_value(&mut self, node: &VarNode, value: u128) {
@@ -1227,56 +1190,182 @@ impl ZirEmulator {
             Space::Ram => self.write_quad(node.offset, value),
             Space::Register => {
                 if let Some(name) = &node.name {
-                    self.cpu.registers.insert(name.clone(), value as u64);
-                    self.register_high_halves.insert(name.clone(), high);
+                    let key = canonical_reg(self.architecture, name);
+                    self.cpu.registers.insert(key.clone(), value as u64);
+                    self.register_high_halves.insert(key.clone(), high);
+                    self.register_upper_lanes.remove(&key);
                 }
             }
             Space::Temp => {
                 self.temps.insert(node.offset, value as u64);
                 self.temp_high_halves.insert(node.offset, high);
+                self.temp_upper_lanes.remove(&node.offset);
             }
             Space::Constant => {}
         }
     }
 
-    fn read_upper_lane(&self, node: &VarNode) -> u128 {
-        if node.size != 32 {
-            return 0;
+    fn try_read_vec512(&mut self, node: &VarNode) -> Result<[u64; 8], EmuStopReason> {
+        let mut out = [0u64; 8];
+        if node.size <= 8 {
+            out[0] = self.try_read_var(node)?;
+            return Ok(out);
         }
-        let words = match node.space {
-            Space::Stack => {
-                return self.read_quad(self.stack_address(node.offset).wrapping_add(16));
-            }
-            Space::Ram => return self.read_quad(node.offset.wrapping_add(16)),
-            Space::Register => node
-                .name
-                .as_ref()
-                .and_then(|name| self.register_upper_lanes.get(name)),
-            Space::Temp => self.temp_upper_lanes.get(&node.offset),
-            Space::Constant => None,
-        };
-        words.map_or(0, |[low, high]| {
-            u128::from(*low) | (u128::from(*high) << 64)
-        })
-    }
-
-    fn write_upper_lane(&mut self, node: &VarNode, value: u128) {
-        let words = [value as u64, (value >> 64) as u64];
+        let len = usize::from(node.size).min(64);
         match node.space {
+            Space::Constant => out[0] = node.offset,
             Space::Stack => {
-                self.write_quad(self.stack_address(node.offset).wrapping_add(16), value)
+                let addr = self.stack_address(node.offset);
+                self.check_win_access(addr, len, windows_seh::WinAccess::Read)?;
+                out = self.read_words_vec(addr, len);
             }
-            Space::Ram => self.write_quad(node.offset.wrapping_add(16), value),
+            Space::Ram => {
+                self.check_win_access(node.offset, len, windows_seh::WinAccess::Read)?;
+                out = self.read_words_vec(node.offset, len);
+            }
             Space::Register => {
                 if let Some(name) = &node.name {
-                    self.register_upper_lanes.insert(name.clone(), words);
+                    let key = canonical_reg(self.architecture, name);
+                    out[0] = self.cpu.registers.get(&key).copied().unwrap_or(0);
+                    out[1] = self.register_high_halves.get(&key).copied().unwrap_or(0);
+                    if let Some(upper) = self.register_upper_lanes.get(&key) {
+                        out[2..8].copy_from_slice(upper);
+                    }
                 }
             }
             Space::Temp => {
-                self.temp_upper_lanes.insert(node.offset, words);
+                out[0] = self.temps.get(&node.offset).copied().unwrap_or(0);
+                out[1] = self
+                    .temp_high_halves
+                    .get(&node.offset)
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(upper) = self.temp_upper_lanes.get(&node.offset) {
+                    out[2..8].copy_from_slice(upper);
+                }
             }
-            Space::Constant => {}
         }
+        let word_count = len.div_ceil(8).min(8);
+        for slot in &mut out[word_count..] {
+            *slot = 0;
+        }
+        Ok(out)
+    }
+
+    fn try_write_vec512(&mut self, node: &VarNode, words: [u64; 8]) -> Result<(), EmuStopReason> {
+        if node.size <= 8 {
+            return self.try_write_var(node, words[0]);
+        }
+        let len = usize::from(node.size).min(64);
+        let word_count = len.div_ceil(8).min(8);
+        match node.space {
+            Space::Constant => {}
+            Space::Stack => {
+                let addr = self.stack_address(node.offset);
+                self.check_win_access(addr, len, windows_seh::WinAccess::Write)?;
+                self.write_words_vec(addr, len, &words);
+            }
+            Space::Ram => {
+                self.check_win_access(node.offset, len, windows_seh::WinAccess::Write)?;
+                self.write_words_vec(node.offset, len, &words);
+            }
+            Space::Register => {
+                if let Some(name) = &node.name {
+                    let key = canonical_reg(self.architecture, name);
+                    self.cpu.registers.insert(key.clone(), words[0]);
+                    if len > 8 {
+                        self.register_high_halves.insert(key.clone(), words[1]);
+                    } else {
+                        self.register_high_halves.remove(&key);
+                    }
+                    if len > 16 {
+                        let mut upper = [0u64; 6];
+                        let copy_len = word_count.saturating_sub(2).min(6);
+                        upper[..copy_len].copy_from_slice(&words[2..2 + copy_len]);
+                        self.register_upper_lanes.insert(key, upper);
+                    } else {
+                        self.register_upper_lanes.remove(&key);
+                    }
+                }
+            }
+            Space::Temp => {
+                self.temps.insert(node.offset, words[0]);
+                if len > 8 {
+                    self.temp_high_halves.insert(node.offset, words[1]);
+                } else {
+                    self.temp_high_halves.remove(&node.offset);
+                }
+                if len > 16 {
+                    let mut upper = [0u64; 6];
+                    let copy_len = word_count.saturating_sub(2).min(6);
+                    upper[..copy_len].copy_from_slice(&words[2..2 + copy_len]);
+                    self.temp_upper_lanes.insert(node.offset, upper);
+                } else {
+                    self.temp_upper_lanes.remove(&node.offset);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_words_vec(&self, address: u64, len: usize) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let capped = len.min(64);
+        let bytes = self.read_memory(address, capped);
+        for (word_idx, chunk) in bytes.chunks(8).enumerate() {
+            let mut buf = [0u8; 8];
+            match self.endian {
+                Endian::Little => {
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    out[word_idx] = u64::from_le_bytes(buf);
+                }
+                Endian::Big => {
+                    buf[8 - chunk.len()..].copy_from_slice(chunk);
+                    out[word_idx] = u64::from_be_bytes(buf);
+                }
+            }
+        }
+        out
+    }
+
+    fn write_words_vec(&mut self, address: u64, len: usize, words: &[u64; 8]) {
+        let capped = len.min(64);
+        let mut bytes = Vec::with_capacity(capped);
+        let mut remaining = capped;
+        for &word in words {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(8);
+            match self.endian {
+                Endian::Little => bytes.extend_from_slice(&word.to_le_bytes()[..take]),
+                Endian::Big => bytes.extend_from_slice(&word.to_be_bytes()[8 - take..]),
+            }
+            remaining -= take;
+        }
+        self.write_memory(address, &bytes);
+    }
+
+    fn sve_active_bytes(&self, raw_size: u16) -> u16 {
+        if self.architecture == Architecture::Arm64 && raw_size == 64 {
+            self.sve_vl_bytes
+        } else {
+            raw_size
+        }
+    }
+
+    fn update_sve_nzcv(&mut self, mask: u64, vec_bytes: u16, elem_bytes: u8) {
+        let lanes = (usize::from(vec_bytes) / usize::from(elem_bytes.max(1))).clamp(1, 64);
+        let valid_mask = if lanes == 64 {
+            mask
+        } else {
+            mask & ((1u64 << lanes) - 1)
+        };
+        let n = (valid_mask & 1) != 0;
+        let z = valid_mask == 0;
+        let c = ((valid_mask >> (lanes - 1)) & 1) == 0;
+        let nzcv = (u64::from(n) << 3) | (u64::from(z) << 2) | (u64::from(c) << 1);
+        self.set_reg("nzcv", nzcv);
     }
 
     /// Executes one x86/x86-64 string instruction (`movs`/`stos`/`lods`/`scas`/`cmps`),
@@ -1434,7 +1523,7 @@ impl ZirEmulator {
             .inputs
             .iter()
             .chain(insn.output.iter())
-            .any(|node| node.size > 16 && node.size != 32)
+            .any(|node| node.size > 64)
         {
             return None;
         }
@@ -1445,12 +1534,37 @@ impl ZirEmulator {
                 insn.address
             )))
         };
-        let output = if insn.op == Op::Store {
+
+        let read_lane = |arr: &[u64; 8], lane: usize, bytes: u8| -> u64 {
+            let bit_off = lane * usize::from(bytes) * 8;
+            let word = bit_off / 64;
+            let shift = bit_off % 64;
+            let mask = if bytes == 8 {
+                u64::MAX
+            } else {
+                (1u64 << (u32::from(bytes) * 8)) - 1
+            };
+            (arr[word] >> shift) & mask
+        };
+        let write_lane = |arr: &mut [u64; 8], lane: usize, bytes: u8, val: u64| {
+            let bit_off = lane * usize::from(bytes) * 8;
+            let word = bit_off / 64;
+            let shift = bit_off % 64;
+            let mask = if bytes == 8 {
+                u64::MAX
+            } else {
+                (1u64 << (u32::from(bytes) * 8)) - 1
+            };
+            arr[word] = (arr[word] & !(mask << shift)) | ((val & mask) << shift);
+        };
+
+        if insn.op == Op::Store {
             let address = self.resolve_address(insn.inputs.first()?);
-            let size = insn.inputs.get(1)?.size;
-            if !matches!(size, 16 | 32) {
+            let raw_size = insn.inputs.get(1)?.size;
+            if !matches!(raw_size, 16 | 32 | 64) {
                 return None;
             }
+            let size = self.sve_active_bytes(raw_size);
             if let Err(stop) =
                 self.check_win_access(address, usize::from(size), windows_seh::WinAccess::Write)
             {
@@ -1459,98 +1573,261 @@ impl ZirEmulator {
             if aligned && !address.is_multiple_of(u64::from(size)) {
                 return Some(alignment_fault());
             }
-            let low = match self.try_read_vector_value(&insn.inputs[1]) {
+            let words = match self.try_read_vec512(&insn.inputs[1]) {
                 Ok(value) => value,
                 Err(stop) => return Some(StepControl::Stop(stop)),
             };
-            if size == 32 {
-                let high = match self.try_read_upper_lane(&insn.inputs[1]) {
-                    Ok(value) => value,
-                    Err(stop) => return Some(StepControl::Stop(stop)),
-                };
-                self.write_quad(address.wrapping_add(16), high);
-            }
-            self.write_quad(address, low);
+            self.write_words_vec(address, usize::from(size), &words);
             return Some(StepControl::Next);
-        } else {
-            insn.output.as_ref()?
-        };
-        let wide = output.size == 32;
-        let read_vec = |emu: &mut Self, slot: usize| emu.try_read_vector_value(&insn.inputs[slot]);
-        let read_hi = |emu: &mut Self, slot: usize| emu.try_read_upper_lane(&insn.inputs[slot]);
-        let (value, high) = match insn.op {
-            Op::Load if matches!(output.size, 16 | 32) => {
+        }
+
+        if let Op::Vector(VectorOp::MaskedStore { bytes }) = insn.op {
+            if !matches!(bytes, 1 | 2 | 4 | 8) || insn.inputs.len() < 3 {
+                return None;
+            }
+            let mask = match self.try_read_var(&insn.inputs[0]) {
+                Ok(m) => m,
+                Err(stop) => return Some(StepControl::Stop(stop)),
+            };
+            let address = self.resolve_address(&insn.inputs[1]);
+            let vec_size = self.sve_active_bytes(insn.inputs[2].size);
+            let val = match self.try_read_vec512(&insn.inputs[2]) {
+                Ok(v) => v,
+                Err(stop) => return Some(StepControl::Stop(stop)),
+            };
+            let lanes = (usize::from(vec_size) / usize::from(bytes)).min(64);
+            for lane in 0..lanes {
+                if (mask >> lane) & 1 != 0 {
+                    let lane_addr = address.wrapping_add((lane * usize::from(bytes)) as u64);
+                    if let Err(stop) = self.check_win_access(
+                        lane_addr,
+                        usize::from(bytes),
+                        windows_seh::WinAccess::Write,
+                    ) {
+                        return Some(StepControl::Stop(stop));
+                    }
+                    self.write_int(lane_addr, read_lane(&val, lane, bytes), u16::from(bytes));
+                }
+            }
+            return Some(StepControl::Next);
+        }
+
+        if let Op::Vector(VectorOp::CompressStore { bytes }) = insn.op {
+            if !matches!(bytes, 1 | 2 | 4 | 8) || insn.inputs.len() < 3 {
+                return None;
+            }
+            let mask = match self.try_read_var(&insn.inputs[0]) {
+                Ok(m) => m,
+                Err(stop) => return Some(StepControl::Stop(stop)),
+            };
+            let address = self.resolve_address(&insn.inputs[1]);
+            let vec_size = self.sve_active_bytes(insn.inputs[2].size);
+            let val = match self.try_read_vec512(&insn.inputs[2]) {
+                Ok(v) => v,
+                Err(stop) => return Some(StepControl::Stop(stop)),
+            };
+            let lanes = (usize::from(vec_size) / usize::from(bytes)).min(64);
+            let mut dst_lane = 0usize;
+            for lane in 0..lanes {
+                if (mask >> lane) & 1 != 0 {
+                    let lane_addr = address.wrapping_add((dst_lane * usize::from(bytes)) as u64);
+                    if let Err(stop) = self.check_win_access(
+                        lane_addr,
+                        usize::from(bytes),
+                        windows_seh::WinAccess::Write,
+                    ) {
+                        return Some(StepControl::Stop(stop));
+                    }
+                    self.write_int(lane_addr, read_lane(&val, lane, bytes), u16::from(bytes));
+                    dst_lane += 1;
+                }
+            }
+            return Some(StepControl::Next);
+        }
+
+        let output = insn.output.as_ref()?;
+        let out_words: [u64; 8] = match insn.op {
+            Op::Load if matches!(output.size, 16 | 32 | 64) => {
                 let address = self.resolve_address(insn.inputs.first()?);
-                if let Err(stop) = self.check_win_access(
-                    address,
-                    usize::from(output.size),
-                    windows_seh::WinAccess::Read,
-                ) {
+                let size = self.sve_active_bytes(output.size);
+                if let Err(stop) =
+                    self.check_win_access(address, usize::from(size), windows_seh::WinAccess::Read)
+                {
                     return Some(StepControl::Stop(stop));
                 }
-                if aligned && !address.is_multiple_of(u64::from(output.size)) {
+                if aligned && !address.is_multiple_of(u64::from(size)) {
                     return Some(alignment_fault());
                 }
-                (
-                    self.read_quad(address),
-                    if wide {
-                        self.read_quad(address.wrapping_add(16))
-                    } else {
-                        0
-                    },
-                )
+                self.read_words_vec(address, usize::from(size))
             }
-            Op::Copy | Op::ZExt | Op::Trunc => (
-                match read_vec(self, 0) {
-                    Ok(v) => v,
+            Op::Copy | Op::ZExt | Op::Trunc => match self.try_read_vec512(insn.inputs.first()?) {
+                Ok(v) => v,
+                Err(stop) => return Some(StepControl::Stop(stop)),
+            },
+            Op::Vector(VectorOp::MaskedLoad {
+                bytes,
+                zeroing,
+                signed_ext,
+            }) => {
+                if !matches!(bytes, 1 | 2 | 4 | 8) || insn.inputs.len() < 2 {
+                    return None;
+                }
+                let mask = match self.try_read_var(&insn.inputs[0]) {
+                    Ok(m) => m,
                     Err(stop) => return Some(StepControl::Stop(stop)),
-                },
-                if wide {
-                    match read_hi(self, 0) {
+                };
+                let address = self.resolve_address(&insn.inputs[1]);
+                let vec_size = self.sve_active_bytes(output.size);
+                let mut words = if zeroing || insn.inputs.len() < 3 {
+                    [0u64; 8]
+                } else {
+                    match self.try_read_vec512(&insn.inputs[2]) {
                         Ok(v) => v,
                         Err(stop) => return Some(StepControl::Stop(stop)),
                     }
-                } else {
-                    0
-                },
-            ),
-            Op::Vector(operation) => {
-                let lhs = match read_vec(self, 0) {
-                    Ok(v) => v,
+                };
+                let lanes = (usize::from(vec_size) / usize::from(bytes)).min(64);
+                for lane in 0..lanes {
+                    if (mask >> lane) & 1 != 0 {
+                        let lane_addr = address.wrapping_add((lane * usize::from(bytes)) as u64);
+                        if let Err(stop) = self.check_win_access(
+                            lane_addr,
+                            usize::from(bytes),
+                            windows_seh::WinAccess::Read,
+                        ) {
+                            return Some(StepControl::Stop(stop));
+                        }
+                        let raw = self.read_int(lane_addr, u16::from(bytes));
+                        let val = if signed_ext {
+                            match bytes {
+                                1 => (raw as i8) as i64 as u64,
+                                2 => (raw as i16) as i64 as u64,
+                                4 => (raw as i32) as i64 as u64,
+                                _ => raw,
+                            }
+                        } else {
+                            raw
+                        };
+                        write_lane(&mut words, lane, bytes, val);
+                    } else if zeroing {
+                        write_lane(&mut words, lane, bytes, 0);
+                    }
+                }
+                words
+            }
+            Op::Vector(VectorOp::ExpandLoad { bytes, zeroing }) => {
+                if !matches!(bytes, 1 | 2 | 4 | 8) || insn.inputs.len() < 2 {
+                    return None;
+                }
+                let mask = match self.try_read_var(&insn.inputs[0]) {
+                    Ok(m) => m,
                     Err(stop) => return Some(StepControl::Stop(stop)),
                 };
-                let rhs = match insn.inputs.get(1) {
-                    Some(node) => match self.try_read_vector_value(node) {
+                let address = self.resolve_address(&insn.inputs[1]);
+                let vec_size = self.sve_active_bytes(output.size);
+                let mut words = if zeroing || insn.inputs.len() < 3 {
+                    [0u64; 8]
+                } else {
+                    match self.try_read_vec512(&insn.inputs[2]) {
+                        Ok(v) => v,
+                        Err(stop) => return Some(StepControl::Stop(stop)),
+                    }
+                };
+                let lanes = (usize::from(vec_size) / usize::from(bytes)).min(64);
+                let mut src_lane = 0usize;
+                for lane in 0..lanes {
+                    if (mask >> lane) & 1 != 0 {
+                        let lane_addr =
+                            address.wrapping_add((src_lane * usize::from(bytes)) as u64);
+                        if let Err(stop) = self.check_win_access(
+                            lane_addr,
+                            usize::from(bytes),
+                            windows_seh::WinAccess::Read,
+                        ) {
+                            return Some(StepControl::Stop(stop));
+                        }
+                        let raw = self.read_int(lane_addr, u16::from(bytes));
+                        write_lane(&mut words, lane, bytes, raw);
+                        src_lane += 1;
+                    } else if zeroing {
+                        write_lane(&mut words, lane, bytes, 0);
+                    }
+                }
+                words
+            }
+            Op::Vector(VectorOp::SveCnt {
+                bytes,
+                pattern,
+                mul,
+            }) => {
+                let max_lanes = usize::from(self.sve_vl_bytes) / usize::from(bytes.max(1));
+                let count = sve_pattern_count(pattern, max_lanes) * usize::from(mul);
+                [count as u64, 0, 0, 0, 0, 0, 0, 0]
+            }
+            Op::Vector(operation) => {
+                let a = match insn.inputs.first() {
+                    Some(node) => match self.try_read_vec512(node) {
                         Ok(v) => v,
                         Err(stop) => return Some(StepControl::Stop(stop)),
                     },
-                    None => 0,
+                    None => [0u64; 8],
                 };
-                let value = operation.evaluate(lhs, rhs, output.size.min(16))?;
-                let high = if wide {
-                    let lhs_hi = match read_hi(self, 0) {
+                let b = match insn.inputs.get(1) {
+                    Some(node) => match self.try_read_vec512(node) {
                         Ok(v) => v,
                         Err(stop) => return Some(StepControl::Stop(stop)),
-                    };
-                    let rhs_hi = match insn.inputs.get(1) {
-                        Some(node) => match self.try_read_upper_lane(node) {
-                            Ok(v) => v,
-                            Err(stop) => return Some(StepControl::Stop(stop)),
-                        },
-                        None => 0,
-                    };
-                    operation.evaluate(lhs_hi, rhs_hi, 16)?
-                } else {
-                    0
+                    },
+                    None => [0u64; 8],
                 };
-                (value, high)
+                let c = match insn.inputs.get(2) {
+                    Some(node) => match self.try_read_vec512(node) {
+                        Ok(v) => v,
+                        Err(stop) => return Some(StepControl::Stop(stop)),
+                    },
+                    None => [0u64; 8],
+                };
+                let eval_size = match operation {
+                    VectorOp::PredicateTrue { .. } | VectorOp::WhileLt { .. } => {
+                        if self.architecture == Architecture::Arm64 {
+                            self.sve_vl_bytes
+                        } else {
+                            output.size.max(16)
+                        }
+                    }
+                    VectorOp::MaskCmpInt { .. }
+                    | VectorOp::MaskCmpFloat { .. }
+                    | VectorOp::Extract { .. } => {
+                        self.sve_active_bytes(insn.inputs.first().map_or(16, |n| n.size))
+                    }
+                    VectorOp::ReduceAdd { .. } | VectorOp::ReduceFAdd { .. } => {
+                        self.sve_active_bytes(insn.inputs.get(1).map_or(16, |n| n.size))
+                    }
+                    VectorOp::MaskAnd
+                    | VectorOp::MaskOr
+                    | VectorOp::MaskAndNot
+                    | VectorOp::MaskXor
+                    | VectorOp::MaskNot
+                    | VectorOp::MaskShiftLeft(_)
+                    | VectorOp::MaskShiftRight(_) => 8,
+                    _ => self.sve_active_bytes(output.size),
+                };
+                let evaluated = operation.evaluate_wide(&a, &b, &c, eval_size)?;
+                if let Err(stop) = self.try_write_vec512(output, evaluated) {
+                    return Some(StepControl::Stop(stop));
+                }
+                if insn.note.as_deref() == Some("sve_flags") {
+                    let elem_bytes = match operation {
+                        VectorOp::WhileLt { bytes, .. } => bytes,
+                        _ => 1,
+                    };
+                    self.update_sve_nzcv(evaluated[0], self.sve_vl_bytes, elem_bytes);
+                }
+                return Some(StepControl::Next);
             }
             _ => return None,
         };
-        if let Err(stop) = self.try_write_vector_value(output, value) {
-            return Some(StepControl::Stop(stop));
-        }
-        if wide && let Err(stop) = self.try_write_upper_lane(output, high) {
+
+        if let Err(stop) = self.try_write_vec512(output, out_words) {
             return Some(StepControl::Stop(stop));
         }
         Some(StepControl::Next)
@@ -1764,6 +2041,20 @@ impl ZirEmulator {
             Op::Add => self.write_arith(insn, in0().wrapping_add(in1())),
             Op::Sub => self.write_arith(insn, in0().wrapping_sub(in1())),
             Op::Mul => self.write_arith(insn, in0().wrapping_mul(in1())),
+            Op::UMulH => {
+                let sz = insn.inputs.first().map_or(out_size, |v| v.size).clamp(1, 8);
+                let bits = u32::from(sz) * 8;
+                let a = u128::from(mask_size(in0(), sz));
+                let b = u128::from(mask_size(in1(), sz));
+                self.write_arith(insn, ((a * b) >> bits) as u64)
+            }
+            Op::SMulH => {
+                let sz = insn.inputs.first().map_or(out_size, |v| v.size).clamp(1, 8);
+                let bits = u32::from(sz) * 8;
+                let a = i128::from(sign_extend(in0(), sz));
+                let b = i128::from(sign_extend(in1(), sz));
+                self.write_arith(insn, ((a * b) >> bits) as u64)
+            }
             Op::UDiv => {
                 let d = in1();
                 self.write_arith(insn, in0().checked_div(d).unwrap_or(0))
@@ -3015,7 +3306,7 @@ impl ZirEmulator {
             address: u64,
             cpu: CpuState,
             register_high_halves: BTreeMap<String, u64>,
-            register_upper_lanes: BTreeMap<String, [u64; 2]>,
+            register_upper_lanes: BTreeMap<String, [u64; 6]>,
             x86_trap_flag: bool,
             x86_resume_flag: bool,
             x86_direction_flag: bool,
@@ -6262,6 +6553,30 @@ pub fn emulate_analysis_with_hooks<T>(
     Ok((res, extra))
 }
 
+/// Execute a function after configuring optional emulator overrides (such as SVE vector length).
+#[allow(clippy::too_many_arguments)]
+pub fn emulate_analysis_function_with_options(
+    analysis: &Analysis,
+    modules: &[WindowsModule],
+    address: u64,
+    initial_regs: &BTreeMap<String, u64>,
+    initial_mem: &[(u64, Vec<u8>)],
+    max_steps: u64,
+    initialize_executable: bool,
+    sve_vl_bytes: Option<u16>,
+) -> Result<EmuResult, String> {
+    emulate_with_images_vl(
+        analysis,
+        modules,
+        address,
+        initial_regs,
+        initial_mem,
+        max_steps,
+        initialize_executable,
+        sve_vl_bytes,
+    )
+}
+
 fn emulate_with_images(
     analysis: &Analysis,
     modules: &[WindowsModule],
@@ -6271,10 +6586,36 @@ fn emulate_with_images(
     max_steps: u64,
     initialize_executable: bool,
 ) -> Result<EmuResult, String> {
+    emulate_with_images_vl(
+        analysis,
+        modules,
+        address,
+        initial_regs,
+        initial_mem,
+        max_steps,
+        initialize_executable,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emulate_with_images_vl(
+    analysis: &Analysis,
+    modules: &[WindowsModule],
+    address: u64,
+    initial_regs: &BTreeMap<String, u64>,
+    initial_mem: &[(u64, Vec<u8>)],
+    max_steps: u64,
+    initialize_executable: bool,
+    sve_vl_bytes: Option<u16>,
+) -> Result<EmuResult, String> {
     let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
     let mut emu = ZirEmulator::new(analysis.layout.architecture, analysis.layout.endian)
         .with_address_space(space)
         .with_max_steps(max_steps);
+    if let Some(vl) = sve_vl_bytes {
+        emu = emu.with_sve_vl_bytes(vl);
+    }
     if analysis.layout.format == "PE" && analysis.layout.architecture == Architecture::X86_64 {
         emu.set_reg("rsp", DEFAULT_STACK_BASE - 8);
     }
@@ -6410,6 +6751,14 @@ pub(crate) fn canonical_reg(arch: Architecture, reg: &str) -> String {
             {
                 s[..s.len() - 1].to_owned()
             }
+            s if s.starts_with("ymm") || s.starts_with("zmm") => {
+                let rest = &s[3..];
+                if rest.parse::<u8>().is_ok_and(|n| n < 32) {
+                    format!("xmm{rest}")
+                } else {
+                    lower
+                }
+            }
             _ => lower,
         },
         Architecture::X86 => match lower.as_str() {
@@ -6421,6 +6770,14 @@ pub(crate) fn canonical_reg(arch: Architecture, reg: &str) -> String {
             "di" => "edi".to_owned(),
             "bp" => "ebp".to_owned(),
             "sp" => "esp".to_owned(),
+            s if s.starts_with("ymm") || s.starts_with("zmm") => {
+                let rest = &s[3..];
+                if rest.parse::<u8>().is_ok_and(|n| n < 8) {
+                    format!("xmm{rest}")
+                } else {
+                    lower
+                }
+            }
             _ => lower,
         },
         Architecture::Arm64 => arm64_register(&lower),
@@ -7317,5 +7674,178 @@ mod tests {
             assert_eq!(r_orig.return_value, exp, "orig ({a}, {b})");
             assert_eq!(r_deobf.return_value, exp, "deobf ({a}, {b})");
         }
+    }
+
+    #[test]
+    fn avx512_masked_evex_and_compress_execute_cleanly() {
+        let insns = [
+            zeus_arch::decode::Instruction {
+                address: 0x400000,
+                size: 4,
+                mnemonic: "kmovw".into(),
+                operands: "k1, edi".into(),
+                flow: Flow::Linear,
+                target: None,
+                data_target: None,
+                delay_slots: 0,
+                sleigh: None,
+            },
+            zeus_arch::decode::Instruction {
+                address: 0x400004,
+                size: 6,
+                mnemonic: "vmovdqu32".into(),
+                operands: "zmm0, zmmword ptr [rsi]".into(),
+                flow: Flow::Linear,
+                target: None,
+                data_target: None,
+                delay_slots: 0,
+                sleigh: None,
+            },
+            zeus_arch::decode::Instruction {
+                address: 0x40000A,
+                size: 6,
+                mnemonic: "vmovdqu32".into(),
+                operands: "zmm1, zmmword ptr [rdx]".into(),
+                flow: Flow::Linear,
+                target: None,
+                data_target: None,
+                delay_slots: 0,
+                sleigh: None,
+            },
+            zeus_arch::decode::Instruction {
+                address: 0x400010,
+                size: 6,
+                mnemonic: "vpaddd".into(),
+                operands: "zmm0{k1}{z}, zmm0, zmm1".into(),
+                flow: Flow::Linear,
+                target: None,
+                data_target: None,
+                delay_slots: 0,
+                sleigh: None,
+            },
+            zeus_arch::decode::Instruction {
+                address: 0x400016,
+                size: 6,
+                mnemonic: "vpcompressd".into(),
+                operands: "zmmword ptr [rcx]{k1}, zmm0".into(),
+                flow: Flow::Linear,
+                target: None,
+                data_target: None,
+                delay_slots: 0,
+                sleigh: None,
+            },
+            zeus_arch::decode::Instruction {
+                address: 0x40001C,
+                size: 1,
+                mnemonic: "ret".into(),
+                operands: String::new(),
+                flow: Flow::Return,
+                target: None,
+                data_target: None,
+                delay_slots: 0,
+                sleigh: None,
+            },
+        ];
+        let cfg = [(0x400000u64, &insns[..], Vec::new())];
+        let zir = lift_blocks("avx512_test", Architecture::X86_64, &cfg);
+        let mut emu = ZirEmulator::new(Architecture::X86_64, Endian::Little);
+        let a_ptr = 0x5000_0000u64;
+        let b_ptr = 0x5000_1000u64;
+        let out_ptr = 0x5000_2000u64;
+        let mut a_bytes = Vec::new();
+        let mut b_bytes = Vec::new();
+        for i in 0u32..16 {
+            a_bytes.extend_from_slice(&(i + 1).to_le_bytes());
+            b_bytes.extend_from_slice(&((i + 1) * 10).to_le_bytes());
+        }
+        emu.seed_memory(a_ptr, &a_bytes);
+        emu.seed_memory(b_ptr, &b_bytes);
+        emu.seed_memory(out_ptr, &[0u8; 64]);
+        emu.set_reg("rdi", 0x8005); // lanes 0, 2, 15 active
+        emu.set_reg("rsi", a_ptr);
+        emu.set_reg("rdx", b_ptr);
+        emu.set_reg("rcx", out_ptr);
+        let res = emu.run_function(&zir);
+        assert_eq!(res.unlifted_steps, 0, "{res:?}");
+        // Compressed lanes: (1+10)=11, (3+30)=33, (16+160)=176
+        let out0 = u32::from_le_bytes(emu.read_memory(out_ptr, 4).try_into().unwrap());
+        let out1 = u32::from_le_bytes(emu.read_memory(out_ptr + 4, 4).try_into().unwrap());
+        let out2 = u32::from_le_bytes(emu.read_memory(out_ptr + 8, 4).try_into().unwrap());
+        assert_eq!((out0, out1, out2), (11, 33, 176));
+    }
+
+    #[test]
+    fn arm64_sve_vla_loop_matches_across_vector_lengths() {
+        let loop_body = |vl_bytes: u16| -> u64 {
+            let mk =
+                |address: u64, mnemonic: &str, operands: &str, flow: Flow, target: Option<u64>| {
+                    zeus_arch::decode::Instruction {
+                        address,
+                        size: 4,
+                        mnemonic: mnemonic.into(),
+                        operands: operands.into(),
+                        flow,
+                        target,
+                        data_target: None,
+                        delay_slots: 0,
+                        sleigh: None,
+                    }
+                };
+            // int sum_sve(int *arr, unsigned n): x0=arr, x1=n; returns w0
+            let b0 = [
+                mk(0x1000, "mov", "x8, #0", Flow::Linear, None),
+                mk(0x1004, "dup", "z0.s, #0", Flow::Linear, None),
+                mk(0x1008, "ptrue", "p0.s", Flow::Linear, None),
+            ];
+            let b1 = [
+                mk(0x100C, "whilelo", "p1.s, x8, x1", Flow::Linear, None),
+                mk(0x1010, "b.eq", "0x1024", Flow::Conditional, Some(0x1024)),
+            ];
+            let b2 = [
+                mk(
+                    0x1014,
+                    "ld1w",
+                    "z1.s, p1/z, [x0, x8, lsl #2]",
+                    Flow::Linear,
+                    None,
+                ),
+                mk(0x1018, "add", "z0.s, p1/m, z0.s, z1.s", Flow::Linear, None),
+                mk(0x101C, "incw", "x8", Flow::Linear, None),
+                mk(0x1020, "b", "0x100C", Flow::Jump, Some(0x100C)),
+            ];
+            let b3 = [
+                mk(0x1024, "uaddv", "d0, p0, z0.s", Flow::Linear, None),
+                mk(0x1028, "fmov", "w0, s0", Flow::Linear, None),
+                mk(0x102C, "ret", "", Flow::Return, None),
+            ];
+            let cfg = [
+                (0x1000u64, &b0[..], vec![1usize]),
+                (0x100Cu64, &b1[..], vec![2usize, 3usize]),
+                (0x1014u64, &b2[..], vec![1usize]),
+                (0x1024u64, &b3[..], Vec::new()),
+            ];
+            let zir = lift_blocks("sve_sum", Architecture::Arm64, &cfg);
+            let mut emu =
+                ZirEmulator::new(Architecture::Arm64, Endian::Little).with_sve_vl_bytes(vl_bytes);
+            let ptr = 0x6000_0000u64;
+            let mut bytes = Vec::new();
+            for i in 1u32..=11 {
+                bytes.extend_from_slice(&i.to_le_bytes());
+            }
+            emu.seed_memory(ptr, &bytes);
+            emu.set_reg("x0", ptr);
+            emu.set_reg("x1", 11);
+            let res = emu.run_function(&zir);
+            assert_eq!(res.unlifted_steps, 0, "vl={vl_bytes}: {res:?}");
+            assert!(
+                matches!(res.stop_reason, EmuStopReason::Returned(_)),
+                "vl={vl_bytes}: {res:?}"
+            );
+            res.return_value
+        };
+
+        assert_eq!(loop_body(16), 66);
+        assert_eq!(loop_body(32), 66);
+        assert_eq!(loop_body(64), 66);
     }
 }

@@ -28,7 +28,9 @@ pub fn optimize(func: &mut ZirFunction) -> OptStats {
             + lower_joined_x86_conditions(func)
             + simplify_x86_conditions(func)
             + simplify_inserted_views(func)
-            + constant_fold_and_simplify(func);
+            + constant_fold_and_simplify(func)
+            + crate::magic_div::recover_magic_divisions(func)
+            + crate::magic_div::recover_magic_modulos(func);
         let propagated = copy_and_const_propagate(func);
         let eliminated = dead_code_eliminate(func);
         stats.folded += folded;
@@ -673,6 +675,21 @@ fn eval_const_binop(
         Op::Add => a.wrapping_add(b),
         Op::Sub => a.wrapping_sub(b),
         Op::Mul => a.wrapping_mul(b),
+        Op::UMulH => {
+            let bits = u32::from(operand_size).clamp(1, 8) * 8;
+            let mask = if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            ((u128::from(a & mask) * u128::from(b & mask)) >> bits) as u64
+        }
+        Op::SMulH => {
+            let bits = u32::from(operand_size).clamp(1, 8) * 8;
+            let sa = sign_extend(a, operand_size);
+            let sb = sign_extend(b, operand_size);
+            ((i128::from(sa) * i128::from(sb)) >> bits) as u64
+        }
         Op::UDiv if b != 0 => a / b,
         Op::URem if b != 0 => a % b,
         Op::SDiv if b != 0 => ((a as i64).wrapping_div(b as i64)) as u64,

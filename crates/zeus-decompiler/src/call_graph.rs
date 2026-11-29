@@ -35,6 +35,7 @@ pub(crate) struct CallGraph<'a> {
     pub variadic: BTreeSet<u64>,
     pub coverage: CallGraphCoverage,
     pub virtual_calls: Vec<VirtualCall>,
+    pub noreturn: BTreeSet<u64>,
 }
 
 impl CallGraph<'_> {
@@ -105,6 +106,7 @@ pub(crate) fn collect<'a>(
         variadic: BTreeSet::new(),
         coverage: CallGraphCoverage::default(),
         virtual_calls: Vec::new(),
+        noreturn: BTreeSet::new(),
     };
     let tables = Tables::new(analysis);
     let receiver = registers.first().copied();
@@ -219,7 +221,145 @@ pub(crate) fn collect<'a>(
     }
     graph.coverage.contextual_virtual_calls =
         graph.virtual_calls.len() - graph.coverage.resolved_virtual_calls;
+
+    // Seed and interprocedurally propagate non-returning function targets.
+    let mut all_targets = BTreeSet::new();
+    for code in std::iter::once(&*lifted).chain(graph.bodies.values()) {
+        for block in &code.blocks {
+            for insn in &block.insns {
+                if matches!(insn.op, Op::Call | Op::Branch)
+                    && let Some(target) = insn.inputs.first().filter(|v| v.space == Space::Constant)
+                {
+                    all_targets.insert(target.offset);
+                }
+            }
+        }
+    }
+    for target in all_targets {
+        if analysis
+            .display_name(target)
+            .is_some_and(is_known_noreturn_name)
+        {
+            graph.noreturn.insert(target);
+        }
+    }
+    for _ in 0..16 {
+        let mut changed = false;
+        for (&address, body) in &graph.bodies {
+            if !graph.noreturn.contains(&address) && is_body_noreturn(body, &graph.noreturn) {
+                graph.noreturn.insert(address);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     graph
+}
+
+pub(crate) fn is_known_noreturn_name(raw: &str) -> bool {
+    let base = raw
+        .trim()
+        .trim_end_matches("@plt")
+        .trim_end_matches("$stub")
+        .trim_start_matches("__imp_");
+    let stripped = base.strip_prefix('_').unwrap_or(base);
+    matches!(
+        stripped,
+        "abort"
+            | "exit"
+            | "_exit"
+            | "_Exit"
+            | "quick_exit"
+            | "thrd_exit"
+            | "__stack_chk_fail"
+            | "__stack_chk_fail_local"
+            | "__chk_fail"
+            | "__assert_fail"
+            | "__assert_rtn"
+            | "__assert_perror_fail"
+            | "_wassert"
+            | "_Unwind_Resume"
+            | "_Unwind_Resume_or_Rethrow"
+            | "__cxa_throw"
+            | "__cxa_rethrow"
+            | "__cxa_pure_virtual"
+            | "__cxa_deleted_virtual"
+            | "__cxa_bad_cast"
+            | "__cxa_bad_typeid"
+            | "__cxa_throw_bad_array_new_length"
+            | "_ZSt9terminatev"
+            | "std::terminate"
+            | "rust_begin_unwind"
+            | "ExitProcess"
+            | "TerminateProcess"
+            | "RaiseException"
+            | "_CxxThrowException"
+            | "FatalAppExitA"
+            | "FatalAppExitW"
+            | "__fastfail"
+            | "longjmp"
+            | "siglongjmp"
+            | "err"
+            | "errx"
+            | "verr"
+            | "verrx"
+    ) || base.contains("__cxa_throw")
+        || base.contains("_ZSt20__throw_")
+        || base.contains("_ZSt9terminatev")
+        || base.contains("panicking::panic")
+        || base.contains("rust_begin_unwind")
+        || base.contains("std::__throw_")
+}
+
+fn is_body_noreturn(body: &ZirFunction, noreturn: &BTreeSet<u64>) -> bool {
+    if body.blocks.is_empty() || body.entry >= body.blocks.len() {
+        return false;
+    }
+    let mut visited = vec![false; body.blocks.len()];
+    let mut stack = vec![body.entry];
+    visited[body.entry] = true;
+    let mut has_noreturn_sink = false;
+    while let Some(bid) = stack.pop() {
+        let block = &body.blocks[bid];
+        let mut terminates_early = false;
+        for (idx, insn) in block.insns.iter().enumerate() {
+            if insn.op == Op::Call
+                && let Some(target) = call_target(insn)
+                && noreturn.contains(&target)
+            {
+                has_noreturn_sink = true;
+                terminates_early = true;
+                break;
+            }
+            if insn.op == Op::X86InvalidOpcode {
+                has_noreturn_sink = true;
+                terminates_early = true;
+                break;
+            }
+            if insn.op == Op::Return {
+                // Only synthetic tail-call return immediately after a noreturn call doesn't return.
+                let after_noreturn_tail = idx > 0
+                    && block.insns[idx - 1].op == Op::Call
+                    && block.insns[idx - 1].note.as_deref() == Some("tail call")
+                    && call_target(&block.insns[idx - 1]).is_some_and(|t| noreturn.contains(&t));
+                if !after_noreturn_tail {
+                    return false;
+                }
+            }
+        }
+        if !terminates_early {
+            for &succ in &block.successors {
+                if succ < body.blocks.len() && !visited[succ] {
+                    visited[succ] = true;
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+    has_noreturn_sink
 }
 
 fn solve_arities(

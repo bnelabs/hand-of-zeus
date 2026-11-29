@@ -652,6 +652,12 @@ fn parse_atom(arch: Architecture, text: &str) -> VarNode {
     let reg_size = match arch {
         Architecture::X86 | Architecture::X86_64 => {
             operand_width(trimmed).map(|bits| bits / 8).or_else(|| {
+                if trimmed
+                    .strip_prefix('k')
+                    .is_some_and(|n| n.parse::<u8>().is_ok_and(|k| k < 8))
+                {
+                    return Some(8);
+                }
                 ["xmm", "ymm", "zmm"]
                     .into_iter()
                     .zip([16, 32, 64])
@@ -754,6 +760,8 @@ fn arm64_register_bytes(reg: &str) -> Option<u16> {
         "s" | "w" => Some(4),
         "d" | "x" => Some(8),
         "q" | "v" => Some(16),
+        "z" => Some(64),
+        "p" => Some(8),
         _ => None,
     }
 }
@@ -1381,7 +1389,7 @@ fn lift_instruction(
         return;
     }
     if arch == Architecture::Arm64
-        && let Some(supported) = vector::arm(insn, &ops, out)
+        && let Some(supported) = vector::arm(insn, &ops, frame, &mut seq, out)
     {
         if !supported {
             out.push(unimplemented(insn));
@@ -2709,6 +2717,102 @@ fn lift_instruction(
                 op: Op::Mul,
                 output: Some(dst),
                 inputs: vec![parse_atom(arch, ops[1]), parse_atom(arch, ops[2])],
+                note: None,
+            });
+        }
+        "umulh" | "smulh" if arch == Architecture::Arm64 && ops.len() >= 3 => {
+            let dst = parse_atom(arch, ops[0]);
+            let op = if mnem == "smulh" {
+                Op::SMulH
+            } else {
+                Op::UMulH
+            };
+            out.push(ZirInsn {
+                address: addr,
+                op,
+                output: Some(dst),
+                inputs: vec![parse_atom(arch, ops[1]), parse_atom(arch, ops[2])],
+                note: None,
+            });
+        }
+        "mul" | "imul"
+            if matches!(arch, Architecture::X86 | Architecture::X86_64) && ops.len() == 1 =>
+        {
+            let rhs = eval_operand(
+                arch,
+                addr,
+                &mut seq,
+                ops[0],
+                insn.data_target,
+                w,
+                frame,
+                out,
+            );
+            let bytes = rhs.size;
+            if bytes == 1 {
+                let ext = if mnem == "imul" { Op::SExt } else { Op::ZExt };
+                let l16 = next_temp(addr, &mut seq, 2);
+                let r16 = next_temp(addr, &mut seq, 2);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: ext,
+                    output: Some(l16.clone()),
+                    inputs: vec![parse_atom(arch, "al")],
+                    note: None,
+                });
+                out.push(ZirInsn {
+                    address: addr,
+                    op: ext,
+                    output: Some(r16.clone()),
+                    inputs: vec![rhs],
+                    note: None,
+                });
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Mul,
+                    output: Some(parse_atom(arch, "ax")),
+                    inputs: vec![l16, r16],
+                    note: None,
+                });
+            } else if matches!(bytes, 2 | 4 | 8) {
+                let (lo, hi) = match bytes {
+                    2 => ("ax", "dx"),
+                    4 => ("eax", "edx"),
+                    _ => ("rax", "rdx"),
+                };
+                let lo_reg = parse_atom(arch, lo);
+                let hi_reg = parse_atom(arch, hi);
+                let lhs_tmp = next_temp(addr, &mut seq, bytes);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(lhs_tmp.clone()),
+                    inputs: vec![lo_reg.clone()],
+                    note: None,
+                });
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Mul,
+                    output: Some(lo_reg),
+                    inputs: vec![lhs_tmp.clone(), rhs.clone()],
+                    note: None,
+                });
+                out.push(ZirInsn {
+                    address: addr,
+                    op: if mnem == "imul" { Op::SMulH } else { Op::UMulH },
+                    output: Some(hi_reg),
+                    inputs: vec![lhs_tmp, rhs],
+                    note: None,
+                });
+            } else {
+                out.push(unimplemented(insn));
+                return;
+            }
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::X86Flags(crate::x86::FlagOperation::Unknown),
+                output: Some(crate::x86::flags()),
+                inputs: vec![],
                 note: None,
             });
         }

@@ -609,7 +609,7 @@ pub(super) struct JmpBufEntry {
     pub(super) saved_regs: Option<SavedRegs>,
     pub(super) saved_temps: BTreeMap<u64, u64>,
     pub(super) saved_temp_high_halves: BTreeMap<u64, u64>,
-    pub(super) saved_temp_upper_lanes: BTreeMap<u64, [u64; 2]>,
+    pub(super) saved_temp_upper_lanes: BTreeMap<u64, [u64; 6]>,
 }
 
 #[derive(Clone, Debug)]

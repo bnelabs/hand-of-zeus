@@ -3,6 +3,7 @@ pub mod deobf;
 pub mod frame;
 pub mod ir;
 pub mod lift;
+pub mod magic_div;
 pub mod mba;
 pub mod middle;
 pub mod opt;

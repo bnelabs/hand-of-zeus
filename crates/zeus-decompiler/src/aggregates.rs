@@ -19,6 +19,8 @@ pub struct AggregateLayout {
     pub parameter: String,
     pub register: String,
     pub minimum_observed_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_hint: Option<String>,
     pub fields: Vec<AggregateField>,
 }
 
@@ -363,14 +365,88 @@ impl Observations {
                         end = limit;
                     }
                 }
-                Some(AggregateLayout {
+                let mut layout = AggregateLayout {
                     parameter,
                     register,
                     minimum_observed_size: previous.map(|_| end),
+                    container_hint: None,
                     fields,
-                })
+                };
+                infer_container_hint(&mut layout);
+                Some(layout)
             })
             .collect()
+    }
+}
+
+fn infer_container_hint(layout: &mut AggregateLayout) {
+    let ptr_bytes = if layout.fields.iter().any(|f| f.bytes == 8) {
+        8u16
+    } else {
+        return;
+    };
+    let at = |off: u64| {
+        layout
+            .fields
+            .iter()
+            .find(|f| f.offset == off && !f.overlaps)
+    };
+    // std::vector<T> layout: { T* begin (0), T* end (8), T* cap (16) }
+    if let (Some(f0), Some(f8), Some(f16)) = (at(0), at(8), at(16))
+        && f0.bytes == ptr_bytes
+        && f8.bytes == ptr_bytes
+        && f16.bytes == ptr_bytes
+        && layout.minimum_observed_size.is_some_and(|sz| sz <= 32)
+        && !f0.callable
+    {
+        layout.container_hint = Some("std::vector".into());
+        for (field, name) in [(0u64, "__begin_"), (8u64, "__end_"), (16u64, "__cap_")] {
+            if let Some(f) = layout.fields.iter_mut().find(|f| f.offset == field)
+                && f.field_name.is_none()
+            {
+                f.field_name = Some(name.into());
+            }
+        }
+        return;
+    }
+    // libc++ std::string SSO (24 bytes): flag byte at +23 or +0, size at +8, data ptr at +16 or +0
+    let has_byte_23 = layout.fields.iter().any(|f| f.offset == 23 && f.bytes == 1);
+    let has_byte_0 = layout.fields.iter().any(|f| f.offset == 0 && f.bytes == 1);
+    if (has_byte_23 || has_byte_0)
+        && at(8).is_some_and(|f| f.bytes == 8)
+        && at(16).is_some_and(|f| f.bytes == 8)
+        && layout.minimum_observed_size.is_some_and(|sz| sz <= 24)
+    {
+        layout.container_hint = Some("std::string (SSO)".into());
+        for (field, name) in [
+            (8u64, "__size_"),
+            (16u64, "__data_"),
+            (23u64, "__sso_flag_"),
+        ] {
+            if let Some(f) = layout.fields.iter_mut().find(|f| f.offset == field)
+                && f.field_name.is_none()
+            {
+                f.field_name = Some(name.into());
+            }
+        }
+    } else if at(0).is_some_and(|f| f.bytes == 8)
+        && at(8).is_some_and(|f| f.bytes == 8)
+        && layout.fields.iter().any(|f| f.offset == 16 && f.bytes <= 8)
+        && layout.minimum_observed_size == Some(32)
+    {
+        // libstdc++ std::string SSO (32 bytes): { char* _M_p (0), size_t _M_len (8), union { size_t _M_cap, char[16] _M_buf } (16) }
+        layout.container_hint = Some("std::string (SSO)".into());
+        for (field, name) in [
+            (0u64, "_M_p"),
+            (8u64, "_M_string_length"),
+            (16u64, "_M_local_buf"),
+        ] {
+            if let Some(f) = layout.fields.iter_mut().find(|f| f.offset == field)
+                && f.field_name.is_none()
+            {
+                f.field_name = Some(name.into());
+            }
+        }
     }
 }
 

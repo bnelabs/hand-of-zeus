@@ -1,6 +1,7 @@
 //! Entry-relative stack and frame pointer facts on the native control-flow graph.
 
-use std::collections::{BTreeMap, VecDeque};
+use crate::ir::{Op, Space, ZirFunction};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zeus_arch::decode::{Flow, Instruction, signed_immediate, split_operands};
 use zeus_arch::x86::operand_width;
 use zeus_core::arch::Architecture;
@@ -198,6 +199,10 @@ impl Frame {
             self.invalidate(arch, dest);
             return self;
         }
+        if matches!(op, "addvl" | "addpl") && dest == sp {
+            self.sp = None;
+            return self;
+        }
         let value = match op {
             "mov" | "mv" | "c.mv" => self.value(arch, source),
             "lea" if intel => source
@@ -304,5 +309,297 @@ pub fn intel_base(address: &str) -> Option<(&str, i64)> {
         Some((base, offset))
     } else {
         Some((inner, 0))
+    }
+}
+
+fn default_stack_slot_name(signed_off: i64) -> String {
+    if signed_off < 0 {
+        format!("local_{:x}", signed_off.unsigned_abs())
+    } else {
+        format!("arg_stack_{:x}", signed_off as u64)
+    }
+}
+
+/// Split reused non-escaping `Space::Stack` slots into distinct live-range webs so
+/// independent local variables sharing one stack offset receive separate names & types.
+pub fn split_stack_slot_webs(zir: &mut ZirFunction) -> usize {
+    let n_blocks = zir.blocks.len();
+    if n_blocks == 0 {
+        return 0;
+    }
+
+    let mut escaping = BTreeSet::<i64>::new();
+    let mut slot_ops = BTreeMap::<i64, Vec<(usize, usize, bool)>>::new();
+
+    for (bid, block) in zir.blocks.iter().enumerate() {
+        for (idx, insn) in block.insns.iter().enumerate() {
+            match insn.op {
+                Op::Load => {
+                    if let Some(ptr) = insn.inputs.first()
+                        && ptr.space == Space::Stack
+                    {
+                        slot_ops
+                            .entry(ptr.offset as i64)
+                            .or_default()
+                            .push((bid, idx, false));
+                    }
+                    for inp in insn.inputs.iter().skip(1) {
+                        if inp.space == Space::Stack {
+                            escaping.insert(inp.offset as i64);
+                        }
+                    }
+                }
+                Op::Store => {
+                    if let Some(ptr) = insn.inputs.first()
+                        && ptr.space == Space::Stack
+                    {
+                        slot_ops
+                            .entry(ptr.offset as i64)
+                            .or_default()
+                            .push((bid, idx, true));
+                    }
+                    for inp in insn.inputs.iter().skip(1) {
+                        if inp.space == Space::Stack {
+                            escaping.insert(inp.offset as i64);
+                        }
+                    }
+                }
+                _ => {
+                    for node in insn.inputs.iter().chain(insn.output.iter()) {
+                        if node.space == Space::Stack {
+                            escaping.insert(node.offset as i64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut split_count = 0usize;
+    let mut renames: Vec<(usize, usize, String)> = Vec::new();
+
+    for (off, ops) in slot_ops {
+        if escaping.contains(&off) {
+            continue;
+        }
+        let store_sites: Vec<(usize, usize)> = ops
+            .iter()
+            .filter(|&&(_, _, is_store)| is_store)
+            .map(|&(b, i, _)| (b, i))
+            .collect();
+        if store_sites.len() < 2 {
+            continue;
+        }
+        let mut store_id_map = BTreeMap::new();
+        for (sid, &loc) in store_sites.iter().enumerate() {
+            store_id_map.insert(loc, sid);
+        }
+
+        // Per-block gen/kill for this stack offset
+        let mut block_gen: Vec<Option<usize>> = vec![None; n_blocks];
+        let mut block_ops: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n_blocks];
+        for &(bid, idx, is_store) in &ops {
+            block_ops[bid].push((idx, is_store));
+            if is_store {
+                block_gen[bid] = store_id_map.get(&(bid, idx)).copied();
+            }
+        }
+
+        // Forward may-reach dataflow: bitset/BTreeSet of reaching store IDs (`usize::MAX` = entry/uninit)
+        let mut reach_in: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_blocks];
+        let mut reach_out: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_blocks];
+        if zir.entry < n_blocks {
+            reach_in[zir.entry].insert(usize::MAX);
+        }
+        for _ in 0..32 {
+            let mut changed = false;
+            for bid in 0..n_blocks {
+                let mut new_in = BTreeSet::new();
+                if bid == zir.entry {
+                    new_in.insert(usize::MAX);
+                }
+                for &pred in &zir.blocks[bid].predecessors {
+                    if let Some(po) = reach_out.get(pred) {
+                        new_in.extend(po.iter().copied());
+                    }
+                }
+                let new_out = if let Some(last_store) = block_gen[bid] {
+                    BTreeSet::from([last_store])
+                } else {
+                    new_in.clone()
+                };
+                if new_in != reach_in[bid] || new_out != reach_out[bid] {
+                    reach_in[bid] = new_in;
+                    reach_out[bid] = new_out;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Union-Find over `0..ops.len()`
+        let mut parent: Vec<usize> = (0..ops.len()).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        fn unite(p: &mut [usize], a: usize, b: usize) {
+            let ra = find(p, a);
+            let rb = find(p, b);
+            if ra != rb {
+                p[rb] = ra;
+            }
+        }
+
+        let op_index: BTreeMap<(usize, usize), usize> = ops
+            .iter()
+            .enumerate()
+            .map(|(op_idx, &(b, i, _))| ((b, i), op_idx))
+            .collect();
+        let mut entry_load_anchor: Option<usize> = None;
+
+        for (bid, b_ops) in block_ops.iter().enumerate() {
+            if b_ops.is_empty() {
+                continue;
+            }
+            let mut cur: BTreeSet<usize> = reach_in[bid].clone();
+            for &(idx, is_store) in b_ops {
+                let cur_op = op_index[&(bid, idx)];
+                if is_store {
+                    let sid = store_id_map[&(bid, idx)];
+                    cur.clear();
+                    cur.insert(sid);
+                } else {
+                    for &sid in &cur {
+                        if sid == usize::MAX {
+                            if let Some(anchor) = entry_load_anchor {
+                                unite(&mut parent, anchor, cur_op);
+                            } else {
+                                entry_load_anchor = Some(cur_op);
+                            }
+                        } else {
+                            let s_op = op_index[&store_sites[sid]];
+                            unite(&mut parent, s_op, cur_op);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut web_ids = BTreeMap::<usize, usize>::new();
+        for i in 0..ops.len() {
+            let root = find(&mut parent, i);
+            let next_id = web_ids.len();
+            web_ids.entry(root).or_insert(next_id);
+        }
+        if web_ids.len() < 2 {
+            continue;
+        }
+        split_count += web_ids.len();
+        let base_name = default_stack_slot_name(off);
+        for (i, &(bid, idx, _)) in ops.iter().enumerate() {
+            let root = find(&mut parent, i);
+            let web = web_ids[&root];
+            let name = if web == 0 {
+                base_name.clone()
+            } else {
+                format!("{base_name}_w{web}")
+            };
+            renames.push((bid, idx, name));
+        }
+    }
+
+    for (bid, idx, name) in renames {
+        if let Some(ptr) = zir.blocks[bid].insns[idx].inputs.first_mut()
+            && ptr.space == Space::Stack
+        {
+            ptr.name = Some(name);
+        }
+    }
+
+    split_count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{VarNode, ZirBlock, ZirInsn};
+
+    #[test]
+    fn splits_reused_stack_slot_into_disjoint_webs() {
+        let slot_a = VarNode::stack(-0x10, 8);
+        let slot_b = VarNode::stack(-0x10, 8);
+        let mut func = ZirFunction {
+            name: "reuse".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: true,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Store,
+                        output: None,
+                        inputs: vec![slot_a.clone(), VarNode::constant(1, 4)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1004,
+                        op: Op::Load,
+                        output: Some(VarNode::reg("w0", 4).with_version(1)),
+                        inputs: vec![slot_a],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1008,
+                        op: Op::Store,
+                        output: None,
+                        inputs: vec![slot_b.clone(), VarNode::constant(2, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x100c,
+                        op: Op::Load,
+                        output: Some(VarNode::reg("x0", 8).with_version(1)),
+                        inputs: vec![slot_b],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1010,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![VarNode::reg("x0", 8).with_version(1)],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+        let splits = split_stack_slot_webs(&mut func);
+        assert_eq!(splits, 2);
+        assert_eq!(
+            func.blocks[0].insns[0].inputs[0].name.as_deref(),
+            Some("local_10")
+        );
+        assert_eq!(
+            func.blocks[0].insns[1].inputs[0].name.as_deref(),
+            Some("local_10")
+        );
+        assert_eq!(
+            func.blocks[0].insns[2].inputs[0].name.as_deref(),
+            Some("local_10_w1")
+        );
+        assert_eq!(
+            func.blocks[0].insns[3].inputs[0].name.as_deref(),
+            Some("local_10_w1")
+        );
     }
 }

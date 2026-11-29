@@ -430,6 +430,29 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
                         });
             }
             0x80000028 => main_offset = command.word(8, true),
+            0x1b => {
+                if let Some(u) = command.bytes(8, 16) {
+                    layout.debug_identity.macho_uuid = Some(format!(
+                        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+                        u[0],
+                        u[1],
+                        u[2],
+                        u[3],
+                        u[4],
+                        u[5],
+                        u[6],
+                        u[7],
+                        u[8],
+                        u[9],
+                        u[10],
+                        u[11],
+                        u[12],
+                        u[13],
+                        u[14],
+                        u[15]
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -484,7 +507,9 @@ fn macho(data: &[u8], endian: Endian, wide: bool) -> Result<Layout, String> {
                 }
                 let mut address = record.word(8, wide).unwrap();
                 let label = strings.name(record.u32(0).unwrap() as usize);
-                if label.is_empty() {
+                if label.is_empty()
+                    || ((kind & 1) == 0 && (label.starts_with("ltmp") || label.starts_with("Ltmp")))
+                {
                     continue;
                 }
                 let section = record.data[5] as usize;
@@ -785,6 +810,12 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
             .map(name)
             .filter(|n| !n.is_empty());
         if flags & 2 == 0 {
+            if layout.debug_identity.elf_build_id.is_none()
+                && section.u32(4) == Some(7)
+                && let Some(range) = file_range(section)
+            {
+                layout.debug_identity.elf_build_id = parse_elf_gnu_build_id(&data[range], endian);
+            }
             if flags & 0x800 == 0
                 && section.u32(4) == Some(1)
                 && let Some(label) = label.filter(|name| name.starts_with(".debug_"))
@@ -793,6 +824,12 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
                 layout.dwarf_sections.insert(label, range);
             }
             continue;
+        }
+        if layout.debug_identity.elf_build_id.is_none()
+            && (section.u32(4) == Some(7) || label.as_deref() == Some(".note.gnu.build-id"))
+            && let Some(range) = file_range(section)
+        {
+            layout.debug_identity.elf_build_id = parse_elf_gnu_build_id(&data[range], endian);
         }
         let size = section.word(if wide { 32 } else { 20 }, wide).unwrap();
         let address = if relocatable {
@@ -870,7 +907,7 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
             layout.sections.remove(idx);
         }
     }
-    if layout.sections.is_empty() {
+    if layout.sections.is_empty() || layout.debug_identity.elf_build_id.is_none() {
         let offset = usize::try_from(header.word(if wide { 32 } else { 28 }, wide).unwrap())
             .map_err(|_| "Invalid ELF program table offset.")?;
         let stride = header.u16(if wide { 54 } else { 42 }).unwrap() as usize;
@@ -878,33 +915,46 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
         if count > 0 && stride < if wide { 56 } else { 32 } {
             return Err("Invalid ELF program entry size.".into());
         }
-        let programs = file
-            .record(offset, count * stride)
-            .ok_or("Truncated ELF program table.")?;
-        for index in 0..count {
-            let p = programs.record(index * stride, stride).unwrap();
-            if p.u32(0) != Some(1) {
-                continue;
+        if let Some(programs) = file.record(offset, count * stride) {
+            let need_sections = layout.sections.is_empty();
+            for index in 0..count {
+                let p = programs.record(index * stride, stride).unwrap();
+                let p_type = p.u32(0);
+                if p_type == Some(4)
+                    && layout.debug_identity.elf_build_id.is_none()
+                    && let (Some(off), Some(fsz)) = (
+                        p.word(if wide { 8 } else { 4 }, wide),
+                        p.word(if wide { 32 } else { 16 }, wide),
+                    )
+                    && let Some(r) = range(off, fsz, data.len())
+                {
+                    layout.debug_identity.elf_build_id = parse_elf_gnu_build_id(&data[r], endian);
+                }
+                if !need_sections || p_type != Some(1) {
+                    continue;
+                }
+                let flags = p.u32(if wide { 4 } else { 24 }).unwrap();
+                let address = p.word(if wide { 16 } else { 8 }, wide).unwrap();
+                let offset = p.word(if wide { 8 } else { 4 }, wide).unwrap();
+                let file_size = p.word(if wide { 32 } else { 16 }, wide).unwrap();
+                let size = p.word(if wide { 40 } else { 20 }, wide).unwrap();
+                let (offset, file_size) = range(offset, file_size.min(size), data.len())
+                    .map(|r| (r.start, r.len()))
+                    .unwrap_or_default();
+                layout.sections.push(Section {
+                    group: "Memory".into(),
+                    name: format!("LOAD {index}"),
+                    address,
+                    size,
+                    offset,
+                    file_size,
+                    executable: flags & 1 != 0,
+                    writable: flags & 2 != 0,
+                    data: None,
+                });
             }
-            let flags = p.u32(if wide { 4 } else { 24 }).unwrap();
-            let address = p.word(if wide { 16 } else { 8 }, wide).unwrap();
-            let offset = p.word(if wide { 8 } else { 4 }, wide).unwrap();
-            let file_size = p.word(if wide { 32 } else { 16 }, wide).unwrap();
-            let size = p.word(if wide { 40 } else { 20 }, wide).unwrap();
-            let (offset, file_size) = range(offset, file_size.min(size), data.len())
-                .map(|r| (r.start, r.len()))
-                .unwrap_or_default();
-            layout.sections.push(Section {
-                group: "Memory".into(),
-                name: format!("LOAD {index}"),
-                address,
-                size,
-                offset,
-                file_size,
-                executable: flags & 1 != 0,
-                writable: flags & 2 != 0,
-                data: None,
-            });
+        } else if layout.sections.is_empty() {
+            return Err("Truncated ELF program table.".into());
         }
     }
     for index in 1..count {
@@ -1053,6 +1103,37 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
     resolve_ppc64_opd(data, &mut layout);
     harvest_sce_dynlib(data, wide, endian, &header, &file, &mut layout);
     Ok(layout)
+}
+
+fn parse_elf_gnu_build_id(note_bytes: &[u8], endian: Endian) -> Option<String> {
+    let reader = Reader {
+        data: note_bytes,
+        endian,
+    };
+    let mut pos = 0usize;
+    while pos + 12 <= note_bytes.len() {
+        let namesz = reader.u32(pos)? as usize;
+        let descsz = reader.u32(pos + 4)? as usize;
+        let ntype = reader.u32(pos + 8)?;
+        let name_start = pos + 12;
+        let name_padded = (namesz + 3) & !3;
+        let desc_start = name_start.checked_add(name_padded)?;
+        let desc_padded = (descsz + 3) & !3;
+        let next_pos = desc_start.checked_add(desc_padded)?;
+        if desc_start.checked_add(descsz)? > note_bytes.len() || next_pos > note_bytes.len() {
+            break;
+        }
+        let name_bytes = &note_bytes[name_start..name_start + namesz];
+        if ntype == 3 && descsz > 0 && name_bytes == b"GNU\0" {
+            let mut hex = String::with_capacity(descsz * 2);
+            for b in &note_bytes[desc_start..desc_start + descsz] {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            return Some(hex);
+        }
+        pos = next_pos;
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1869,6 +1950,55 @@ pub(super) fn pe(data: &[u8]) -> Result<Layout, String> {
     {
         layout.pe_base_relocations = range(offset as u64, u64::from(size), data.len());
     }
+    if directory_count > 6
+        && let Some((dbg_rva, dbg_size)) = optional
+            .u32(directories + 48)
+            .zip(optional.u32(directories + 52))
+        && dbg_rva != 0
+        && dbg_size >= 28
+        && let Some(dbg_off) = rva_offset(dbg_rva, &layout.sections)
+    {
+        let entry_count = (dbg_size as usize / 28).min(64);
+        for idx in 0..entry_count {
+            let Some(entry) = file.record(dbg_off + idx * 28, 28) else {
+                break;
+            };
+            if entry.u32(12) != Some(2) {
+                continue;
+            }
+            let cv_size = entry.u32(16).unwrap_or(0) as usize;
+            let raw_ptr = entry.u32(24).unwrap_or(0) as usize;
+            let raw_rva = entry.u32(20).unwrap_or(0);
+            let cv_off = if raw_ptr != 0 {
+                Some(raw_ptr)
+            } else if raw_rva != 0 {
+                rva_offset(raw_rva, &layout.sections)
+            } else {
+                None
+            };
+            if let Some(off) = cv_off
+                && let Some(cv) = file.bytes(off, cv_size.min(4096))
+                && cv.len() >= 24
+                && &cv[..4] == b"RSDS"
+            {
+                let d1 = u32::from_le_bytes(cv[4..8].try_into().unwrap());
+                let d2 = u16::from_le_bytes(cv[8..10].try_into().unwrap());
+                let d3 = u16::from_le_bytes(cv[10..12].try_into().unwrap());
+                let d4 = &cv[12..20];
+                let age = u32::from_le_bytes(cv[20..24].try_into().unwrap());
+                layout.debug_identity.pe_pdb_guid = Some(format!(
+                    "{d1:08X}{d2:04X}{d3:04X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+                    d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]
+                ));
+                layout.debug_identity.pe_pdb_age = Some(age);
+                let pdb_name = name(&cv[24..]);
+                if !pdb_name.is_empty() {
+                    layout.debug_identity.pe_pdb_path = Some(pdb_name);
+                }
+                break;
+            }
+        }
+    }
     if directory_count > 1 {
         let directory = optional.u32(directories + 8).unwrap_or(0);
         if directory != 0 {
@@ -2328,12 +2458,82 @@ mod tests {
             parsed.symbols
         );
 
-        // Minimal thin Mach-O arm64e (cpusubtype 0x80000002 with PAC bits)
+        // Minimal thin Mach-O arm64e (cpusubtype 0x80000002 with PAC bits) + LC_UUID
         let mut macho_bin = vec![0u8; 64];
         macho_bin[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
         macho_bin[4..8].copy_from_slice(&0x0100_000c_u32.to_le_bytes()); // CPU_TYPE_ARM64
         macho_bin[8..12].copy_from_slice(&0x8000_0002_u32.to_le_bytes()); // CPU_SUBTYPE_ARM64E
+        macho_bin[16..20].copy_from_slice(&1_u32.to_le_bytes()); // ncmds = 1
+        macho_bin[20..24].copy_from_slice(&24_u32.to_le_bytes()); // sizeofcmds = 24
+        macho_bin[32..36].copy_from_slice(&0x1b_u32.to_le_bytes()); // LC_UUID
+        macho_bin[36..40].copy_from_slice(&24_u32.to_le_bytes()); // cmdsize
+        macho_bin[40..56].copy_from_slice(&[
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ]);
         let m_layout = parse(&macho_bin, None, None).unwrap();
         assert_eq!(m_layout.subtype.as_deref(), Some("arm64e (PAC)"));
+        assert_eq!(
+            m_layout.debug_identity.macho_uuid.as_deref(),
+            Some("01234567-89AB-CDEF-1032-547698BADCFE")
+        );
+
+        // Minimal ELF build-id parser check
+        let mut note = Vec::new();
+        note.extend_from_slice(&4_u32.to_le_bytes());
+        note.extend_from_slice(&4_u32.to_le_bytes());
+        note.extend_from_slice(&3_u32.to_le_bytes());
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            parse_elf_gnu_build_id(&note, Endian::Little).as_deref(),
+            Some("deadbeef")
+        );
+
+        // Minimal PE with IMAGE_DIRECTORY_ENTRY_DEBUG -> RSDS CodeView record
+        let mut pe_bin = vec![0u8; 0x300];
+        pe_bin[0..2].copy_from_slice(b"MZ");
+        pe_bin[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        pe_bin[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe_bin[0x84..0x86].copy_from_slice(&0x8664_u16.to_le_bytes()); // x86_64
+        pe_bin[0x86..0x88].copy_from_slice(&1_u16.to_le_bytes()); // 1 section
+        pe_bin[0x94..0x96].copy_from_slice(&0xf0_u16.to_le_bytes()); // SizeOfOptionalHeader
+        let opt = 0x98usize;
+        pe_bin[opt..opt + 2].copy_from_slice(&0x20b_u16.to_le_bytes()); // PE32+
+        pe_bin[opt + 24..opt + 32].copy_from_slice(&0x0001_4000_0000_u64.to_le_bytes());
+        pe_bin[opt + 108..opt + 112].copy_from_slice(&7_u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // DataDirectory[6] = IMAGE_DIRECTORY_ENTRY_DEBUG at opt + 112 + 48
+        pe_bin[opt + 112 + 48..opt + 112 + 52].copy_from_slice(&0x1000_u32.to_le_bytes());
+        pe_bin[opt + 112 + 52..opt + 112 + 56].copy_from_slice(&28_u32.to_le_bytes());
+        // Section header at 0x98 + 0xf0 = 0x188
+        let sh = opt + 0xf0;
+        pe_bin[sh..sh + 6].copy_from_slice(b".rdata");
+        pe_bin[sh + 8..sh + 12].copy_from_slice(&0x100_u32.to_le_bytes()); // VirtualSize
+        pe_bin[sh + 12..sh + 16].copy_from_slice(&0x1000_u32.to_le_bytes()); // VirtualAddress
+        pe_bin[sh + 16..sh + 20].copy_from_slice(&0x100_u32.to_le_bytes()); // SizeOfRawData
+        pe_bin[sh + 20..sh + 24].copy_from_slice(&0x200_u32.to_le_bytes()); // PointerToRawData
+        // IMAGE_DEBUG_DIRECTORY at 0x200
+        pe_bin[0x200 + 12..0x200 + 16].copy_from_slice(&2_u32.to_le_bytes()); // Type = CODEVIEW
+        pe_bin[0x200 + 16..0x200 + 20].copy_from_slice(&36_u32.to_le_bytes()); // SizeOfData
+        pe_bin[0x200 + 20..0x200 + 24].copy_from_slice(&0x1040_u32.to_le_bytes()); // AddressOfRawData
+        pe_bin[0x200 + 24..0x200 + 28].copy_from_slice(&0x240_u32.to_le_bytes()); // PointerToRawData
+        // RSDS record at 0x240
+        pe_bin[0x240..0x244].copy_from_slice(b"RSDS");
+        pe_bin[0x244..0x248].copy_from_slice(&0x1122_3344_u32.to_le_bytes());
+        pe_bin[0x248..0x24a].copy_from_slice(&0x5566_u16.to_le_bytes());
+        pe_bin[0x24a..0x24c].copy_from_slice(&0x7788_u16.to_le_bytes());
+        pe_bin[0x24c..0x254].copy_from_slice(&[0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00]);
+        pe_bin[0x254..0x258].copy_from_slice(&3_u32.to_le_bytes());
+        pe_bin[0x258..0x264].copy_from_slice(b"C:\\app.pdb\0\0");
+        let pe_layout = parse(&pe_bin, None, None).unwrap();
+        assert_eq!(
+            pe_layout.debug_identity.pe_pdb_guid.as_deref(),
+            Some("112233445566778899AABBCCDDEEFF00")
+        );
+        assert_eq!(pe_layout.debug_identity.pe_pdb_age, Some(3));
+        assert_eq!(
+            pe_layout.debug_identity.pe_pdb_path.as_deref(),
+            Some("C:\\app.pdb")
+        );
     }
 }

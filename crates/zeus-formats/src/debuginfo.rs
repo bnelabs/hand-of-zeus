@@ -805,6 +805,18 @@ fn dwarf_entry_name<R: Reader<Offset = usize>>(
     (!text.is_empty()).then_some(text)
 }
 
+/// Parse a Windows `.pdb` file's CodeView identity `(32-char uppercase hex GUID, age)`.
+pub fn pdb_identity(bytes: &[u8]) -> Option<(String, u32)> {
+    let mut pdb = PDB::open(Cursor::new(bytes)).ok()?;
+    let info = pdb.pdb_information().ok()?;
+    let b = info.guid.as_bytes();
+    let mut guid = String::with_capacity(32);
+    for byte in b {
+        guid.push_str(&format!("{byte:02X}"));
+    }
+    Some((guid, info.age))
+}
+
 /// Parse a Windows `.pdb` file in pure Rust extracting public/global symbols and UDT types.
 pub fn parse_pdb(bytes: &[u8]) -> Result<DebugInfo, String> {
     parse_pdb_source(Cursor::new(bytes), true)

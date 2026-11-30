@@ -1,0 +1,25 @@
+[plugin]
+name = "coverage-import"
+version = "1.0.0"
+kind = "ipc"
+entry = "plugin.py"
+role = "ui_panel"
+capabilities = ["read_memory", "read_disasm", "write_annotations", "render_ui_panel"]
+description = "Imports JSON or drcov v2 basic-block hit-maps, annotates covered functions, and computes coverage metrics"
+author = "Hand of Zeus"
+tags = ["coverage", "drcov", "dynamic"]
+
+[limits]
+max_fuel = 50000000
+max_memory_bytes = 8388608
+max_output_bytes = 1048576
+max_log_lines = 1024
+max_mutations = 4096
+timeout_ms = 5000
+max_ipc_requests = 512
+
+[signature]
+sha256 = "83fc6bc8429f2f02754174708210278fb5788bdfb5a3f7682c2d83c803fe4532"
+signer_id = "hoz-official-v1"
+pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
+signature_hex = "3fafe0b6cf342bc01484b3a100068a4d3ec6875e11740ce4661c70f38e0b2a96177c344955f5e2e1cb5da84de90e786dc62a086196212b59489987824dc5b8fe"

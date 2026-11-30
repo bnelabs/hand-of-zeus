@@ -56,10 +56,11 @@ use zeus_ir::mba::{
 use zeus_ir::smt::{SolverConfig, parse_bv_predicates_shared, prove_predicate};
 use zeus_ir::{ZirFunction, infer_entry_arity, optimize, to_ssa};
 use zeus_script::{
-    DEFAULT_FUEL, PluginCapability, PluginManifest, PluginResourceLimits, PluginRole,
-    PluginRunResult, ScriptMutation, WasmPlugin, WasmPluginHost, ZEUS_PLUGIN_ABI_VERSION,
-    ZeusScript, build_analysis_from_loader_image, run_ipc_decryptor, run_ipc_plugin,
-    run_wasm_decryptor,
+    DEFAULT_FUEL, PluginCapability, PluginManifest, PluginRegistry, PluginResourceLimits,
+    PluginRole, PluginRunResult, ScriptMutation, TrustedKeyRing, WasmPlugin, WasmPluginHost,
+    ZEUS_PLUGIN_ABI_VERSION, ZeusScript, build_analysis_from_loader_image, default_official_signer,
+    run_ipc_decryptor, run_ipc_plugin_with_env, run_wasm_decryptor, serialize_manifest_json,
+    sign_plugin_dir, verify_plugin_dir,
 };
 use zeus_types::pack::{self, PackTarget};
 use zeus_types::{
@@ -7687,6 +7688,84 @@ pub(crate) struct PluginArgs {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub peer_id: Option<String>,
+    #[serde(default)]
+    pub registry_dir: Option<String>,
+    #[serde(default)]
+    pub trusted_keys_path: Option<String>,
+    #[serde(default)]
+    pub sdk_dir: Option<String>,
+    #[serde(default)]
+    pub signer_id: Option<String>,
+    #[serde(default)]
+    pub signer_passphrase: Option<String>,
+    #[serde(default)]
+    pub signer_secret_hex: Option<String>,
+    #[serde(default)]
+    pub enable: Option<bool>,
+}
+
+fn discover_python_sdk_dir(explicit: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(PathBuf::from(p));
+    }
+    if let Ok(env_dir) = std::env::var("ZEUS_PLUGIN_SDK_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("zeus_plugin_sdk.py").exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let p = cwd.join("sdk").join("python");
+        if p.join("zeus_plugin_sdk.py").exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for up in exe.ancestors().take(5) {
+            let p = up.join("sdk").join("python");
+            if p.join("zeus_plugin_sdk.py").exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_registry_dir(ws: &mut Workspace, explicit: Option<&str>) -> PathBuf {
+    if let Some(dir) = explicit {
+        ws.n7_plugin_registry_dir = Some(dir.to_owned());
+        return PathBuf::from(dir);
+    }
+    if let Some(saved) = ws.n7_plugin_registry_dir.as_deref() {
+        return PathBuf::from(saved);
+    }
+    let cwd_plugins = std::env::current_dir()
+        .map(|d| d.join("plugins"))
+        .ok()
+        .filter(|d| d.exists());
+    cwd_plugins.unwrap_or_else(|| PathBuf::from(".zeus/plugins"))
+}
+
+fn load_trusted_ring(path: Option<&str>) -> Result<Option<TrustedKeyRing>, String> {
+    match path {
+        Some(p) => TrustedKeyRing::load_toml(Path::new(p)).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn signer_from_args(
+    signer_id: Option<&str>,
+    secret_hex: Option<&str>,
+    passphrase: Option<&str>,
+) -> Result<zeus_core::evidence_chain::EvidenceSigner, String> {
+    let id = signer_id.unwrap_or("hoz-official-v1");
+    if let Some(sk) = secret_hex {
+        return zeus_core::evidence_chain::EvidenceSigner::from_secret_hex(id, sk);
+    }
+    if let Some(pass) = passphrase {
+        return zeus_core::evidence_chain::EvidenceSigner::from_passphrase(id, pass);
+    }
+    default_official_signer()
 }
 
 pub(crate) struct PluginContext<'a> {
@@ -7738,12 +7817,146 @@ pub(crate) fn run_plugin(ctx: PluginContext<'_>, args: PluginArgs) -> ToolResult
             }
             let manifest = build_manifest(&args, "ipc-plugin")?;
             let p_args = args.plugin_args.clone().unwrap_or_else(|| json!({}));
-            let result =
-                run_ipc_plugin(&args.command, &manifest, ctx.document, ctx.types, &p_args)?;
+            let sdk = discover_python_sdk_dir(args.sdk_dir.as_deref());
+            let mut extra_env: Vec<(String, String)> = Vec::new();
+            if let Some(ref sdk_path) = sdk {
+                let mut py_path = sdk_path.display().to_string();
+                if let Ok(prev) = std::env::var("PYTHONPATH")
+                    && !prev.is_empty()
+                {
+                    py_path.push(':');
+                    py_path.push_str(&prev);
+                }
+                extra_env.push(("PYTHONPATH".to_owned(), py_path));
+                extra_env.push((
+                    "ZEUS_PLUGIN_SDK_DIR".to_owned(),
+                    sdk_path.display().to_string(),
+                ));
+            }
+            let env_refs: Vec<(&str, &str)> = extra_env
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let result = run_ipc_plugin_with_env(
+                &args.command,
+                &manifest,
+                ctx.document,
+                ctx.types,
+                &p_args,
+                &env_refs,
+            )?;
             finalize_plugin_run("run_ipc", &args, ctx, result)
         }
+        "registry_sign" => {
+            let dir = args
+                .path
+                .as_deref()
+                .ok_or("Supply `path` (plugin directory) for action='registry_sign'.")?;
+            let signer = signer_from_args(
+                args.signer_id.as_deref(),
+                args.signer_secret_hex.as_deref(),
+                args.signer_passphrase.as_deref(),
+            )?;
+            let signed = sign_plugin_dir(Path::new(dir), &signer)?;
+            let report = verify_plugin_dir(Path::new(dir), None)?;
+            let mut val = serialize_manifest_json(&report);
+            val["action"] = json!("registry_sign");
+            val["signature_hex"] = json!(signed.signature_hex);
+            Ok(val)
+        }
+        "registry_verify" => {
+            let dir = args
+                .path
+                .as_deref()
+                .ok_or("Supply `path` (plugin directory) for action='registry_verify'.")?;
+            let trusted = load_trusted_ring(args.trusted_keys_path.as_deref())?;
+            let report = verify_plugin_dir(Path::new(dir), trusted.as_ref())?;
+            let mut val = serialize_manifest_json(&report);
+            val["action"] = json!("registry_verify");
+            Ok(val)
+        }
+        "registry_install" => {
+            let src = args
+                .path
+                .as_deref()
+                .ok_or("Supply `path` (source plugin directory) for action='registry_install'.")?;
+            let reg_dir = resolve_registry_dir(ctx.ws, args.registry_dir.as_deref());
+            let trusted = load_trusted_ring(args.trusted_keys_path.as_deref())?;
+            let mut reg = PluginRegistry::open(&reg_dir)?;
+            let enable = args.enable.unwrap_or(true);
+            let report = reg.install(Path::new(src), trusted.as_ref(), enable)?;
+            ctx.ws
+                .n7_plugin_states
+                .insert(report.manifest.name.clone(), enable);
+            *ctx.revision += 1;
+            let mut val = serialize_manifest_json(&report);
+            val["action"] = json!("registry_install");
+            val["installed"] = json!(true);
+            val["enabled"] = json!(enable);
+            val["registry_dir"] = json!(reg_dir.display().to_string());
+            val["mapping_revision"] = json!(*ctx.revision);
+            Ok(val)
+        }
+        "registry_list" => {
+            let reg_dir = resolve_registry_dir(ctx.ws, args.registry_dir.as_deref());
+            let trusted = load_trusted_ring(args.trusted_keys_path.as_deref())?;
+            let reg = PluginRegistry::open(&reg_dir)?;
+            let plugins = reg.list(Some(&ctx.ws.n7_plugin_states), trusted.as_ref())?;
+            Ok(json!({
+                "action": "registry_list",
+                "registry_dir": reg_dir.display().to_string(),
+                "count": plugins.len(),
+                "plugins": plugins,
+                "workspace_states": ctx.ws.n7_plugin_states,
+            }))
+        }
+        "registry_enable" | "registry_disable" => {
+            let name = args
+                .name
+                .as_deref()
+                .ok_or("Supply `name` for registry_enable/registry_disable.")?;
+            let enable = args.action == "registry_enable";
+            let reg_dir = resolve_registry_dir(ctx.ws, args.registry_dir.as_deref());
+            let mut reg = PluginRegistry::open(&reg_dir)?;
+            reg.set_enabled(name, enable)?;
+            ctx.ws.n7_plugin_states.insert(name.to_owned(), enable);
+            *ctx.revision += 1;
+            Ok(json!({
+                "action": args.action,
+                "name": name,
+                "enabled": enable,
+                "registry_dir": reg_dir.display().to_string(),
+                "mapping_revision": *ctx.revision,
+            }))
+        }
+        "registry_run" => {
+            let name = args
+                .name
+                .as_deref()
+                .ok_or("Supply `name` for action='registry_run'.")?;
+            let reg_dir = resolve_registry_dir(ctx.ws, args.registry_dir.as_deref());
+            let trusted = load_trusted_ring(args.trusted_keys_path.as_deref())?;
+            let reg = PluginRegistry::open(&reg_dir)?;
+            let p_args = args.plugin_args.clone().unwrap_or_else(|| json!({}));
+            let sdk = discover_python_sdk_dir(args.sdk_dir.as_deref());
+            let (result, rep) = reg.run_registered(
+                name,
+                Arc::clone(ctx.document),
+                Arc::new(ctx.types.clone()),
+                &p_args,
+                trusted.as_ref(),
+                Some(&ctx.ws.n7_plugin_states),
+                sdk.as_deref(),
+            )?;
+            let mut val = finalize_plugin_run("registry_run", &args, ctx, result)?;
+            val["verified"] = json!(rep.verified);
+            val["trusted_signer"] = json!(rep.trusted_signer);
+            val["signer_id"] = json!(rep.manifest.signer_id);
+            val["sha256"] = json!(rep.entry_sha256);
+            Ok(val)
+        }
         other => Err(format!(
-            "Unknown zeus_plugin action '{other}'. Use 'run_wasm', 'run_ipc', or 'list_panels'."
+            "Unknown zeus_plugin action '{other}'. Use 'run_wasm', 'run_ipc', 'list_panels', or 'registry_*'."
         )),
     }
 }

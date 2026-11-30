@@ -1,0 +1,25 @@
+[plugin]
+name = "crypto-hunter"
+version = "1.0.0"
+kind = "ipc"
+entry = "plugin.py"
+role = "composite"
+capabilities = ["read_memory", "write_annotations", "render_ui_panel"]
+description = "Detects AES S-box, ChaCha20/Salsa20, SHA-256, MD5, and CRC32 cryptographic constants across segments"
+author = "Hand of Zeus"
+tags = ["crypto", "sbox", "constants"]
+
+[limits]
+max_fuel = 50000000
+max_memory_bytes = 8388608
+max_output_bytes = 1048576
+max_log_lines = 1024
+max_mutations = 4096
+timeout_ms = 5000
+max_ipc_requests = 512
+
+[signature]
+sha256 = "799ca46143f7f5ed80ea3cfb00eea4e11cd5d286380a0bc83a23152fe1c8b84c"
+signer_id = "hoz-official-v1"
+pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
+signature_hex = "65fd7bf7507b049f96e98fe87b4153fd20d3707b2dd7b1862234f31bcbb8304891964ab6e0ef596a132a8a0f3211aac2e5df71a32c78fd92d483aa95473b4758"

@@ -32,6 +32,7 @@ pub const CLI_USAGE: &str = "\
        zeus siggen --match PACK.zsigpack [--apply] [--min-confidence F] [--save-project NEW.zeusdb] [--] INPUT
        zeus debug info
        zeus debug gdb HOST:PORT [--regs] [--mem HEX:LEN] [--step] [--endian little|big]
+       zeus plugin <list|install|enable|disable|verify|sign|run> ...
        zeus sync [--listen 127.0.0.1:23457] [--token SECRET] [--persist-dir DIR] [--self-test]";
 
 #[derive(Debug, Default)]
@@ -245,7 +246,7 @@ pub fn dispatch(command: &str, args: impl Iterator<Item = OsString>) -> Option<E
     match command {
         "--mcp" => Some(run(args)),
         "inspect" | "index" | "compare" | "tools" | "tool" | "run" | "report" | "metadata"
-        | "siggen" | "debug" | "sync" => Some(cli(command, args)),
+        | "siggen" | "debug" | "sync" | "plugin" => Some(cli(command, args)),
         _ => None,
     }
 }
@@ -555,7 +556,209 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
             }
         }
         "siggen" => run_siggen_cli(args),
+        "plugin" => run_plugin_cli(args),
         _ => Err(CLI_USAGE.into()),
+    }
+}
+
+fn run_plugin_cli(mut args: impl Iterator<Item = OsString>) -> Result<CliOutput, String> {
+    let sub = args
+        .next()
+        .and_then(|s| s.into_string().ok())
+        .ok_or("Usage: zeus plugin <list|install|enable|disable|verify|sign|run> ...")?;
+    let mut registry_dir: Option<String> = None;
+    let mut trusted_keys: Option<String> = None;
+    let mut sdk_dir: Option<String> = None;
+    let mut signer_id: Option<String> = None;
+    let mut passphrase: Option<String> = None;
+    let mut secret_hex: Option<String> = None;
+    let mut plugin_args_raw: Option<String> = None;
+    let mut enable_on_install = true;
+    let mut positional: Vec<OsString> = Vec::new();
+    let mut launch_tail: Vec<OsString> = Vec::new();
+    let mut in_launch_tail = false;
+
+    while let Some(arg) = args.next() {
+        let s = arg.to_str();
+        if !in_launch_tail && matches!(s, Some("--" | "--file" | "--project" | "--firmware")) {
+            in_launch_tail = true;
+            launch_tail.push(arg);
+            continue;
+        }
+        if in_launch_tail {
+            launch_tail.push(arg);
+            continue;
+        }
+        match s {
+            Some("--registry") => {
+                registry_dir = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or("Supply path after --registry.")?,
+                );
+            }
+            Some("--trusted-keys") => {
+                trusted_keys = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or("Supply path after --trusted-keys.")?,
+                );
+            }
+            Some("--sdk-dir") => {
+                sdk_dir = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or("Supply path after --sdk-dir.")?,
+                );
+            }
+            Some("--signer-id") => {
+                signer_id = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or("Supply ID after --signer-id.")?,
+                );
+            }
+            Some("--passphrase") => {
+                passphrase = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or("Supply passphrase after --passphrase.")?,
+                );
+            }
+            Some("--secret-hex") => {
+                secret_hex = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or("Supply hex key after --secret-hex.")?,
+                );
+            }
+            Some("--args") => {
+                plugin_args_raw = Some(
+                    args.next()
+                        .and_then(|v| v.into_string().ok())
+                        .ok_or("Supply JSON after --args.")?,
+                );
+            }
+            Some("--disabled") => {
+                enable_on_install = false;
+            }
+            _ => positional.push(arg),
+        }
+    }
+
+    let trusted = match trusted_keys.as_deref() {
+        Some(p) => Some(zeus_script::TrustedKeyRing::load_toml(Path::new(p))?),
+        None => None,
+    };
+    let default_reg = || {
+        registry_dir.clone().unwrap_or_else(|| {
+            let p = Path::new("plugins");
+            if p.exists() {
+                "plugins".to_owned()
+            } else {
+                ".zeus/plugins".to_owned()
+            }
+        })
+    };
+
+    match sub.as_str() {
+        "sign" => {
+            let dir = positional
+                .first()
+                .ok_or("Usage: zeus plugin sign PLUGIN_DIR [--signer-id ID] [--passphrase SECRET | --secret-hex HEX]")?;
+            let signer = suite_tools::signer_from_args(
+                signer_id.as_deref(),
+                secret_hex.as_deref(),
+                passphrase.as_deref(),
+            )?;
+            let signed = zeus_script::sign_plugin_dir(Path::new(dir), &signer)?;
+            let report = zeus_script::verify_plugin_dir(Path::new(dir), None)?;
+            let mut val = zeus_script::serialize_manifest_json(&report);
+            val["signature_hex"] = json!(signed.signature_hex);
+            Ok(CliOutput::Json(val))
+        }
+        "verify" => {
+            let dir = positional
+                .first()
+                .ok_or("Usage: zeus plugin verify PLUGIN_DIR [--trusted-keys PATH]")?;
+            let report = zeus_script::verify_plugin_dir(Path::new(dir), trusted.as_ref())?;
+            Ok(CliOutput::Json(zeus_script::serialize_manifest_json(
+                &report,
+            )))
+        }
+        "install" => {
+            let dir = positional
+                .first()
+                .ok_or("Usage: zeus plugin install PLUGIN_DIR [--registry DIR] [--trusted-keys PATH] [--disabled]")?;
+            let reg_path = default_reg();
+            let mut reg = zeus_script::PluginRegistry::open(&reg_path)?;
+            let report = reg.install(Path::new(dir), trusted.as_ref(), enable_on_install)?;
+            let mut val = zeus_script::serialize_manifest_json(&report);
+            val["installed"] = json!(true);
+            val["enabled"] = json!(enable_on_install);
+            val["registry_dir"] = json!(reg_path);
+            Ok(CliOutput::Json(val))
+        }
+        "list" => {
+            let reg_path = default_reg();
+            let reg = zeus_script::PluginRegistry::open(&reg_path)?;
+            let plugins = reg.list(None, trusted.as_ref())?;
+            Ok(CliOutput::Json(json!({
+                "registry_dir": reg_path,
+                "count": plugins.len(),
+                "plugins": plugins,
+            })))
+        }
+        "enable" | "disable" => {
+            let name = positional
+                .first()
+                .and_then(|s| s.to_str())
+                .ok_or("Usage: zeus plugin enable|disable NAME [--registry DIR]")?;
+            let enable = sub == "enable";
+            let reg_path = default_reg();
+            let mut reg = zeus_script::PluginRegistry::open(&reg_path)?;
+            reg.set_enabled(name, enable)?;
+            Ok(CliOutput::Json(json!({
+                "name": name,
+                "enabled": enable,
+                "registry_dir": reg_path,
+            })))
+        }
+        "run" => {
+            let name = positional
+                .first()
+                .and_then(|s| s.to_str())
+                .ok_or("Usage: zeus plugin run NAME [--registry DIR] [--trusted-keys PATH] [--args JSON] [--] [INPUT]")?
+                .to_owned();
+            if launch_tail.is_empty() && positional.len() > 1 {
+                launch_tail.push(positional[1].clone());
+            }
+            let p_args: Value = match plugin_args_raw.as_deref() {
+                Some(raw) => {
+                    serde_json::from_str(raw).map_err(|e| format!("Invalid --args JSON: {e}"))?
+                }
+                None => json!({}),
+            };
+            let mut args_map = json!({
+                "action": "registry_run",
+                "name": name,
+                "registry_dir": default_reg(),
+                "plugin_args": p_args,
+            });
+            if let Some(tk) = trusted_keys {
+                args_map["trusted_keys_path"] = json!(tk);
+            }
+            if let Some(sdk) = sdk_dir {
+                args_map["sdk_dir"] = json!(sdk);
+            }
+            session::Session::new(Launch::parse(launch_tail.into_iter())?)
+                .call("zeus_plugin", args_map, &mut |_| {})
+                .and_then(session::SessionReply::into_value)
+                .map(CliOutput::Json)
+        }
+        other => Err(format!(
+            "Unknown zeus plugin subcommand '{other}'. Use list, install, enable, disable, verify, sign, or run."
+        )),
     }
 }
 
@@ -1495,9 +1698,9 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_plugin",
-            "Run capability-gated Wasm (`wasmi`) or out-of-process JSON-RPC (`run_ipc`, e.g. Python/Z3) plugins supporting custom binary loaders, deobfuscators, annotations, and declarative UI panels.",
+            "Run capability-gated Wasm (`wasmi`), out-of-process JSON-RPC (`run_ipc`), or P-256 signed registry (`registry_*`) plugins supporting custom binary loaders, deobfuscators, annotations, and declarative UI panels.",
             json!({
-                "action": {"enum": ["run_wasm", "run_ipc", "list_panels"]},
+                "action": {"enum": ["run_wasm", "run_ipc", "list_panels", "registry_list", "registry_install", "registry_enable", "registry_disable", "registry_verify", "registry_sign", "registry_run"]},
                 "name": {"type": "string"},
                 "abi_version": {"type": "integer", "minimum": 1},
                 "role": {"enum": ["loader", "deobfuscator", "analyzer", "ui_panel", "composite"]},
@@ -1512,7 +1715,14 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "max_memory_bytes": {"type": "integer", "minimum": 1},
                 "max_output_bytes": {"type": "integer", "minimum": 1},
                 "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000},
-                "peer_id": {"type": "string"}
+                "peer_id": {"type": "string"},
+                "registry_dir": {"type": "string"},
+                "trusted_keys_path": {"type": "string"},
+                "sdk_dir": {"type": "string"},
+                "signer_id": {"type": "string"},
+                "signer_passphrase": {"type": "string"},
+                "signer_secret_hex": {"type": "string"},
+                "enable": {"type": "boolean"}
             }),
             &["action"],
             false,

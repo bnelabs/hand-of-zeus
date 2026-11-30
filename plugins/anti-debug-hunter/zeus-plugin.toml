@@ -1,0 +1,25 @@
+[plugin]
+name = "anti-debug-hunter"
+version = "1.0.0"
+kind = "ipc"
+entry = "plugin.py"
+role = "composite"
+capabilities = ["read_memory", "read_disasm", "write_annotations", "render_ui_panel"]
+description = "Detects ptrace/sysctl/IsDebuggerPresent/NtQueryInformationProcess and RDTSC/CNTVCT anti-debug checks"
+author = "Hand of Zeus"
+tags = ["antidebug", "evasion", "triage"]
+
+[limits]
+max_fuel = 50000000
+max_memory_bytes = 8388608
+max_output_bytes = 1048576
+max_log_lines = 1024
+max_mutations = 4096
+timeout_ms = 5000
+max_ipc_requests = 512
+
+[signature]
+sha256 = "6068d1c134a1f282f0cf2d5076b6d59efa8435c206fb461cdbebb46baa67e720"
+signer_id = "hoz-official-v1"
+pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
+signature_hex = "310ecceb6836b096f72875bf36a3a7b86caa56fda53ee3548ef9f32c0d0dea876321852803282db011a878728f0bce43d91eb160c5b087b85a8363aaeca31f28"

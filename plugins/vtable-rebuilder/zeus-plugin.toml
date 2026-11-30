@@ -1,0 +1,25 @@
+[plugin]
+name = "vtable-rebuilder"
+version = "1.0.0"
+kind = "ipc"
+entry = "plugin.py"
+role = "composite"
+capabilities = ["read_memory", "read_disasm", "write_annotations", "render_ui_panel"]
+description = "Scans C++ RTTI/_ZTV symbols and read-only pointer tables to reconstruct vtable slot annotations"
+author = "Hand of Zeus"
+tags = ["cpp", "rtti", "vtable"]
+
+[limits]
+max_fuel = 50000000
+max_memory_bytes = 8388608
+max_output_bytes = 1048576
+max_log_lines = 1024
+max_mutations = 4096
+timeout_ms = 5000
+max_ipc_requests = 512
+
+[signature]
+sha256 = "0a7a31420f1fe02c4f46e922186f304b0a84951b3c761a9aeb1e5fa588571b6b"
+signer_id = "hoz-official-v1"
+pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
+signature_hex = "8459cba08135a1bb967ed0752852d7d1608f8b74854f3d650b00a96e2d36a5eb7e84fa222a343bf3521180ccd54b2d590abb5a4e2e7aeabfe3059bce9415ed5a"

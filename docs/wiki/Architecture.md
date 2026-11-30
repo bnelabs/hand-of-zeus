@@ -40,7 +40,7 @@ flowchart LR
 | `zeus-analysis` | `crates/zeus-analysis` | Parallel section analysis, on-demand decode windows, multi-image `Workspace`, WARP v2 / FLIRT signatures, YARA-X, BinDiff, ObjC stack/`__block` scanner, streaming DSC index |
 | `zeus-decompiler` | `crates/zeus-decompiler` | Structured HIR + SSA pseudocode emitter, Apple runtime (`apple_runtime.rs` `#![forbid(unsafe_code)]` ARC/witness/VWT/block/async folding), C++ vtables & EH |
 | `zeus-dynamic` | `crates/zeus-dynamic` | `ZirEmulator` CoW VM + shadow-clean-read anti-tamper, forward & backward taint backslice, interval opaque predicates, GDB RSP (`zeus-stub`), ARM64 + x86_64 JIT `@stalk_ttd` & ObjC/Swift/C probe templates, streaming LZ4+`redb` 2M-step TTD, nested VM devirtualizer, exception CFG (`exception_cfg.rs`), W^X unpacker, KDNET, Hypervisor.framework |
-| `zeus-script` | `crates/zeus-script` | Sandboxed mutable Rhai scripting, `wasmi` Wasm/WAT host, out-of-process JSON-RPC plugins (`sdk/`), capability enforcement |
+| `zeus-script` | `crates/zeus-script` | Sandboxed mutable Rhai scripting, `wasmi` Wasm/WAT host, out-of-process JSON-RPC plugins (`sdk/`, `ida_compat.py`, `binja_compat.py`), P-256 signed `PluginRegistry` (`registry.rs`), capability enforcement |
 | `zeus-agent` | `crates/zeus-agent` | MCP JSON-RPC stdio server (`38` tools), CLI `zeus tools` / `zeus tool` handlers, and closed-loop `zeus_verify` engine |
 | `zeus-ui` | `crates/zeus-ui` | Native `egui`/`eframe` workstation UI with CFG zoom, split Assembly+Pseudocode view, firmware Hilbert viewer, debugger, and CRDT panels |
 | `zeus` (bin) | `binaries/zeus` | Ships `zeus` (GUI+CLI+MCP), `zeus-headless` (`--no-default-features` headless CLI+MCP), `zeus-stub` (remote debug agent), and `zeus-sync` (CRDT server) |
@@ -49,7 +49,7 @@ flowchart LR
 
 ## 3. Zero-`unsafe` Safety & Bounded-Footprint Guarantees
 
-- **Strict memory safety at attack surfaces**: `#![forbid(unsafe_code)]` is enforced on `crates/zeus-formats/src`, `crates/zeus-sleigh/src`, `crates/zeus-android/src`, `crates/zeus-dotnet/src`, and every newly added core analysis/decompiler/crypto module (`mba.rs`, `smt.rs`, `deobf.rs`, `devirt.rs`, `unpack.rs`, `trace.rs`, `exception_cfg.rs`, `probe.rs`, `ttd.rs`, `remote_stub.rs`, `ttd_store.rs`, `rebuild.rs`, `warp.rs`, `symbol_resolver.rs`, `dsc_index.rs`, `objc_blocks.rs`, `apple_runtime.rs`, `verify.rs`, `collab.rs`, `evidence_chain.rs`).
+- **Strict memory safety at attack surfaces**: `#![forbid(unsafe_code)]` is enforced on `crates/zeus-formats/src`, `crates/zeus-sleigh/src`, `crates/zeus-android/src`, `crates/zeus-dotnet/src`, and every newly added core analysis/decompiler/crypto module (`mba.rs`, `smt.rs`, `deobf.rs`, `devirt.rs`, `unpack.rs`, `trace.rs`, `exception_cfg.rs`, `probe.rs`, `ttd.rs`, `remote_stub.rs`, `ttd_store.rs`, `plugin_api.rs`, `wasm_host.rs`, `ipc_plugin.rs`, `registry.rs`, `rebuild.rs`, `warp.rs`, `symbol_resolver.rs`, `dsc_index.rs`, `objc_blocks.rs`, `apple_runtime.rs`, `verify.rs`, `collab.rs`, `evidence_chain.rs`).
 - **Large-file scaling (`redb` + `ByteSource`)**:
   - Files `> 32 MiB` use immutable file-backed memory mapping (`ByteSource`) rather than copying multi-GB images into heap vectors.
   - Files `> 64 MiB` or executable sections `> 16 MiB` activate on-demand decoding (`demand.rs`) backed by a 16-window `redb` cache.

@@ -39,6 +39,7 @@ pub const WORKSPACE_DUMPS_KEY: &str = "workspace_m15_dumps_v1";
 pub const WORKSPACE_TTD_KEY: &str = "workspace_m15_ttd_v1";
 pub const WORKSPACE_COLLAB_LOG_KEY: &str = "workspace_m16_collab_log_v1";
 pub const WORKSPACE_PLUGIN_PANELS_KEY: &str = "workspace_m16_plugin_panels_v1";
+pub const WORKSPACE_PLUGIN_REGISTRY_KEY: &str = "workspace_n7_plugin_registry_v1";
 pub const WORKSPACE_EVIDENCE_CHAIN_KEY: &str = "workspace_m16_evidence_chain_v1";
 pub const WORKSPACE_DEOBF_RULES_KEY: &str = "workspace_m16_deobf_rules_v1";
 pub const WORKSPACE_PLUGIN_LOADERS_KEY: &str = "workspace_m16_plugin_loaders_v1";
@@ -127,6 +128,8 @@ pub struct Workspace {
     pub m15_ttd_traces: Vec<serde_json::Value>,
     pub m16_collab_log: Option<zeus_core::collab::CrdtLog>,
     pub m16_plugin_panels: Vec<serde_json::Value>,
+    pub n7_plugin_states: BTreeMap<String, bool>,
+    pub n7_plugin_registry_dir: Option<String>,
     pub m16_evidence_chain: Option<zeus_core::evidence_chain::EvidenceChain>,
     pub m16_deobf_rules: BTreeMap<(u64, String), zeus_core::collab::DeobfRule>,
     pub m16_plugin_loaders: Vec<serde_json::Value>,
@@ -207,6 +210,8 @@ impl Workspace {
             m15_ttd_traces: Vec::new(),
             m16_collab_log: None,
             m16_plugin_panels: Vec::new(),
+            n7_plugin_states: BTreeMap::new(),
+            n7_plugin_registry_dir: None,
             m16_evidence_chain: None,
             m16_deobf_rules: BTreeMap::new(),
             m16_plugin_loaders: Vec::new(),
@@ -2186,6 +2191,16 @@ impl Workspace {
                 serde_json::to_string(&self.m16_plugin_panels).map_err(|e| e.to_string())?;
             db.set_kv(WORKSPACE_PLUGIN_PANELS_KEY, Some(&panels_json))?;
         }
+        if !self.n7_plugin_states.is_empty() || self.n7_plugin_registry_dir.is_some() {
+            let reg_payload = serde_json::json!({
+                "registry_dir": self.n7_plugin_registry_dir,
+                "states": self.n7_plugin_states,
+            });
+            db.set_kv(
+                WORKSPACE_PLUGIN_REGISTRY_KEY,
+                Some(&reg_payload.to_string()),
+            )?;
+        }
         if let Some(ref chain) = self.m16_evidence_chain {
             let chain_json = serde_json::to_string(chain).map_err(|e| e.to_string())?;
             db.set_kv(WORKSPACE_EVIDENCE_CHAIN_KEY, Some(&chain_json))?;
@@ -2529,6 +2544,21 @@ impl Workspace {
             let panels: Vec<serde_json::Value> = serde_json::from_str(&raw_panels)
                 .map_err(|e| format!("Corrupt workspace M16 plugin panels in .zeusdb: {e}"))?;
             self.m16_plugin_panels = panels;
+        }
+        if let Some(raw_reg) = db.get_kv(WORKSPACE_PLUGIN_REGISTRY_KEY)? {
+            let val: serde_json::Value = serde_json::from_str(&raw_reg)
+                .map_err(|e| format!("Corrupt workspace N7 plugin registry in .zeusdb: {e}"))?;
+            self.n7_plugin_registry_dir = val
+                .get("registry_dir")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            if let Some(obj) = val.get("states").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(b) = v.as_bool() {
+                        self.n7_plugin_states.insert(k.clone(), b);
+                    }
+                }
+            }
         }
         if let Some(raw_chain) = db.get_kv(WORKSPACE_EVIDENCE_CHAIN_KEY)? {
             let chain: zeus_core::evidence_chain::EvidenceChain = serde_json::from_str(&raw_chain)

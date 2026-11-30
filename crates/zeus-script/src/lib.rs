@@ -4,15 +4,21 @@
 
 pub mod ipc_plugin;
 pub mod plugin_api;
+pub mod registry;
 pub mod rhai_engine;
 pub mod wasm_host;
 
-pub use ipc_plugin::{run_ipc_decryptor, run_ipc_plugin};
+pub use ipc_plugin::{run_ipc_decryptor, run_ipc_plugin, run_ipc_plugin_with_env};
 pub use plugin_api::{
     CustomLoaderImage, CustomLoaderSegment, CustomLoaderSymbol, DEFAULT_PLUGIN_FUEL,
     DEFAULT_PLUGIN_MEMORY_BYTES, DEFAULT_PLUGIN_OUTPUT_BYTES, DEFAULT_PLUGIN_TIMEOUT_MS,
     PluginCapability, PluginManifest, PluginResourceLimits, PluginRole, PluginRunResult,
     PluginUiPanel, UiTreeNode, UiWidget, ZEUS_PLUGIN_ABI_VERSION, build_analysis_from_loader_image,
+};
+pub use registry::{
+    InstalledPluginInfo, PLUGIN_MANIFEST_FILENAME, PluginKind, PluginPackageManifest,
+    PluginRegistry, PluginVerificationReport, REGISTRY_STATE_FILENAME, TrustedKeyRing,
+    default_official_signer, serialize_manifest_json, sign_plugin_dir, verify_plugin_dir,
 };
 pub use rhai_engine::ZeusScript;
 pub use wasm_host::{DEFAULT_FUEL, WasmPlugin, WasmPluginHost, run_wasm_decryptor};

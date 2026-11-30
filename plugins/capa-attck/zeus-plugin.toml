@@ -1,0 +1,25 @@
+[plugin]
+name = "capa-attck"
+version = "1.0.0"
+kind = "ipc"
+entry = "plugin.py"
+role = "composite"
+capabilities = ["read_memory", "read_disasm", "write_annotations", "render_ui_panel"]
+description = "Maps binary symbols, imports, strings, and disassembly cues to MITRE ATT&CK capability rules"
+author = "Hand of Zeus"
+tags = ["attck", "capabilities", "triage"]
+
+[limits]
+max_fuel = 50000000
+max_memory_bytes = 8388608
+max_output_bytes = 1048576
+max_log_lines = 1024
+max_mutations = 4096
+timeout_ms = 5000
+max_ipc_requests = 512
+
+[signature]
+sha256 = "643a5931214489e4b48102ea3f041f8789b18dc72829f2b92e01e0c13c432ec3"
+signer_id = "hoz-official-v1"
+pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
+signature_hex = "bc7b0384bdaa9177a70d551229460c1f9b6ebddd2b3cef4d388f64b9c641b16c4d36ce6b5aa548cf363d35a9d5b9e9696b108b50b38f8091d762745b86961435"

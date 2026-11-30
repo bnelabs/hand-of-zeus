@@ -33,16 +33,31 @@ pub fn run_ipc_plugin(
     types: &TypeLibrary,
     plugin_args: &Value,
 ) -> Result<PluginRunResult, String> {
+    run_ipc_plugin_with_env(command, manifest, document, types, plugin_args, &[])
+}
+
+pub fn run_ipc_plugin_with_env(
+    command: &[String],
+    manifest: &PluginManifest,
+    document: &Document,
+    types: &TypeLibrary,
+    plugin_args: &Value,
+    extra_env: &[(&str, &str)],
+) -> Result<PluginRunResult, String> {
     manifest.validate()?;
     let program = command
         .first()
         .ok_or("Supply a non-empty command for out-of-process plugin execution.")?;
 
-    let mut child = Command::new(program)
-        .args(&command[1..])
+    let mut cmd = Command::new(program);
+    cmd.args(&command[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn plugin '{program}': {e}"))?;
 
@@ -331,6 +346,7 @@ fn handle_ipc_callback(
             let va = parse_va_param(params, "address")?;
             let len = params
                 .get("length")
+                .or_else(|| params.get("size"))
                 .and_then(Value::as_u64)
                 .unwrap_or(64)
                 .min(64 * 1024) as usize;
@@ -352,7 +368,7 @@ fn handle_ipc_callback(
             let hex: String = slice.iter().map(|b| format!("{b:02x}")).collect();
             Ok(json!({ "offset": offset, "hex": hex, "len": slice.len() }))
         }
-        "zeus/get_symbol" => {
+        "zeus/get_symbol" | "zeus/lookup_symbol" => {
             require_cap(manifest, PluginCapability::ReadDisasm, res)?;
             let name = params
                 .get("name")
@@ -360,6 +376,281 @@ fn handle_ipc_callback(
                 .ok_or((-32602, "Missing 'name'".to_owned()))?;
             let addr = document.analysis.by_name(name);
             Ok(json!({ "name": name, "address": addr.map(|a| format!("0x{a:X}")), "u64": addr }))
+        }
+        "zeus/get_binary_info" => {
+            require_cap(manifest, PluginCapability::ReadMemory, res)?;
+            let layout = &document.analysis.layout;
+            Ok(json!({
+                "title": document.title,
+                "format": layout.format,
+                "architecture": layout.architecture.label(),
+                "bits": layout.architecture.bits(),
+                "endian": match layout.endian {
+                    zeus_core::arch::Endian::Little => "little",
+                    zeus_core::arch::Endian::Big => "big",
+                },
+                "entry": layout.entry.map(|a| format!("0x{a:X}")),
+                "entry_u64": layout.entry,
+                "image_base": layout.image_base.map(|a| format!("0x{a:X}")),
+                "image_base_u64": layout.image_base,
+                "file_size": document.analysis.bytes.len(),
+                "segments_count": layout.sections.len(),
+                "functions_count": document.analysis.functions.len(),
+                "strings_count": document.analysis.strings.len(),
+                "symbols_count": layout.symbols.len(),
+            }))
+        }
+        "zeus/list_segments" => {
+            require_cap(manifest, PluginCapability::ReadMemory, res)?;
+            let segs: Vec<Value> = document
+                .analysis
+                .layout
+                .sections
+                .iter()
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "group": s.group,
+                        "vaddr": format!("0x{:X}", s.address),
+                        "u64": s.address,
+                        "size": s.size,
+                        "file_offset": s.offset,
+                        "file_size": s.file_size,
+                        "readable": true,
+                        "writable": s.writable,
+                        "executable": s.executable,
+                    })
+                })
+                .collect();
+            Ok(json!({ "segments": segs }))
+        }
+        "zeus/list_strings" => {
+            require_cap(manifest, PluginCapability::ReadMemory, res)?;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(128)
+                .clamp(1, 256) as usize;
+            let total = document.analysis.strings.len();
+            let items: Vec<Value> = document
+                .analysis
+                .strings
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|st| {
+                    json!({
+                        "address": format!("0x{:X}", st.address),
+                        "u64": st.address,
+                        "value": st.text,
+                        "length": st.length,
+                        "encoding": st.encoding,
+                    })
+                })
+                .collect();
+            let next_offset = (offset + items.len() < total).then_some(offset + items.len());
+            Ok(json!({
+                "strings": items,
+                "total": total,
+                "offset": offset,
+                "next_offset": next_offset,
+            }))
+        }
+        "zeus/list_symbols" => {
+            require_cap(manifest, PluginCapability::ReadMemory, res)?;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(128)
+                .clamp(1, 256) as usize;
+            let total = document.analysis.layout.symbols.len();
+            let items: Vec<Value> = document
+                .analysis
+                .layout
+                .symbols
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|sym| {
+                    json!({
+                        "name": sym.name,
+                        "address": sym.address.map(|a| format!("0x{a:X}")),
+                        "u64": sym.address,
+                        "size": sym.size,
+                        "kind": format!("{:?}", sym.kind).to_ascii_lowercase(),
+                    })
+                })
+                .collect();
+            let next_offset = (offset + items.len() < total).then_some(offset + items.len());
+            Ok(json!({
+                "symbols": items,
+                "total": total,
+                "offset": offset,
+                "next_offset": next_offset,
+            }))
+        }
+        "zeus/list_xrefs" => {
+            require_cap(manifest, PluginCapability::ReadDisasm, res)?;
+            let va = parse_va_param(params, "address")?;
+            let in_refs = document
+                .analysis
+                .query_references(true, va..=va)
+                .map_err(|e| (-32000, e))?;
+            let to: Vec<Value> = in_refs
+                .iter()
+                .take(256)
+                .map(|r| {
+                    json!({
+                        "from": format!("0x{:X}", r.from),
+                        "from_u64": r.from,
+                        "to": format!("0x{:X}", r.to),
+                        "to_u64": r.to,
+                        "kind": r.kind.label(),
+                    })
+                })
+                .collect();
+            let out_range = if let Some(f) = document
+                .analysis
+                .functions
+                .iter()
+                .find(|f| f.start == va || (va >= f.start && va < f.end))
+            {
+                va..=f.end.saturating_sub(1).max(va)
+            } else {
+                va..=va
+            };
+            let out_refs = document
+                .analysis
+                .query_references(false, out_range)
+                .map_err(|e| (-32000, e))?;
+            let from: Vec<Value> = out_refs
+                .iter()
+                .filter(|r| {
+                    r.from == va
+                        || document
+                            .analysis
+                            .functions
+                            .iter()
+                            .any(|f| f.start == va && r.from >= f.start && r.from < f.end)
+                })
+                .take(256)
+                .map(|r| {
+                    json!({
+                        "from": format!("0x{:X}", r.from),
+                        "from_u64": r.from,
+                        "to": format!("0x{:X}", r.to),
+                        "to_u64": r.to,
+                        "kind": r.kind.label(),
+                    })
+                })
+                .collect();
+            Ok(json!({ "address": format!("0x{va:X}"), "to": to, "from": from }))
+        }
+        "zeus/vaddr_to_offset" => {
+            require_cap(manifest, PluginCapability::ReadMemory, res)?;
+            let va = parse_va_param(params, "address")?;
+            let file_offset = document.analysis.layout.file_offset(va);
+            Ok(json!({ "address": format!("0x{va:X}"), "u64": va, "file_offset": file_offset }))
+        }
+        "zeus/get_comment" => {
+            require_cap(manifest, PluginCapability::ReadMemory, res)?;
+            let va = parse_va_param(params, "address")?;
+            let note = res.mutations.iter().rev().find_map(|m| match m {
+                ScriptMutation::SetComment { address, note } if *address == va => {
+                    Some(note.clone())
+                }
+                _ => None,
+            });
+            Ok(json!({ "address": format!("0x{va:X}"), "u64": va, "comment": note }))
+        }
+        "zeus/emit_evidence" => {
+            require_cap(manifest, PluginCapability::WriteAnnotations, res)?;
+            let title = params
+                .get("title")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "Missing 'title'".to_owned()))?;
+            let category = params
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("plugin");
+            let details = params.get("details").and_then(Value::as_str).unwrap_or("");
+            let va = if params.get("address").is_some() {
+                parse_va_param(params, "address")?
+            } else {
+                document.analysis.layout.entry.unwrap_or(0)
+            };
+            let formatted = if details.is_empty() {
+                format!("[evidence:{category}] {title}")
+            } else {
+                format!("[evidence:{category}] {title}: {details}")
+            };
+            push_bounded_output(
+                &mut res.output_bytes_used,
+                manifest.limits.max_output_bytes,
+                formatted.len(),
+            )
+            .map_err(|e| (-32004, e))?;
+            if res.mutations.len() >= manifest.limits.max_mutations {
+                return Err((-32004, "Mutation budget exceeded.".into()));
+            }
+            res.mutations.push(ScriptMutation::SetComment {
+                address: va,
+                note: formatted.clone(),
+            });
+            if res.logs.len() < manifest.limits.max_log_lines {
+                res.logs.push(formatted);
+            }
+            Ok(json!({ "ok": true, "address": format!("0x{va:X}"), "u64": va }))
+        }
+        "zeus/emulate_snippet" => {
+            require_cap(manifest, PluginCapability::ReadDisasm, res)?;
+            let va = parse_va_param(params, "address")?;
+            let max_steps = params
+                .get("max_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(64)
+                .clamp(1, 256);
+            let mut init_regs = std::collections::BTreeMap::new();
+            if let Some(obj) = params.get("regs").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(n) = v.as_u64() {
+                        init_regs.insert(k.clone(), n);
+                    } else if let Some(s) = v.as_str()
+                        && let Some(parsed) = s
+                            .strip_prefix("0x")
+                            .or_else(|| s.strip_prefix("0X"))
+                            .and_then(|h| u64::from_str_radix(h, 16).ok())
+                            .or_else(|| s.parse::<u64>().ok())
+                    {
+                        init_regs.insert(k.clone(), parsed);
+                    }
+                }
+            }
+            let emu = zeus_dynamic::emulate_analysis_function(
+                &document.analysis,
+                va,
+                &init_regs,
+                &[],
+                max_steps,
+            )
+            .map_err(|e| (-32000, e))?;
+            let regs_out: std::collections::BTreeMap<String, u64> = emu
+                .final_state
+                .registers
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            Ok(json!({
+                "address": format!("0x{va:X}"),
+                "pc": emu.final_state.pc,
+                "stop_reason": format!("{:?}", emu.stop_reason),
+                "return_value": emu.return_value,
+                "steps_executed": emu.steps_executed,
+                "unlifted_steps": emu.unlifted_steps,
+                "registers": regs_out,
+            }))
         }
         "zeus/list_functions" => {
             require_cap(manifest, PluginCapability::ReadDisasm, res)?;

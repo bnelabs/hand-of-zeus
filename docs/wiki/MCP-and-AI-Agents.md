@@ -111,7 +111,7 @@ All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools
 | `zeus_patch` | No | `action` (`list`, `assemble`, `nop`, `hex`, `toggle`, `remove`, `preview`), ... | Copy-on-write inline assembly & hex patching |
 | `zeus_script` | No | `language` (`rhai`/`wat`), `source`, `func`, `max_operations` | Run stateful Rhai scripts or Wasm analysis plugins |
 | `zeus_collab` | No | `action` (`status`, `record`, `apply_ops`, `export_jsonl`, `import_jsonl`, `git_merge3`, `conflicts`, `sync_push`, `sync_pull`, `sync_bidirectional`, ...), ... | CRDT collaboration, `.zeuslog` Git merges, `zeus-sync` live sync |
-| `zeus_plugin` | No | `action` (`run_wasm`, `run_ipc`, `list_panels`), `capabilities`, ... | Capability-gated Wasm (`wasmi`) & out-of-process IPC plugins |
+| `zeus_plugin` | No | `action` (`run_wasm`, `run_ipc`, `list_panels`, `registry_list`, `registry_install`, `registry_enable`, `registry_disable`, `registry_verify`, `registry_sign`, `registry_run`), `capabilities`, ... | Capability-gated Wasm (`wasmi`), IPC JSON-RPC (`ida_compat.py`/`binja_compat.py`) & P-256-signed registry plugins |
 | `zeus_verify` | No | `action` (`hypothesize`, `auto_analyze`, `generate_keypair`, `verify_chain`, `list_evidence`, `export_report`), `kind`, ... | Closed-loop hypothesis proving, ECDSA P-256 attestation & SARIF/Markdown reports |
 
 ---

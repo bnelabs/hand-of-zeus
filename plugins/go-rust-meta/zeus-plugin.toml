@@ -1,0 +1,25 @@
+[plugin]
+name = "go-rust-meta"
+version = "1.0.0"
+kind = "ipc"
+entry = "plugin.py"
+role = "composite"
+capabilities = ["read_memory", "read_disasm", "write_annotations", "render_ui_panel"]
+description = "Recovers Go pclntab/buildinfo headers and Rust compiler/crate/panic metadata annotations"
+author = "Hand of Zeus"
+tags = ["golang", "rust", "metadata"]
+
+[limits]
+max_fuel = 50000000
+max_memory_bytes = 8388608
+max_output_bytes = 1048576
+max_log_lines = 1024
+max_mutations = 4096
+timeout_ms = 5000
+max_ipc_requests = 512
+
+[signature]
+sha256 = "821dfc12f4e25012806f6601dc1c127d7a61d087b0f6c6c3e5e8da00414f14ee"
+signer_id = "hoz-official-v1"
+pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
+signature_hex = "11f50ec2bef6f308c330ab7fcdc5ab1c4c62f60284b6d90b463163f31aa5d03733f140e7927375ba8358032aa126e813546560476ba2912db5b1568b61b85ecc"

@@ -8,9 +8,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Workspace Crates](https://img.shields.io/badge/workspace-16%20crates-2ea44f.svg)](Cargo.toml)
 [![MCP Server](https://img.shields.io/badge/MCP%20tools-38%20agent--ready-6f42c1.svg)](docs/wiki/MCP-and-AI-Agents.md)
-[![Host Suites](https://img.shields.io/badge/verified%20suites-64%20%2F%2064-brightgreen.svg)](docs/N6_COMPARISON.md)
+[![Host Suites](https://img.shields.io/badge/verified%20suites-68%20%2F%2068-brightgreen.svg)](docs/N7_COMPARISON.md)
 
-[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N6 Benchmarks](docs/N6_COMPARISON.md)
+[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N7 Benchmarks](docs/N7_COMPARISON.md)
 
 </div>
 
@@ -66,9 +66,10 @@ zeus-headless tools
 zeus-headless tool zeus_decompile_ssa --args '{"location":"_main","fold_arc":true}' "/path/to/binary"
 zeus-headless tool zeus_dsc --args '{"action":"index_build","images":["CoreFoundation","Foundation"],"output":"/tmp/dsc.zeusdb"}' "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"
 
-# Execute sandboxed Rhai scripts or metered Wasm/WAT analysis plugins
+# Execute sandboxed Rhai/Wasm scripts or P-256-signed registry plugins
 zeus run script.rhai "/path/to/binary"
-zeus run plugin.wat --func count_nops "/path/to/binary"
+zeus plugin verify plugins/capa-attck --trusted-keys plugins/TRUSTED_KEYS.toml
+zeus plugin run capa-attck --registry plugins --trusted-keys plugins/TRUSTED_KEYS.toml -- "/path/to/binary"
 ```
 
 ### 3. Desktop Workstation (`zeus`)
@@ -90,7 +91,7 @@ Launch `zeus` and drop any native binary, `dyld_shared_cache`, firmware dump, AP
 | **Multi-ISA & SLEIGH Engine** | Native decoders & ZIR lifters for **x86/x64** (AVX-512/FMA), **ARM64/`arm64e`/SVE**, **ARM/Thumb-2** (`$a`/`$t`/`$d` + `blx`), **RISC-V 32/64 + RVV 1.0**, **PPC32/PPC64 VSX/AltiVec**, **MIPS32/64**, **AVR**, **eBPF**, **SH4/TriCore/Xtensa**, **Wasm 2.0** (all 236 `0xFD` SIMD128 + `"linking"`), plus `#![forbid(unsafe_code)]` `.slaspec` compiler & `.zsla` v2 bitmask decision tree (`1.180 ms` warm) | [Architectures & SLEIGH](docs/wiki/Architectures-and-SLEIGH.md) |
 | **Deobfuscation, VM & Debugging** | Multi-var (9–16) **MBA**, **GF(2) ANF**, **S-box** reduction & bounded **CEGIS**, optional **Z3 SMT** proofs, **OLLVM** CFF/BCF unflattening, multi-layer nested & rolling-key **VM devirtualizer**, **exception-driven CFG** (`lift_exceptions`), **shadow-clean-read** anti-tamper defeat & **W^X unpacker** + PE64 (`.idata2`/`.pdata2`/RIP IAT), ELF & Mach-O rebuilder, **ZIR VM**, forward & backward **taint backslice**, **ARM64 + x86_64 JIT `@stalk_ttd`**, **disk-backed LZ4 `redb` 2M-step streaming TTD (`26.0 MiB` RSS)**, live **ObjC/Swift/C probe templates**, offline `.dSYM`/`.pdb`/Build-ID symbolication, **`zeus-stub`** GDB RSP, Windows `.dmp`/`PAGEDU64` kernel dumps, Apple Hypervisor (`EL2`) | [Deobfuscation & Debugging](docs/wiki/Deobfuscation-Dynamic-and-Debugging.md) |
 | **Android, .NET/NativeAOT & IL2CPP** | `#![forbid(unsafe_code)]` fuzz-hardened **Android** multi-DEX/AXML/ARSC + `@kotlin.Metadata` + coroutine/`String`-`switch`/R8 recovery + JNI `RegisterNatives`; modern **C#** (`async`/`await`, `yield`, LINQ closures, `using`/`foreach`/`lock`, `switch` expr, `record`s) + **.NET NativeAOT** (`RTR\0`/`DehydratedData`/`MethodTable`) & R2R; hardened **Unity IL2CPP** (stripped headers, `.init_array` ZIR probing, Wasm/IPC decryptors); plus **Binwalk++** recursive firmware extraction | [Managed, Mobile & Firmware](docs/wiki/Managed-Mobile-and-Firmware.md) |
-| **Plugins, Collab & Proof Chains** | Sandboxed **Rhai**, **Wasm (`wasmi`)**, and **IPC JSON-RPC** (`sdk/python`, `sdk/rust`) plugins; CRDT `.zeuslog` Git 3-way merges + **`zeus-sync`** server; closed-loop `zeus_verify` hypotheses + **ECDSA P-256** evidence chains | [Plugins, Collab & Verify](docs/wiki/Plugins-Collaboration-and-Verification.md) |
+| **Plugins, Collab & Proof Chains** | Sandboxed **Rhai**, **Wasm (`wasmi`)**, and **IPC JSON-RPC** (`sdk/python`, `sdk/rust`) plugins; **P-256 + SHA-256 signed plugin registry** (`zeus-plugin.toml`, `plugins/TRUSTED_KEYS.toml`), **`ida_compat.py`** (IDAPython) & **`binja_compat.py`** (Binary Ninja) shims, **11 signed first-party plugins** (`capa-attck`, `crypto-hunter`, `go-rust-meta`, `syscall-annotator`, `coverage-import`, `vtable-rebuilder`, `anti-debug-hunter`, `gadget-finder`, `c2-config-extractor`, `sigpack-bridge`, `quick-export`); CRDT `.zeuslog` Git 3-way merges + **`zeus-sync`** server; closed-loop `zeus_verify` hypotheses + **ECDSA P-256** evidence chains | [Plugins, Collab & Verify](docs/wiki/Plugins-Collaboration-and-Verification.md) |
 
 ---
 
@@ -134,9 +135,9 @@ YRX_REGENERATE_MODULES_RS=false cargo build --release -p zeus \
 
 ## Verification & Engineering Reports
 
-Hand of Zeus is continuously verified across **64 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, and the live macOS `dyld_shared_cache`:
+Hand of Zeus is verified across **68 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, the live macOS `dyld_shared_cache`, and signed first-party + IDAPython/Binary Ninja plugins:
 
-- Latest Milestone: **[Phase N6 Evaluation (Cross-OS Live Dynamic Hardening, x86_64 Stalker & Streaming 2M-Step TTD)](docs/N6_COMPARISON.md)** — `64 / 64` host suites passing (x86_64 JIT basic-block stalker + XMM preservation + store-TTD under Rosetta 2, disk-backed LZ4 `redb` streaming 2M-step TTD + reverse watchpoint + `taint_backslice` at `26.0 MiB < 256 MiB` Peak RSS, live ObjC/Swift/C probe templates + `.dSYM`/`.build-id` symbolication, Windows/Linux `native.rs` hardening + live `zeus-stub` + 3-OS CI matrix).
+- Latest Milestone: **[Phase N7 Evaluation (Signed Plugin Ecosystem, Compat Shims & First-Party Plugins)](docs/N7_COMPARISON.md)** — `68` cumulative host suites (`4 / 4` Phase N7 suites passing at `17.6 MiB < 256 MiB` Peak RSS: ECDSA P-256 + SHA-256 `zeus-plugin.toml` registry with `.zeusdb` enable/disable persistence, expanded capability-gated IPC hostcalls, `ida_compat.py` + `binja_compat.py` bridges, and 11 signed first-party plugins in `plugins/`).
 - Full Milestone History:
-  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md)
+  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md) · [N7](docs/N7_COMPARISON.md)
 - Dependencies & Attribution: [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) (`MIT`)

@@ -1,0 +1,25 @@
+[plugin]
+name = "quick-export"
+version = "1.0.0"
+kind = "ipc"
+entry = "plugin.py"
+role = "ui_panel"
+capabilities = ["read_memory", "read_disasm", "render_ui_panel"]
+description = "Exports binary summary metadata, functions, symbols, and strings to JSON or Markdown"
+author = "Hand of Zeus"
+tags = ["export", "json", "markdown"]
+
+[limits]
+max_fuel = 50000000
+max_memory_bytes = 8388608
+max_output_bytes = 2097152
+max_log_lines = 1024
+max_mutations = 4096
+timeout_ms = 5000
+max_ipc_requests = 512
+
+[signature]
+sha256 = "75e2de16c67cfdd7d76074ca870356c7eda1617f038a5c328a469649749455b9"
+signer_id = "hoz-official-v1"
+pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
+signature_hex = "bb8c8d0b2c4d9025b059e4bfc97b540697fa82ef0c161eb0424e7174b2d1bca79d1cf096fa2f71b4ab2fb62f1ab40f32020705840392c9e92024a60aab026827"

@@ -67,9 +67,70 @@ class ZeusPluginClient:
         res = self.call("zeus/read_bytes", {"address": address, "size": size})
         return bytes.fromhex(res.get("hex", ""))
 
+    def read_file_bytes(self, offset: int, length: int) -> bytes:
+        res = self.call("zeus/read_file_bytes", {"offset": int(offset), "length": int(length)})
+        return bytes.fromhex(res.get("hex", ""))
+
     def lookup_symbol(self, name: str) -> int | None:
         res = self.call("zeus/lookup_symbol", {"name": name})
         return res.get("u64")
+
+    def get_binary_info(self) -> dict[str, Any]:
+        return dict(self.call("zeus/get_binary_info", {}))
+
+    def list_segments(self) -> list[dict[str, Any]]:
+        return list(self.call("zeus/list_segments", {}).get("segments", []))
+
+    def list_strings(self, offset: int = 0, limit: int = 256) -> dict[str, Any]:
+        return dict(self.call("zeus/list_strings", {"offset": int(offset), "limit": int(limit)}))
+
+    def list_all_strings(self, max_items: int = 2048) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        off: int | None = 0
+        while off is not None and len(out) < max_items:
+            page = self.list_strings(offset=off, limit=256)
+            out.extend(page.get("strings", []))
+            off = page.get("next_offset")
+        return out[:max_items]
+
+    def list_symbols(self, offset: int = 0, limit: int = 256) -> dict[str, Any]:
+        return dict(self.call("zeus/list_symbols", {"offset": int(offset), "limit": int(limit)}))
+
+    def list_all_symbols(self, max_items: int = 2048) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        off: int | None = 0
+        while off is not None and len(out) < max_items:
+            page = self.list_symbols(offset=off, limit=256)
+            out.extend(page.get("symbols", []))
+            off = page.get("next_offset")
+        return out[:max_items]
+
+    def list_xrefs(self, address: int | str) -> dict[str, Any]:
+        return dict(self.call("zeus/list_xrefs", {"address": address}))
+
+    def vaddr_to_offset(self, address: int | str) -> int | None:
+        res = self.call("zeus/vaddr_to_offset", {"address": address})
+        return res.get("file_offset")
+
+    def get_comment(self, address: int | str) -> str | None:
+        res = self.call("zeus/get_comment", {"address": address})
+        return res.get("comment")
+
+    def emit_evidence(
+        self, title: str, category: str = "plugin", address: int | str | None = None, details: str = ""
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"title": title, "category": category, "details": details}
+        if address is not None:
+            params["address"] = address
+        return dict(self.call("zeus/emit_evidence", params))
+
+    def emulate_snippet(
+        self, address: int | str, max_steps: int = 64, regs: dict[str, int] | None = None
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"address": address, "max_steps": int(max_steps)}
+        if regs is not None:
+            params["regs"] = regs
+        return dict(self.call("zeus/emulate_snippet", params))
 
     def list_functions(self, limit: int = 128) -> list[dict[str, Any]]:
         return list(self.call("zeus/list_functions", {"limit": limit}).get("functions", []))

@@ -1,0 +1,25 @@
+[plugin]
+name = "c2-config-extractor"
+version = "1.0.0"
+kind = "ipc"
+entry = "plugin.py"
+role = "composite"
+capabilities = ["read_memory", "write_annotations", "render_ui_panel"]
+description = "Extracts C2 URLs, IPv4/port pairs, and single-byte XOR obfuscated URL/host strings from segments"
+author = "Hand of Zeus"
+tags = ["c2", "malware", "xor", "ioc"]
+
+[limits]
+max_fuel = 50000000
+max_memory_bytes = 8388608
+max_output_bytes = 1048576
+max_log_lines = 1024
+max_mutations = 4096
+timeout_ms = 5000
+max_ipc_requests = 512
+
+[signature]
+sha256 = "f3053a328ca7b8d0752d6e865a477e9f4a739800f560ad4c7f1956b6aa99a6c5"
+signer_id = "hoz-official-v1"
+pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
+signature_hex = "50bba84692a374560431b6a2102aa32eeb204b2f7dffcd8f887fbff24fdb17e4072b5f5fd0c4432df13e54013d4f9be205205aa5bae232bc3ccfed78af885ae9"

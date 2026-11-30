@@ -8,11 +8,12 @@
 
 use crate::ScriptMutation;
 use crate::plugin_api::{
-    CustomLoaderImage, PluginCapability, PluginManifest, PluginRunResult, PluginUiPanel,
-    push_bounded_output, query_disasm_json, query_functions_json, query_ssa_json,
+    CustomLoaderImage, PluginCapability, PluginEvidenceItem, PluginManifest, PluginRunResult,
+    PluginUiPanel, push_bounded_output, query_disasm_json, query_functions_json, query_ssa_json,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -20,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zeus_analysis::document::Document;
-use zeus_core::collab::DeobfRule;
+use zeus_core::{collab::DeobfRule, project::Annotation};
 use zeus_ir::deobf::ZirTransform;
 use zeus_types::TypeLibrary;
 
@@ -44,6 +45,27 @@ pub fn run_ipc_plugin_with_env(
     plugin_args: &Value,
     extra_env: &[(&str, &str)],
 ) -> Result<PluginRunResult, String> {
+    let empty = BTreeMap::new();
+    run_ipc_plugin_with_context(
+        command,
+        manifest,
+        document,
+        types,
+        &empty,
+        plugin_args,
+        extra_env,
+    )
+}
+
+pub fn run_ipc_plugin_with_context(
+    command: &[String],
+    manifest: &PluginManifest,
+    document: &Document,
+    types: &TypeLibrary,
+    existing_notes: &BTreeMap<u64, Annotation>,
+    plugin_args: &Value,
+    extra_env: &[(&str, &str)],
+) -> Result<PluginRunResult, String> {
     manifest.validate()?;
     let program = command
         .first()
@@ -61,7 +83,14 @@ pub fn run_ipc_plugin_with_env(
         .spawn()
         .map_err(|e| format!("Failed to spawn plugin '{program}': {e}"))?;
 
-    let outcome = drive_ipc_child(&mut child, manifest, document, types, plugin_args);
+    let outcome = drive_ipc_child(
+        &mut child,
+        manifest,
+        document,
+        types,
+        existing_notes,
+        plugin_args,
+    );
     if outcome.is_err() {
         let _ = child.kill();
     }
@@ -74,6 +103,7 @@ fn drive_ipc_child(
     manifest: &PluginManifest,
     document: &Document,
     types: &TypeLibrary,
+    existing_notes: &BTreeMap<u64, Annotation>,
     plugin_args: &Value,
 ) -> Result<PluginRunResult, String> {
     let mut stdin = child
@@ -239,7 +269,15 @@ fn drive_ipc_child(
             .ok_or("Plugin callback missing method.")?;
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let reply = handle_ipc_callback(method, &params, manifest, document, types, &mut res);
+        let reply = handle_ipc_callback(
+            method,
+            &params,
+            manifest,
+            document,
+            types,
+            existing_notes,
+            &mut res,
+        );
         if !cb_id.is_null() {
             let payload = match reply {
                 Ok(val) => json!({ "jsonrpc": "2.0", "id": cb_id, "result": val }),
@@ -321,6 +359,7 @@ fn handle_ipc_callback(
     manifest: &PluginManifest,
     document: &Document,
     types: &TypeLibrary,
+    existing_notes: &BTreeMap<u64, Annotation>,
     res: &mut PluginRunResult,
 ) -> Result<Value, (i32, String)> {
     match method {
@@ -557,13 +596,19 @@ fn handle_ipc_callback(
         "zeus/get_comment" => {
             require_cap(manifest, PluginCapability::ReadMemory, res)?;
             let va = parse_va_param(params, "address")?;
-            let note = res.mutations.iter().rev().find_map(|m| match m {
+            let live_note = res.mutations.iter().rev().find_map(|m| match m {
                 ScriptMutation::SetComment { address, note } if *address == va => {
                     Some(note.clone())
                 }
                 _ => None,
             });
-            Ok(json!({ "address": format!("0x{va:X}"), "u64": va, "comment": note }))
+            let persisted = existing_notes.get(&va);
+            let note = live_note
+                .or_else(|| persisted.and_then(|a| (!a.note.is_empty()).then(|| a.note.clone())));
+            let label = persisted.and_then(|a| (!a.label.is_empty()).then(|| a.label.clone()));
+            Ok(
+                json!({ "address": format!("0x{va:X}"), "u64": va, "comment": note, "label": label }),
+            )
         }
         "zeus/emit_evidence" => {
             require_cap(manifest, PluginCapability::WriteAnnotations, res)?;
@@ -598,6 +643,12 @@ fn handle_ipc_callback(
             res.mutations.push(ScriptMutation::SetComment {
                 address: va,
                 note: formatted.clone(),
+            });
+            res.evidence_items.push(PluginEvidenceItem {
+                title: title.to_owned(),
+                category: category.to_owned(),
+                address: va,
+                details: details.to_owned(),
             });
             if res.logs.len() < manifest.limits.max_log_lines {
                 res.logs.push(formatted);

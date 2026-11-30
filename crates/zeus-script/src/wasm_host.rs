@@ -391,6 +391,7 @@ impl WasmPluginHost {
             ir_transforms: final_state.ir_transforms,
             loader_images: final_state.loader_images,
             ui_panels: final_state.ui_panels,
+            evidence_items: Vec::new(),
             logs: final_state.logs,
             denied_capabilities: final_state.denied_capabilities,
             fuel_consumed,

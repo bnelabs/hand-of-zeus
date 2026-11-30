@@ -6,7 +6,9 @@ use super::*;
 use eframe::egui::{RichText, ScrollArea, TextEdit};
 use zeus_core::collab::{CrdtLog, MutationKind, SyncClient};
 use zeus_core::evidence_chain::{EvidenceChain, VerificationStatus};
-use zeus_script::{PluginUiPanel, UiTreeNode, UiWidget};
+use zeus_script::{
+    InstalledPluginInfo, PluginRegistry, PluginUiPanel, TrustedKeyRing, UiTreeNode, UiWidget,
+};
 
 impl Zeus {
     pub(super) fn m16_panel_window(&mut self, ctx: &Context) {
@@ -283,6 +285,87 @@ impl Zeus {
                             palette().fg,
                         );
                     }
+
+                    ui.separator();
+                    ui.heading("4. Signed Plugin Registry (P-256)");
+                    ui.horizontal(|ui| {
+                        small(ui, "Registry:");
+                        ui.add(
+                            TextEdit::singleline(&mut self.workstation.plugin_registry_dir)
+                                .desired_width(150.0),
+                        );
+                        small(ui, "Trusted Keys:");
+                        ui.add(
+                            TextEdit::singleline(&mut self.workstation.plugin_trusted_keys_path)
+                                .desired_width(190.0),
+                        );
+                        if ui.button("Refresh & Verify").clicked() {
+                            match load_and_verify_registry(
+                                &self.workstation.plugin_registry_dir,
+                                &self.workstation.plugin_trusted_keys_path,
+                            ) {
+                                Ok(list) => {
+                                    let verified = list.iter().filter(|p| p.verified).count();
+                                    let trusted = list.iter().filter(|p| p.trusted_signer).count();
+                                    self.workstation.plugin_registry_status = Some(format!(
+                                        "{} plugin(s), {} verified, {} trusted-key",
+                                        list.len(),
+                                        verified,
+                                        trusted
+                                    ));
+                                    self.workstation.plugin_registry_entries = list;
+                                }
+                                Err(e) => {
+                                    self.workstation.plugin_registry_status =
+                                        Some(format!("Registry error: {e}"));
+                                }
+                            }
+                        }
+                    });
+                    if let Some(status) = &self.workstation.plugin_registry_status {
+                        small(ui, status);
+                    }
+                    let mut toggle_action: Option<(String, bool)> = None;
+                    for info in &self.workstation.plugin_registry_entries {
+                        ui.horizontal(|ui| {
+                            let badge = format_registry_plugin_badge(info);
+                            let color = if info.verified && info.trusted_signer {
+                                palette().teal
+                            } else if info.verified {
+                                palette().fg
+                            } else {
+                                palette().warm
+                            };
+                            mono(ui, badge, color);
+                            let label = if info.enabled { "Disable" } else { "Enable" };
+                            if ui.button(label).clicked() {
+                                toggle_action = Some((info.name.clone(), !info.enabled));
+                            }
+                        });
+                    }
+                    if let Some((name, enable)) = toggle_action {
+                        match PluginRegistry::open(&self.workstation.plugin_registry_dir)
+                            .and_then(|mut reg| reg.set_enabled(&name, enable))
+                        {
+                            Ok(()) => {
+                                self.workstation.plugin_registry_status = Some(format!(
+                                    "{} plugin '{}'",
+                                    if enable { "Enabled" } else { "Disabled" },
+                                    name
+                                ));
+                                if let Ok(list) = load_and_verify_registry(
+                                    &self.workstation.plugin_registry_dir,
+                                    &self.workstation.plugin_trusted_keys_path,
+                                ) {
+                                    self.workstation.plugin_registry_entries = list;
+                                }
+                            }
+                            Err(e) => {
+                                self.workstation.plugin_registry_status =
+                                    Some(format!("Toggle error: {e}"));
+                            }
+                        }
+                    }
                 });
             });
         self.workstation.show_m16_panel = open;
@@ -370,6 +453,40 @@ pub(crate) fn format_panel_summary(panel: &PluginUiPanel) -> String {
     )
 }
 
+pub(crate) fn load_and_verify_registry(
+    registry_dir: &str,
+    trusted_keys_path: &str,
+) -> Result<Vec<InstalledPluginInfo>, String> {
+    let reg = PluginRegistry::open(registry_dir)?;
+    let trimmed = trusted_keys_path.trim();
+    let ring = if trimmed.is_empty() || !std::path::Path::new(trimmed).exists() {
+        None
+    } else {
+        Some(TrustedKeyRing::load_toml(std::path::Path::new(trimmed))?)
+    };
+    reg.list(None, ring.as_ref())
+}
+
+pub(crate) fn format_registry_plugin_badge(info: &InstalledPluginInfo) -> String {
+    let trust = if info.verified && info.trusted_signer {
+        "TRUSTED"
+    } else if info.verified {
+        "SIGNED"
+    } else {
+        "UNVERIFIED"
+    };
+    let state = if info.enabled { "enabled" } else { "disabled" };
+    format!(
+        "[{} | {}] {} v{} signer={} sha={}…",
+        trust,
+        state,
+        info.name,
+        info.version,
+        info.signer_id,
+        &info.sha256[..info.sha256.len().min(10)]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +552,42 @@ mod tests {
             chain.verify_chain_with_policy("sample_sha", Some(1), Some(&signer.pubkey_hex()), true);
         assert!(rep.valid);
         assert_eq!(rep.verified_signatures, 1);
+    }
+
+    #[test]
+    fn m16_panel_lists_signed_registry_plugins() {
+        let dir = std::env::temp_dir().join(format!(
+            "zeus_ui_reg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pdir = dir.join("demo-plugin");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("plugin.py"), "def run():\n    return 0\n").unwrap();
+        std::fs::write(
+            pdir.join("zeus-plugin.toml"),
+            "name = \"demo-plugin\"\nversion = \"0.1.0\"\nkind = \"ipc\"\nentry = \"plugin.py\"\nrole = \"analyzer\"\ncapabilities = [\"read_disasm\"]\n",
+        )
+        .unwrap();
+        let signer = zeus_script::default_official_signer().unwrap();
+        zeus_script::sign_plugin_dir(&pdir, &signer).unwrap();
+        let ring_path = dir.join("TRUSTED_KEYS.toml");
+        let mut ring = TrustedKeyRing::default();
+        ring.insert("official", signer.pubkey_hex());
+        std::fs::write(&ring_path, ring.render_toml()).unwrap();
+
+        let entries =
+            load_and_verify_registry(dir.to_str().unwrap(), ring_path.to_str().unwrap()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].verified);
+        assert!(entries[0].trusted_signer);
+        assert!(entries[0].enabled);
+        let badge = format_registry_plugin_badge(&entries[0]);
+        assert!(badge.contains("TRUSTED | enabled"));
+        assert!(badge.contains("demo-plugin"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

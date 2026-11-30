@@ -72,6 +72,46 @@ class ReferenceSource:
     address: int
 
 
+@dataclass
+class HighLevelILInstruction:
+    address: int
+    text: str
+    indent: int = 0
+
+    def __str__(self) -> str:
+        return self.text
+
+
+class HighLevelILFunction:
+    """Binary Ninja `HighLevelILFunction` projection backed by `zeus/read_ssa`."""
+
+    def __init__(
+        self,
+        source_function: Function,
+        signature: str,
+        instructions: list[HighLevelILInstruction],
+        zir_before: int = 0,
+        zir_after: int = 0,
+    ) -> None:
+        self.source_function = source_function
+        self.signature = signature
+        self.instructions = instructions
+        self.zir_before = zir_before
+        self.zir_after = zir_after
+
+    def __iter__(self) -> Any:
+        return iter(self.instructions)
+
+    def __len__(self) -> int:
+        return len(self.instructions)
+
+    def __str__(self) -> str:
+        lines = [f"{'  ' * ins.indent}{ins.text}" for ins in self.instructions]
+        if self.signature:
+            return f"// {self.signature}\n" + "\n".join(lines)
+        return "\n".join(lines)
+
+
 class Function:
     """Binary Ninja `Function` projection over a Zeus function."""
 
@@ -108,6 +148,25 @@ class Function:
             if r.function is not None:
                 seen[r.function.start] = r.function
         return list(seen.values())
+
+    @property
+    def hlil(self) -> HighLevelILFunction:
+        ssa = self._bv._client.read_ssa(self.start)
+        insns = [
+            HighLevelILInstruction(
+                address=_to_int(ln.get("address") or self.start),
+                text=str(ln.get("text", "")),
+                indent=int(ln.get("indent", 0)),
+            )
+            for ln in (ssa.get("lines") or [])
+        ]
+        return HighLevelILFunction(
+            source_function=self,
+            signature=str(ssa.get("signature", "")),
+            instructions=insns,
+            zir_before=int(ssa.get("zir_before", 0)),
+            zir_after=int(ssa.get("zir_after", 0)),
+        )
 
     def set_comment_at(self, addr: int, comment: str) -> None:
         self._bv.set_comment_at(addr, comment)
@@ -241,6 +300,29 @@ class BinaryView:
     def read(self, addr: int, length: int) -> bytes:
         return self._client.read_bytes(int(addr), int(length))
 
+    def write(self, addr: int, data: bytes) -> int:
+        ea = int(addr)
+        payload = bytes(data)
+        off = self._client.vaddr_to_offset(ea)
+        if off is None:
+            raise RuntimeError(f"Cannot resolve file offset for address 0x{ea:X}")
+        self._client.apply_patch(off, payload, f"binja_compat.write@0x{ea:X}")
+        return len(payload)
+
+    def get_functions_by_name(self, name: str) -> list[Function]:
+        return [f for f in self.functions if f.name == name]
+
+    def get_strings(self, start: int = 0, length: int | None = None) -> list[StringReference]:
+        end = (int(start) + int(length)) if length is not None else None
+        out = []
+        for s in self.strings:
+            if s.start < int(start):
+                continue
+            if end is not None and s.start >= end:
+                continue
+            out.append(s)
+        return out
+
     def get_function_at(self, addr: int) -> Function | None:
         for f in self.functions:
             if f.start == int(addr):
@@ -319,6 +401,8 @@ def install_modules(client: ZeusPluginClient) -> BinaryView:
     mod.Architecture = Architecture
     mod.StringReference = StringReference
     mod.ReferenceSource = ReferenceSource
+    mod.HighLevelILFunction = HighLevelILFunction
+    mod.HighLevelILInstruction = HighLevelILInstruction
     mod.bv = bv
     sys.modules["binaryninja"] = mod
     return bv

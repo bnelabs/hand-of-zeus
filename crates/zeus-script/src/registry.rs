@@ -4,7 +4,7 @@
 
 use crate::{
     PluginCapability, PluginManifest, PluginResourceLimits, PluginRole, PluginRunResult,
-    ScriptMutation, WasmPluginHost, ZeusScript, ipc_plugin::run_ipc_plugin_with_env,
+    ScriptMutation, WasmPluginHost, ZeusScript, ipc_plugin::run_ipc_plugin_with_context,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -107,6 +107,8 @@ pub struct PluginPackageManifest {
     #[serde(default)]
     pub sha256: String,
     #[serde(default)]
+    pub package_sha256: String,
+    #[serde(default)]
     pub signer_id: String,
     #[serde(default)]
     pub pubkey_hex: String,
@@ -130,6 +132,7 @@ impl Default for PluginPackageManifest {
             interpreter: None,
             interpreter_args: Vec::new(),
             sha256: String::new(),
+            package_sha256: String::new(),
             signer_id: String::new(),
             pubkey_hex: String::new(),
             signature_hex: String::new(),
@@ -144,6 +147,9 @@ impl PluginPackageManifest {
             return Err("Plugin version must not be empty.".into());
         }
         validate_relative_entry(&self.entry)?;
+        if let Some(ref interp) = self.interpreter {
+            validate_interpreter(interp)?;
+        }
         self.to_abi_manifest().validate()
     }
 
@@ -158,17 +164,39 @@ impl PluginPackageManifest {
         }
     }
 
-    pub fn canonical_signing_digest(&self, entry_sha256_hex: &str) -> String {
+    pub fn canonical_signing_digest(
+        &self,
+        entry_sha256_hex: &str,
+        package_sha256_hex: &str,
+    ) -> String {
         let caps: Vec<&'static str> = self.capabilities.iter().map(|c| c.label()).collect();
+        let interp = self.interpreter.as_deref().unwrap_or("").trim();
+        let interp_args = self.interpreter_args.join("\x1f");
         let canonical = format!(
-            "zeus-plugin-v1\nname={}\nversion={}\nkind={}\nentry={}\nrole={}\ncapabilities={}\nsha256={}\n",
+            concat!(
+                "zeus-plugin-v2\n",
+                "name={}\nversion={}\nkind={}\nentry={}\nrole={}\ncapabilities={}\n",
+                "interpreter={}\ninterpreter_args={}\n",
+                "limits={},{},{},{},{},{},{}\n",
+                "sha256={}\npackage_sha256={}\n"
+            ),
             self.name.trim(),
             self.version.trim(),
             self.kind.label(),
             self.entry.trim(),
             role_label(self.role),
             caps.join(","),
+            interp,
+            interp_args,
+            self.limits.max_fuel,
+            self.limits.max_memory_bytes,
+            self.limits.max_output_bytes,
+            self.limits.max_log_lines,
+            self.limits.max_mutations,
+            self.limits.timeout_ms,
+            self.limits.max_ipc_requests,
             entry_sha256_hex.trim().to_ascii_lowercase(),
+            package_sha256_hex.trim().to_ascii_lowercase(),
         );
         sha256_hex(canonical.as_bytes())
     }
@@ -232,6 +260,10 @@ impl PluginPackageManifest {
 
         out.push_str("\n[signature]\n");
         out.push_str(&format!("sha256 = {}\n", toml_quote(&self.sha256)));
+        out.push_str(&format!(
+            "package_sha256 = {}\n",
+            toml_quote(&self.package_sha256)
+        ));
         out.push_str(&format!("signer_id = {}\n", toml_quote(&self.signer_id)));
         out.push_str(&format!("pubkey_hex = {}\n", toml_quote(&self.pubkey_hex)));
         out.push_str(&format!(
@@ -336,6 +368,12 @@ impl PluginPackageManifest {
             m.sha256 = parse_toml_str(v)?.to_ascii_lowercase();
         }
         if let Some(v) = kv
+            .get("signature.package_sha256")
+            .or_else(|| kv.get("package_sha256"))
+        {
+            m.package_sha256 = parse_toml_str(v)?.to_ascii_lowercase();
+        }
+        if let Some(v) = kv
             .get("signature.signer_id")
             .or_else(|| kv.get("signer_id"))
         {
@@ -416,6 +454,8 @@ pub struct PluginVerificationReport {
     pub verified: bool,
     pub entry_path: PathBuf,
     pub entry_sha256: String,
+    pub package_sha256: String,
+    pub package_file_count: usize,
     pub signing_digest: String,
     pub trusted_signer: bool,
 }
@@ -609,6 +649,31 @@ impl PluginRegistry {
         workspace_overrides: Option<&BTreeMap<String, bool>>,
         sdk_dir: Option<&Path>,
     ) -> Result<(PluginRunResult, PluginVerificationReport), String> {
+        let empty = BTreeMap::new();
+        self.run_registered_with_notes(
+            name,
+            document,
+            types,
+            &empty,
+            plugin_args,
+            trusted,
+            workspace_overrides,
+            sdk_dir,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_registered_with_notes(
+        &self,
+        name: &str,
+        document: Arc<Document>,
+        types: Arc<TypeLibrary>,
+        existing_notes: &BTreeMap<u64, zeus_core::project::Annotation>,
+        plugin_args: &Value,
+        trusted: Option<&TrustedKeyRing>,
+        workspace_overrides: Option<&BTreeMap<String, bool>>,
+        sdk_dir: Option<&Path>,
+    ) -> Result<(PluginRunResult, PluginVerificationReport), String> {
         validate_plugin_name(name)?;
         let pdir = self.root.join(name);
         if !pdir.join(PLUGIN_MANIFEST_FILENAME).exists() {
@@ -621,10 +686,11 @@ impl PluginRegistry {
             return Err(format!("Plugin '{name}' is disabled."));
         }
         let report = verify_plugin_dir(&pdir, trusted)?;
-        let res = run_verified_plugin(
+        let res = run_verified_plugin_with_notes(
             &report,
             document,
             types,
+            existing_notes,
             plugin_args,
             sdk_dir,
             Some(&self.root),
@@ -637,6 +703,27 @@ pub fn run_verified_plugin(
     report: &PluginVerificationReport,
     document: Arc<Document>,
     types: Arc<TypeLibrary>,
+    plugin_args: &Value,
+    sdk_dir: Option<&Path>,
+    registry_root: Option<&Path>,
+) -> Result<PluginRunResult, String> {
+    let empty = BTreeMap::new();
+    run_verified_plugin_with_notes(
+        report,
+        document,
+        types,
+        &empty,
+        plugin_args,
+        sdk_dir,
+        registry_root,
+    )
+}
+
+pub fn run_verified_plugin_with_notes(
+    report: &PluginVerificationReport,
+    document: Arc<Document>,
+    types: Arc<TypeLibrary>,
+    existing_notes: &BTreeMap<u64, zeus_core::project::Annotation>,
     plugin_args: &Value,
     sdk_dir: Option<&Path>,
     registry_root: Option<&Path>,
@@ -677,7 +764,15 @@ pub fn run_verified_plugin(
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            run_ipc_plugin_with_env(&cmd, &manifest, &document, &types, plugin_args, &env_refs)
+            run_ipc_plugin_with_context(
+                &cmd,
+                &manifest,
+                &document,
+                &types,
+                existing_notes,
+                plugin_args,
+                &env_refs,
+            )
         }
         PluginKind::Wasm => {
             let bytes = fs::read(&report.entry_path).map_err(|e| {
@@ -779,10 +874,12 @@ pub fn sign_plugin_dir(
         )
     })?;
     let hash_hex = sha256_hex(&entry_bytes);
+    let (pkg_sha, _) = compute_package_tree_sha256(dir)?;
     manifest.sha256 = hash_hex.clone();
+    manifest.package_sha256 = pkg_sha.clone();
     manifest.signer_id = signer.signer_id.clone();
     manifest.pubkey_hex = signer.pubkey_hex();
-    let digest = manifest.canonical_signing_digest(&hash_hex);
+    let digest = manifest.canonical_signing_digest(&hash_hex, &pkg_sha);
     manifest.signature_hex = signer.sign_hex(&digest);
     fs::write(&manifest_path, manifest.render_toml()).map_err(|e| {
         format!(
@@ -818,6 +915,19 @@ pub fn verify_plugin_dir(
             manifest.name, manifest.sha256
         ));
     }
+    let (actual_pkg_sha, pkg_files) = compute_package_tree_sha256(dir)?;
+    if manifest.package_sha256.is_empty() {
+        return Err(format!(
+            "Plugin '{}' is missing signed package_sha256 tree digest.",
+            manifest.name
+        ));
+    }
+    if manifest.package_sha256 != actual_pkg_sha {
+        return Err(format!(
+            "Plugin '{}' package tree SHA-256 mismatch (manifest={}, actual={actual_pkg_sha}).",
+            manifest.name, manifest.package_sha256
+        ));
+    }
     if manifest.pubkey_hex.is_empty() || manifest.signature_hex.is_empty() {
         return Err(format!(
             "Plugin '{}' is missing P-256 signature metadata.",
@@ -836,16 +946,94 @@ pub fn verify_plugin_dir(
         }
         None => false,
     };
-    let digest = manifest.canonical_signing_digest(&actual_sha);
+    let digest = manifest.canonical_signing_digest(&actual_sha, &actual_pkg_sha);
     verify_signature_hex(&manifest.pubkey_hex, &digest, &manifest.signature_hex)?;
     Ok(PluginVerificationReport {
         manifest,
         verified: true,
         entry_path,
         entry_sha256: actual_sha,
+        package_sha256: actual_pkg_sha,
+        package_file_count: pkg_files,
         signing_digest: digest,
         trusted_signer,
     })
+}
+
+fn validate_interpreter(interp: &str) -> Result<(), String> {
+    let t = interp.trim();
+    if t.is_empty() || t.len() > 256 || t.contains("..") {
+        return Err(format!("Invalid plugin interpreter '{interp}'."));
+    }
+    if !t
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'+'))
+    {
+        return Err(format!(
+            "Unsafe character in plugin interpreter '{interp}'."
+        ));
+    }
+    Ok(())
+}
+
+pub fn compute_package_tree_sha256(dir: &Path) -> Result<(String, usize), String> {
+    let canon_root = fs::canonicalize(dir)
+        .map_err(|e| format!("Failed to canonicalize plugin dir '{}': {e}", dir.display()))?;
+    let mut files: Vec<(String, String)> = Vec::new();
+    collect_pkg_hashes(&canon_root, &canon_root, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut listing = String::new();
+    for (rel, digest) in &files {
+        listing.push_str(rel);
+        listing.push(':');
+        listing.push_str(digest);
+        listing.push('\n');
+    }
+    Ok((sha256_hex(listing.as_bytes()), files.len()))
+}
+
+fn collect_pkg_hashes(
+    root: &Path,
+    cur: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    for item in fs::read_dir(cur)
+        .map_err(|e| format!("Failed listing plugin dir '{}': {e}", cur.display()))?
+    {
+        let de = item.map_err(|e| e.to_string())?;
+        let name = de.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with('.') || name_s == "__pycache__" || name_s == PLUGIN_MANIFEST_FILENAME
+        {
+            continue;
+        }
+        let sp = de.path();
+        let meta = fs::symlink_metadata(&sp).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing symlink '{}' inside signed plugin package.",
+                sp.display()
+            ));
+        }
+        let canon = fs::canonicalize(&sp).map_err(|e| e.to_string())?;
+        if !canon.starts_with(root) {
+            return Err(format!("Path escape detected at '{}'.", sp.display()));
+        }
+        if meta.is_dir() {
+            collect_pkg_hashes(root, &canon, out)?;
+        } else if meta.is_file() {
+            let rel = canon
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            let bytes = fs::read(&canon).map_err(|e| e.to_string())?;
+            out.push((rel, sha256_hex(&bytes)));
+        }
+    }
+    Ok(())
 }
 
 fn validate_plugin_name(name: &str) -> Result<(), String> {
@@ -1206,6 +1394,8 @@ pub fn serialize_manifest_json(report: &PluginVerificationReport) -> Value {
         "signer_id": report.manifest.signer_id,
         "pubkey_hex": report.manifest.pubkey_hex,
         "sha256": report.entry_sha256,
+        "package_sha256": report.package_sha256,
+        "package_file_count": report.package_file_count,
         "signing_digest": report.signing_digest,
         "capabilities": report.manifest.capabilities.iter().map(|c| c.label()).collect::<Vec<_>>(),
     })
@@ -1303,12 +1493,13 @@ mod tests {
 
         // Tamper entry file in registry & confirm rejected on run
         let inst_entry = reg_dir.join("test-annot").join("plugin.rhai");
+        let saved_entry = fs::read_to_string(&inst_entry).unwrap();
         fs::write(&inst_entry, "set_comment(0x1000, \"evil\"); 99").unwrap();
         let err = reg
             .run_registered(
                 "test-annot",
-                doc,
-                types,
+                Arc::clone(&doc),
+                Arc::clone(&types),
                 &json!({}),
                 Some(&trusted),
                 None,
@@ -1316,8 +1507,51 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("SHA-256 mismatch"), "{err}");
+        fs::write(&inst_entry, &saved_entry).unwrap();
 
-        // Reject path traversal
+        // Inject extra sibling file -> package_sha256 mismatch rejected
+        let extra = reg_dir.join("test-annot").join("injected.txt");
+        fs::write(&extra, "evil sidecar").unwrap();
+        let pkg_err = reg
+            .run_registered(
+                "test-annot",
+                Arc::clone(&doc),
+                Arc::clone(&types),
+                &json!({}),
+                Some(&trusted),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            pkg_err.contains("package tree SHA-256 mismatch"),
+            "{pkg_err}"
+        );
+        fs::remove_file(&extra).unwrap();
+
+        // Mutate limits.timeout_ms & interpreter without re-signing -> P-256 sig rejected
+        let man_path = reg_dir.join("test-annot").join(PLUGIN_MANIFEST_FILENAME);
+        let orig_man = fs::read_to_string(&man_path).unwrap();
+        fs::write(
+            &man_path,
+            orig_man.replace("timeout_ms = 5000", "timeout_ms = 59000"),
+        )
+        .unwrap();
+        assert!(verify_plugin_dir(&reg_dir.join("test-annot"), Some(&trusted)).is_err());
+        fs::write(
+            &man_path,
+            orig_man.replace("[limits]", "interpreter = \"sh\"\n\n[limits]"),
+        )
+        .unwrap();
+        assert!(verify_plugin_dir(&reg_dir.join("test-annot"), Some(&trusted)).is_err());
+
+        // Reject unsafe interpreter & path traversal
+        let bad_interp = PluginPackageManifest {
+            name: "bad2".to_owned(),
+            interpreter: Some("sh -c".to_owned()),
+            ..PluginPackageManifest::default()
+        };
+        assert!(bad_interp.validate().is_err());
         let bad = PluginPackageManifest {
             name: "bad".to_owned(),
             entry: "../escape.py".to_owned(),

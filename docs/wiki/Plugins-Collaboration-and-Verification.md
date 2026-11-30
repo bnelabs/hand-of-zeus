@@ -10,8 +10,8 @@ Hand of Zeus supports three capability-gated extensibility tiers (all persisted 
 |---|---|---|
 | **Embedded Rhai** (`zeus_script` / UI Console) | Rapid interactive triage scripts | Stateful `ScriptMutation` (`rename`, `set_comment`, `set_bookmark`, `patch_bytes`, `patch_asm`, `define_types`, `create_function`) + bounded operation count |
 | **WebAssembly (`wasmi` / `.wat` / `.wasm`)** (`zeus_plugin run_wasm`) | Deterministic custom analyzers, decoders & custom binary loaders (`register_loader`) | Fuel-metered + memory-capped (`max_fuel`, `max_memory_bytes`, `max_output_bytes`) with explicit capability ACL (`read_memory`, `read_disasm`, `read_ssa`, `write_annotations`, `write_patches`, `register_loader`, `deobfuscate_ir`, `render_ui_panel`) |
-| **Out-of-Process JSON-RPC IPC** (`zeus_plugin run_ipc`) | External Python/Z3/ML analyzers, compatibility bridges & declarative UI panels (`sdk/python`, `sdk/rust`) | Subprocess timeout guard + strict JSON-RPC ABI (`abi_version`, `role`, `capabilities`), expanded hostcalls (`get_binary_info`, `list_segments`, `list_strings`, `list_symbols`, `list_xrefs`, `vaddr_to_offset`, `get_comment`, `emit_evidence`, `emulate_snippet`), **`ida_compat.py`** (IDAPython) & **`binja_compat.py`** (Binary Ninja) shims |
-| **P-256 Signed Plugin Registry** (`zeus plugin`, `zeus_plugin registry_*`) | Installable & signed first-party/third-party plugins (`plugins/`, `plugins/TRUSTED_KEYS.toml`) | Pure-Rust `zeus-plugin.toml` (`registry.rs` `#![forbid(unsafe_code)]`), SHA-256 payload + ECDSA P-256 canonical manifest verification on install & run, path-traversal block, `.zeusdb` enable/disable persistence, **11 signed first-party plugins** (`capa-attck`, `crypto-hunter`, `go-rust-meta`, `syscall-annotator`, `coverage-import`, `vtable-rebuilder`, `anti-debug-hunter`, `gadget-finder`, `c2-config-extractor`, `sigpack-bridge`, `quick-export`) |
+| **Out-of-Process JSON-RPC IPC** (`zeus_plugin run_ipc`) | External Python/Z3/ML analyzers, compatibility bridges & declarative UI panels (`sdk/python`, `sdk/rust`) | Subprocess timeout guard + strict JSON-RPC ABI (`abi_version`, `role`, `capabilities`), expanded hostcalls (`get_binary_info`, `list_segments`, `list_strings`, `list_symbols`, `list_xrefs`, `vaddr_to_offset`, persisted `.zeusdb` `get_comment`, `emit_evidence` -> `EvidenceChain`, `emulate_snippet`), **`ida_compat.py`** (IDAPython + `ida_hexrays` / `patch_bytes`) & **`binja_compat.py`** (Binary Ninja `Function.hlil` / `BinaryView.write`) shims |
+| **P-256 Signed Plugin Registry** (`zeus plugin`, `zeus_plugin registry_*`) | Installable & signed first-party/third-party plugins (`plugins/`, `plugins/TRUSTED_KEYS.toml`, Desktop UI Inspector) | Pure-Rust `zeus-plugin-v2` `zeus-plugin.toml` (`registry.rs` `#![forbid(unsafe_code)]`), recursive `package_sha256` tree + `[limits]`/`interpreter`/`capabilities` ECDSA P-256 verification on install, verify & run, path-traversal & interpreter validation, `.zeusdb` enable/disable persistence, **11 signed first-party plugins** (`capa-attck`, `crypto-hunter`, `go-rust-meta`, `syscall-annotator`, `coverage-import`, `vtable-rebuilder`, `anti-debug-hunter`, `gadget-finder`, `c2-config-extractor`, `sigpack-bridge`, `quick-export`) |
 
 ---
 
@@ -33,7 +33,7 @@ Hand of Zeus supports three capability-gated extensibility tiers (all persisted 
 
 ---
 
-## 4. Verification Matrix (`68` Host Suites Across `M10`–`N7`)
+## 4. Verification Matrix (`69` Host Suites Across `M10`–`N7.5`)
 
 All suites compile real C, C++, Objective-C, Swift, Rust, Android, .NET, NativeAOT, WebAssembly, or RISC-V/PowerPC/ARM/Thumb targets or query live OS caches inside isolated temporary directories:
 
@@ -54,6 +54,7 @@ All suites compile real C, C++, Objective-C, Swift, Rust, Android, .NET, NativeA
 | **N5.5** | `4` | Computed-goto threaded VM (`sites=15`, `vcfg_blocks=3`), IR exception-handler inlining + RDTSC/CNTVCT/TF anti-debug virt, permutation-poly MBA + auto `.rodata` S-box (`auto_sboxes=2`), XOR IAT thunks + Win64 `UNWIND_INFO` + `.reloc2` (`17.5 MiB < 512 MiB` RSS) | [N5_5_COMPARISON.md](../N5_5_COMPARISON.md) |
 | **N6** | `4` | `x86_64` JIT basic-block stalker + Rosetta 2 `@stalk_ttd`, disk-backed LZ4 `redb` 2M-step streaming TTD + `taint_backslice` (`26.0 MiB` Peak RSS), live ObjC/Swift/C templates + `.dSYM`/`.build-id` symbolication, live `zeus-stub` + 3-OS CI matrix | [N6_COMPARISON.md](../N6_COMPARISON.md) |
 | **N7** | `4` | P-256 + SHA-256 signed plugin registry (`zeus plugin`, `registry_*`), tamper/forged/untrusted/disabled/traversal/cap/timeout rejection + `.zeusdb` persistence, 11 signed first-party plugins, unmodified IDAPython (`ida_compat.py`) + Binary Ninja (`binja_compat.py`) shims (`17.6 MiB` Peak RSS) | [N7_COMPARISON.md](../N7_COMPARISON.md) |
+| **N7.5** | `1` | `zeus-plugin-v2` full-package tree + `[limits]`/`interpreter` P-256 signing, persisted `.zeusdb` `get_comment` + `EvidenceChain` integration, `ida_hexrays`/`patch_bytes` & `BinaryView.hlil`/`write` shims, `zeus_ttd action="register_history"`, `zeus-stub` `mode: "native"`, Desktop UI Signed Plugin Registry panel (`16.5 MiB` Peak RSS) | [N7_5_COMPARISON.md](../N7_5_COMPARISON.md) |
 
 ---
 

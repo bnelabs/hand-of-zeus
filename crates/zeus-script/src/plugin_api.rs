@@ -258,6 +258,15 @@ fn default_loader_format() -> String {
     "CustomPlugin".into()
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PluginEvidenceItem {
+    pub title: String,
+    pub category: String,
+    pub address: u64,
+    #[serde(default)]
+    pub details: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PluginRunResult {
     pub plugin_name: String,
@@ -270,6 +279,8 @@ pub struct PluginRunResult {
     pub ir_transforms: Vec<ZirTransform>,
     pub loader_images: Vec<CustomLoaderImage>,
     pub ui_panels: Vec<PluginUiPanel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_items: Vec<PluginEvidenceItem>,
     pub logs: Vec<String>,
     pub denied_capabilities: Vec<String>,
     pub fuel_consumed: u64,

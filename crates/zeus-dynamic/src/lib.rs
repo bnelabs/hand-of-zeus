@@ -78,12 +78,12 @@ pub use trace::{
 };
 pub use ttd::{
     ETMV4_ASYNC_PATTERN, Etmv4Packet, HZTT_MAGIC, PT_PSB_PATTERN, PerfAuxChunk, PerfDataAux,
-    PerfMmapRecord, PerfSidebandEvent, PtPacket, StreamingTtdSession, SymbolicatedFrame,
-    SymbolicationConfig, TaintBacksliceResult, TaintSliceStep, TimeTravelSession, TtdMemRead,
-    TtdMemWrite, TtdStepEvent, TtdTrace, WatchHistoryHit, build_synthetic_perf_data,
-    build_synthetic_perf_data_multicpu, decode_coresight_etmv4, decode_intel_pt,
-    encode_etmv4_sample, encode_intel_pt_sample, parse_perf_data_aux, reconstruct_etmv4_trace,
-    reconstruct_etmv4_trace_with_analysis, reconstruct_pt_trace,
+    PerfMmapRecord, PerfSidebandEvent, PtPacket, RegisterHistoryEntry, StreamingTtdSession,
+    SymbolicatedFrame, SymbolicationConfig, TaintBacksliceResult, TaintSliceStep,
+    TimeTravelSession, TtdMemRead, TtdMemWrite, TtdStepEvent, TtdTrace, WatchHistoryHit,
+    build_synthetic_perf_data, build_synthetic_perf_data_multicpu, decode_coresight_etmv4,
+    decode_intel_pt, encode_etmv4_sample, encode_intel_pt_sample, parse_perf_data_aux,
+    reconstruct_etmv4_trace, reconstruct_etmv4_trace_with_analysis, reconstruct_pt_trace,
     stream_generate_synthetic_workload, stream_ingest_ttd_trace, symbolicate_addresses,
 };
 pub use unpack::{

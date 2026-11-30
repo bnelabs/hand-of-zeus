@@ -8,9 +8,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Workspace Crates](https://img.shields.io/badge/workspace-16%20crates-2ea44f.svg)](Cargo.toml)
 [![MCP Server](https://img.shields.io/badge/MCP%20tools-38%20agent--ready-6f42c1.svg)](docs/wiki/MCP-and-AI-Agents.md)
-[![Host Suites](https://img.shields.io/badge/verified%20suites-68%20%2F%2068-brightgreen.svg)](docs/N7_COMPARISON.md)
+[![Host Suites](https://img.shields.io/badge/verified%20suites-69%20%2F%2069-brightgreen.svg)](docs/N7_5_COMPARISON.md)
 
-[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N7 Benchmarks](docs/N7_COMPARISON.md)
+[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N7.5 Benchmarks](docs/N7_5_COMPARISON.md)
 
 </div>
 
@@ -135,9 +135,9 @@ YRX_REGENERATE_MODULES_RS=false cargo build --release -p zeus \
 
 ## Verification & Engineering Reports
 
-Hand of Zeus is verified across **68 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, the live macOS `dyld_shared_cache`, and signed first-party + IDAPython/Binary Ninja plugins:
+Hand of Zeus is verified across **69 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, the live macOS `dyld_shared_cache`, and signed first-party + IDAPython/Binary Ninja plugins:
 
-- Latest Milestone: **[Phase N7 Evaluation (Signed Plugin Ecosystem, Compat Shims & First-Party Plugins)](docs/N7_COMPARISON.md)** — `68` cumulative host suites (`4 / 4` Phase N7 suites passing at `17.6 MiB < 256 MiB` Peak RSS: ECDSA P-256 + SHA-256 `zeus-plugin.toml` registry with `.zeusdb` enable/disable persistence, expanded capability-gated IPC hostcalls, `ida_compat.py` + `binja_compat.py` bridges, and 11 signed first-party plugins in `plugins/`).
+- Latest Milestone: **[Phase N7.5 Hardening & Ecosystem Polish](docs/N7_5_COMPARISON.md)** — `69` cumulative host suites (`5 / 5` Phase N7/N7.5 suites passing at `16.5–17.6 MiB < 256 MiB` Peak RSS: `zeus-plugin-v2` full-package tree + limits/interpreter ECDSA P-256 signing, persisted `.zeusdb` `get_comment` + `EvidenceChain` plugin recording, `ida_hexrays`/`patch_bytes` & `BinaryView.hlil`/`write` shims, `zeus_ttd action="register_history"`, native `zeus-stub` `mode: "native"`, and Desktop UI Signed Plugin Registry panel).
 - Full Milestone History:
-  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md) · [N7](docs/N7_COMPARISON.md)
+  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md) · [N7](docs/N7_COMPARISON.md) · [N7.5](docs/N7_5_COMPARISON.md)
 - Dependencies & Attribution: [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) (`MIT`)

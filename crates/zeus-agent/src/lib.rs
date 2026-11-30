@@ -1421,7 +1421,8 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                     "decode_pt", "decode_coresight", "decode_perf_data", "from_probe_ring", "hv_run",
                     "load", "stream_ingest", "stream_open", "step", "reverse_step", "continue",
                     "reverse_continue", "seek", "watch_history", "reverse_watchpoint",
-                    "taint_backslice", "symbolicate", "query_state", "hypervisor_qmp", "kdnet_probe"
+                    "register_history", "taint_backslice", "symbolicate", "query_state",
+                    "hypervisor_qmp", "kdnet_probe"
                 ]},
                 "path": {"type": "string"},
                 "db_path": {"type": "string"},
@@ -1442,6 +1443,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "steps": {"type": "integer", "minimum": 1},
                 "stream": {"type": "boolean"},
                 "target_reg": {"type": "string"},
+                "register": {"type": "string"},
                 "max_hops": {"type": "integer", "minimum": 1, "maximum": 512},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 256},
                 "breakpoints": {"type": "array", "items": {"type": "string"}},

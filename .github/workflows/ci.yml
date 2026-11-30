@@ -48,17 +48,30 @@ jobs:
       - name: Build release headless binaries
         run: cargo build --release -p zeus --bin zeus-headless --bin zeus-stub --bin zeus-sync --no-default-features -j 2
 
-      - name: Verify live probe & streaming TTD smoke (Unix)
+      - name: Verify live probe, streaming TTD, and signed plugin registry smoke (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           python3 -B benchmarks/n6/verify_n6_streaming_2m_ttd.py target/release/zeus-headless --steps 200000
           python3 -B benchmarks/n6/verify_n6_cross_os_ci_audit.py target/release/zeus-headless
+          for p in plugins/*; do
+            if [ -d "$p" ] && [ -f "$p/zeus-plugin.toml" ]; then
+              target/release/zeus-headless plugin verify "$p" --trusted-keys plugins/TRUSTED_KEYS.toml
+            fi
+          done
+          python3 -B benchmarks/n7/verify_n7_registry_security.py target/release/zeus-headless
 
-      - name: Verify live zeus-stub & streaming TTD smoke (Windows)
+      - name: Verify live zeus-stub, streaming TTD, and signed plugin registry smoke (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           python -B benchmarks/n6/verify_n6_streaming_2m_ttd.py target/release/zeus-headless.exe --steps 200000
           python -B benchmarks/n6/verify_n6_cross_os_ci_audit.py target/release/zeus-headless.exe
+          Get-ChildItem -Directory plugins | ForEach-Object {
+            if (Test-Path (Join-Path $_.FullName "zeus-plugin.toml")) {
+              & target/release/zeus-headless.exe plugin verify $_.FullName --trusted-keys plugins/TRUSTED_KEYS.toml
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          python -B benchmarks/n7/verify_n7_registry_security.py target/release/zeus-headless.exe

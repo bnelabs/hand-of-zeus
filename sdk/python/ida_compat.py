@@ -2,7 +2,7 @@
 """IDAPython compatibility shim for Hand of Zeus IPC plugins.
 
 Provides `idc`, `idaapi`, `idautils`, `ida_bytes`, `ida_funcs`, `ida_name`,
-`ida_segment`, `ida_xref`, and `ida_ua` backed by `zeus_plugin_sdk.ZeusPluginClient`.
+`ida_segment`, `ida_xref`, `ida_ua`, and `ida_hexrays` backed by `zeus_plugin_sdk.ZeusPluginClient`.
 """
 
 from __future__ import annotations
@@ -71,6 +71,27 @@ class _StringItem:
 
     def __str__(self) -> str:
         return self._value
+
+
+@dataclass
+class _PseudocodeLine:
+    line: str
+
+
+@dataclass
+class cfunc_t:
+    entry_ea: int
+    signature: str
+    lines: list[str]
+    zir_before: int = 0
+    zir_after: int = 0
+
+    def __str__(self) -> str:
+        header = f"// {self.signature}\n" if self.signature else ""
+        return header + "\n".join(self.lines)
+
+    def get_pseudocode(self) -> list[_PseudocodeLine]:
+        return [_PseudocodeLine(line=ln) for ln in self.lines]
 
 
 class _InfStructure:
@@ -173,6 +194,18 @@ class IdaCompatBridge:
             raw = raw.split(b"\x00", 1)[0]
         return raw if raw else None
 
+    def patch_bytes(self, ea: int, data: bytes) -> bool:
+        addr = _to_int(ea)
+        off = self.client.vaddr_to_offset(addr)
+        if off is None:
+            raise RuntimeError(f"Cannot resolve file offset for address 0x{addr:X}")
+        self.client.apply_patch(off, bytes(data), f"ida_compat.patch_bytes@0x{addr:X}")
+        self._disasm_cache.clear()
+        return True
+
+    def patch_byte(self, ea: int, value: int) -> bool:
+        return self.patch_bytes(ea, bytes([int(value) & 0xFF]))
+
     # --- Functions ---
     def get_func(self, ea: int) -> _FuncInfo | None:
         addr = _to_int(ea)
@@ -256,6 +289,51 @@ class IdaCompatBridge:
 
     def SegName(self, ea: int) -> str:
         return self.get_segm_name(ea)
+
+    def get_segm_qty(self) -> int:
+        return len(self._segs())
+
+    def getnseg(self, idx: int) -> _SegmentInfo | None:
+        segs = self._segs()
+        i = int(idx)
+        return segs[i] if 0 <= i < len(segs) else None
+
+    def get_func_off_str(self, ea: int) -> str:
+        addr = _to_int(ea)
+        f = self.get_func(addr)
+        if not f:
+            return f"0x{addr:X}"
+        nm = self._name_cache.get(f.start_ea, f.name) or f"sub_{f.start_ea:X}"
+        off = addr - f.start_ea
+        return f"{nm}+0x{off:X}" if off else nm
+
+    def get_entry_qty(self) -> int:
+        return 1 if self._info().get("entry_u64") is not None else 0
+
+    def get_entry_ordinal(self, idx: int) -> int:
+        return 0 if int(idx) == 0 and self.get_entry_qty() > 0 else BADADDR
+
+    def get_entry(self, ordinal: int) -> int:
+        if int(ordinal) == 0 and self.get_entry_qty() > 0:
+            return _to_int(self._info().get("entry_u64"))
+        return BADADDR
+
+    def decompile(self, ea: int) -> cfunc_t:
+        f = self.get_func(ea)
+        target = f.start_ea if f else _to_int(ea)
+        ssa = self.client.read_ssa(target)
+        raw_lines = ssa.get("lines") or []
+        lines = [
+            ("  " * int(ln.get("indent", 0))) + str(ln.get("text", ""))
+            for ln in raw_lines
+        ]
+        return cfunc_t(
+            entry_ea=_to_int(ssa.get("address") or target),
+            signature=str(ssa.get("signature", "")),
+            lines=lines,
+            zir_before=int(ssa.get("zir_before", 0)),
+            zir_after=int(ssa.get("zir_after", 0)),
+        )
 
     # --- Names & Comments ---
     def Names(self) -> list[tuple[int, str]]:
@@ -427,7 +505,7 @@ class IdaCompatBridge:
 
 def install_modules(client: ZeusPluginClient) -> IdaCompatBridge:
     """Populate `idc`, `idaapi`, `idautils`, `ida_bytes`, `ida_funcs`,
-    `ida_name`, `ida_segment`, `ida_xref`, and `ida_ua` in `sys.modules`."""
+    `ida_name`, `ida_segment`, `ida_xref`, `ida_ua`, and `ida_hexrays` in `sys.modules`."""
     bridge = IdaCompatBridge(client)
 
     common = {
@@ -452,6 +530,8 @@ def install_modules(client: ZeusPluginClient) -> IdaCompatBridge:
         "get_wide_dword",
         "get_qword",
         "get_strlit_contents",
+        "patch_bytes",
+        "patch_byte",
         "get_func",
         "get_func_name",
         "get_func_attr",
@@ -466,6 +546,12 @@ def install_modules(client: ZeusPluginClient) -> IdaCompatBridge:
         "SegStart",
         "SegEnd",
         "SegName",
+        "get_segm_qty",
+        "getnseg",
+        "get_func_off_str",
+        "get_entry_qty",
+        "get_entry_ordinal",
+        "get_entry",
         "Names",
         "get_name",
         "get_name_ea_simple",
@@ -509,4 +595,12 @@ def install_modules(client: ZeusPluginClient) -> IdaCompatBridge:
         for fn in exports:
             setattr(mod, fn, getattr(bridge, fn))
         sys.modules[mname] = mod
+
+    hexrays = types.ModuleType("ida_hexrays")
+    hexrays.BADADDR = BADADDR
+    hexrays.cfunc_t = cfunc_t
+    hexrays.HexraysError = RuntimeError
+    hexrays.init_hexrays_plugin = lambda: True
+    hexrays.decompile = bridge.decompile
+    sys.modules["ida_hexrays"] = hexrays
     return bridge

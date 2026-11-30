@@ -1475,6 +1475,15 @@ pub struct WatchHistoryHit {
     pub new_bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterHistoryEntry {
+    pub seq: u64,
+    pub pc: u64,
+    pub reg: String,
+    pub old_value: u64,
+    pub new_value: u64,
+}
+
 /// Deterministic Time-Travel Debugging session supporting forward/reverse step, continue,
 /// register/memory queries at any sequence point, and reverse watchpoint search.
 #[derive(Clone, Debug)]
@@ -1650,6 +1659,30 @@ impl TimeTravelSession {
         } else {
             Ok(None)
         }
+    }
+
+    /// Return up to `limit` mutations to register `reg` (case-insensitive) across the timeline.
+    pub fn register_history(&self, reg: &str, limit: usize) -> Vec<RegisterHistoryEntry> {
+        let norm = reg.trim().to_ascii_lowercase();
+        let max_hits = limit.clamp(1, 512);
+        let mut out = Vec::new();
+        for ev in &self.trace.events {
+            for (name, &(old_v, new_v)) in &ev.reg_deltas {
+                if name.eq_ignore_ascii_case(&norm) {
+                    out.push(RegisterHistoryEntry {
+                        seq: ev.seq,
+                        pc: ev.pc,
+                        reg: name.clone(),
+                        old_value: old_v,
+                        new_value: new_v,
+                    });
+                    if out.len() >= max_hits {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn taint_backslice(
@@ -2172,6 +2205,51 @@ impl StreamingTtdSession {
             }
         }
         Ok(tracker.finish(target_seq, target_reg, target_addr.map(|(a, _)| a)))
+    }
+
+    pub fn register_history(
+        &self,
+        reg: &str,
+        limit: usize,
+    ) -> Result<Vec<RegisterHistoryEntry>, String> {
+        let norm = reg.trim().to_ascii_lowercase();
+        let max_hits = limit.clamp(1, 512);
+        let reg_names = &self.store.meta().reg_names;
+        let target_rids: Vec<u16> = reg_names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.eq_ignore_ascii_case(&norm).then_some(i as u16))
+            .collect();
+        if target_rids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let total = self.store.meta().total_steps;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let csz = self.store.meta().chunk_size.max(1);
+        let num_chunks = total.div_ceil(csz);
+        let mut out = Vec::new();
+        for cid in 0..num_chunks {
+            let chunk = self.store.read_chunk(cid)?;
+            for step in chunk {
+                for &(rid, old_v, new_v) in &step.reg_deltas {
+                    if target_rids.contains(&rid) {
+                        out.push(RegisterHistoryEntry {
+                            seq: step.seq,
+                            pc: step.pc,
+                            reg: reg_names[rid as usize].clone(),
+                            old_value: old_v,
+                            new_value: new_v,
+                        });
+                        if out.len() >= max_hits {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -2762,6 +2840,10 @@ mod tests {
         ];
         let ttd = TtdTrace::from_probe_events(&probe_events, Architecture::Arm64, "probe-ttd");
         let mut sess = TimeTravelSession::new(ttd);
+        let x0_hist = sess.register_history("x0", 16);
+        assert_eq!(x0_hist.len(), 2);
+        assert_eq!(x0_hist[0].new_value, 11);
+        assert_eq!(x0_hist[1].new_value, 99);
         assert_eq!(sess.continue_forward(&[]), 2);
         assert_eq!(sess.registers().get("x0").copied(), Some(99));
         sess.reverse_step().unwrap();
@@ -2834,6 +2916,14 @@ mod tests {
             .unwrap();
         assert_eq!(slice.steps.len(), 3);
         assert!(slice.root_sources.iter().any(|s| s == "0x700000"));
+
+        let rax_hist = sess.register_history("RAX", 8).unwrap();
+        assert_eq!(rax_hist.len(), 8);
+        assert_eq!(rax_hist[0].seq, 0);
+        assert_eq!(rax_hist[0].new_value, 1);
+        assert_eq!(rax_hist[7].seq, 7);
+        let rcx_hist = sess.register_history("rcx", 16).unwrap();
+        assert!(!rcx_hist.is_empty());
 
         let mut an = Analysis::analyze(
             std::sync::Arc::from(&[0xC3u8; 16][..]),

@@ -20,6 +20,7 @@ max_ipc_requests = 512
 
 [signature]
 sha256 = "6068d1c134a1f282f0cf2d5076b6d59efa8435c206fb461cdbebb46baa67e720"
+package_sha256 = "ebfea5b155b7c818849b81a5100b3a8dff7b247515446dfcc8a6278980bce780"
 signer_id = "hoz-official-v1"
 pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
-signature_hex = "310ecceb6836b096f72875bf36a3a7b86caa56fda53ee3548ef9f32c0d0dea876321852803282db011a878728f0bce43d91eb160c5b087b85a8363aaeca31f28"
+signature_hex = "cb909eba897a9fff0d344c1ef24e5961543f9d39d9fceb3fceb06a444d9f0fbdb80665b5d17b8bbe208e148a796872bac12d391f9c5c6539c391d7da0fdf4a69"

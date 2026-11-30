@@ -81,6 +81,11 @@ pub(super) struct WorkstationState {
     pub collab_peers: Vec<zeus_core::collab::PeerPresence>,
     pub plugin_panels: Vec<zeus_script::PluginUiPanel>,
     pub evidence_chain: Option<zeus_core::evidence_chain::EvidenceChain>,
+    // N7.5: Signed Plugin Registry Inspector
+    pub plugin_registry_dir: String,
+    pub plugin_trusted_keys_path: String,
+    pub plugin_registry_entries: Vec<zeus_script::InstalledPluginInfo>,
+    pub plugin_registry_status: Option<String>,
 }
 
 impl Default for WorkstationState {
@@ -149,6 +154,10 @@ impl Default for WorkstationState {
             collab_peers: Vec::new(),
             plugin_panels: Vec::new(),
             evidence_chain: None,
+            plugin_registry_dir: "plugins".into(),
+            plugin_trusted_keys_path: "plugins/TRUSTED_KEYS.toml".into(),
+            plugin_registry_entries: Vec::new(),
+            plugin_registry_status: None,
         }
     }
 }

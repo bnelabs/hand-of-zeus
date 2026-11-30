@@ -21,6 +21,7 @@ use zeus_arch::encode::{assemble_line, nop_sled};
 use zeus_core::{
     arch::{Architecture, Layout},
     collab::{CrdtLog, CrdtOp, DeobfRule, MutationKind, ProjectedState, SyncClient, git_merge3},
+    evidence_chain::{EvidenceChain, ExperimentBounds, NewEvidenceRecord, VerificationStatus},
     memory::AddressSpace,
     patch::PatchLayer,
     project::Annotation,
@@ -59,7 +60,7 @@ use zeus_script::{
     DEFAULT_FUEL, PluginCapability, PluginManifest, PluginRegistry, PluginResourceLimits,
     PluginRole, PluginRunResult, ScriptMutation, TrustedKeyRing, WasmPlugin, WasmPluginHost,
     ZEUS_PLUGIN_ABI_VERSION, ZeusScript, build_analysis_from_loader_image, default_official_signer,
-    run_ipc_decryptor, run_ipc_plugin_with_env, run_wasm_decryptor, serialize_manifest_json,
+    run_ipc_decryptor, run_ipc_plugin_with_context, run_wasm_decryptor, serialize_manifest_json,
     sign_plugin_dir, verify_plugin_dir,
 };
 use zeus_types::pack::{self, PackTarget};
@@ -6352,6 +6353,8 @@ pub(crate) struct TtdArgs {
     #[serde(default)]
     pub target_reg: Option<String>,
     #[serde(default)]
+    pub register: Option<String>,
+    #[serde(default)]
     pub max_hops: Option<usize>,
     #[serde(default)]
     pub limit: Option<usize>,
@@ -6842,7 +6845,7 @@ pub(crate) fn run_ttd(
             }))
         }
         "step" | "reverse_step" | "continue" | "reverse_continue" | "seek" | "query_state"
-        | "watch_history" => {
+        | "watch_history" | "register_history" => {
             if (args.stream.unwrap_or(false) || ttd_session.is_none())
                 && let Some(ss) = streaming_ttd.as_mut()
             {
@@ -6874,10 +6877,26 @@ pub(crate) fn run_ttd(
                             "hits": hits,
                         }));
                     }
+                    "register_history" => {
+                        let reg = args
+                            .register
+                            .as_deref()
+                            .or(args.target_reg.as_deref())
+                            .ok_or("Provide `register` for action='register_history'.")?;
+                        let limit = args.limit.unwrap_or(64).clamp(1, 512);
+                        let entries = ss.register_history(reg, limit)?;
+                        return Ok(json!({
+                            "action": "register_history",
+                            "streaming": true,
+                            "register": reg,
+                            "entries_count": entries.len(),
+                            "entries": entries,
+                        }));
+                    }
                     "query_state" => {}
                     other => {
                         return Err(format!(
-                            "Action '{other}' is only supported for in-memory bounded TTD sessions; use 'seek', 'step', 'reverse_step', 'watch_history', 'reverse_watchpoint', or 'taint_backslice' for streaming TTD."
+                            "Action '{other}' is only supported for in-memory bounded TTD sessions; use 'seek', 'step', 'reverse_step', 'watch_history', 'register_history', 'reverse_watchpoint', or 'taint_backslice' for streaming TTD."
                         ));
                     }
                 }
@@ -6948,6 +6967,22 @@ pub(crate) fn run_ttd(
                         "address": format!("0x{va:X}"),
                         "hits_count": hits.len(),
                         "hits": hits,
+                    }));
+                }
+                "register_history" => {
+                    let reg = args
+                        .register
+                        .as_deref()
+                        .or(args.target_reg.as_deref())
+                        .ok_or("Provide `register` for action='register_history'.")?;
+                    let limit = args.limit.unwrap_or(64).clamp(1, 512);
+                    let entries = sess.register_history(reg, limit);
+                    return Ok(json!({
+                        "action": "register_history",
+                        "streaming": false,
+                        "register": reg,
+                        "entries_count": entries.len(),
+                        "entries": entries,
                     }));
                 }
                 _ => {}
@@ -7187,7 +7222,7 @@ pub(crate) fn run_ttd(
             }))
         }
         other => Err(format!(
-            "Unknown zeus_ttd action '{other}'. Use 'decode_pt', 'decode_coresight', 'decode_perf_data', 'from_probe_ring', 'hv_run', 'load', 'stream_ingest', 'stream_open', 'step', 'reverse_step', 'continue', 'reverse_continue', 'seek', 'watch_history', 'reverse_watchpoint', 'taint_backslice', 'symbolicate', 'query_state', 'hypervisor_qmp', or 'kdnet_probe'."
+            "Unknown zeus_ttd action '{other}'. Use 'decode_pt', 'decode_coresight', 'decode_perf_data', 'from_probe_ring', 'hv_run', 'load', 'stream_ingest', 'stream_open', 'step', 'reverse_step', 'continue', 'reverse_continue', 'seek', 'watch_history', 'reverse_watchpoint', 'register_history', 'taint_backslice', 'symbolicate', 'query_state', 'hypervisor_qmp', or 'kdnet_probe'."
         )),
     }
 }
@@ -7837,11 +7872,12 @@ pub(crate) fn run_plugin(ctx: PluginContext<'_>, args: PluginArgs) -> ToolResult
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            let result = run_ipc_plugin_with_env(
+            let result = run_ipc_plugin_with_context(
                 &args.command,
                 &manifest,
                 ctx.document,
                 ctx.types,
+                ctx.notes,
                 &p_args,
                 &env_refs,
             )?;
@@ -7939,10 +7975,11 @@ pub(crate) fn run_plugin(ctx: PluginContext<'_>, args: PluginArgs) -> ToolResult
             let reg = PluginRegistry::open(&reg_dir)?;
             let p_args = args.plugin_args.clone().unwrap_or_else(|| json!({}));
             let sdk = discover_python_sdk_dir(args.sdk_dir.as_deref());
-            let (result, rep) = reg.run_registered(
+            let (result, rep) = reg.run_registered_with_notes(
                 name,
                 Arc::clone(ctx.document),
                 Arc::new(ctx.types.clone()),
+                ctx.notes,
                 &p_args,
                 trusted.as_ref(),
                 Some(&ctx.ws.n7_plugin_states),
@@ -7953,6 +7990,8 @@ pub(crate) fn run_plugin(ctx: PluginContext<'_>, args: PluginArgs) -> ToolResult
             val["trusted_signer"] = json!(rep.trusted_signer);
             val["signer_id"] = json!(rep.manifest.signer_id);
             val["sha256"] = json!(rep.entry_sha256);
+            val["package_sha256"] = json!(rep.package_sha256);
+            val["package_file_count"] = json!(rep.package_file_count);
             Ok(val)
         }
         other => Err(format!(
@@ -8209,6 +8248,43 @@ fn finalize_plugin_run(
         }
     }
 
+    let evidence_recorded = if !result.evidence_items.is_empty() {
+        let sample_sha = ctx.document.analysis.hash.clone();
+        let chain = ctx
+            .ws
+            .m16_evidence_chain
+            .get_or_insert_with(|| EvidenceChain::new(&sample_sha));
+        let count = result.evidence_items.len();
+        for item in &result.evidence_items {
+            chain.append(NewEvidenceRecord {
+                mapping_revision: *ctx.revision,
+                hypothesis_kind: item.category.clone(),
+                location: Some(format!("0x{:X}", item.address)),
+                claim: item.title.clone(),
+                engine: format!("plugin:{}", result.plugin_name),
+                status: VerificationStatus::Verified,
+                bounds: ExperimentBounds {
+                    max_steps: 1,
+                    timeout_ms: 0,
+                    steps_used: 1,
+                    elapsed_ms: 0,
+                },
+                inputs: json!({"action": action, "plugin": result.plugin_name}),
+                outputs: json!({"details": item.details}),
+                witness: if item.details.is_empty() {
+                    None
+                } else {
+                    Some(item.details.clone())
+                },
+                committed: false,
+                committed_op_ids: Vec::new(),
+            });
+        }
+        count
+    } else {
+        0
+    };
+
     Ok(json!({
         "action": action,
         "plugin": result.plugin_name,
@@ -8219,6 +8295,7 @@ fn finalize_plugin_run(
         "mutations": result.mutations,
         "deobf_rules_count": result.deobf_rules.len(),
         "ir_transforms_count": result.ir_transforms.len(),
+        "evidence_recorded": evidence_recorded,
         "mounted_loader_ids": mounted_loader_ids,
         "ui_panels": result.ui_panels,
         "logs": result.logs,

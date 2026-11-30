@@ -981,6 +981,20 @@ fn handle_live_stub_packet(
             Err(_) => ("E05".into(), false),
         };
     }
+    if payload == "qZeus.Info" {
+        let info = serde_json::json!({
+            "stub": "zeus-stub",
+            "version": env!("CARGO_PKG_VERSION"),
+            "arch": state.arch,
+            "mode": "native",
+            "pid": proc_handle.pid(),
+            "threads": state.threads.len(),
+            "modules": state.modules.len(),
+            "installed_probes": state.installed_probes.len(),
+            "queued_events": state.probe_events.len(),
+        });
+        return (info.to_string(), false);
+    }
     if payload == "qZeus.Modules"
         && let Ok(mods) = proc_handle.enumerate_modules()
     {

@@ -1464,6 +1464,32 @@ fn lift_instruction(
             return;
         }
         Flow::Call => {
+            if mnem == "syscall" && matches!(arch, Architecture::X86 | Architecture::X86_64) {
+                *last_cmp = None;
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CallOther,
+                    output: None,
+                    inputs: vec![],
+                    note: Some("pcodeop:x86_syscall".into()),
+                });
+                return;
+            }
+            if mnem == "svc" && arch == Architecture::Arm64 {
+                *last_cmp = None;
+                let imm = ops
+                    .first()
+                    .and_then(|o| zeus_arch::decode::immediate(o))
+                    .unwrap_or(0);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CallOther,
+                    output: None,
+                    inputs: vec![VarNode::constant(imm, 4)],
+                    note: Some("pcodeop:arm64_svc".into()),
+                });
+                return;
+            }
             if let Some(target) = insn.target {
                 let note = if arch == Architecture::X86_64 {
                     frame
@@ -1651,6 +1677,113 @@ fn lift_instruction(
                 inputs: vec![],
                 note: None,
             });
+        }
+        "rdtsc" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            *last_cmp = None;
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![],
+                note: Some("pcodeop:x86_rdtsc".into()),
+            });
+        }
+        "rdtscp" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            *last_cmp = None;
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![],
+                note: Some("pcodeop:x86_rdtscp".into()),
+            });
+        }
+        "cpuid" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            *last_cmp = None;
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![],
+                note: Some("pcodeop:x86_cpuid".into()),
+            });
+        }
+        "pushfq" | "pushfd" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            let sz = if mnem == "pushfq" { 8 } else { 4 };
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![VarNode::constant(sz, 4)],
+                note: Some("pcodeop:x86_pushf".into()),
+            });
+        }
+        "popfq" | "popfd" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            *last_cmp = None;
+            let sz = if mnem == "popfq" { 8 } else { 4 };
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![VarNode::constant(sz, 4)],
+                note: Some("pcodeop:x86_popf".into()),
+            });
+        }
+        "syscall" if matches!(arch, Architecture::X86 | Architecture::X86_64) => {
+            *last_cmp = None;
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![],
+                note: Some("pcodeop:x86_syscall".into()),
+            });
+        }
+        "svc" if arch == Architecture::Arm64 => {
+            *last_cmp = None;
+            let imm = ops
+                .first()
+                .and_then(|o| zeus_arch::decode::immediate(o))
+                .unwrap_or(0);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![VarNode::constant(imm, 4)],
+                note: Some("pcodeop:arm64_svc".into()),
+            });
+        }
+        "mrs" if arch == Architecture::Arm64 && ops.len() >= 2 => {
+            let dst = parse_atom(arch, ops[0]);
+            let sys = ops[1].trim().to_ascii_lowercase();
+            if matches!(
+                sys.as_str(),
+                "cntvct_el0" | "cntpct_el0" | "s3_3_c14_c0_2" | "s3_3_c14_c0_1"
+            ) {
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CallOther,
+                    output: Some(dst),
+                    inputs: vec![],
+                    note: Some("pcodeop:arm64_cntvct".into()),
+                });
+            } else if matches!(sys.as_str(), "cntfrq_el0" | "s3_3_c14_c0_0") {
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CallOther,
+                    output: Some(dst),
+                    inputs: vec![],
+                    note: Some("pcodeop:arm64_cntfrq".into()),
+                });
+            } else {
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(dst),
+                    inputs: vec![VarNode::reg(format!("sysreg_{sys}"), 8)],
+                    note: None,
+                });
+            }
         }
         "nop" | "nopw" | "nopl" | "nopq" | "endbr64" | "endbr32" | "bti" | "hint" | "pacibsp"
         | "paciasp" | "paciza" | "pacizb" | "paciaz" | "pacibz" | "pacia" | "pacib"

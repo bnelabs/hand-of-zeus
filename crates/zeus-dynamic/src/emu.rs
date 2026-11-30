@@ -495,6 +495,9 @@ pub struct ZirEmulator {
     pub detailed_events: Vec<crate::trace::TraceEvent>,
     pub record_exception_cfg: bool,
     pub exception_cfg_edges: Vec<zeus_ir::deobf::ExceptionCfgEdge>,
+    pub virtual_tsc: u64,
+    pub virtual_tsc_step: u64,
+    pub anti_debug_virtualized_reads: u64,
     pub shadow_clean_read_enabled: bool,
     exec_code_ranges: Vec<(u64, u64)>,
     shadow_clean_addrs: BTreeSet<u64>,
@@ -620,6 +623,9 @@ impl ZirEmulator {
             detailed_events: Vec::new(),
             record_exception_cfg: false,
             exception_cfg_edges: Vec::new(),
+            virtual_tsc: 0x1000_0000,
+            virtual_tsc_step: 12,
+            anti_debug_virtualized_reads: 0,
             shadow_clean_read_enabled: false,
             exec_code_ranges: Vec::new(),
             shadow_clean_addrs: BTreeSet::new(),
@@ -5924,6 +5930,103 @@ impl ZirEmulator {
             {
                 return self.exec_wasm_simd_callother(insn, s);
             }
+            "x86_rdtsc" | "x86_rdtscp" => {
+                self.virtual_tsc = self.virtual_tsc.wrapping_add(self.virtual_tsc_step.max(1));
+                self.anti_debug_virtualized_reads += 1;
+                self.set_reg("rax", self.virtual_tsc & 0xFFFF_FFFF);
+                self.set_reg("rdx", self.virtual_tsc >> 32);
+                if op_name == "x86_rdtscp" {
+                    self.set_reg("rcx", 0);
+                }
+                return StepControl::Next;
+            }
+            "x86_cpuid" => {
+                let leaf = self.get_reg("rax") as u32;
+                self.anti_debug_virtualized_reads += 1;
+                match leaf {
+                    0 => {
+                        self.set_reg("rax", 1);
+                        self.set_reg("rbx", 0x756e_6547); // "Genu"
+                        self.set_reg("rdx", 0x4965_6e69); // "ineI"
+                        self.set_reg("rcx", 0x6c65_746e); // "ntel"
+                    }
+                    1 => {
+                        self.set_reg("rax", 0x0009_06E9);
+                        self.set_reg("rbx", 0);
+                        self.set_reg("rcx", 0x0000_0201); // hypervisor bit 31 clear
+                        self.set_reg("rdx", 0x078B_FBFD);
+                    }
+                    _ => {
+                        self.set_reg("rax", 0);
+                        self.set_reg("rbx", 0);
+                        self.set_reg("rcx", 0);
+                        self.set_reg("rdx", 0);
+                    }
+                }
+                return StepControl::Next;
+            }
+            "arm64_cntvct" => {
+                self.virtual_tsc = self.virtual_tsc.wrapping_add(self.virtual_tsc_step.max(1));
+                self.anti_debug_virtualized_reads += 1;
+                return write_out(self, self.virtual_tsc);
+            }
+            "arm64_cntfrq" => {
+                self.anti_debug_virtualized_reads += 1;
+                return write_out(self, 24_000_000);
+            }
+            "x86_pushf" => {
+                let sp_name = stack_register(self.architecture);
+                let sz = insn
+                    .inputs
+                    .first()
+                    .map_or(8, |v| v.offset as u16)
+                    .clamp(4, 8);
+                let arith = u64::from(zeus_ir::x86::architectural_status(
+                    self.get_reg("x86_flags"),
+                ));
+                let mut rflags = arith | 0x0202;
+                if self.x86_trap_flag {
+                    rflags |= 0x0100;
+                }
+                if self.x86_direction_flag {
+                    rflags |= 0x0400;
+                }
+                if self.x86_resume_flag {
+                    rflags |= 0x1_0000;
+                }
+                let next_sp = self.get_reg(sp_name).wrapping_sub(u64::from(sz));
+                self.set_reg(sp_name, next_sp);
+                self.write_int(next_sp, rflags, sz);
+                return StepControl::Next;
+            }
+            "x86_popf" => {
+                let sp_name = stack_register(self.architecture);
+                let sz = insn
+                    .inputs
+                    .first()
+                    .map_or(8, |v| v.offset as u16)
+                    .clamp(4, 8);
+                let cur_sp = self.get_reg(sp_name);
+                let popped = self.read_int(cur_sp, sz);
+                self.set_reg(sp_name, cur_sp.wrapping_add(u64::from(sz)));
+                self.x86_trap_flag = (popped & 0x0100) != 0;
+                self.x86_direction_flag = (popped & 0x0400) != 0;
+                self.x86_resume_flag = (popped & 0x1_0000) != 0;
+                let cur_flags = self.get_reg("x86_flags");
+                let prev_arith = zeus_ir::x86::architectural_status(cur_flags) & 0x08D5;
+                let next_arith = (popped as u32) & 0x08D5;
+                if let Some(updated) = zeus_ir::x86::edit_architectural_status(
+                    cur_flags,
+                    prev_arith | 2,
+                    next_arith | 2,
+                ) {
+                    self.set_reg("x86_flags", updated);
+                }
+                return StepControl::Next;
+            }
+            "x86_syscall" | "arm64_svc" => {
+                return StepControl::Next;
+            }
             _ => {}
         }
 
@@ -7667,6 +7770,36 @@ impl ZirEmulator {
                             }
                             continue;
                         }
+                    } else if let Some(runtime) = posix
+                        && (trap_armed || self.pending_dr6_hits != 0)
+                    {
+                        self.x86_dr6 = (self.x86_dr6 & !0x400f)
+                            | self.pending_dr6_hits
+                            | if trap_armed { 0x4000 } else { 0 };
+                        trap_armed = false;
+                        self.x86_trap_flag = false;
+                        self.pending_dr6_hits = 0;
+                        self.x86_resume_flag = false;
+                        last_insn_addr = None;
+                        checkpoint = None;
+                        self.cpu.pc = insn.address;
+                        let fault = posix_runtime::PosixFault {
+                            signal: runtime.os.sig_trap(),
+                            code: 2, // TRAP_TRACE
+                            fault_address: insn.address,
+                        };
+                        match deliver_posix_fault(
+                            self,
+                            runtime,
+                            cur_func_addr,
+                            fault,
+                            insn.address,
+                            &mut funcs,
+                        ) {
+                            Ok(next) => (cur_func_addr, block_id, insn_idx) = next,
+                            Err(reason) => break reason,
+                        }
+                        continue;
                     }
                     self.cpu.pc = insn.address;
                     if self.track_wx_unpack {
@@ -7799,7 +7932,7 @@ impl ZirEmulator {
                         x86_direction_flag: self.x86_direction_flag,
                         pending_dr6_hits: self.pending_dr6_hits,
                     });
-                    if windows.is_some() {
+                    if windows.is_some() || posix.is_some() {
                         self.x86_resume_flag = false;
                         if self.x86_trap_flag {
                             trap_armed = true;
@@ -9223,6 +9356,64 @@ impl ZirEmulator {
                 } else {
                     None
                 };
+
+                if let Some(runtime) = posix
+                    && insn.op == Op::CallOther
+                {
+                    match insn.note.as_deref() {
+                        Some("pcodeop:x86_syscall") => {
+                            let sysno = self.get_reg("rax");
+                            match sysno {
+                                13 => {
+                                    // Linux x86_64 rt_sigaction(signum=rdi, act=rsi, oldact=rdx, sigsetsize=r10)
+                                    let rv = runtime.sigaction(
+                                        self,
+                                        self.get_reg("rdi") as i32,
+                                        self.get_reg("rsi"),
+                                        self.get_reg("rdx"),
+                                    );
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
+                                60 | 231 => {
+                                    break EmuStopReason::Exited(self.get_reg("rdi") as u32);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some("pcodeop:arm64_svc") => {
+                            let is_darwin = matches!(
+                                runtime.os,
+                                posix_runtime::PosixOs::DarwinArm64
+                                    | posix_runtime::PosixOs::DarwinX64
+                            );
+                            let sysno = self.get_reg(if is_darwin { "x16" } else { "x8" });
+                            let is_sigaction =
+                                (is_darwin && sysno == 46) || (!is_darwin && sysno == 134);
+                            let is_exit = (!is_darwin && (sysno == 93 || sysno == 94))
+                                || (is_darwin && sysno == 1);
+                            if is_sigaction {
+                                let rv = runtime.sigaction(
+                                    self,
+                                    self.get_reg("x0") as i32,
+                                    self.get_reg("x1"),
+                                    self.get_reg("x2"),
+                                );
+                                self.set_reg("x0", rv);
+                                self.cpu.pc = insn.address;
+                                self.step_count += 1;
+                                insn_idx += 1;
+                                continue;
+                            } else if is_exit {
+                                break EmuStopReason::Exited(self.get_reg("x0") as u32);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
 
                 let cur_func = &funcs[&cur_func_addr];
                 match self.exec_insn(&cur_func.code, block_id, &insn, &cur_func.blocks) {

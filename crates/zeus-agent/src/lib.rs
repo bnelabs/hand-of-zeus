@@ -1430,6 +1430,9 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                     );
                     obj.insert("rebuild_pdata".into(), json!({"type": "boolean"}));
                     obj.insert("relocate_iat".into(), json!({"type": "boolean"}));
+                    obj.insert("rebuild_reloc".into(), json!({"type": "boolean"}));
+                    obj.insert("trace_iat_thunks".into(), json!({"type": "boolean"}));
+                    obj.insert("stolen_oep_prefix_hex".into(), json!({"type": "string"}));
                     obj.insert("initialize_executable".into(), json!({"type": "boolean"}));
                     obj.insert("commit".into(), json!({"type": "boolean"}));
                 }
@@ -2074,6 +2077,9 @@ define token op(8) opc=(0,7);
             "timeout_ms",
             "rebuild_pdata",
             "relocate_iat",
+            "rebuild_reloc",
+            "trace_iat_thunks",
+            "stolen_oep_prefix_hex",
             "initialize_executable",
             "commit",
         ] {

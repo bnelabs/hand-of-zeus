@@ -12,7 +12,7 @@
 
 use crate::arm64::{Condition as Arm64Cond, FlagOperation as Arm64FlagOp};
 use crate::ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn};
-use crate::mba::{MbaConfig, simplify_mba_in_function};
+use crate::mba::{MbaConfig, simplify_mba_in_function_with_mem};
 use crate::opt::optimize;
 use crate::smt::{BvExpr, BvPred, ProofResult, SolverConfig, bv_mask, prove_predicate};
 use crate::ssa::{DomTree, eliminate_phis, to_ssa};
@@ -56,6 +56,8 @@ pub struct DeobfReport {
     pub proofs_inconclusive_preserved: usize,
     #[serde(default)]
     pub dead_junk_ops_eliminated: usize,
+    #[serde(default)]
+    pub auto_sboxes_extracted: usize,
     pub passes_run: usize,
     pub insns_before: usize,
     pub insns_after: usize,
@@ -101,7 +103,8 @@ pub fn deobfuscate_function(
         let mut changed = false;
 
         if cfg.enable_mba {
-            let mba_stats = simplify_mba_in_function(func, &cfg.mba);
+            let mba_stats = simplify_mba_in_function_with_mem(func, &cfg.mba, read_ro_mem);
+            report.auto_sboxes_extracted += mba_stats.auto_sboxes_extracted;
             if mba_stats.expressions_simplified > 0 {
                 report.mba_rewrites += mba_stats.expressions_simplified;
                 changed = true;
@@ -3798,6 +3801,45 @@ pub fn lift_exception_edges_into_zir(
                         insn.inputs = vec![VarNode::constant(ret_val, 8)];
                         insn.note = Some("exc_setup_neutralized".into());
                     }
+                }
+            }
+        }
+    }
+
+    // 1b. Neutralize direct syscall rt_sigaction registrations (`rax=13` on x86_64, `x8=134`/`x16=46` on Arm64)
+    for block in &mut func.blocks {
+        let mut last_x86_rax: Option<u64> = None;
+        let mut last_arm_x8: Option<u64> = None;
+        let mut last_arm_x16: Option<u64> = None;
+        for insn in &mut block.insns {
+            if let Some(out) = &insn.output
+                && out.space == Space::Register
+                && let Some(rn) = out.name.as_deref()
+            {
+                let cval = match (insn.op, insn.inputs.as_slice()) {
+                    (Op::Copy, [a]) if a.space == Space::Constant => Some(a.offset),
+                    _ => None,
+                };
+                match rn.to_ascii_lowercase().as_str() {
+                    "rax" | "eax" => last_x86_rax = cval,
+                    "x8" | "w8" => last_arm_x8 = cval,
+                    "x16" | "w16" => last_arm_x16 = cval,
+                    _ => {}
+                }
+            }
+            if insn.op == Op::CallOther {
+                let is_sig_sys = match insn.note.as_deref() {
+                    Some("pcodeop:x86_syscall") => last_x86_rax == Some(13),
+                    Some("pcodeop:arm64_svc") => {
+                        last_arm_x8 == Some(134) || last_arm_x16 == Some(46)
+                    }
+                    _ => false,
+                };
+                if is_sig_sys {
+                    insn.op = Op::Copy;
+                    insn.output = Some(VarNode::reg(ret_reg, 8));
+                    insn.inputs = vec![VarNode::constant(0, 8)];
+                    insn.note = Some("exc_syscall_setup_neutralized".into());
                 }
             }
         }

@@ -50,7 +50,8 @@ use zeus_formats::{
 };
 use zeus_ir::deobf::{DeobfConfig, ZirTransform, deobfuscate_function};
 use zeus_ir::mba::{
-    MbaConfig, format_mba_expr, parse_mba_expr, simplify_mba_expr, simplify_mba_in_function,
+    MbaConfig, format_mba_expr, parse_mba_expr, simplify_mba_expr,
+    simplify_mba_in_function_with_mem,
 };
 use zeus_ir::smt::{SolverConfig, parse_bv_predicates_shared, prove_predicate};
 use zeus_ir::{ZirFunction, infer_entry_arity, optimize, to_ssa};
@@ -4724,6 +4725,12 @@ pub(crate) struct DeobfArgs {
     #[serde(default)]
     pub relocate_iat: Option<bool>,
     #[serde(default)]
+    pub rebuild_reloc: Option<bool>,
+    #[serde(default)]
+    pub trace_iat_thunks: Option<bool>,
+    #[serde(default)]
+    pub stolen_oep_prefix_hex: Option<String>,
+    #[serde(default)]
     pub initialize_executable: Option<bool>,
     #[serde(default)]
     pub commit: Option<bool>,
@@ -4835,12 +4842,24 @@ pub(crate) fn run_deobf(
             let mut zir = lift_analysis_function(analysis, func.start)?;
             to_ssa(&mut zir);
             optimize(&mut zir);
-            let stats = simplify_mba_in_function(&mut zir, &mba_cfg);
+            let reader = |a: u64, len: usize| -> Option<Vec<u8>> {
+                let sec = analysis.layout.section(a)?;
+                if sec.writable {
+                    return None;
+                }
+                let off = analysis.layout.file_offset(a)?;
+                analysis
+                    .bytes
+                    .get(off..off.saturating_add(len))
+                    .map(|s| s.to_vec())
+            };
+            let stats = simplify_mba_in_function_with_mem(&mut zir, &mba_cfg, Some(&reader));
             Ok(json!({
                 "action": "mba_simplify",
                 "mode": "function",
                 "address": format!("0x{:X}", func.start),
                 "function": func.name,
+                "auto_sboxes_extracted": stats.auto_sboxes_extracted,
                 "stats": stats,
             }))
         }
@@ -5330,6 +5349,10 @@ pub(crate) fn run_deobf(
                 "rolling_key_detected": devirt_res.vm_structure.rolling_key_detected,
                 "dead_junk_ops_eliminated": devirt_res.vm_structure.dead_junk_ops_eliminated,
                 "converged": devirt_res.vm_structure.converged,
+                "threaded_dispatch_detected": devirt_res.vm_structure.threaded_dispatch_detected,
+                "threaded_handler_sites": devirt_res.vm_structure.threaded_handler_sites.iter().map(|a| format!("0x{a:X}")).collect::<Vec<_>>(),
+                "vtil_context_stores_pruned": devirt_res.vm_structure.vtil_context_stores_pruned,
+                "virtual_cfg_blocks": devirt_res.vm_structure.virtual_cfg_blocks,
                 "vm_structure": devirt_res.vm_structure,
                 "deobf_report": devirt_res.deobf_report,
                 "signature": decomp.signature,
@@ -5421,6 +5444,8 @@ pub(crate) fn run_deobf(
                 "edges": exc_res.edges,
                 "edges_lifted": exc_res.edges_lifted,
                 "reg_mutations_lifted": exc_res.reg_mutations_lifted,
+                "handlers_inlined": exc_res.handlers_inlined,
+                "anti_debug_virtualized_reads": exc_res.anti_debug_virtualized_reads,
                 "deobf_report": exc_res.deobf_report,
                 "signature": decomp.signature,
                 "lines": lines,
@@ -5458,6 +5483,12 @@ pub(crate) fn run_deobf(
                 let bytes = decode_hex_bytes(&cp.bytes_hex)?;
                 code_patches.push((va, bytes));
             }
+            let stolen_oep_prefix = args
+                .stolen_oep_prefix_hex
+                .as_deref()
+                .map(decode_hex_bytes)
+                .transpose()?
+                .unwrap_or_default();
             let cfg = UnpackConfig {
                 start_address: resolved_addr,
                 stop_address,
@@ -5467,6 +5498,8 @@ pub(crate) fn run_deobf(
                 resolver_va: None,
                 shadow_clean_read: args.shadow_clean_read.unwrap_or(!code_patches.is_empty()),
                 code_patches,
+                trace_iat_thunks: args.trace_iat_thunks.unwrap_or(true),
+                stolen_oep_prefix,
             };
             let unpack_res = unpack_binary_via_emu(analysis, &cfg)?;
             let max_stages = args.max_stages.unwrap_or(16).clamp(1, 64);
@@ -5483,6 +5516,7 @@ pub(crate) fn run_deobf(
                 let rebuild_opts = RebuildOptions {
                     relocate_iat: args.relocate_iat.unwrap_or(true),
                     rebuild_pdata: args.rebuild_pdata.unwrap_or(true),
+                    rebuild_reloc: args.rebuild_reloc.unwrap_or(true),
                     recovered_functions: unpack_res.recovered_functions.clone(),
                 };
                 let (rebuilt_bytes, report) = rebuild_unpacked_binary_with_options(
@@ -5533,6 +5567,10 @@ pub(crate) fn run_deobf(
             let pdata_entries_rebuilt = rebuild_report
                 .as_ref()
                 .map_or(0, |r| r.pdata_entries_rebuilt);
+            let unwind_codes_emitted = rebuild_report
+                .as_ref()
+                .map_or(0, |r| r.unwind_codes_emitted);
+            let base_relocs_rebuilt = rebuild_report.as_ref().map_or(0, |r| r.base_relocs_rebuilt);
 
             let response = json!({
                 "action": "unpack",
@@ -5554,12 +5592,16 @@ pub(crate) fn run_deobf(
                 "modified_bytes_count": unpack_res.memory_overlay.len(),
                 "anti_tamper_detections": unpack_res.anti_tamper_detections,
                 "shadow_clean_reads_served": unpack_res.shadow_clean_reads_served,
+                "iat_thunks_traced": unpack_res.iat_thunks_traced,
+                "anti_debug_virtualized_reads": unpack_res.anti_debug_virtualized_reads,
                 "recovered_functions": unpack_res.recovered_functions.iter().map(|(s, e)| json!({
                     "start": format!("0x{s:X}"),
                     "end": format!("0x{e:X}"),
                 })).collect::<Vec<_>>(),
                 "iat_relocs_rewritten": iat_relocs_rewritten,
                 "pdata_entries_rebuilt": pdata_entries_rebuilt,
+                "unwind_codes_emitted": unwind_codes_emitted,
+                "base_relocs_rebuilt": base_relocs_rebuilt,
                 "steps_executed": unpack_res.steps_executed,
                 "unlifted_steps": unpack_res.unlifted_steps,
                 "stop_reason": unpack_res.stop_reason,

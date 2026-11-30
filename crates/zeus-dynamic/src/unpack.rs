@@ -1,12 +1,20 @@
 #![forbid(unsafe_code)]
 //! Self-Modifying Code (SMC) & Multi-Stage Packer Unpacker via W^X Emulation Timelines.
 
-use crate::emu::{EmuStopReason, ZirEmulator, emulate_analysis_with_hooks};
+use crate::emu::{DEFAULT_STACK_BASE, EmuStopReason, ZirEmulator, emulate_analysis_with_hooks};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use zeus_analysis::analysis::Analysis;
+use zeus_analysis::analysis::{Analysis, Graph};
+use zeus_arch::decode::{Decoder, Flow};
+use zeus_core::arch::Architecture;
+use zeus_core::memory::AddressSpace;
 use zeus_formats::rebuild::RecoveredImport;
+use zeus_ir::lift_blocks;
+
+fn default_true_unpack() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WxTransition {
@@ -36,7 +44,7 @@ pub struct AntiTamperDetection {
     pub shadow_bytes_served: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnpackConfig {
     pub start_address: Option<u64>,
     pub stop_address: Option<u64>,
@@ -52,6 +60,29 @@ pub struct UnpackConfig {
     /// Optional code patches `(va, bytes)` executed via instruction fetch while hidden from `.text` data reads when `shadow_clean_read` is enabled.
     #[serde(default)]
     pub code_patches: Vec<(u64, Vec<u8>)>,
+    /// Trace obfuscated IAT redirection stubs via bounded micro-emulation until reaching an export.
+    #[serde(default = "default_true_unpack")]
+    pub trace_iat_thunks: bool,
+    /// Optional stolen OEP prologue bytes to prepend right before `oep` when rebuilding.
+    #[serde(default)]
+    pub stolen_oep_prefix: Vec<u8>,
+}
+
+impl Default for UnpackConfig {
+    fn default() -> Self {
+        Self {
+            start_address: None,
+            stop_address: None,
+            max_steps: 0,
+            registers: BTreeMap::new(),
+            api_stubs: BTreeMap::new(),
+            resolver_va: None,
+            shadow_clean_read: false,
+            code_patches: Vec::new(),
+            trace_iat_thunks: true,
+            stolen_oep_prefix: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,9 +104,118 @@ pub struct UnpackResult {
     #[serde(default)]
     pub shadow_clean_reads_served: u64,
     #[serde(default)]
+    pub iat_thunks_traced: usize,
+    #[serde(default)]
+    pub anti_debug_virtualized_reads: u64,
+    #[serde(default)]
     pub recovered_functions: Vec<(u64, u64)>,
     #[serde(skip)]
     pub memory_overlay: BTreeMap<u64, u8>,
+}
+
+fn read_code_byte_for_thunk(
+    analysis: &Analysis,
+    overlay: &BTreeMap<u64, u8>,
+    va: u64,
+) -> Option<u8> {
+    overlay
+        .get(&va)
+        .copied()
+        .or_else(|| analysis.bytes_at(va, 1).first().copied())
+}
+
+/// Bounded micro-emulation of an obfuscated IAT redirection thunk (e.g. `mov rax, enc; xor rax, key; jmp rax`)
+/// until reaching a known synthetic or external export in `all_exports`.
+fn trace_obfuscated_iat_thunk(
+    analysis: &Analysis,
+    overlay: &BTreeMap<u64, u8>,
+    written_ranges: &[(u64, Vec<u8>)],
+    all_exports: &BTreeMap<u64, (String, String)>,
+    thunk_va: u64,
+) -> Option<(String, String, u64)> {
+    let stack_lo = DEFAULT_STACK_BASE.saturating_sub(0x10_0000);
+    let stack_hi = DEFAULT_STACK_BASE.saturating_add(0x1000);
+    if thunk_va == 0
+        || all_exports.contains_key(&thunk_va)
+        || (thunk_va >= stack_lo && thunk_va < stack_hi)
+    {
+        return None;
+    }
+    let in_written = written_ranges
+        .iter()
+        .any(|(s, b)| thunk_va >= *s && thunk_va < s.saturating_add(b.len() as u64));
+    let in_exec = analysis
+        .layout
+        .section(thunk_va)
+        .is_some_and(|s| s.executable);
+    if !in_written && !in_exec {
+        return None;
+    }
+
+    let arch = analysis.layout.architecture;
+    let endian = analysis.layout.endian;
+    let mut decoder = Decoder::new(arch, endian).ok()?;
+    let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
+    let mut emu = ZirEmulator::new(arch, endian)
+        .with_address_space(space)
+        .with_max_steps(128);
+    for (&addr, &b) in overlay {
+        emu.write_memory(addr, &[b]);
+    }
+    for &exp_va in all_exports.keys() {
+        emu.add_breakpoint(exp_va);
+    }
+
+    let mut cur_pc = thunk_va;
+    for _hop in 0..4 {
+        if let Some((lib, sym)) = all_exports.get(&cur_pc) {
+            return Some((lib.clone(), sym.clone(), cur_pc));
+        }
+        let mut chunk = Vec::with_capacity(64);
+        for off in 0..64u64 {
+            let Some(b) = read_code_byte_for_thunk(analysis, overlay, cur_pc.wrapping_add(off))
+            else {
+                break;
+            };
+            chunk.push(b);
+        }
+        if chunk.is_empty() {
+            return None;
+        }
+        let mut insns = Vec::new();
+        let mut pos = 0usize;
+        while pos < chunk.len() && insns.len() < 16 {
+            let va = cur_pc.wrapping_add(pos as u64);
+            let Some(insn) = decoder.decode_one(&chunk[pos..], va) else {
+                break;
+            };
+            if insn.size == 0 {
+                break;
+            }
+            let stop = matches!(insn.flow, Flow::Jump | Flow::Return | Flow::Call);
+            pos += usize::from(insn.size);
+            insns.push(insn);
+            if stop {
+                break;
+            }
+        }
+        if insns.is_empty() {
+            return None;
+        }
+        let graph = Graph::from_rows(&insns, &[], 0, 128).ok()?;
+        let blocks = graph.native_blocks(&insns);
+        let zir = lift_blocks("iat_thunk", arch, &blocks);
+        let res = emu.run_function(&zir);
+        match res.stop_reason {
+            EmuStopReason::UnresolvedBranch(next_va) | EmuStopReason::BreakpointHit(next_va) => {
+                cur_pc = next_va;
+            }
+            _ => return None,
+        }
+    }
+    all_exports
+        .get(&cur_pc)
+        .map(|(lib, sym)| (lib.clone(), sym.clone(), cur_pc))
 }
 
 fn shannon_entropy(bytes: &[u8]) -> f64 {
@@ -124,10 +264,11 @@ pub fn unpack_binary_via_emu(
             wx_transitions,
             snapshots,
             mut recorded_imports,
-            overlay,
+            mut overlay,
             synth_exports,
             anti_tamper_detections,
             shadow_clean_reads_served,
+            anti_debug_virtualized_reads,
         ),
     ) = emulate_analysis_with_hooks(
         analysis,
@@ -172,7 +313,17 @@ pub fn unpack_binary_via_emu(
             let exports = e.synthetic_win_exports_snapshot();
             let at = std::mem::take(&mut e.anti_tamper_detections);
             let shadow_served = e.shadow_clean_reads_served;
-            (wx, snaps, imps, ram, exports, at, shadow_served)
+            let anti_dbg_reads = e.anti_debug_virtualized_reads;
+            (
+                wx,
+                snaps,
+                imps,
+                ram,
+                exports,
+                at,
+                shadow_served,
+                anti_dbg_reads,
+            )
         },
     )?;
 
@@ -187,6 +338,7 @@ pub fn unpack_binary_via_emu(
     }
     let mut memory_backed_imports: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
+    let mut iat_thunks_traced = 0usize;
 
     if !all_exports.is_empty() {
         let read_u64_overlay_or_img = |addr: u64| -> Option<u64> {
@@ -232,11 +384,29 @@ pub fn unpack_binary_via_emu(
                         symbol: sym.clone(),
                         resolved_va: ptr,
                     });
+                } else if cfg.trace_iat_thunks
+                    && let Some((lib, sym, resolved_va)) = trace_obfuscated_iat_thunk(
+                        analysis,
+                        &overlay,
+                        &emu_res.written_ranges,
+                        &all_exports,
+                        ptr,
+                    )
+                {
+                    iat_thunks_traced += 1;
+                    memory_backed_imports.insert((lib.clone(), sym.clone()));
+                    recorded_imports.push(RecoveredImport {
+                        slot_va: va,
+                        thunk_va: Some(ptr),
+                        library: lib,
+                        symbol: sym,
+                        resolved_va,
+                    });
                 }
             }
         }
 
-        if analysis.layout.architecture == zeus_core::arch::Architecture::X86_64 {
+        if analysis.layout.architecture == Architecture::X86_64 {
             for (start, bytes) in &emu_res.written_ranges {
                 let mut i = 0usize;
                 while i + 6 <= bytes.len() {
@@ -245,17 +415,36 @@ pub fn unpack_binary_via_emu(
                             let disp = i32::from_le_bytes(db);
                             let insn_va = start.wrapping_add(i as u64);
                             let slot_va = insn_va.wrapping_add(6).wrapping_add(disp as i64 as u64);
-                            if let Some(ptr) = read_u64_overlay_or_img(slot_va)
-                                && let Some((lib, sym)) = all_exports.get(&ptr)
-                            {
-                                memory_backed_imports.insert((lib.clone(), sym.clone()));
-                                recorded_imports.push(RecoveredImport {
-                                    slot_va,
-                                    thunk_va: None,
-                                    library: lib.clone(),
-                                    symbol: sym.clone(),
-                                    resolved_va: ptr,
-                                });
+                            if let Some(ptr) = read_u64_overlay_or_img(slot_va) {
+                                if let Some((lib, sym)) = all_exports.get(&ptr) {
+                                    memory_backed_imports.insert((lib.clone(), sym.clone()));
+                                    recorded_imports.push(RecoveredImport {
+                                        slot_va,
+                                        thunk_va: None,
+                                        library: lib.clone(),
+                                        symbol: sym.clone(),
+                                        resolved_va: ptr,
+                                    });
+                                } else if cfg.trace_iat_thunks
+                                    && let Some((lib, sym, resolved_va)) =
+                                        trace_obfuscated_iat_thunk(
+                                            analysis,
+                                            &overlay,
+                                            &emu_res.written_ranges,
+                                            &all_exports,
+                                            ptr,
+                                        )
+                                {
+                                    iat_thunks_traced += 1;
+                                    memory_backed_imports.insert((lib.clone(), sym.clone()));
+                                    recorded_imports.push(RecoveredImport {
+                                        slot_va,
+                                        thunk_va: Some(ptr),
+                                        library: lib,
+                                        symbol: sym,
+                                        resolved_va,
+                                    });
+                                }
                             }
                         }
                         i += 6;
@@ -281,10 +470,17 @@ pub fn unpack_binary_via_emu(
         .retain(|imp| seen_imps.insert((imp.library.clone(), imp.symbol.clone(), imp.slot_va)));
 
     // Determine OEP: explicit stop_address if breakpoint hit, else last W^X transition target
-    let oep = match emu_res.stop_reason {
+    let mut oep = match emu_res.stop_reason {
         EmuStopReason::BreakpointHit(addr) => addr,
         _ => wx_transitions.last().map(|t| t.to_pc).unwrap_or(entry),
     };
+    if !cfg.stolen_oep_prefix.is_empty() && oep > cfg.stolen_oep_prefix.len() as u64 {
+        let new_oep = oep - cfg.stolen_oep_prefix.len() as u64;
+        for (i, &b) in cfg.stolen_oep_prefix.iter().enumerate() {
+            overlay.insert(new_oep.wrapping_add(i as u64), b);
+        }
+        oep = new_oep;
+    }
 
     let written_ranges: Vec<(u64, usize)> = emu_res
         .written_ranges
@@ -397,6 +593,8 @@ pub fn unpack_binary_via_emu(
         return_value: emu_res.return_value,
         anti_tamper_detections,
         shadow_clean_reads_served,
+        iat_thunks_traced,
+        anti_debug_virtualized_reads,
         recovered_functions,
         memory_overlay: overlay,
     })

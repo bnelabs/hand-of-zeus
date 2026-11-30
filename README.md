@@ -8,9 +8,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Workspace Crates](https://img.shields.io/badge/workspace-16%20crates-2ea44f.svg)](Cargo.toml)
 [![MCP Server](https://img.shields.io/badge/MCP%20tools-38%20agent--ready-6f42c1.svg)](docs/wiki/MCP-and-AI-Agents.md)
-[![Host Suites](https://img.shields.io/badge/verified%20suites-56%20%2F%2056-brightgreen.svg)](docs/N5_COMPARISON.md)
+[![Host Suites](https://img.shields.io/badge/verified%20suites-60%20%2F%2060-brightgreen.svg)](docs/N5_5_COMPARISON.md)
 
-[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N5 Benchmarks](docs/N5_COMPARISON.md)
+[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N5.5 Benchmarks](docs/N5_5_COMPARISON.md)
 
 </div>
 
@@ -134,9 +134,9 @@ YRX_REGENERATE_MODULES_RS=false cargo build --release -p zeus \
 
 ## Verification & Engineering Reports
 
-Hand of Zeus is continuously verified across **56 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, and the live macOS `dyld_shared_cache`:
+Hand of Zeus is continuously verified across **60 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, and the live macOS `dyld_shared_cache`:
 
-- Latest Milestone: **[Phase N5 Evaluation (Commercial-Protector Adversarial Deobfuscation & Complete Rebuilder)](docs/N5_COMPARISON.md)** — `56 / 56` host suites passing (`max_expr_ms=3ms < 2000ms` on 9–16 var nonlinear MBA/S-box, `17.4 MiB < 512 MiB` Peak RSS on combined Win64 PE64 + Mach-O arm64 rebuilder gauntlet).
+- Latest Milestone: **[Phase N5.5 Evaluation (Adversarial Protector Hardening)](docs/N5_5_COMPARISON.md)** — `60 / 60` host suites passing (computed-goto threaded VM devirt, true IR exception-handler inlining + RDTSC/CNTVCT/TF anti-debug virtualization, permutation-polynomial MBA + automatic `.rodata` S-box extraction, XOR IAT thunk tracing + Win64 `UNWIND_INFO` + `.reloc2` + tight Mach-O expansion at `17.5 MiB < 512 MiB` Peak RSS).
 - Full Milestone History:
-  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md)
+  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md)
 - Dependencies & Attribution: [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) (`MIT`)

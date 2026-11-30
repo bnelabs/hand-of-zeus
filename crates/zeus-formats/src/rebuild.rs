@@ -33,6 +33,8 @@ pub struct RebuildOptions {
     pub relocate_iat: bool,
     #[serde(default = "default_true_opt")]
     pub rebuild_pdata: bool,
+    #[serde(default = "default_true_opt")]
+    pub rebuild_reloc: bool,
     #[serde(default)]
     pub recovered_functions: Vec<(u64, u64)>,
 }
@@ -42,6 +44,7 @@ impl Default for RebuildOptions {
         Self {
             relocate_iat: true,
             rebuild_pdata: true,
+            rebuild_reloc: true,
             recovered_functions: Vec::new(),
         }
     }
@@ -58,6 +61,10 @@ pub struct RebuildReport {
     pub iat_relocs_rewritten: usize,
     #[serde(default)]
     pub pdata_entries_rebuilt: usize,
+    #[serde(default)]
+    pub unwind_codes_emitted: usize,
+    #[serde(default)]
+    pub base_relocs_rebuilt: usize,
     pub checksum_updated: bool,
     pub signature_updated: bool,
     pub sha256: String,
@@ -663,6 +670,8 @@ fn rebuild_elf64(
             imports_rebuilt: imports.len(),
             iat_relocs_rewritten,
             pdata_entries_rebuilt: 0,
+            unwind_codes_emitted: 0,
+            base_relocs_rebuilt: 0,
             checksum_updated: false,
             signature_updated: false,
             sha256,
@@ -671,8 +680,93 @@ fn rebuild_elf64(
 }
 
 // ============================================================================
-// PE32+ (Win64) Rebuilder with IAT / Import Directory Reconstruction
+// PE32+ (Win64) Rebuilder with IAT / Import Directory / UNWIND_INFO / .reloc2
 // ============================================================================
+
+/// Decode common Win64 function prologues (`push reg`, `sub rsp, imm`, `mov rbp, rsp`)
+/// into spec-compliant 4-byte aligned `UNWIND_INFO` + descending-offset `UNWIND_CODE` slots.
+fn build_x64_unwind_info(code: &[u8]) -> (Vec<u8>, usize) {
+    let limit = code.len().min(48);
+    let mut off = 0usize;
+    let mut entries: Vec<(u8, u8, Vec<u16>)> = Vec::new();
+    let mut frame_reg: u8 = 0;
+
+    while off < limit {
+        let b0 = code[off];
+        if (0x50..=0x57).contains(&b0) {
+            // push r64 (1 byte) -> UWOP_PUSH_NONVOL (0), info = b0 - 0x50
+            off += 1;
+            entries.push((off as u8, ((b0 - 0x50) << 4), Vec::new()));
+        } else if b0 == 0x41 && off + 1 < limit && (0x50..=0x57).contains(&code[off + 1]) {
+            // push r8..r15 (2 bytes) -> UWOP_PUSH_NONVOL (0), info = 8 + (b1 - 0x50)
+            let reg = 8 + (code[off + 1] - 0x50);
+            off += 2;
+            entries.push((off as u8, (reg << 4), Vec::new()));
+        } else if b0 == 0x48 && off + 4 <= limit && code[off + 1] == 0x83 && code[off + 2] == 0xEC {
+            // sub rsp, imm8
+            let imm = u32::from(code[off + 3]);
+            off += 4;
+            if imm >= 8 && imm % 8 == 0 {
+                if imm <= 128 {
+                    let info = ((imm / 8) - 1) as u8;
+                    entries.push((off as u8, (info << 4) | 2, Vec::new())); // UWOP_ALLOC_SMALL
+                } else {
+                    entries.push((off as u8, 1, vec![(imm / 8) as u16])); // UWOP_ALLOC_LARGE
+                }
+            }
+        } else if b0 == 0x48 && off + 7 <= limit && code[off + 1] == 0x81 && code[off + 2] == 0xEC {
+            // sub rsp, imm32
+            let imm = u32::from_le_bytes(code[off + 3..off + 7].try_into().unwrap_or([0; 4]));
+            off += 7;
+            if imm >= 8 && imm % 8 == 0 {
+                let slots = imm / 8;
+                if slots <= 0xFFFF {
+                    entries.push((off as u8, 1, vec![slots as u16]));
+                } else {
+                    entries.push((
+                        off as u8,
+                        (1 << 4) | 1,
+                        vec![(imm & 0xFFFF) as u16, (imm >> 16) as u16],
+                    ));
+                }
+            }
+        } else if b0 == 0x48
+            && off + 3 <= limit
+            && ((code[off + 1] == 0x89 && code[off + 2] == 0xE5)
+                || (code[off + 1] == 0x8B && code[off + 2] == 0xEC))
+        {
+            // mov rbp, rsp
+            off += 3;
+            frame_reg = 5;
+            entries.push((off as u8, 3, Vec::new())); // UWOP_SET_FPREG
+        } else {
+            break;
+        }
+    }
+
+    let logical_ops = entries.len();
+    let prolog_size = off as u8;
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut raw_slots: Vec<u16> = Vec::new();
+    for (code_off, op_info, extra) in entries {
+        let primary = u16::from(code_off) | (u16::from(op_info) << 8);
+        raw_slots.push(primary);
+        raw_slots.extend_from_slice(&extra);
+    }
+    let count_of_codes = raw_slots.len() as u8;
+    if !raw_slots.len().is_multiple_of(2) {
+        raw_slots.push(0);
+    }
+    let mut out = Vec::with_capacity(4 + raw_slots.len() * 2);
+    out.push(0x01); // Version=1, Flags=0
+    out.push(prolog_size);
+    out.push(count_of_codes);
+    out.push(frame_reg);
+    for slot in raw_slots {
+        out.extend_from_slice(&slot.to_le_bytes());
+    }
+    (out, logical_ops)
+}
 
 fn rebuild_pe64(
     original: &[u8],
@@ -931,8 +1025,9 @@ fn rebuild_pe64(
         }
     }
 
-    // Rebuild Win64 `.pdata2` (`RUNTIME_FUNCTION` + minimal 4-byte-aligned `UNWIND_INFO`)
+    // Rebuild Win64 `.pdata2` (`RUNTIME_FUNCTION` + decoded prologue `UNWIND_INFO`)
     let mut pdata_entries_rebuilt = 0usize;
+    let mut unwind_codes_emitted = 0usize;
     if options.rebuild_pdata && sec_table_off + (cur_sec_count + 1) * 40 <= size_of_headers {
         let mut rf_map: BTreeMap<u32, (u32, Option<u32>)> = BTreeMap::new();
         let num_dirs = read_u32(&out, opt_off + 108, Endian::Little).unwrap_or(0);
@@ -941,7 +1036,7 @@ fn rebuild_pe64(
             let ex_size = read_u32(&out, opt_off + 112 + 28, Endian::Little).unwrap_or(0);
             if ex_rva != 0
                 && ex_size >= 12
-                && let Some(ex_off) = pe_rva_to_file_off(&out, sec_table_off, section_count, ex_rva)
+                && let Some(ex_off) = pe_rva_to_file_off(&out, sec_table_off, cur_sec_count, ex_rva)
             {
                 let count = ((ex_size as usize) / 12).min(4096);
                 for k in 0..count {
@@ -1027,8 +1122,13 @@ fn rebuild_pe64(
                     u
                 } else {
                     let u_rva = pdata2_rva + pdata_sec.len() as u32;
-                    // Minimal 4-byte aligned Win64 UNWIND_INFO: Version=1, Flags=0, Prolog=0, Codes=0
-                    pdata_sec.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+                    let code_slice =
+                        pe_rva_to_file_off(&out, sec_table_off, cur_sec_count, begin_rva)
+                            .and_then(|foff| out.get(foff..out.len().min(foff + 48)))
+                            .unwrap_or(&[]);
+                    let (unwind_bytes, n_ops) = build_x64_unwind_info(code_slice);
+                    pdata_sec.extend_from_slice(&unwind_bytes);
+                    unwind_codes_emitted += n_ops;
                     pdata_entries_rebuilt += 1;
                     u_rva
                 };
@@ -1068,6 +1168,110 @@ fn rebuild_pe64(
         }
     }
 
+    // Rebuild PE64 `.reloc2` (`IMAGE_REL_BASED_DIR64`) preserving existing relocs + new `.unpack` abs refs
+    let mut base_relocs_rebuilt = 0usize;
+    if options.rebuild_reloc
+        && let Some((raw_off, _, _, _, target_rva, actual_span)) = unpack_region
+        && sec_table_off + (cur_sec_count + 1) * 40 <= size_of_headers
+        && raw_off + actual_span <= out.len()
+    {
+        let mut reloc_rvas: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let num_dirs = read_u32(&out, opt_off + 108, Endian::Little).unwrap_or(0);
+        if num_dirs >= 6 && opt_off + 112 + 48 <= out.len() {
+            let rel_rva = read_u32(&out, opt_off + 112 + 40, Endian::Little).unwrap_or(0);
+            let rel_size = read_u32(&out, opt_off + 112 + 44, Endian::Little).unwrap_or(0) as usize;
+            if rel_rva != 0
+                && rel_size >= 8
+                && let Some(mut cur_off) =
+                    pe_rva_to_file_off(&out, sec_table_off, cur_sec_count, rel_rva)
+            {
+                let end_off = (cur_off + rel_size).min(out.len());
+                while cur_off + 8 <= end_off {
+                    let page_rva = read_u32(&out, cur_off, Endian::Little).unwrap_or(0);
+                    let blk_sz = read_u32(&out, cur_off + 4, Endian::Little).unwrap_or(0) as usize;
+                    if blk_sz < 8 || cur_off + blk_sz > end_off {
+                        break;
+                    }
+                    let count = (blk_sz - 8) / 2;
+                    for j in 0..count {
+                        let ent = read_u16(&out, cur_off + 8 + j * 2, Endian::Little).unwrap_or(0);
+                        if (ent >> 12) == 10 {
+                            reloc_rvas.insert(page_rva.saturating_add(u32::from(ent & 0x0FFF)));
+                        }
+                    }
+                    cur_off += blk_sz;
+                }
+            }
+        }
+
+        let slice = &out[raw_off..raw_off + actual_span];
+        let max_img_va = image_base
+            .saturating_add(next_rva as u64)
+            .max(image_base.saturating_add(0x10_0000));
+        let mut new_unpacked_relocs = 0usize;
+        let mut p = 0usize;
+        while p + 10 <= slice.len() {
+            if matches!(slice[p], 0x48 | 0x49) && (0xB8..=0xBF).contains(&slice[p + 1]) {
+                let imm = u64::from_le_bytes(slice[p + 2..p + 10].try_into().unwrap_or([0; 8]));
+                if imm >= image_base && imm < max_img_va {
+                    let r = (target_rva as u32).saturating_add((p + 2) as u32);
+                    if reloc_rvas.insert(r) {
+                        new_unpacked_relocs += 1;
+                    }
+                }
+                p += 10;
+            } else {
+                p += 1;
+            }
+        }
+
+        if new_unpacked_relocs > 0 && !reloc_rvas.is_empty() {
+            let mut by_page: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
+            for r in reloc_rvas {
+                by_page
+                    .entry(r & !0xFFF)
+                    .or_default()
+                    .push(0xA000u16 | ((r as u16) & 0x0FFF));
+            }
+            let reloc2_rva = next_rva as u32;
+            let mut reloc_sec = Vec::new();
+            for (page_rva, mut entries) in by_page {
+                base_relocs_rebuilt += entries.len();
+                if !entries.len().is_multiple_of(2) {
+                    entries.push(0);
+                }
+                let blk_sz = (8 + entries.len() * 2) as u32;
+                reloc_sec.extend_from_slice(&page_rva.to_le_bytes());
+                reloc_sec.extend_from_slice(&blk_sz.to_le_bytes());
+                for e in entries {
+                    reloc_sec.extend_from_slice(&e.to_le_bytes());
+                }
+            }
+            let vsize = reloc_sec.len() as u32;
+            let raw_off_r = out.len().next_multiple_of(file_align);
+            let raw_size_r = reloc_sec.len().next_multiple_of(file_align);
+            out.resize(raw_off_r, 0);
+            out.extend_from_slice(&reloc_sec);
+            out.resize(raw_off_r + raw_size_r, 0);
+
+            let sh = sec_table_off + cur_sec_count * 40;
+            out[sh..sh + 8].copy_from_slice(b".reloc2\0");
+            write_u32(&mut out, sh + 8, vsize, Endian::Little);
+            write_u32(&mut out, sh + 12, reloc2_rva, Endian::Little);
+            write_u32(&mut out, sh + 16, raw_size_r as u32, Endian::Little);
+            write_u32(&mut out, sh + 20, raw_off_r as u32, Endian::Little);
+            write_u32(&mut out, sh + 36, 0x4200_0040, Endian::Little); // RO discardable initialized data
+            cur_sec_count += 1;
+            next_rva = (reloc2_rva as usize) + (vsize as usize).next_multiple_of(sec_align);
+            section_appended = true;
+
+            if num_dirs >= 6 && opt_off + 112 + 48 <= out.len() {
+                write_u32(&mut out, opt_off + 112 + 40, reloc2_rva, Endian::Little);
+                write_u32(&mut out, opt_off + 112 + 44, vsize, Endian::Little);
+            }
+        }
+    }
+
     // Update NumberOfSections, AddressOfEntryPoint, SizeOfImage, and PE CheckSum
     write_u16(&mut out, pe_off + 6, cur_sec_count as u16, Endian::Little);
     write_u32(
@@ -1090,6 +1294,8 @@ fn rebuild_pe64(
             imports_rebuilt,
             iat_relocs_rewritten,
             pdata_entries_rebuilt,
+            unwind_codes_emitted,
+            base_relocs_rebuilt,
             checksum_updated,
             signature_updated: false,
             sha256,
@@ -1199,15 +1405,160 @@ fn rebuild_macho64(
         let span = max_va.saturating_sub(min_va).saturating_add(1) as usize;
         let cmd_end_pos = 32usize.saturating_add(sizeofcmds);
         let needed_cmd_bytes = 72usize + 80usize;
+        let page_align = if layout.architecture == Architecture::Arm64 {
+            0x4000usize
+        } else {
+            0x1000usize
+        };
+        if span <= 8 * 1024 * 1024
+            && u64::try_from(cmd_end_pos + needed_cmd_bytes).unwrap_or(u64::MAX) > first_sec_fileoff
+            && first_sec_fileoff >= cmd_end_pos as u64
+            && text_vmaddr.is_some_and(|t| t >= page_align as u64)
+        {
+            let shift = page_align as u64;
+            out.splice(
+                cmd_end_pos..cmd_end_pos,
+                std::iter::repeat_n(0u8, page_align),
+            );
+            let old_text_vm = text_vmaddr.unwrap_or(0);
+            let mut cur_c = 32usize;
+            for _ in 0..ncmds.min(4096) {
+                if cur_c + 8 > cmd_end_pos {
+                    break;
+                }
+                let cmd = read_u32(&out, cur_c, endian).unwrap_or(0);
+                let cmdsize = read_u32(&out, cur_c + 4, endian).unwrap_or(0) as usize;
+                if cmdsize < 8 || cur_c + cmdsize > cmd_end_pos {
+                    break;
+                }
+                match cmd {
+                    LC_SEGMENT_64 if cmdsize >= 72 => {
+                        let sname = out[cur_c + 8..cur_c + 24].to_vec();
+                        let vmaddr = read_u64(&out, cur_c + 24, endian).unwrap_or(0);
+                        let vmsize = read_u64(&out, cur_c + 32, endian).unwrap_or(0);
+                        let foff = read_u64(&out, cur_c + 40, endian).unwrap_or(0);
+                        let fsz = read_u64(&out, cur_c + 48, endian).unwrap_or(0);
+                        if sname.starts_with(b"__PAGEZERO") {
+                            if vmaddr.saturating_add(vmsize) > old_text_vm.saturating_sub(shift) {
+                                write_u64(
+                                    &mut out,
+                                    cur_c + 32,
+                                    vmsize.saturating_sub(shift),
+                                    endian,
+                                );
+                            }
+                        } else if sname.starts_with(b"__TEXT") && foff == 0 {
+                            let new_vm = vmaddr.saturating_sub(shift);
+                            write_u64(&mut out, cur_c + 24, new_vm, endian);
+                            write_u64(&mut out, cur_c + 32, vmsize.saturating_add(shift), endian);
+                            write_u64(&mut out, cur_c + 48, fsz.saturating_add(shift), endian);
+                            text_vmaddr = Some(new_vm);
+                        } else if foff > 0 {
+                            write_u64(&mut out, cur_c + 40, foff.saturating_add(shift), endian);
+                        }
+                        let nsects = read_u32(&out, cur_c + 64, endian).unwrap_or(0) as usize;
+                        for sidx in 0..nsects.min(256) {
+                            let soff = cur_c + 72 + sidx * 80;
+                            if soff + 80 > cur_c + cmdsize {
+                                break;
+                            }
+                            let sf = read_u32(&out, soff + 48, endian).unwrap_or(0);
+                            if sf > 0 {
+                                write_u32(
+                                    &mut out,
+                                    soff + 48,
+                                    sf.saturating_add(page_align as u32),
+                                    endian,
+                                );
+                            }
+                            let rel = read_u32(&out, soff + 56, endian).unwrap_or(0);
+                            if rel > 0 {
+                                write_u32(
+                                    &mut out,
+                                    soff + 56,
+                                    rel.saturating_add(page_align as u32),
+                                    endian,
+                                );
+                            }
+                        }
+                    }
+                    0x02 if cmdsize >= 24 => {
+                        // LC_SYMTAB
+                        for off_f in [8, 16] {
+                            let v = read_u32(&out, cur_c + off_f, endian).unwrap_or(0);
+                            if v > 0 {
+                                write_u32(
+                                    &mut out,
+                                    cur_c + off_f,
+                                    v.saturating_add(page_align as u32),
+                                    endian,
+                                );
+                            }
+                        }
+                    }
+                    0x0B if cmdsize >= 80 => {
+                        // LC_DYSYMTAB
+                        for off_f in [32, 40, 48, 56, 64, 72] {
+                            let v = read_u32(&out, cur_c + off_f, endian).unwrap_or(0);
+                            if v > 0 {
+                                write_u32(
+                                    &mut out,
+                                    cur_c + off_f,
+                                    v.saturating_add(page_align as u32),
+                                    endian,
+                                );
+                            }
+                        }
+                    }
+                    0x22 | 0x8000_0022 if cmdsize >= 48 => {
+                        // LC_DYLD_INFO / LC_DYLD_INFO_ONLY
+                        for off_f in [8, 16, 24, 32, 40] {
+                            let v = read_u32(&out, cur_c + off_f, endian).unwrap_or(0);
+                            if v > 0 {
+                                write_u32(
+                                    &mut out,
+                                    cur_c + off_f,
+                                    v.saturating_add(page_align as u32),
+                                    endian,
+                                );
+                            }
+                        }
+                    }
+                    0x1D | 0x1E | 0x26 | 0x29 | 0x2B | 0x2E | 0x8000_0033 | 0x8000_0034
+                        if cmdsize >= 16 =>
+                    {
+                        // linkedit_data_command (`LC_CODE_SIGNATURE`, `LC_FUNCTION_STARTS`, `LC_DYLD_CHAINED_FIXUPS`, etc.)
+                        let v = read_u32(&out, cur_c + 8, endian).unwrap_or(0);
+                        if v > 0 {
+                            write_u32(
+                                &mut out,
+                                cur_c + 8,
+                                v.saturating_add(page_align as u32),
+                                endian,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                cur_c += cmdsize;
+            }
+            first_sec_fileoff = first_sec_fileoff.saturating_add(shift);
+            if let Some(ref mut of) = oep_fileoff {
+                *of = of.saturating_add(shift);
+            }
+            for es in &mut exec_segs {
+                if es.0 > 0 {
+                    es.0 = es.0.saturating_add(shift);
+                } else {
+                    es.1 = es.1.saturating_add(shift);
+                }
+            }
+        }
+
         if span <= 8 * 1024 * 1024
             && u64::try_from(cmd_end_pos + needed_cmd_bytes).unwrap_or(u64::MAX)
                 <= first_sec_fileoff
         {
-            let page_align = if layout.architecture == Architecture::Arm64 {
-                0x4000usize
-            } else {
-                0x1000usize
-            };
             let page_va = min_va & !((page_align as u64) - 1);
             let va_delta = (min_va - page_va) as usize;
             let page_off = out.len().next_multiple_of(page_align);
@@ -1330,6 +1681,8 @@ fn rebuild_macho64(
             imports_rebuilt: imports.len(),
             iat_relocs_rewritten,
             pdata_entries_rebuilt: 0,
+            unwind_codes_emitted: 0,
+            base_relocs_rebuilt: 0,
             checksum_updated: false,
             signature_updated,
             sha256,
@@ -1562,6 +1915,7 @@ mod tests {
         let opts = RebuildOptions {
             relocate_iat: true,
             rebuild_pdata: true,
+            rebuild_reloc: true,
             recovered_functions: vec![(oep_va, oep_va + 12), (oep_va + 15, oep_va + 16)],
         };
         let (rebuilt, report) =
@@ -1623,5 +1977,147 @@ mod tests {
         let page = (0x400100u64 & !0xFFF).wrapping_add((imm21 << 12) as u64);
         let off = u64::from((w2 >> 10) & 0xFFF) * 8;
         assert_eq!(page + off, 0x421208);
+    }
+
+    #[test]
+    fn rebuilds_pe64_with_real_unwind_codes_and_reloc2() {
+        // Construct PE64 with `push rbp; push rbx; sub rsp, 0x28; mov rbp, rsp` + `mov rax, imm64_in_img; ret`
+        let mut pe = vec![0u8; 0x600];
+        pe[0..2].copy_from_slice(b"MZ");
+        write_u32(&mut pe, 0x3c, 0x80, Endian::Little);
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        write_u16(&mut pe, 0x84, 0x8664, Endian::Little);
+        write_u16(&mut pe, 0x86, 1, Endian::Little);
+        write_u16(&mut pe, 0x94, 0xf0, Endian::Little);
+        write_u16(&mut pe, 0x96, 0x22, Endian::Little);
+        let opt = 0x98;
+        write_u16(&mut pe, opt, 0x20b, Endian::Little);
+        write_u32(&mut pe, opt + 16, 0x1000, Endian::Little);
+        write_u64(&mut pe, opt + 24, 0x1_4000_0000, Endian::Little);
+        write_u32(&mut pe, opt + 32, 0x1000, Endian::Little);
+        write_u32(&mut pe, opt + 36, 0x200, Endian::Little);
+        write_u32(&mut pe, opt + 56, 0x2000, Endian::Little);
+        write_u32(&mut pe, opt + 60, 0x400, Endian::Little);
+        write_u32(&mut pe, opt + 108, 16, Endian::Little);
+        let sh = opt + 0xf0;
+        pe[sh..sh + 8].copy_from_slice(b".text\0\0\0");
+        write_u32(&mut pe, sh + 8, 0x200, Endian::Little);
+        write_u32(&mut pe, sh + 12, 0x1000, Endian::Little);
+        write_u32(&mut pe, sh + 16, 0x200, Endian::Little);
+        write_u32(&mut pe, sh + 20, 0x400, Endian::Little);
+        write_u32(&mut pe, sh + 36, 0x6000_0020, Endian::Little);
+
+        let src = ByteSource::from(std::sync::Arc::<[u8]>::from(pe.as_slice()));
+        let layout = parse(&src, None, None).expect("parse minimal pe");
+        let mut overlay = BTreeMap::new();
+        let oep_va = 0x1_4000_2000u64;
+        // push rbp (55); push rbx (53); sub rsp, 0x28 (48 83 EC 28); mov rbp, rsp (48 89 E5); mov rax, 0x140001010 (48 B8 ...); ret (C3)
+        let mut code = vec![
+            0x55u8, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xE5, 0x48, 0xB8,
+        ];
+        code.extend_from_slice(&0x1_4000_1010u64.to_le_bytes());
+        code.push(0xC3);
+        for (i, &b) in code.iter().enumerate() {
+            overlay.insert(oep_va + i as u64, b);
+        }
+        let (rebuilt, report) = rebuild_unpacked_binary_with_options(
+            &pe,
+            &layout,
+            &overlay,
+            oep_va,
+            &[],
+            &RebuildOptions::default(),
+        )
+        .expect("rebuild PE64 with unwind + reloc2");
+        assert!(report.pdata_entries_rebuilt >= 1, "{report:?}");
+        assert!(report.unwind_codes_emitted >= 4, "{report:?}");
+        assert!(report.base_relocs_rebuilt >= 1, "{report:?}");
+        let src2 = ByteSource::from(std::sync::Arc::<[u8]>::from(rebuilt.as_slice()));
+        let layout2 = parse(&src2, None, None).expect("re-parse PE64");
+        assert!(layout2.sections.iter().any(|s| s.name == ".pdata2"));
+        assert!(layout2.sections.iter().any(|s| s.name == ".reloc2"));
+    }
+
+    #[test]
+    fn rebuilds_tight_header_macho64_shifting_chained_fixups() {
+        // Zero-headroom Mach-O 64-bit (`first_sec_fileoff == 32 + sizeofcmds == 256`) with __PAGEZERO, __TEXT, __LINKEDIT, LC_MAIN, LC_DYLD_CHAINED_FIXUPS
+        let mut macho = vec![0u8; 0x8000];
+        let endian = Endian::Little;
+        write_u32(&mut macho, 0, 0xfeed_facf, endian);
+        write_u32(&mut macho, 4, 0x0100_000c, endian); // CPU_TYPE_ARM64
+        write_u32(&mut macho, 8, 0, endian);
+        write_u32(&mut macho, 12, 2, endian); // MH_EXECUTE
+        write_u32(&mut macho, 16, 4, endian); // ncmds
+        // __PAGEZERO(72) + __TEXT(72+80) + LC_DYLD_CHAINED_FIXUPS(16) + LC_MAIN(24) = 264 bytes
+        let sizeofcmds = 72u32 + 152 + 16 + 24;
+        let first_off = 32u32 + sizeofcmds; // ZERO headroom right before __text!
+        write_u32(&mut macho, 20, sizeofcmds, endian);
+
+        let mut c = 32usize;
+        // 1. __PAGEZERO
+        write_u32(&mut macho, c, 0x19, endian);
+        write_u32(&mut macho, c + 4, 72, endian);
+        macho[c + 8..c + 18].copy_from_slice(b"__PAGEZERO");
+        write_u64(&mut macho, c + 32, 0x1_0000_0000, endian);
+        c += 72;
+        // 2. __TEXT + __text at fileoff `first_off`, addr `0x1_0000_0000 + first_off`
+        write_u32(&mut macho, c, 0x19, endian);
+        write_u32(&mut macho, c + 4, 152, endian);
+        macho[c + 8..c + 14].copy_from_slice(b"__TEXT");
+        write_u64(&mut macho, c + 24, 0x1_0000_0000, endian);
+        write_u64(&mut macho, c + 32, 0x4000, endian);
+        write_u64(&mut macho, c + 48, 0x4000, endian);
+        write_u32(&mut macho, c + 56, 7, endian);
+        write_u32(&mut macho, c + 60, 5, endian);
+        write_u32(&mut macho, c + 64, 1, endian);
+        let sc = c + 72;
+        macho[sc..sc + 6].copy_from_slice(b"__text");
+        macho[sc + 16..sc + 22].copy_from_slice(b"__TEXT");
+        write_u64(
+            &mut macho,
+            sc + 32,
+            0x1_0000_0000 + u64::from(first_off),
+            endian,
+        );
+        write_u64(&mut macho, sc + 40, 0x40, endian);
+        write_u32(&mut macho, sc + 48, first_off, endian);
+        c += 152;
+        // 3. LC_DYLD_CHAINED_FIXUPS (`0x8000_0034`) at offset 0x4000
+        write_u32(&mut macho, c, 0x8000_0034, endian);
+        write_u32(&mut macho, c + 4, 16, endian);
+        write_u32(&mut macho, c + 8, 0x4000, endian);
+        write_u32(&mut macho, c + 12, 0x40, endian);
+        c += 16;
+        // 4. LC_MAIN
+        write_u32(&mut macho, c, 0x8000_0028, endian);
+        write_u32(&mut macho, c + 4, 24, endian);
+        write_u64(&mut macho, c + 8, u64::from(first_off), endian);
+
+        let src = ByteSource::from(std::sync::Arc::<[u8]>::from(macho.as_slice()));
+        let layout = parse(&src, None, None).expect("parse tight Mach-O64");
+        let mut overlay = BTreeMap::new();
+        let oep_va = 0x1_0000_8000u64;
+        // ret (c0 03 5f d6)
+        for (i, &b) in [0xc0u8, 0x03, 0x5f, 0xd6].iter().enumerate() {
+            overlay.insert(oep_va + i as u64, b);
+        }
+        let (rebuilt, report) = rebuild_unpacked_binary_with_options(
+            &macho,
+            &layout,
+            &overlay,
+            oep_va,
+            &[],
+            &RebuildOptions::default(),
+        )
+        .expect("rebuild tight-header Mach-O64");
+        assert!(report.section_appended, "{report:?}");
+        // Verify LC_DYLD_CHAINED_FIXUPS offset shifted by +0x4000 (`0x4000 -> 0x8000`)
+        let shifted_fixup_off = read_u32(&rebuilt, 32 + 72 + 152 + 8, endian).unwrap();
+        assert_eq!(shifted_fixup_off, 0x8000);
+        // Re-parse cleanly via binary parser
+        let src2 = ByteSource::from(std::sync::Arc::<[u8]>::from(rebuilt.as_slice()));
+        let layout2 = parse(&src2, None, None).expect("re-parse expanded Mach-O64");
+        assert_eq!(layout2.entry, Some(oep_va));
+        assert!(layout2.sections.iter().any(|s| s.group == "__UNPACK"));
     }
 }

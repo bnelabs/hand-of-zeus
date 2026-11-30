@@ -5,9 +5,10 @@ use crate::gdb_rsp::{StackFrame, unwind_backtrace};
 use crate::{Breakpoint, BreakpointKind, CpuState, TraceStep};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use zeus_analysis::analysis::Analysis;
+use zeus_analysis::analysis::{Analysis, Graph};
+use zeus_arch::decode::{Decoder, Flow};
 use zeus_core::arch::{Architecture, Endian};
-use zeus_ir::ZirFunction;
+use zeus_ir::{ZirFunction, lift_blocks};
 
 /// Runtime execution trace mapped onto static instructions, basic blocks, and functions.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -87,6 +88,116 @@ impl EmulatedDebugSession {
             snapshots: Vec::new(),
             stopped: None,
         }
+    }
+
+    pub fn func(&self) -> &ZirFunction {
+        &self.func
+    }
+
+    pub fn position(&self) -> (usize, usize) {
+        (self.block_id, self.insn_idx)
+    }
+
+    /// Resolve an indirect or out-of-slice branch target inside the existing function
+    /// or dynamically decode and splice the target basic blocks from analysis/RAM.
+    pub fn jump_or_load_target(&mut self, analysis_opt: Option<&Analysis>, target: u64) -> bool {
+        if let Some(&bid) = self.addr_to_block.get(&target) {
+            self.block_id = bid;
+            self.insn_idx = 0;
+            self.stopped = None;
+            return true;
+        }
+        for b in &self.func.blocks {
+            if let Some(pos) = b.insns.iter().position(|i| i.address == target) {
+                self.block_id = b.id;
+                self.insn_idx = pos;
+                self.stopped = None;
+                return true;
+            }
+        }
+        let arch = self.func.architecture;
+        let endian = self.emulator.endian;
+        let Ok(mut decoder) = Decoder::new(arch, endian) else {
+            return false;
+        };
+        let mut decoded = BTreeMap::new();
+        let mut work = vec![target];
+        while let Some(start) = work.pop() {
+            if decoded.len() >= 256 || decoded.contains_key(&start) {
+                continue;
+            }
+            let mut pc = start;
+            for _ in 0..256 {
+                if decoded.len() >= 256 || decoded.contains_key(&pc) {
+                    break;
+                }
+                let bytes = if let Some(analysis) = analysis_opt {
+                    if !analysis.layout.section(pc).is_some_and(|s| s.executable) {
+                        let mem = self.emulator.read_code_memory(pc, 15);
+                        if mem.is_empty() {
+                            break;
+                        }
+                        mem
+                    } else {
+                        let b = analysis.bytes_at(pc, 15);
+                        if b.is_empty() {
+                            self.emulator.read_code_memory(pc, 15)
+                        } else {
+                            b.to_vec()
+                        }
+                    }
+                } else {
+                    self.emulator.read_code_memory(pc, 15)
+                };
+                if bytes.is_empty() {
+                    break;
+                }
+                let Some(insn) = decoder.decode_one(&bytes, pc) else {
+                    break;
+                };
+                if insn.size == 0 {
+                    break;
+                }
+                let next = pc.saturating_add(u64::from(insn.size));
+                if let Some(branch_t) = insn.target
+                    && matches!(insn.flow, Flow::Jump | Flow::Conditional)
+                {
+                    work.push(branch_t);
+                }
+                let stop = matches!(insn.flow, Flow::Jump | Flow::Return);
+                decoded.insert(pc, insn);
+                if stop {
+                    break;
+                }
+                pc = next;
+            }
+        }
+        if !decoded.contains_key(&target) {
+            return false;
+        }
+        let instructions: Vec<_> = decoded.into_values().collect();
+        let Ok(graph) = Graph::from_rows(&instructions, &[], 0, 3_000) else {
+            return false;
+        };
+        let blocks = graph.native_blocks(&instructions);
+        let mut extra = lift_blocks("threaded_handler", arch, &blocks);
+        let base_bid = self.func.blocks.len();
+        for b in &mut extra.blocks {
+            b.id += base_bid;
+            b.predecessors = b.predecessors.iter().map(|&p| p + base_bid).collect();
+            b.successors = b.successors.iter().map(|&s| s + base_bid).collect();
+        }
+        for b in &extra.blocks {
+            self.addr_to_block.insert(b.start_address, b.id);
+        }
+        self.func.blocks.extend(extra.blocks);
+        if let Some(&bid) = self.addr_to_block.get(&target) {
+            self.block_id = bid;
+            self.insn_idx = 0;
+            self.stopped = None;
+            return true;
+        }
+        false
     }
 
     pub fn emulator(&self) -> &ZirEmulator {

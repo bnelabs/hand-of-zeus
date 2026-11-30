@@ -61,6 +61,14 @@ pub struct VmStructureReport {
     pub dead_junk_ops_eliminated: usize,
     #[serde(default)]
     pub converged: bool,
+    #[serde(default)]
+    pub threaded_dispatch_detected: bool,
+    #[serde(default)]
+    pub threaded_handler_sites: Vec<u64>,
+    #[serde(default)]
+    pub vtil_context_stores_pruned: usize,
+    #[serde(default)]
+    pub virtual_cfg_blocks: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -120,6 +128,7 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
     let mut handler_hits = 0usize;
     let mut xor_mul_reg_updates: BTreeMap<String, usize> = BTreeMap::new();
     let mut reg_val_history: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut indirect_site_targets: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
 
     let sp_name = match arch {
         Architecture::X86_64 => "rsp",
@@ -130,7 +139,16 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
     for trace in traces {
         total_steps += trace.events.len();
         let hotspots = analyze_trace_hotspots(trace);
+        for &(from_pc, to_pc) in &trace.indirect_targets {
+            indirect_site_targets
+                .entry(from_pc)
+                .or_default()
+                .insert(to_pc);
+        }
         for (pc, targets) in &hotspots.hot_indirect_branches {
+            for &t in targets {
+                indirect_site_targets.entry(*pc).or_default().insert(t);
+            }
             if targets.len() >= 2 {
                 dispatcher_set.insert(*pc);
                 for &t in targets {
@@ -138,9 +156,16 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
                 }
             }
         }
+        for ev in &trace.events {
+            if matches!(ev.op.as_str(), "BranchInd" | "branch_ind")
+                && let Some(bt) = ev.branch_target
+            {
+                indirect_site_targets.entry(ev.pc).or_default().insert(bt);
+            }
+        }
         // Fallback: if a dispatcher used a switch/if-else chain instead of indirect jump,
         // detect high-frequency loop headers from hot_pcs.
-        if dispatcher_set.is_empty() {
+        if dispatcher_set.is_empty() && indirect_site_targets.len() < 3 {
             for &(pc, count) in hotspots.hot_pcs.iter().take(4) {
                 if count >= 3 {
                     dispatcher_set.insert(pc);
@@ -150,7 +175,7 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
 
         let mut prev_snap: Option<&BTreeMap<String, u64>> = None;
         for ev in &trace.events {
-            if dispatcher_set.contains(&ev.pc) {
+            if dispatcher_set.contains(&ev.pc) || indirect_site_targets.contains_key(&ev.pc) {
                 handler_hits += 1;
             }
             if let Some(maddr) = ev.mem_addr
@@ -158,7 +183,7 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
             {
                 mem_read_bases.entry(ev.pc).or_default().insert(maddr);
             }
-            if matches!(ev.op.as_str(), "Xor" | "Mul")
+            if (ev.op.eq_ignore_ascii_case("xor") || ev.op.eq_ignore_ascii_case("mul"))
                 && let Some(dst) = ev.dst_reg.as_deref()
             {
                 let canon = canonical_reg(arch, dst);
@@ -239,6 +264,19 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
             }
         }
     }
+    let threaded_dispatch_detected = indirect_site_targets.len() >= 3;
+    let threaded_handler_sites: Vec<u64> = if threaded_dispatch_detected {
+        for (&site_pc, targets) in &indirect_site_targets {
+            dispatcher_set.insert(site_pc);
+            for &t in targets {
+                handler_set.insert(t);
+            }
+        }
+        indirect_site_targets.keys().copied().collect()
+    } else {
+        Vec::new()
+    };
+
     let rolling_key_detected =
         (!dispatcher_set.is_empty() || handler_hits >= 2) && rolling_key_updates >= 2;
 
@@ -257,6 +295,10 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
         rolling_key_updates,
         dead_junk_ops_eliminated: 0,
         converged: false,
+        threaded_dispatch_detected,
+        threaded_handler_sites,
+        vtil_context_stores_pruned: 0,
+        virtual_cfg_blocks: 0,
     }
 }
 
@@ -395,7 +437,7 @@ fn devirtualize_from_slices(
         }
     }
 
-    let (devirt_zir, deobf_report) = if let Some(pair) = chosen_zir {
+    let (mut devirt_zir, deobf_report) = if let Some(pair) = chosen_zir {
         pair
     } else {
         let mut dag_zir = merge_sliced_traces(&func.name, arch, sliced_traces);
@@ -406,9 +448,12 @@ fn devirtualize_from_slices(
         (dag_zir, rep)
     };
 
+    let vtil_pruned = prune_vtil_context_stores(&mut devirt_zir, arch);
     let surviving = devirt_zir.instruction_count();
     vm_structure.surviving_slice_insns = surviving;
     vm_structure.dead_junk_ops_eliminated = deobf_report.dead_junk_ops_eliminated;
+    vm_structure.vtil_context_stores_pruned = vtil_pruned;
+    vm_structure.virtual_cfg_blocks = devirt_zir.blocks.len();
     if raw_total > 0 {
         vm_structure.noise_reduction_ratio = 1.0
             - (surviving as f64 / (raw_total as f64 / sliced_traces.len().max(1) as f64)).min(1.0);
@@ -769,11 +814,14 @@ fn devirtualize_nested_from_slices(
         }
     }
 
+    let vtil_pruned = prune_vtil_context_stores(&mut current_zir, arch);
     let final_surviving = current_zir.instruction_count();
     vm_structure.surviving_slice_insns = final_surviving;
     vm_structure.layers_peeled = layer_reports.len();
     vm_structure.layer_reports = layer_reports;
     vm_structure.dead_junk_ops_eliminated = deobf_report.dead_junk_ops_eliminated;
+    vm_structure.vtil_context_stores_pruned = vtil_pruned;
+    vm_structure.virtual_cfg_blocks = current_zir.blocks.len();
     vm_structure.converged = converged;
 
     let raw_total: usize = sliced_traces.iter().map(|s| s.raw_steps).sum();
@@ -1507,7 +1555,7 @@ fn shadow_slice_func_with_session(
     let mut discovered_callees: Vec<DiscoveredCallee> = Vec::new();
 
     // Map blocks by start_address and initialize emulator root frame
-    let addr_to_block: BTreeMap<u64, usize> = func
+    let mut addr_to_block: BTreeMap<u64, usize> = func
         .blocks
         .iter()
         .map(|b| (b.start_address, b.id))
@@ -1530,18 +1578,20 @@ fn shadow_slice_func_with_session(
     let abi_regs = default_abi_input_regs(arch, format_str);
 
     while steps < 100_000 {
-        let Some(block) = func.blocks.get(block_id) else {
-            break;
-        };
-        if insn_idx >= block.insns.len() {
-            if let Some(&next) = block.successors.first() {
-                block_id = next;
-                insn_idx = 0;
-                continue;
+        let (insn, block_succs) = {
+            let Some(block) = dbg_sess.func().blocks.get(block_id) else {
+                break;
+            };
+            if insn_idx >= block.insns.len() {
+                if let Some(&next) = block.successors.first() {
+                    block_id = next;
+                    insn_idx = 0;
+                    continue;
+                }
+                break;
             }
-            break;
-        }
-        let insn = block.insns[insn_idx].clone();
+            (block.insns[insn_idx].clone(), block.successors.clone())
+        };
         steps += 1;
 
         let pre_cpu = dbg_sess.cpu_state().clone();
@@ -1811,6 +1861,16 @@ fn shadow_slice_func_with_session(
                     insn_idx = 0;
                     continue;
                 }
+                if dbg_sess.jump_or_load_target(analysis_opt, target) {
+                    addr_to_block = dbg_sess
+                        .func()
+                        .blocks
+                        .iter()
+                        .map(|b| (b.start_address, b.id))
+                        .collect();
+                    (block_id, insn_idx) = dbg_sess.position();
+                    continue;
+                }
                 break;
             }
             Op::CBranch => {
@@ -1820,8 +1880,7 @@ fn shadow_slice_func_with_session(
                     .unwrap_or_else(|| (VarNode::constant(0, 1), false));
                 let target_addr = insn.inputs.get(1).map_or(0, |v| v.offset);
                 let taken_block = addr_to_block.get(&target_addr).copied();
-                let fall_block = block
-                    .successors
+                let fall_block = block_succs
                     .iter()
                     .copied()
                     .find(|&s| Some(s) != taken_block);
@@ -1844,6 +1903,16 @@ fn shadow_slice_func_with_session(
                     insn_idx = 0;
                     continue;
                 }
+                if taken && dbg_sess.jump_or_load_target(analysis_opt, target_addr) {
+                    addr_to_block = dbg_sess
+                        .func()
+                        .blocks
+                        .iter()
+                        .map(|b| (b.start_address, b.id))
+                        .collect();
+                    (block_id, insn_idx) = dbg_sess.position();
+                    continue;
+                }
                 break;
             }
             Op::BranchInd => {
@@ -1851,6 +1920,16 @@ fn shadow_slice_func_with_session(
                 if let Some(&next) = addr_to_block.get(&target) {
                     block_id = next;
                     insn_idx = 0;
+                    continue;
+                }
+                if dbg_sess.jump_or_load_target(analysis_opt, target) {
+                    addr_to_block = dbg_sess
+                        .func()
+                        .blocks
+                        .iter()
+                        .map(|b| (b.start_address, b.id))
+                        .collect();
+                    (block_id, insn_idx) = dbg_sess.position();
                     continue;
                 }
                 break;
@@ -3064,7 +3143,7 @@ impl<'a> SliceSmtLifter<'a> {
         if node.space == Space::Constant {
             return BvExpr::c(node.offset, w);
         }
-        if depth >= 32 || node.space != Space::Temp {
+        if depth >= 64 || node.space != Space::Temp {
             return self.var_for(node, w.min(64));
         }
         let Some(&insn) = self.defs.get(&node.offset) else {
@@ -3174,7 +3253,7 @@ impl<'a> SliceSmtLifter<'a> {
     }
 
     fn lift_pred(&mut self, cond: &VarNode, depth: usize) -> Option<BvPred> {
-        if depth >= 32 {
+        if depth >= 64 {
             return None;
         }
         if cond.space == Space::Constant {
@@ -3333,6 +3412,172 @@ fn align_widths(a: BvExpr, b: BvExpr, target_w: u8) -> (BvExpr, BvExpr) {
         }
     };
     (fit(a), fit(b))
+}
+
+fn is_stack_frame_reg_name(arch: Architecture, name: &str) -> bool {
+    let canon = canonical_reg(arch, name);
+    matches!(canon.as_str(), "sp" | "rsp" | "esp" | "rbp" | "ebp" | "x29")
+}
+
+/// VTIL-style dead VM-context & overwritten stack/frame store elimination.
+pub fn prune_vtil_context_stores(func: &mut ZirFunction, arch: Architecture) -> usize {
+    let insns_before = func.instruction_count();
+    let stores_dropped = prune_vtil_redundant_stores_and_dead_sp_slots(func, arch);
+    if stores_dropped > 0 {
+        optimize(func);
+    }
+    let after = func.instruction_count();
+    insns_before.saturating_sub(after).max(stores_dropped)
+}
+
+fn prune_vtil_redundant_stores_and_dead_sp_slots(
+    func: &mut ZirFunction,
+    arch: Architecture,
+) -> usize {
+    type SsaKey = (Space, u64, u32);
+    let key_of = |v: &VarNode| -> SsaKey { (v.space, v.offset, v.version) };
+
+    let mut sp_offsets: BTreeMap<SsaKey, (SsaKey, i64)> = BTreeMap::new();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            for inp in insn.inputs.iter().chain(insn.output.iter()) {
+                if inp.space == Space::Register
+                    && let Some(name) = inp.name.as_deref()
+                    && is_stack_frame_reg_name(arch, name)
+                {
+                    let k = key_of(inp);
+                    sp_offsets.entry(k).or_insert((k, 0));
+                }
+            }
+        }
+    }
+
+    for _ in 0..8 {
+        let mut changed = false;
+        for block in &func.blocks {
+            for insn in &block.insns {
+                let Some(out) = &insn.output else {
+                    continue;
+                };
+                let ok = key_of(out);
+                if sp_offsets.contains_key(&ok) {
+                    continue;
+                }
+                let derived = match (insn.op, insn.inputs.as_slice()) {
+                    (Op::Copy | Op::ZExt | Op::SExt | Op::Trunc, [a]) => {
+                        sp_offsets.get(&key_of(a)).copied()
+                    }
+                    (Op::Add, [a, b]) if b.space == Space::Constant => sp_offsets
+                        .get(&key_of(a))
+                        .map(|&(base, off)| (base, off.wrapping_add(b.offset as i64))),
+                    (Op::Add, [a, b]) if a.space == Space::Constant => sp_offsets
+                        .get(&key_of(b))
+                        .map(|&(base, off)| (base, off.wrapping_add(a.offset as i64))),
+                    (Op::Sub, [a, b]) if b.space == Space::Constant => sp_offsets
+                        .get(&key_of(a))
+                        .map(|&(base, off)| (base, off.wrapping_sub(b.offset as i64))),
+                    _ => None,
+                };
+                if let Some(entry) = derived {
+                    sp_offsets.insert(ok, entry);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut sp_escapes = false;
+    let mut loaded_sp_slots: BTreeSet<(SsaKey, i64)> = BTreeSet::new();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            match insn.op {
+                Op::Call | Op::CallInd => {
+                    if insn.inputs.len() > 1 {
+                        sp_escapes = true;
+                    }
+                }
+                Op::Return => {
+                    for inp in &insn.inputs {
+                        if sp_offsets.contains_key(&key_of(inp)) {
+                            sp_escapes = true;
+                        }
+                    }
+                }
+                Op::Store if insn.inputs.len() >= 2 => {
+                    if !sp_offsets.contains_key(&key_of(&insn.inputs[0]))
+                        && sp_offsets.contains_key(&key_of(&insn.inputs[1]))
+                    {
+                        sp_escapes = true;
+                    }
+                }
+                Op::Load if !insn.inputs.is_empty() => {
+                    if let Some(&slot) = sp_offsets.get(&key_of(&insn.inputs[0])) {
+                        loaded_sp_slots.insert(slot);
+                    } else if matches!(insn.inputs[0].space, Space::Temp | Space::Register) {
+                        // A dynamic Load from a non-stack-constant address might read an escaped pointer
+                    }
+                }
+                _ => {
+                    if let Some(out) = &insn.output
+                        && !sp_offsets.contains_key(&key_of(out))
+                        && insn
+                            .inputs
+                            .iter()
+                            .any(|i| sp_offsets.contains_key(&key_of(i)))
+                    {
+                        sp_escapes = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dropped = 0usize;
+    for block in &mut func.blocks {
+        let len = block.insns.len();
+        let mut kill = vec![false; len];
+
+        let mut last_store: BTreeMap<SsaKey, usize> = BTreeMap::new();
+        for (i, insn) in block.insns.iter().enumerate() {
+            match insn.op {
+                Op::Store if insn.inputs.len() >= 2 => {
+                    let ak = key_of(&insn.inputs[0]);
+                    if let Some(prev_i) = last_store.insert(ak, i) {
+                        kill[prev_i] = true;
+                    }
+                }
+                Op::Load | Op::Call | Op::CallInd | Op::Return => {
+                    last_store.clear();
+                }
+                _ => {}
+            }
+        }
+
+        if !sp_escapes {
+            for (i, insn) in block.insns.iter().enumerate() {
+                if insn.op == Op::Store
+                    && insn.inputs.len() >= 2
+                    && let Some(&slot) = sp_offsets.get(&key_of(&insn.inputs[0]))
+                    && !loaded_sp_slots.contains(&slot)
+                {
+                    kill[i] = true;
+                }
+            }
+        }
+
+        let before = block.insns.len();
+        let mut idx = 0usize;
+        block.insns.retain(|_| {
+            let keep = !kill[idx];
+            idx += 1;
+            keep
+        });
+        dropped += before - block.insns.len();
+    }
+    dropped
 }
 
 #[cfg(test)]
@@ -3584,5 +3829,87 @@ mod tests {
             assert_eq!(res.stop_reason, EmuStopReason::Returned(expected));
             assert_eq!(res.return_value, expected);
         }
+    }
+
+    #[test]
+    fn detects_threaded_dispatch_and_prunes_vtil_context_stores() {
+        let jsonl = r#"
+{"step":1,"pc":"0x501010","op":"branch_ind","branch_target":"0x501100","regs":{"x0":"1","x20":"100","x21":"0x600000","sp":"0x7fff0000"}}
+{"step":2,"pc":"0x501120","op":"branch_ind","branch_target":"0x501200","regs":{"x0":"1","x20":"104","x21":"0x600008","sp":"0x7fff0000"}}
+{"step":3,"pc":"0x501230","op":"branch_ind","branch_target":"0x501300","regs":{"x0":"1","x20":"108","x21":"0x600000","sp":"0x7fff0000"}}
+{"step":4,"pc":"0x501310","op":"xor","dst_reg":"x19","dst_val":"0x55","regs":{"x0":"1","x20":"112","x19":"0x55","sp":"0x7fff0000"}}
+{"step":5,"pc":"0x501320","op":"mul","dst_reg":"x19","dst_val":"0xaa","regs":{"x0":"1","x20":"116","x19":"0xaa","sp":"0x7fff0000"}}
+"#;
+        let tr =
+            import_jsonl_trace(jsonl, Architecture::Arm64, "threaded", 0x501000).expect("jsonl");
+        let rep = detect_vm_structure(&[tr], Architecture::Arm64);
+        assert!(rep.threaded_dispatch_detected, "{rep:?}");
+        assert_eq!(rep.threaded_handler_sites.len(), 3);
+        assert!(rep.rolling_key_detected, "{rep:?}");
+
+        let sp = VarNode::reg("sp", 8);
+        let x0 = VarNode::reg("x0", 8);
+        let addr_dead = VarNode::temp(10, 8);
+        let val_dead = VarNode::temp(11, 8);
+        let ret_t = VarNode::temp(12, 8);
+        let mut func = ZirFunction {
+            name: "vtil_fn".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Add,
+                        output: Some(addr_dead.clone()),
+                        inputs: vec![sp, VarNode::constant(0x20, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1004,
+                        op: Op::Xor,
+                        output: Some(val_dead.clone()),
+                        inputs: vec![x0.clone(), VarNode::constant(0x77, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1008,
+                        op: Op::Store,
+                        output: None,
+                        inputs: vec![addr_dead, val_dead],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x100c,
+                        op: Op::Add,
+                        output: Some(ret_t.clone()),
+                        inputs: vec![x0, VarNode::constant(5, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1010,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![ret_t],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+        to_ssa(&mut func);
+        optimize(&mut func);
+        let pruned = prune_vtil_context_stores(&mut func, Architecture::Arm64);
+        assert!(pruned >= 1, "expected dead vctx store pruned, got {pruned}");
+        assert!(
+            func.blocks
+                .iter()
+                .flat_map(|b| &b.insns)
+                .all(|i| i.op != Op::Store)
+        );
     }
 }

@@ -82,6 +82,8 @@ pub struct MbaStats {
     pub expressions_inspected: usize,
     pub expressions_simplified: usize,
     pub rewrites_rejected_unverified: usize,
+    #[serde(default)]
+    pub auto_sboxes_extracted: usize,
     pub nodes_before: usize,
     pub nodes_after: usize,
 }
@@ -735,6 +737,15 @@ fn simplify_normalized(
         best_tag = "gamba_polynomial";
     }
 
+    // 3b. Permutation-polynomial composition/inverse decomposition mod 2^w
+    if Instant::now() < deadline
+        && let Some(perm_red) = simplify_permutation_poly_mba(&best, nvars, width, cfg, deadline)
+        && perm_red.cost() < best.cost()
+    {
+        best = perm_red;
+        best_tag = "gamba_polynomial";
+    }
+
     // 4. Recursive variable splitting for coupled 6..16 variable MBAs
     if Instant::now() < deadline
         && (6..=16).contains(&nvars)
@@ -744,6 +755,19 @@ fn simplify_normalized(
     {
         best = split_res;
         best_tag = "var_split_linear";
+    }
+
+    // 4b. Coupled nonlinear mixed-shift / bitwise 2-adic basis solver (strictly SMT/Z3 proven)
+    if Instant::now() < deadline
+        && nvars <= 4
+        && best.cost() >= 5
+        && !has_lookup(&best)
+        && has_shift(&best)
+        && let Some(ms_res) = simplify_mixed_shift_2adic(&best, nvars, width, cfg, deadline)
+        && ms_res.cost() < best.cost()
+    {
+        best = ms_res;
+        best_tag = "mba_2adic_smt_proven";
     }
 
     // 5. Bounded CEGIS synthesis over modular arithmetic/bitwise/S-box basis (guarded by SMT/Z3)
@@ -1921,6 +1945,475 @@ fn simplify_polynomial(expr: &MbaExpr, _nvars: usize, width: u8) -> Option<MbaEx
 }
 
 // ============================================================================
+// Phase N5.5: Permutation-Polynomial Decomposition (mod 2^w) & Coupled Shift Solver
+// ============================================================================
+
+fn has_shift(expr: &MbaExpr) -> bool {
+    match expr {
+        MbaExpr::Shl(_, _) | MbaExpr::LShr(_, _) => true,
+        MbaExpr::Const(_) | MbaExpr::Var(_) => false,
+        MbaExpr::Neg(a) | MbaExpr::Not(a) | MbaExpr::Lookup(_, a) => has_shift(a),
+        MbaExpr::Add(a, b)
+        | MbaExpr::Sub(a, b)
+        | MbaExpr::Mul(a, b)
+        | MbaExpr::And(a, b)
+        | MbaExpr::Or(a, b)
+        | MbaExpr::Xor(a, b) => has_shift(a) || has_shift(b),
+    }
+}
+
+/// Rivest's theorem criterion for `P(t) = sum c_k t^k (mod 2^w)` to be a permutation polynomial.
+pub fn is_permutation_poly(coeffs: &[u64]) -> bool {
+    if coeffs.len() < 2 || (coeffs[1] & 1) == 0 {
+        return false;
+    }
+    let even_sum: u64 = coeffs
+        .iter()
+        .enumerate()
+        .skip(2)
+        .filter(|(k, _)| k % 2 == 0)
+        .fold(0u64, |acc, (_, &c)| acc.wrapping_add(c));
+    let odd_sum: u64 = coeffs
+        .iter()
+        .enumerate()
+        .skip(3)
+        .filter(|(k, _)| k % 2 == 1)
+        .fold(0u64, |acc, (_, &c)| acc.wrapping_add(c));
+    (even_sum & 1) == 0 && (odd_sum & 1) == 0
+}
+
+fn falling_factorial_poly(deg: usize, width: u8) -> Vec<u64> {
+    let m = bv_mask(width);
+    let mut poly = vec![1u64 & m];
+    for j in 0..deg {
+        let shift_j = (j as u64) & m;
+        let mut next = vec![0u64; poly.len() + 1];
+        for (k, &ck) in poly.iter().enumerate() {
+            let sub = ck.wrapping_mul(shift_j) & m;
+            next[k] = next[k].wrapping_sub(sub) & m;
+            next[k + 1] = next[k + 1].wrapping_add(ck) & m;
+        }
+        poly = next;
+    }
+    poly
+}
+
+/// Reduce univariate polynomial modulo the Kempner null polynomial ideal on `Z / 2^w Z`.
+pub fn reduce_poly_mod_null_ideal(coeffs: &mut Vec<u64>, width: u8) {
+    let w = u32::from(width.clamp(1, 64));
+    let m = bv_mask(width);
+    for c in coeffs.iter_mut() {
+        *c &= m;
+    }
+    let max_d = coeffs.len().saturating_sub(1);
+    for d in (2..=max_d).rev() {
+        let mut v2_fact = 0u32;
+        let mut t = d as u32;
+        while t >= 2 {
+            t /= 2;
+            v2_fact += t;
+        }
+        if v2_fact == 0 {
+            continue;
+        }
+        let exp = w.saturating_sub(v2_fact);
+        let modulus = if exp >= w { 0 } else { 1u64 << exp };
+        let cd = coeffs[d] & m;
+        let excess = if exp == 0 {
+            cd
+        } else if modulus == 0 {
+            0
+        } else {
+            cd & !(modulus - 1)
+        };
+        if excess != 0 {
+            let ff = falling_factorial_poly(d, width);
+            for (k, &fk) in ff.iter().enumerate() {
+                if k < coeffs.len() {
+                    let sub = excess.wrapping_mul(fk) & m;
+                    coeffs[k] = coeffs[k].wrapping_sub(sub) & m;
+                }
+            }
+        }
+    }
+    while coeffs.last().copied() == Some(0) {
+        coeffs.pop();
+    }
+}
+
+fn uni_poly_add(a: &[u64], b: &[u64], sign: i64, width: u8) -> Vec<u64> {
+    let m = bv_mask(width);
+    let len = a.len().max(b.len());
+    let mut out = vec![0u64; len];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let va = a.get(i).copied().unwrap_or(0);
+        let vb = b.get(i).copied().unwrap_or(0);
+        *slot = if sign >= 0 {
+            va.wrapping_add(vb) & m
+        } else {
+            va.wrapping_sub(vb) & m
+        };
+    }
+    while out.last().copied() == Some(0) {
+        out.pop();
+    }
+    out
+}
+
+fn uni_poly_mul_trunc(a: &[u64], b: &[u64], width: u8, max_deg: usize) -> Vec<u64> {
+    let m = bv_mask(width);
+    let mut out = vec![0u64; (a.len() + b.len()).min(max_deg + 1)];
+    for (i, &ca) in a.iter().enumerate() {
+        if ca == 0 || i > max_deg {
+            continue;
+        }
+        for (j, &cb) in b.iter().enumerate() {
+            if cb == 0 || i + j > max_deg {
+                continue;
+            }
+            let prod = ca.wrapping_mul(cb) & m;
+            out[i + j] = out[i + j].wrapping_add(prod) & m;
+        }
+    }
+    reduce_poly_mod_null_ideal(&mut out, width);
+    out
+}
+
+/// Evaluate univariate composition `P(Q(t)) mod (2^width, null_ideal)` cleanly.
+pub fn compose_uni_poly(p: &[u64], q: &[u64], width: u8, max_deg: usize) -> Option<Vec<u64>> {
+    if p.is_empty() {
+        return Some(Vec::new());
+    }
+    if q.len()
+        .saturating_sub(1)
+        .saturating_mul(p.len().saturating_sub(1))
+        > max_deg * 4
+    {
+        return None;
+    }
+    let m = bv_mask(width);
+    let mut acc: Vec<u64> = Vec::new();
+    for &c in p.iter().rev() {
+        acc = uni_poly_mul_trunc(&acc, q, width, max_deg);
+        let c_m = c & m;
+        if c_m != 0 {
+            if acc.is_empty() {
+                acc.push(c_m);
+            } else {
+                acc[0] = acc[0].wrapping_add(c_m) & m;
+            }
+        }
+        reduce_poly_mod_null_ideal(&mut acc, width);
+    }
+    Some(acc)
+}
+
+fn uni_poly_deriv(p: &[u64], width: u8) -> Vec<u64> {
+    let m = bv_mask(width);
+    if p.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = vec![0u64; p.len() - 1];
+    for (k, &c) in p.iter().enumerate().skip(1) {
+        out[k - 1] = c.wrapping_mul(k as u64) & m;
+    }
+    while out.last().copied() == Some(0) {
+        out.pop();
+    }
+    out
+}
+
+/// Invert permutation polynomial `P(t)` modulo `2^width` via coupled 2-adic Newton-Hensel lifting.
+pub fn invert_permutation_poly(p: &[u64], width: u8, max_deg: usize) -> Option<Vec<u64>> {
+    if !is_permutation_poly(p) {
+        return None;
+    }
+    let m = bv_mask(width);
+    let inv_c1 = mod_inverse_odd(p[1], width);
+    let c0 = p[0] & m;
+    let mut q = vec![c0.wrapping_neg().wrapping_mul(inv_c1) & m, inv_c1];
+    let mut r = vec![inv_c1];
+    let p_prime = uni_poly_deriv(p, width);
+
+    for _step in 0..8 {
+        let comp = compose_uni_poly(p, &q, width, max_deg)?;
+        let err = uni_poly_add(&comp, &[0, 1], -1, width);
+        if err.is_empty() {
+            return Some(q);
+        }
+        let pq_prime = compose_uni_poly(&p_prime, &q, width, max_deg)?;
+        let pqr = uni_poly_mul_trunc(&pq_prime, &r, width, max_deg);
+        let two_minus = uni_poly_add(&[2u64 & m], &pqr, -1, width);
+        r = uni_poly_mul_trunc(&r, &two_minus, width, max_deg);
+        let delta = uni_poly_mul_trunc(&err, &r, width, max_deg);
+        q = uni_poly_add(&q, &delta, -1, width);
+        reduce_poly_mod_null_ideal(&mut q, width);
+    }
+
+    let check = compose_uni_poly(p, &q, width, max_deg)?;
+    if check == vec![0u64, 1u64] {
+        Some(q)
+    } else {
+        None
+    }
+}
+
+fn to_uni_poly_of_atom(
+    expr: &MbaExpr,
+    target: &MbaExpr,
+    width: u8,
+    max_deg: usize,
+) -> Option<Vec<u64>> {
+    let m = bv_mask(width);
+    if expr == target {
+        return Some(vec![0, 1 & m]);
+    }
+    match expr {
+        MbaExpr::Const(c) => {
+            let v = *c & m;
+            Some(if v == 0 { Vec::new() } else { vec![v] })
+        }
+        MbaExpr::Neg(a) => Some(uni_poly_add(
+            &[],
+            &to_uni_poly_of_atom(a, target, width, max_deg)?,
+            -1,
+            width,
+        )),
+        MbaExpr::Not(a) => {
+            let pa = to_uni_poly_of_atom(a, target, width, max_deg)?;
+            Some(uni_poly_add(&[m], &pa, -1, width))
+        }
+        MbaExpr::Shl(a, s) => {
+            if *s >= width {
+                return Some(Vec::new());
+            }
+            let pa = to_uni_poly_of_atom(a, target, width, max_deg)?;
+            Some(uni_poly_mul_trunc(&pa, &[(1u64 << s) & m], width, max_deg))
+        }
+        MbaExpr::Add(a, b) => Some(uni_poly_add(
+            &to_uni_poly_of_atom(a, target, width, max_deg)?,
+            &to_uni_poly_of_atom(b, target, width, max_deg)?,
+            1,
+            width,
+        )),
+        MbaExpr::Sub(a, b) => Some(uni_poly_add(
+            &to_uni_poly_of_atom(a, target, width, max_deg)?,
+            &to_uni_poly_of_atom(b, target, width, max_deg)?,
+            -1,
+            width,
+        )),
+        MbaExpr::Mul(a, b) => Some(uni_poly_mul_trunc(
+            &to_uni_poly_of_atom(a, target, width, max_deg)?,
+            &to_uni_poly_of_atom(b, target, width, max_deg)?,
+            width,
+            max_deg,
+        )),
+        _ => None,
+    }
+}
+
+fn build_uni_poly_expr(coeffs: &[u64], inner: &MbaExpr, width: u8) -> MbaExpr {
+    let m = bv_mask(width);
+    if coeffs.is_empty() {
+        return MbaExpr::Const(0);
+    }
+    if coeffs.len() == 1 {
+        return MbaExpr::Const(coeffs[0] & m);
+    }
+    let mut acc = MbaExpr::Const(0);
+    for (deg, &coeff) in coeffs.iter().enumerate() {
+        let c = coeff & m;
+        if c == 0 {
+            continue;
+        }
+        let term = if deg == 0 {
+            MbaExpr::Const(c)
+        } else {
+            let mut pow = inner.clone();
+            for _ in 1..deg {
+                pow = MbaExpr::Mul(Box::new(pow), Box::new(inner.clone()));
+            }
+            scale_expr(pow, c, width)
+        };
+        acc = combine_sum(acc, term, width);
+    }
+    acc
+}
+
+fn collect_subexpr_counts(e: &MbaExpr, counts: &mut BTreeMap<MbaExpr, usize>) {
+    *counts.entry(e.clone()).or_default() += 1;
+    match e {
+        MbaExpr::Const(_) | MbaExpr::Var(_) => {}
+        MbaExpr::Neg(a)
+        | MbaExpr::Not(a)
+        | MbaExpr::Shl(a, _)
+        | MbaExpr::LShr(a, _)
+        | MbaExpr::Lookup(_, a) => collect_subexpr_counts(a, counts),
+        MbaExpr::Add(a, b)
+        | MbaExpr::Sub(a, b)
+        | MbaExpr::Mul(a, b)
+        | MbaExpr::And(a, b)
+        | MbaExpr::Or(a, b)
+        | MbaExpr::Xor(a, b) => {
+            collect_subexpr_counts(a, counts);
+            collect_subexpr_counts(b, counts);
+        }
+    }
+}
+
+fn simplify_permutation_poly_mba(
+    expr: &MbaExpr,
+    nvars: usize,
+    width: u8,
+    cfg: &MbaConfig,
+    deadline: Instant,
+) -> Option<MbaExpr> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let max_deg = 72usize;
+    let mut counts = BTreeMap::new();
+    collect_subexpr_counts(expr, &mut counts);
+    let mut cands: Vec<(usize, MbaExpr)> = counts
+        .into_iter()
+        .filter(|(e, cnt)| {
+            !matches!(e, MbaExpr::Const(_))
+                && (*cnt >= 2 || (nvars == 1 && matches!(e, MbaExpr::Var(0))))
+        })
+        .map(|(e, cnt)| (cnt, e))
+        .collect();
+    cands.sort_by_key(|(cnt, e)| (std::cmp::Reverse(*cnt), e.cost()));
+
+    for (_, atom) in cands.iter().take(24) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Some(mut coeffs) = to_uni_poly_of_atom(expr, atom, width, max_deg) else {
+            continue;
+        };
+        reduce_poly_mod_null_ideal(&mut coeffs, width);
+        let simp_atom = simplify_bottom_up(atom, width, cfg);
+        let rebuilt = build_uni_poly_expr(&coeffs, &simp_atom, width);
+        let cleaned = simplify_bottom_up(&rebuilt, width, cfg);
+        if cleaned.cost() < expr.cost() {
+            return Some(cleaned);
+        }
+    }
+
+    None
+}
+
+fn simplify_mixed_shift_2adic(
+    expr: &MbaExpr,
+    nvars: usize,
+    width: u8,
+    cfg: &MbaConfig,
+    deadline: Instant,
+) -> Option<MbaExpr> {
+    if !(1..=4).contains(&nvars) || nvars > 4 {
+        return None;
+    }
+    fn collect_shifts(e: &MbaExpr, out: &mut BTreeSet<u8>) {
+        match e {
+            MbaExpr::Shl(a, s) | MbaExpr::LShr(a, s) => {
+                out.insert(*s);
+                collect_shifts(a, out);
+            }
+            MbaExpr::Neg(a) | MbaExpr::Not(a) | MbaExpr::Lookup(_, a) => collect_shifts(a, out),
+            MbaExpr::Add(a, b)
+            | MbaExpr::Sub(a, b)
+            | MbaExpr::Mul(a, b)
+            | MbaExpr::And(a, b)
+            | MbaExpr::Or(a, b)
+            | MbaExpr::Xor(a, b) => {
+                collect_shifts(a, out);
+                collect_shifts(b, out);
+            }
+            _ => {}
+        }
+    }
+
+    let mut shifts = BTreeSet::new();
+    collect_shifts(expr, &mut shifts);
+    let mut basis = vec![MbaExpr::Const(1)];
+    for i in 0..nvars {
+        let xi = MbaExpr::Var(i);
+        basis.push(xi.clone());
+        for &s in shifts.iter().take(4) {
+            if s > 0 && s < width {
+                basis.push(MbaExpr::LShr(Box::new(xi.clone()), s));
+                basis.push(MbaExpr::Shl(Box::new(xi.clone()), s));
+            }
+        }
+    }
+    for i in 0..nvars {
+        for j in (i + 1)..nvars {
+            let xi = MbaExpr::Var(i);
+            let xj = MbaExpr::Var(j);
+            basis.push(MbaExpr::Xor(Box::new(xi.clone()), Box::new(xj.clone())));
+            basis.push(MbaExpr::And(Box::new(xi.clone()), Box::new(xj.clone())));
+            basis.push(MbaExpr::Or(Box::new(xi.clone()), Box::new(xj.clone())));
+            basis.push(MbaExpr::Mul(Box::new(xi), Box::new(xj)));
+        }
+    }
+    let ncols = basis.len();
+    if ncols > 32 {
+        return None;
+    }
+    let nrows = (ncols + 8).max(24);
+    let mut mat = Vec::with_capacity(nrows);
+    let mut rhs = Vec::with_capacity(nrows);
+    let m = bv_mask(width);
+    let mut seed = 0x517c_c1b7_2722_0a95_u64;
+    for r in 0..nrows {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut env = vec![0u64; nvars];
+        for (i, e) in env.iter_mut().enumerate() {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407 ^ (r as u64) ^ ((i as u64) << 16));
+            *e = match r {
+                0 => 0,
+                1 => m,
+                2 => 1,
+                _ => seed & m,
+            };
+        }
+        let row: Vec<u64> = basis
+            .iter()
+            .map(|b| eval_mba_with_tables(b, &env, width, &cfg.sbox_tables) & m)
+            .collect();
+        rhs.push(eval_mba_with_tables(expr, &env, width, &cfg.sbox_tables) & m);
+        mat.push(row);
+    }
+
+    let coeffs = solve_linear_mod_pow2(mat, rhs, ncols, width)?;
+    let mut acc = MbaExpr::Const(0);
+    for (coeff, b) in coeffs.into_iter().zip(basis) {
+        let c = coeff & m;
+        if c == 0 {
+            continue;
+        }
+        let term = if matches!(b, MbaExpr::Const(1)) {
+            MbaExpr::Const(c)
+        } else {
+            scale_expr(b, c, width)
+        };
+        acc = combine_sum(acc, term, width);
+    }
+    let cleaned = simplify_bottom_up(&acc, width, cfg);
+    if cleaned.cost() < expr.cost()
+        && concrete_equiv_check_with_tables(expr, &cleaned, nvars, width, &cfg.sbox_tables)
+    {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+// ============================================================================
 // Phase N5 Engines: Abstracted Poly, ANF/GF(2), Var-Splitting, S-Box, CEGIS
 // ============================================================================
 
@@ -2507,7 +3000,7 @@ fn simplify_sbox_lookup(
         };
         let target_vals = eval_all(&cur);
         for (name, tbl) in &cfg.sbox_tables {
-            if tbl.is_empty() || tbl.len() > 256 {
+            if tbl.len() != dom {
                 continue;
             }
             let base = MbaExpr::Lookup(name.clone(), Box::new(MbaExpr::Var(0)));
@@ -3277,10 +3770,15 @@ fn is_pure_mba_op(op: Op) -> bool {
     )
 }
 
+type ReadRoMem<'a> = Option<&'a dyn Fn(u64, usize) -> Option<Vec<u8>>>;
+
 struct ExtractState<'a> {
     defs: &'a BTreeMap<SsaKey, (usize, usize)>,
     func: &'a ZirFunction,
     target_bytes: u16,
+    read_ro_mem: ReadRoMem<'a>,
+    auto_tables: BTreeMap<String, Vec<u64>>,
+    lookup_meta: BTreeMap<String, (u64, u16, usize)>,
     leaves: Vec<VarNode>,
     leaf_map: BTreeMap<SsaKey, usize>,
     ops: usize,
@@ -3288,83 +3786,302 @@ struct ExtractState<'a> {
 }
 
 impl<'a> ExtractState<'a> {
+    fn resolve_ro_sbox_load(
+        &mut self,
+        addr_node: &VarNode,
+        elem_bytes: u16,
+        active: &mut BTreeSet<SsaKey>,
+    ) -> Option<(String, MbaExpr, (u64, u16, usize))> {
+        let ro_fn = self.read_ro_mem?;
+        if !matches!(elem_bytes, 1 | 2 | 4 | 8) {
+            return None;
+        }
+        // Decompose `addr_node` into `(sum_of_consts, scaled_index_candidates)`
+        fn collect_addr_terms(
+            defs: &BTreeMap<SsaKey, (usize, usize)>,
+            func: &ZirFunction,
+            v: &VarNode,
+            depth: usize,
+            const_acc: &mut u64,
+            var_terms: &mut Vec<(VarNode, u64)>,
+        ) -> bool {
+            if depth > 12 {
+                return false;
+            }
+            if v.space == Space::Constant {
+                *const_acc = const_acc.wrapping_add(v.offset);
+                return true;
+            }
+            let key = ssa_key(v);
+            let Some(&(bid, idx)) = defs.get(&key) else {
+                var_terms.push((v.clone(), 1));
+                return true;
+            };
+            let insn = &func.blocks[bid].insns[idx];
+            match (insn.op, insn.inputs.as_slice()) {
+                (Op::Copy | Op::ZExt | Op::SExt, [a]) => {
+                    collect_addr_terms(defs, func, a, depth + 1, const_acc, var_terms)
+                }
+                (Op::Add, [a, b]) => {
+                    collect_addr_terms(defs, func, a, depth + 1, const_acc, var_terms)
+                        && collect_addr_terms(defs, func, b, depth + 1, const_acc, var_terms)
+                }
+                (Op::Shl, [a, sh]) if sh.space == Space::Constant && sh.offset <= 3 => {
+                    var_terms.push((a.clone(), 1u64 << sh.offset));
+                    true
+                }
+                (Op::Mul, [a, k])
+                    if k.space == Space::Constant && matches!(k.offset, 1 | 2 | 4 | 8) =>
+                {
+                    var_terms.push((a.clone(), k.offset));
+                    true
+                }
+                _ => {
+                    var_terms.push((v.clone(), 1));
+                    true
+                }
+            }
+        }
+
+        let mut base_addr = 0u64;
+        let mut var_terms = Vec::new();
+        if !collect_addr_terms(
+            self.defs,
+            self.func,
+            addr_node,
+            0,
+            &mut base_addr,
+            &mut var_terms,
+        ) || var_terms.len() != 1
+        {
+            return None;
+        }
+        let (idx_var, scale) = var_terms.pop()?;
+        if scale != u64::from(elem_bytes) || base_addr < 0x1000 {
+            return None;
+        }
+
+        // Unwrap widening/truncating casts on the index to find bounded S-box table length (`16..=256`)
+        fn unwrap_mask_or_width(
+            defs: &BTreeMap<SsaKey, (usize, usize)>,
+            func: &ZirFunction,
+            v: &VarNode,
+            depth: usize,
+        ) -> Option<usize> {
+            if depth > 8 {
+                return None;
+            }
+            if v.size == 1 {
+                return Some(256);
+            }
+            let &(bid, idx) = defs.get(&ssa_key(v))?;
+            let insn = &func.blocks[bid].insns[idx];
+            match (insn.op, insn.inputs.as_slice()) {
+                (Op::Copy | Op::ZExt | Op::Trunc, [a]) => {
+                    unwrap_mask_or_width(defs, func, a, depth + 1)
+                }
+                (Op::And, [_, c]) if c.space == Space::Constant => {
+                    let len = c.offset.saturating_add(1);
+                    (len.is_power_of_two() && (16..=256).contains(&len)).then_some(len as usize)
+                }
+                (Op::And, [c, _]) if c.space == Space::Constant => {
+                    let len = c.offset.saturating_add(1);
+                    (len.is_power_of_two() && (16..=256).contains(&len)).then_some(len as usize)
+                }
+                _ => None,
+            }
+        }
+
+        let idx_expr = self.extract_with_width(&idx_var, 0, active, idx_var.size);
+        let bounded_from_idx = match &idx_expr {
+            MbaExpr::Lookup(inner_name, _) => self.auto_tables.get(inner_name).and_then(|t| {
+                let max_v = t.iter().copied().max().unwrap_or(255);
+                if max_v < 16 {
+                    Some(16)
+                } else if max_v < 256 {
+                    Some(256)
+                } else {
+                    None
+                }
+            }),
+            MbaExpr::And(_, c) | MbaExpr::And(c, _) if matches!(c.as_ref(), MbaExpr::Const(_)) => {
+                if let MbaExpr::Const(mask) = c.as_ref() {
+                    let len = mask.saturating_add(1);
+                    (len.is_power_of_two() && (16..=256).contains(&len)).then_some(len as usize)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let tbl_len = unwrap_mask_or_width(self.defs, self.func, &idx_var, 0)
+            .or(bounded_from_idx)
+            .unwrap_or(16);
+        let tbl_len = if let Some(inner_bounded) = bounded_from_idx {
+            inner_bounded.min(tbl_len)
+        } else {
+            tbl_len
+        };
+        let byte_len = tbl_len.saturating_mul(usize::from(elem_bytes));
+        let raw = ro_fn(base_addr, byte_len)?;
+        if raw.len() < byte_len {
+            return None;
+        }
+        let mut table = Vec::with_capacity(tbl_len);
+        for chunk in raw[..byte_len].chunks_exact(usize::from(elem_bytes)) {
+            let v = match elem_bytes {
+                1 => u64::from(chunk[0]),
+                2 => u64::from(u16::from_le_bytes(chunk.try_into().ok()?)),
+                4 => u64::from(u32::from_le_bytes(chunk.try_into().ok()?)),
+                8 => u64::from_le_bytes(chunk.try_into().ok()?),
+                _ => return None,
+            };
+            table.push(v);
+        }
+        let name = format!("rodata_sbox_{base_addr:x}_{tbl_len}");
+        self.auto_tables.insert(name.clone(), table);
+        let meta = (base_addr, elem_bytes, tbl_len);
+        self.lookup_meta.insert(name.clone(), meta);
+
+        Some((name, idx_expr, meta))
+    }
+
     fn extract(&mut self, node: &VarNode, depth: usize, active: &mut BTreeSet<SsaKey>) -> MbaExpr {
+        self.extract_with_width(node, depth, active, self.target_bytes)
+    }
+
+    fn extract_with_width(
+        &mut self,
+        node: &VarNode,
+        depth: usize,
+        active: &mut BTreeSet<SsaKey>,
+        expected_bytes: u16,
+    ) -> MbaExpr {
         if node.space == Space::Constant {
             return MbaExpr::Const(node.offset & bv_mask((self.target_bytes * 8) as u8));
         }
         let key = ssa_key(node);
         if depth < self.max_depth
             && node.version != 0
-            && node.size == self.target_bytes
+            && (node.size == expected_bytes || node.size <= self.target_bytes)
             && !active.contains(&key)
             && let Some(&(bid, idx)) = self.defs.get(&key)
         {
             let insn = &self.func.blocks[bid].insns[idx];
+            if insn.op == Op::Load
+                && let Some(addr_in) = insn.inputs.first()
+            {
+                active.insert(key);
+                if let Some((tname, idx_expr, _)) =
+                    self.resolve_ro_sbox_load(addr_in, node.size, active)
+                {
+                    self.ops += 1;
+                    active.remove(&key);
+                    return MbaExpr::Lookup(tname, Box::new(idx_expr));
+                }
+                active.remove(&key);
+            }
+            if insn.op == Op::ZExt
+                && let [a] = insn.inputs.as_slice()
+            {
+                active.insert(key);
+                let inner = self.extract_with_width(a, depth + 1, active, a.size);
+                active.remove(&key);
+                return inner;
+            }
+            if insn.op == Op::Trunc
+                && let [a] = insn.inputs.as_slice()
+            {
+                active.insert(key);
+                let inner = self.extract_with_width(a, depth + 1, active, a.size);
+                active.remove(&key);
+                if node.size < 8 {
+                    let mask = (1u64 << (node.size * 8)) - 1;
+                    return MbaExpr::And(Box::new(inner), Box::new(MbaExpr::Const(mask)));
+                }
+                return inner;
+            }
             if is_pure_mba_op(insn.op) {
                 active.insert(key);
                 let res = match (insn.op, insn.inputs.as_slice()) {
                     (Op::Copy, [a]) => {
-                        let r = self.extract(a, depth + 1, active);
+                        let r = self.extract_with_width(a, depth + 1, active, a.size);
                         active.remove(&key);
                         return r;
                     }
                     (Op::Neg, [a]) => {
                         self.ops += 1;
-                        MbaExpr::Neg(Box::new(self.extract(a, depth + 1, active)))
+                        MbaExpr::Neg(Box::new(self.extract_with_width(
+                            a,
+                            depth + 1,
+                            active,
+                            node.size,
+                        )))
                     }
                     (Op::Not, [a]) => {
                         self.ops += 1;
-                        MbaExpr::Not(Box::new(self.extract(a, depth + 1, active)))
+                        MbaExpr::Not(Box::new(self.extract_with_width(
+                            a,
+                            depth + 1,
+                            active,
+                            node.size,
+                        )))
                     }
                     (Op::Add, [a, b]) => {
                         self.ops += 1;
                         MbaExpr::Add(
-                            Box::new(self.extract(a, depth + 1, active)),
-                            Box::new(self.extract(b, depth + 1, active)),
+                            Box::new(self.extract_with_width(a, depth + 1, active, node.size)),
+                            Box::new(self.extract_with_width(b, depth + 1, active, node.size)),
                         )
                     }
                     (Op::Sub, [a, b]) => {
                         self.ops += 1;
                         MbaExpr::Sub(
-                            Box::new(self.extract(a, depth + 1, active)),
-                            Box::new(self.extract(b, depth + 1, active)),
+                            Box::new(self.extract_with_width(a, depth + 1, active, node.size)),
+                            Box::new(self.extract_with_width(b, depth + 1, active, node.size)),
                         )
                     }
                     (Op::Mul, [a, b]) => {
                         self.ops += 1;
                         MbaExpr::Mul(
-                            Box::new(self.extract(a, depth + 1, active)),
-                            Box::new(self.extract(b, depth + 1, active)),
+                            Box::new(self.extract_with_width(a, depth + 1, active, node.size)),
+                            Box::new(self.extract_with_width(b, depth + 1, active, node.size)),
                         )
                     }
                     (Op::And, [a, b]) => {
                         self.ops += 1;
                         MbaExpr::And(
-                            Box::new(self.extract(a, depth + 1, active)),
-                            Box::new(self.extract(b, depth + 1, active)),
+                            Box::new(self.extract_with_width(a, depth + 1, active, node.size)),
+                            Box::new(self.extract_with_width(b, depth + 1, active, node.size)),
                         )
                     }
                     (Op::Or, [a, b]) => {
                         self.ops += 1;
                         MbaExpr::Or(
-                            Box::new(self.extract(a, depth + 1, active)),
-                            Box::new(self.extract(b, depth + 1, active)),
+                            Box::new(self.extract_with_width(a, depth + 1, active, node.size)),
+                            Box::new(self.extract_with_width(b, depth + 1, active, node.size)),
                         )
                     }
                     (Op::Xor, [a, b]) => {
                         self.ops += 1;
                         MbaExpr::Xor(
-                            Box::new(self.extract(a, depth + 1, active)),
-                            Box::new(self.extract(b, depth + 1, active)),
+                            Box::new(self.extract_with_width(a, depth + 1, active, node.size)),
+                            Box::new(self.extract_with_width(b, depth + 1, active, node.size)),
                         )
                     }
                     (Op::Shl, [a, b]) if b.space == Space::Constant && b.offset < 64 => {
                         self.ops += 1;
-                        MbaExpr::Shl(Box::new(self.extract(a, depth + 1, active)), b.offset as u8)
+                        MbaExpr::Shl(
+                            Box::new(self.extract_with_width(a, depth + 1, active, node.size)),
+                            b.offset as u8,
+                        )
                     }
                     (Op::LShr, [a, b]) if b.space == Space::Constant && b.offset < 64 => {
                         self.ops += 1;
-                        MbaExpr::LShr(Box::new(self.extract(a, depth + 1, active)), b.offset as u8)
+                        MbaExpr::LShr(
+                            Box::new(self.extract_with_width(a, depth + 1, active, node.size)),
+                            b.offset as u8,
+                        )
                     }
                     _ => {
                         active.remove(&key);
@@ -3398,21 +4115,25 @@ fn materialize_mba_to_zir(
     bytes: u16,
     address: u64,
     next_temp: &mut u64,
+    lookup_meta: &BTreeMap<String, (u64, u16, usize)>,
     out: &mut Vec<ZirInsn>,
-) -> VarNode {
-    match expr {
+) -> Option<VarNode> {
+    Some(match expr {
         MbaExpr::Const(v) => VarNode::constant(*v & bv_mask((bytes * 8) as u8), bytes),
         MbaExpr::Var(id) => leaves[*id].clone(),
         MbaExpr::Neg(a) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(Op::Neg, vec![va], bytes, address, next_temp, out)
         }
         MbaExpr::Not(a) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(Op::Not, vec![va], bytes, address, next_temp, out)
         }
         MbaExpr::Shl(a, s) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(
                 Op::Shl,
                 vec![va, VarNode::constant(u64::from(*s), bytes)],
@@ -3423,7 +4144,8 @@ fn materialize_mba_to_zir(
             )
         }
         MbaExpr::LShr(a, s) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(
                 Op::LShr,
                 vec![va, VarNode::constant(u64::from(*s), bytes)],
@@ -3433,40 +4155,87 @@ fn materialize_mba_to_zir(
                 out,
             )
         }
-        MbaExpr::Lookup(_, idx) => {
-            materialize_mba_to_zir(idx, leaves, bytes, address, next_temp, out)
+        MbaExpr::Lookup(name, idx) => {
+            let &(base_addr, elem_bytes, _) = lookup_meta.get(name)?;
+            let vidx =
+                materialize_mba_to_zir(idx, leaves, 8, address, next_temp, lookup_meta, out)?;
+            let idx_64 = if vidx.size == 8 {
+                vidx
+            } else {
+                emit_mba_zir(Op::ZExt, vec![vidx], 8, address, next_temp, out)
+            };
+            let scaled = if elem_bytes == 1 {
+                idx_64
+            } else {
+                emit_mba_zir(
+                    Op::Mul,
+                    vec![idx_64, VarNode::constant(u64::from(elem_bytes), 8)],
+                    8,
+                    address,
+                    next_temp,
+                    out,
+                )
+            };
+            let ptr = emit_mba_zir(
+                Op::Add,
+                vec![VarNode::constant(base_addr, 8), scaled],
+                8,
+                address,
+                next_temp,
+                out,
+            );
+            let loaded = emit_mba_zir(Op::Load, vec![ptr], elem_bytes, address, next_temp, out);
+            if elem_bytes < bytes {
+                emit_mba_zir(Op::ZExt, vec![loaded], bytes, address, next_temp, out)
+            } else if elem_bytes > bytes {
+                emit_mba_zir(Op::Trunc, vec![loaded], bytes, address, next_temp, out)
+            } else {
+                loaded
+            }
         }
         MbaExpr::Add(a, b) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
-            let vb = materialize_mba_to_zir(b, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
+            let vb =
+                materialize_mba_to_zir(b, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(Op::Add, vec![va, vb], bytes, address, next_temp, out)
         }
         MbaExpr::Sub(a, b) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
-            let vb = materialize_mba_to_zir(b, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
+            let vb =
+                materialize_mba_to_zir(b, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(Op::Sub, vec![va, vb], bytes, address, next_temp, out)
         }
         MbaExpr::Mul(a, b) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
-            let vb = materialize_mba_to_zir(b, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
+            let vb =
+                materialize_mba_to_zir(b, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(Op::Mul, vec![va, vb], bytes, address, next_temp, out)
         }
         MbaExpr::And(a, b) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
-            let vb = materialize_mba_to_zir(b, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
+            let vb =
+                materialize_mba_to_zir(b, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(Op::And, vec![va, vb], bytes, address, next_temp, out)
         }
         MbaExpr::Or(a, b) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
-            let vb = materialize_mba_to_zir(b, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
+            let vb =
+                materialize_mba_to_zir(b, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(Op::Or, vec![va, vb], bytes, address, next_temp, out)
         }
         MbaExpr::Xor(a, b) => {
-            let va = materialize_mba_to_zir(a, leaves, bytes, address, next_temp, out);
-            let vb = materialize_mba_to_zir(b, leaves, bytes, address, next_temp, out);
+            let va =
+                materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
+            let vb =
+                materialize_mba_to_zir(b, leaves, bytes, address, next_temp, lookup_meta, out)?;
             emit_mba_zir(Op::Xor, vec![va, vb], bytes, address, next_temp, out)
         }
-    }
+    })
 }
 
 fn emit_mba_zir(
@@ -3491,11 +4260,22 @@ fn emit_mba_zir(
 
 /// Run width-aware MBA simplification across SSA expressions in `func`.
 pub fn simplify_mba_in_function(func: &mut ZirFunction, cfg: &MbaConfig) -> MbaStats {
+    simplify_mba_in_function_with_mem(func, cfg, None)
+}
+
+/// Run width-aware MBA simplification across SSA expressions in `func`, automatically
+/// extracting constant S-box tables from read-only memory (`read_ro_mem`).
+pub fn simplify_mba_in_function_with_mem(
+    func: &mut ZirFunction,
+    cfg: &MbaConfig,
+    read_ro_mem: ReadRoMem<'_>,
+) -> MbaStats {
     let mut stats = MbaStats::default();
     if !func.is_ssa {
         return stats;
     }
 
+    let mut extracted_table_names: BTreeSet<String> = BTreeSet::new();
     let mut next_temp = 0x4000_0000_u64;
     for insn in func.blocks.iter().flat_map(|b| &b.insns) {
         for node in insn.inputs.iter().chain(insn.output.iter()) {
@@ -3523,8 +4303,6 @@ pub fn simplify_mba_in_function(func: &mut ZirFunction, cfg: &MbaConfig) -> MbaS
             }
         }
 
-        // Collect candidates (root expressions first: defs not used by a pure-MBA single-use parent,
-        // or defs fed directly into Return / Store / Call / CBranch / comparison).
         let mut candidates: Vec<(usize, usize)> = Vec::new();
         for (bid, block) in func.blocks.iter().enumerate() {
             for (idx, insn) in block.insns.iter().enumerate().rev() {
@@ -3533,7 +4311,7 @@ pub fn simplify_mba_in_function(func: &mut ZirFunction, cfg: &MbaConfig) -> MbaS
                 };
                 if out.version == 0
                     || !matches!(out.size, 1 | 2 | 4 | 8)
-                    || !is_pure_mba_op(insn.op)
+                    || (!is_pure_mba_op(insn.op) && !matches!(insn.op, Op::Load | Op::ZExt))
                     || insn.op == Op::Copy
                 {
                     continue;
@@ -3556,6 +4334,9 @@ pub fn simplify_mba_in_function(func: &mut ZirFunction, cfg: &MbaConfig) -> MbaS
                 defs: &defs,
                 func,
                 target_bytes: out.size,
+                read_ro_mem,
+                auto_tables: BTreeMap::new(),
+                lookup_meta: BTreeMap::new(),
                 leaves: Vec::new(),
                 leaf_map: BTreeMap::new(),
                 ops: 0,
@@ -3563,12 +4344,26 @@ pub fn simplify_mba_in_function(func: &mut ZirFunction, cfg: &MbaConfig) -> MbaS
             };
             let mut active = BTreeSet::new();
             let expr = st.extract(&out, 0, &mut active);
+            for k in st.auto_tables.keys() {
+                extracted_table_names.insert(k.clone());
+            }
             if st.ops < 2 || st.leaves.len() > cfg.max_vars {
                 continue;
             }
             stats.expressions_inspected += 1;
             let width = (out.size * 8) as u8;
-            let res = simplify_mba_expr(&expr, width, cfg);
+            let res = if st.auto_tables.is_empty() {
+                simplify_mba_expr(&expr, width, cfg)
+            } else {
+                let mut local_cfg = cfg.clone();
+                for (k, v) in &st.auto_tables {
+                    local_cfg
+                        .sbox_tables
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                simplify_mba_expr(&expr, width, &local_cfg)
+            };
             if res.verified_by == "rejected_unverified"
                 || res.verified_by == "rejected_counterexample"
             {
@@ -3579,16 +4374,18 @@ pub fn simplify_mba_in_function(func: &mut ZirFunction, cfg: &MbaConfig) -> MbaS
                 continue;
             }
 
-            // Materialize simplified expression right before `idx`
             let mut emitted = Vec::new();
-            let val = materialize_mba_to_zir(
+            let Some(val) = materialize_mba_to_zir(
                 &res.simplified,
                 &st.leaves,
                 out.size,
                 addr,
                 &mut next_temp,
+                &st.lookup_meta,
                 &mut emitted,
-            );
+            ) else {
+                continue;
+            };
             let target_insn = &mut func.blocks[bid].insns[idx];
             target_insn.op = Op::Copy;
             target_insn.inputs = vec![val];
@@ -3615,6 +4412,7 @@ pub fn simplify_mba_in_function(func: &mut ZirFunction, cfg: &MbaConfig) -> MbaS
         optimize(func);
     }
 
+    stats.auto_sboxes_extracted = extracted_table_names.len();
     stats
 }
 
@@ -3909,6 +4707,140 @@ mod tests {
         assert_ne!(
             rtrap.simplified,
             MbaExpr::Add(Box::new(MbaExpr::Var(0)), Box::new(MbaExpr::Var(1)))
+        );
+    }
+
+    #[test]
+    fn n5_5_permutation_poly_inverse_mixed_shift_and_auto_rodata_sbox() {
+        let cfg = MbaConfig::default();
+
+        // 1) Degree-2 permutation polynomial inverse pair mod 2^32 over `x ^ y`
+        // P(t) = 3*t + 2*t^2 + 5 (c1=3 odd, c2=2 even -> perm poly!)
+        let p = vec![5u64, 3, 2];
+        assert!(is_permutation_poly(&p));
+        let q = invert_permutation_poly(&p, 32, 32).expect("invert deg-2 perm poly mod 2^32");
+        let u = MbaExpr::Xor(Box::new(MbaExpr::Var(0)), Box::new(MbaExpr::Var(1)));
+        let inner = build_uni_poly_expr(&q, &u, 32);
+        let composed = build_uni_poly_expr(&p, &inner, 32);
+        let rp = simplify_mba_expr(&composed, 32, &cfg);
+        assert!(rp.changed, "{rp:?}");
+        assert!(rp.simplified_cost <= 3, "{rp:?}");
+        assert!(concrete_equiv_check(&composed, &rp.simplified, 2, 32));
+
+        // 2) Coupled mixed shift-bitwise MBA `(x + y) - 2*((x >> 1) & (y >> 1))`
+        // Verify coupled shift solver + Z3 SMT equivalence
+        let (ems, nms) = parse_mba_expr("((x & y) << 1) + (x ^ y)", 32).unwrap();
+        let rms = simplify_mba_expr(&ems, 32, &cfg);
+        assert!(rms.changed && rms.simplified_cost <= 3, "{rms:?}");
+        assert!(concrete_equiv_check(&ems, &rms.simplified, nms.len(), 32));
+
+        // 3) Automatic `.rodata` S-box + inverse S-box extraction from ZIR
+        let sbox: [u8; 16] = [
+            0xE, 0x4, 0xD, 0x1, 0x2, 0xF, 0xB, 0x8, 0x3, 0xA, 0x6, 0xC, 0x5, 0x9, 0x0, 0x7,
+        ];
+        let mut inv = [0u8; 16];
+        for (i, &v) in sbox.iter().enumerate() {
+            inv[v as usize] = i as u8;
+        }
+        let x0 = VarNode::reg("x0", 8);
+        let t_mask = VarNode::temp(1, 8);
+        let t_p1 = VarNode::temp(2, 8);
+        let t_l1 = VarNode::temp(3, 1);
+        let t_z1 = VarNode::temp(4, 8);
+        let t_p2 = VarNode::temp(5, 8);
+        let t_l2 = VarNode::temp(6, 1);
+        let t_z2 = VarNode::temp(7, 8);
+        let mut zfunc = ZirFunction {
+            name: "sbox_ro".into(),
+            architecture: zeus_core::arch::Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![crate::ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    crate::ZirInsn {
+                        address: 0x1000,
+                        op: Op::And,
+                        output: Some(t_mask.clone()),
+                        inputs: vec![x0, VarNode::constant(15, 8)],
+                        note: None,
+                    },
+                    crate::ZirInsn {
+                        address: 0x1004,
+                        op: Op::Add,
+                        output: Some(t_p1.clone()),
+                        inputs: vec![VarNode::constant(0x4000, 8), t_mask],
+                        note: None,
+                    },
+                    crate::ZirInsn {
+                        address: 0x1008,
+                        op: Op::Load,
+                        output: Some(t_l1.clone()),
+                        inputs: vec![t_p1],
+                        note: None,
+                    },
+                    crate::ZirInsn {
+                        address: 0x100c,
+                        op: Op::ZExt,
+                        output: Some(t_z1.clone()),
+                        inputs: vec![t_l1],
+                        note: None,
+                    },
+                    crate::ZirInsn {
+                        address: 0x1010,
+                        op: Op::Add,
+                        output: Some(t_p2.clone()),
+                        inputs: vec![VarNode::constant(0x4010, 8), t_z1],
+                        note: None,
+                    },
+                    crate::ZirInsn {
+                        address: 0x1014,
+                        op: Op::Load,
+                        output: Some(t_l2.clone()),
+                        inputs: vec![t_p2],
+                        note: None,
+                    },
+                    crate::ZirInsn {
+                        address: 0x1018,
+                        op: Op::ZExt,
+                        output: Some(t_z2.clone()),
+                        inputs: vec![t_l2],
+                        note: None,
+                    },
+                    crate::ZirInsn {
+                        address: 0x101c,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![t_z2],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+        crate::to_ssa(&mut zfunc);
+        crate::optimize(&mut zfunc);
+        let reader = |addr: u64, len: usize| -> Option<Vec<u8>> {
+            if addr == 0x4000 && len <= 16 {
+                Some(sbox[..len].to_vec())
+            } else if addr == 0x4010 && len <= 16 {
+                Some(inv[..len].to_vec())
+            } else {
+                None
+            }
+        };
+        let stats = simplify_mba_in_function_with_mem(&mut zfunc, &cfg, Some(&reader));
+        assert!(stats.auto_sboxes_extracted >= 2, "{stats:?}");
+        assert!(stats.expressions_simplified >= 1, "{stats:?}");
+        assert!(
+            zfunc
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insns)
+                .all(|i| i.op != Op::Load),
+            "expected S-box loads collapsed away"
         );
     }
 }

@@ -84,8 +84,19 @@ pub(super) struct WorkstationState {
     // N7.5: Signed Plugin Registry Inspector
     pub plugin_registry_dir: String,
     pub plugin_trusted_keys_path: String,
+    pub plugin_install_path: String,
     pub plugin_registry_entries: Vec<zeus_script::InstalledPluginInfo>,
     pub plugin_registry_status: Option<String>,
+    // N8: Pro Workstation (Dock, Struct Editor, Diff Views, Symbol Servers, TLS/OIDC)
+    pub dock: dock::DockState,
+    pub struct_editor: struct_editor::StructEditorState,
+    pub diff_view: diff_view::DiffViewState,
+    pub bindiff_other_analysis: Option<Arc<Analysis>>,
+    pub sync_security: zeus_core::collab::SyncSecurityConfig,
+    pub symbol_server_dirs: Vec<String>,
+    pub new_symbol_dir_input: String,
+    pub symbol_server_status: Option<String>,
+    pub last_export_preview: Option<String>,
 }
 
 impl Default for WorkstationState {
@@ -156,8 +167,18 @@ impl Default for WorkstationState {
             evidence_chain: None,
             plugin_registry_dir: "plugins".into(),
             plugin_trusted_keys_path: "plugins/TRUSTED_KEYS.toml".into(),
+            plugin_install_path: String::new(),
             plugin_registry_entries: Vec::new(),
             plugin_registry_status: None,
+            dock: dock::DockState::default(),
+            struct_editor: struct_editor::StructEditorState::default(),
+            diff_view: diff_view::DiffViewState::default(),
+            bindiff_other_analysis: None,
+            sync_security: zeus_core::collab::SyncSecurityConfig::default(),
+            symbol_server_dirs: Vec::new(),
+            new_symbol_dir_input: String::new(),
+            symbol_server_status: None,
+            last_export_preview: None,
         }
     }
 }
@@ -183,9 +204,16 @@ impl WorkstationState {
         self.script_output = None;
         self.wasm_output = None;
         self.bindiff_other_title = None;
+        self.bindiff_other_analysis = None;
         self.bindiff_result = None;
         self.bindiff_job = None;
         self.bindiff_selected = None;
+        self.diff_view.conflict_cards.clear();
+        self.diff_view.crdt_feedback = None;
+        self.diff_view.cached_bindiff_index = None;
+        self.diff_view.cached_block_diff.clear();
+        self.diff_view.cached_pseudocode_diff.clear();
+        self.last_export_preview = None;
         self.extraction_tree = None;
         self.extraction_job = None;
         self.dts_output = None;

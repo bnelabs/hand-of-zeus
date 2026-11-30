@@ -10,25 +10,28 @@ pub use fingerprints::{MatchedPrototype, add_prototype_fingerprints};
 mod lift;
 mod native_abi;
 mod native_types;
-mod return_flow;
+pub mod return_flow;
 pub mod ssa_decompile;
-mod switches;
-mod value_flow;
+pub mod switches;
+pub mod tokens;
+pub mod value_flow;
 
 pub use ssa_decompile::{
     DecompileOptions, LocalVarInfo, LocalVarOverride, SsaDecompileResult, VerifiedDeobfOverrides,
     decompile_ssa, decompile_ssa_with_deobf, decompile_ssa_with_options,
     decompile_ssa_with_overrides, decompile_ssa_with_pipeline, decompile_zir_function,
 };
+pub use tokens::{Token, TokenKind, TokenizeContext, tokenize_line, tokenize_signature};
 
 use lift::{condition, lower};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use zeus_analysis::analysis::{Analysis, EdgeKind, Graph};
 use zeus_arch::decode::{Flow, Instruction};
 use zeus_core::arch::Architecture;
 use zeus_ir::frame::Frame;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineKind {
     Statement,
     Control,
@@ -36,15 +39,17 @@ pub enum LineKind {
     Review,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub address: u64,
     pub indent: usize,
     pub text: String,
     pub kind: LineKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<Token>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pseudocode {
     pub lines: Vec<Line>,
     pub instructions: usize,
@@ -54,12 +59,21 @@ pub struct Pseudocode {
 }
 
 impl Pseudocode {
-    fn line(&mut self, address: u64, indent: usize, text: String, kind: LineKind) {
+    fn line_with_ctx(
+        &mut self,
+        address: u64,
+        indent: usize,
+        text: String,
+        kind: LineKind,
+        ctx: &TokenizeContext,
+    ) {
+        let tokens = tokenize_line(&text, address, kind, ctx);
         self.lines.push(Line {
             address,
             indent,
             text,
             kind,
+            tokens,
         });
     }
 
@@ -112,6 +126,7 @@ pub fn decompile(analysis: &Analysis, address: u64) -> Result<Pseudocode, &'stat
             named_blocks[edge.to] = true;
         }
     }
+    let tok_ctx = TokenizeContext::from_analysis(analysis);
     let mut result = Pseudocode {
         lines: Vec::new(),
         instructions: 0,
@@ -132,11 +147,12 @@ pub fn decompile(analysis: &Analysis, address: u64) -> Result<Pseudocode, &'stat
             .any(|edge| edge.to == index && matches!(edge.kind, EdgeKind::Taken))
             && edges.any(|edge| matches!(edge.kind, EdgeKind::Fallthrough));
         if named_blocks[index] || !fallthrough[index] {
-            result.line(
+            result.line_with_ctx(
                 node.address,
                 0,
                 format!("{}:", block_name(index)),
                 LineKind::Block,
+                &tok_ctx,
             );
         }
         let mut loop_condition = None;
@@ -148,7 +164,7 @@ pub fn decompile(analysis: &Analysis, address: u64) -> Result<Pseudocode, &'stat
                 .fold(frame, |frame, row| frame.after(architecture, row));
             loop_condition = condition(architecture, branch, body.last(), final_frame);
             if loop_condition.is_some() {
-                result.line(node.address, 1, "do {".into(), LineKind::Control);
+                result.line_with_ctx(node.address, 1, "do {".into(), LineKind::Control, &tok_ctx);
             }
         }
 
@@ -158,17 +174,18 @@ pub fn decompile(analysis: &Analysis, address: u64) -> Result<Pseudocode, &'stat
             if i + 1 == rows.len()
                 && let Some(condition) = &loop_condition
             {
-                result.line(
+                result.line_with_ctx(
                     row.address,
                     1,
                     format!("}} while ({condition});"),
                     LineKind::Control,
+                    &tok_ctx,
                 );
                 continue;
             }
             let (text, kind) = statement(analysis, &graph, architecture, row, previous, frame);
             result.review += usize::from(kind == LineKind::Review);
-            result.line(row.address, indent, text, kind);
+            result.line_with_ctx(row.address, indent, text, kind, &tok_ctx);
             frame = frame.after(architecture, row);
         }
     }

@@ -4,17 +4,22 @@ mod contents;
 mod debugger_panel;
 mod desktop;
 mod dialogs;
+mod diff_view;
+mod dock;
 mod firmware_view;
+mod headless_driver;
 mod icon;
 mod inspector;
 mod keymap;
 mod m16_panel;
 mod nav_bar;
 mod overview;
+mod palette;
 mod panels;
 mod pseudocode;
-mod search;
+mod struct_editor;
 mod theme;
+mod tokens;
 mod views;
 mod workstation;
 
@@ -24,7 +29,7 @@ use self::contents::ComparisonState;
 use self::dialogs::{AnnotationField, WorkspaceDialog};
 use self::firmware_view::FirmwareUi;
 use self::keymap::KeymapPreset;
-use self::search::WorkspaceSearch;
+use self::palette::CommandPalette;
 use self::theme::*;
 use self::workstation::WorkstationState;
 use eframe::egui::{self, Align, Context, Id, Key, Layout, Modifiers, Ui};
@@ -191,7 +196,7 @@ struct Zeus {
     output: VecDeque<(String, bool)>,
     show_output: bool,
     show_inspector: Option<bool>,
-    search: Option<WorkspaceSearch>,
+    search: Option<CommandPalette>,
     pending: Option<PendingOpen>,
     raw_dialog: Option<RawDialog>,
     firmware_ui: FirmwareUi,
@@ -203,6 +208,8 @@ struct Zeus {
     graph: Option<(u64, Result<Graph, &'static str>)>,
     decompile_result: BTreeMap<u64, DecompileResult>,
     decompile_job: Option<(u64, mpsc::Receiver<DecompileResult>)>,
+    active_token: Option<tokens::ActiveTokenSelection>,
+    last_token_rects: Vec<tokens::RenderedTokenRect>,
     original_bytes: ByteSource,
     live_patched_ranges: Vec<std::ops::Range<usize>>,
     patches: PatchLayer,
@@ -253,6 +260,8 @@ impl Zeus {
             graph: None,
             decompile_result: BTreeMap::new(),
             decompile_job: None,
+            active_token: None,
+            last_token_rects: Vec::new(),
             original_bytes,
             live_patched_ranges: Vec::new(),
             patches: PatchLayer::new(),
@@ -386,6 +395,36 @@ impl Zeus {
         }
         self.undo_stack.clear();
         self.workstation.reset_document_caches();
+        self.active_token = None;
+        self.last_token_rects.clear();
+        if let Some(path) = loaded_path.as_deref().filter(|p| project::is_zeusdb(p))
+            && let Ok(db) = ZeusDb::open(path)
+        {
+            if let Ok(Some(raw_dock)) = db.get_kv("dock_layout")
+                && let Ok(dock) = dock::DockState::from_json(&raw_dock)
+            {
+                self.workstation.dock = dock;
+            }
+            if let Ok(Some(raw_crdt)) = db.get_kv("crdt_log") {
+                let peer = self.workstation.collab_peer_id.trim().to_owned();
+                let sha = self.document.analysis.hash.clone();
+                if let Ok(log) = zeus_core::collab::CrdtLog::import_jsonl(&sha, &peer, &raw_crdt) {
+                    self.workstation.diff_view.conflict_cards =
+                        diff_view::build_conflict_cards(&log);
+                    self.workstation.collab_log = Some(log);
+                }
+            }
+            if let Ok(Some(raw_cfg)) = db.get_kv("workstation_config")
+                && let Ok(cfg) = serde_json::from_str::<PersistedWorkstationConfig>(&raw_cfg)
+            {
+                self.workstation.collab_server_url = cfg.collab_server_url;
+                self.workstation.collab_peer_id = cfg.collab_peer_id;
+                self.workstation.sync_security = cfg.sync_security;
+                self.workstation.symbol_server_dirs = cfg.symbol_server_dirs;
+                self.workstation.plugin_registry_dir = cfg.plugin_registry_dir;
+                self.workstation.plugin_trusted_keys_path = cfg.plugin_trusted_keys_path;
+            }
+        }
         self.decompile_result.clear();
         self.decompile_job = None;
         self.output.clear();
@@ -605,6 +644,43 @@ impl Zeus {
                 self.decompile_result.clear();
                 self.dirty = true;
             }
+            UndoAction::SetLocalVar {
+                func_addr,
+                slot,
+                before_name,
+                before_type,
+                after_name,
+                after_type,
+            } => {
+                let (target_name, target_type) = if redo {
+                    (after_name, after_type)
+                } else {
+                    (before_name, before_type)
+                };
+                if target_name.is_none() && target_type.is_none() {
+                    if let Some(m) = self.workstation.local_vars.get_mut(&func_addr) {
+                        m.remove(&slot);
+                    }
+                } else {
+                    let entry = self
+                        .workstation
+                        .local_vars
+                        .entry(func_addr)
+                        .or_default()
+                        .entry(slot.clone())
+                        .or_default();
+                    entry.name = target_name.clone();
+                    entry.c_type = target_type.clone();
+                }
+                if let Some(sel) = &mut self.active_token
+                    && sel.var_id.as_deref() == Some(slot.as_str())
+                {
+                    sel.text = target_name.unwrap_or_else(|| slot.clone());
+                    sel.type_name = target_type;
+                }
+                self.redecompile_function_now(func_addr);
+                self.dirty = true;
+            }
         }
         self.notify(
             if redo {
@@ -719,6 +795,15 @@ impl Zeus {
             );
             return;
         }
+        let prev_fn = self
+            .document
+            .analysis
+            .function(self.address)
+            .map(|f| f.start);
+        let next_fn = self.document.analysis.function(address).map(|f| f.start);
+        if prev_fn != next_fn {
+            self.active_token = None;
+        }
         if (self.document.analysis.is_on_demand()
             || self.document.analysis.instruction_index(address).is_none())
             && self
@@ -819,6 +904,32 @@ impl Zeus {
         if text.is_empty() {
             return None;
         }
+        if let Some(off_str) = text
+            .strip_prefix("file:")
+            .or_else(|| text.strip_prefix("off:"))
+            .or_else(|| text.strip_prefix("offset "))
+        {
+            let clean = off_str
+                .trim()
+                .strip_prefix("0x")
+                .or_else(|| off_str.trim().strip_prefix("0X"))
+                .unwrap_or(off_str.trim());
+            if let Ok(off) = usize::from_str_radix(clean, 16)
+                && let Some(addr) = self.document.analysis.layout.address_at(off)
+            {
+                return Some(addr);
+            }
+        }
+        if let Some((lhs, rhs)) = text.split_once('+')
+            && let (Some(base), Some(delta)) = (self.resolve_address(lhs), parse_offset_expr(rhs))
+        {
+            return Some(base.saturating_add(delta));
+        }
+        if let Some((lhs, rhs)) = text.split_once('-')
+            && let (Some(base), Some(delta)) = (self.resolve_address(lhs), parse_offset_expr(rhs))
+        {
+            return Some(base.saturating_sub(delta));
+        }
         self.annotations
             .iter()
             .find(|(_, annotation)| annotation.label == text)
@@ -840,6 +951,69 @@ impl Zeus {
                     .unwrap_or(text);
                 u64::from_str_radix(text, 16).ok()
             })
+    }
+
+    fn sync_all_panes_to(&mut self, address: u64) {
+        if self.document.analysis.layout.section(address).is_none() {
+            return;
+        }
+        let current = self.location();
+        let hex_offset = self
+            .document
+            .analysis
+            .layout
+            .file_offset(address)
+            .unwrap_or(self.hex_offset);
+        let next = Location {
+            address,
+            view: self.view,
+            hex_offset,
+        };
+        if current != next {
+            self.history[self.history_position] = current;
+            self.history.truncate(self.history_position + 1);
+            self.history.push(next);
+            self.history_position += 1;
+        }
+        self.address = address;
+        self.hex_offset = hex_offset;
+        self.scroll_code = true;
+        self.scroll_graph = true;
+        self.scroll_hex = true;
+    }
+
+    pub(crate) fn redecompile_function_now(&mut self, address: u64) {
+        if self.document.analysis.is_on_demand() {
+            Arc::make_mut(&mut self.document)
+                .analysis
+                .ensure_function_decoded(address);
+        }
+        let use_ssa = self.workstation.use_ssa_decompiler;
+        let types = &self.workstation.type_library;
+        let overrides = self.workstation.local_vars.get(&address);
+        let output = if use_ssa {
+            match decompiler::decompile_ssa_with_overrides(
+                &self.document.analysis,
+                address,
+                Some(types),
+                overrides,
+            ) {
+                Ok(res) => {
+                    self.workstation
+                        .decompile_vars
+                        .insert(address, res.local_vars);
+                    Ok(res.pseudocode)
+                }
+                Err(_) => Err("SSA decompilation could not lift this function."),
+            }
+        } else {
+            decompiler::decompile(&self.document.analysis, address)
+        };
+        if self.decompile_result.len() >= 16 && !self.decompile_result.contains_key(&address) {
+            self.decompile_result.pop_first();
+        }
+        self.decompile_result.insert(address, output);
+        self.decompile_job = None;
     }
 
     fn select_row(&mut self, address: u64) {
@@ -1097,6 +1271,33 @@ impl Zeus {
                         self.notify(err, true);
                         return false;
                     }
+                    if let Ok(dock_json) = self.workstation.dock.to_json()
+                        && let Err(err) = db.set_kv("dock_layout", Some(&dock_json))
+                    {
+                        self.notify(err, true);
+                        return false;
+                    }
+                    if let Some(log) = &self.workstation.collab_log {
+                        let jsonl = log.export_jsonl();
+                        if let Err(err) = db.set_kv("crdt_log", Some(&jsonl)) {
+                            self.notify(err, true);
+                            return false;
+                        }
+                    }
+                    let cfg = PersistedWorkstationConfig {
+                        collab_server_url: self.workstation.collab_server_url.clone(),
+                        collab_peer_id: self.workstation.collab_peer_id.clone(),
+                        sync_security: self.workstation.sync_security.clone(),
+                        symbol_server_dirs: self.workstation.symbol_server_dirs.clone(),
+                        plugin_registry_dir: self.workstation.plugin_registry_dir.clone(),
+                        plugin_trusted_keys_path: self.workstation.plugin_trusted_keys_path.clone(),
+                    };
+                    if let Ok(cfg_json) = serde_json::to_string(&cfg)
+                        && let Err(err) = db.set_kv("workstation_config", Some(&cfg_json))
+                    {
+                        self.notify(err, true);
+                        return false;
+                    }
                 }
                 self.dirty = false;
                 self.project_path = Some(path);
@@ -1288,7 +1489,13 @@ impl Zeus {
     }
 
     fn prepare_pseudocode(&mut self, ctx: &Context, retry: bool) {
-        if (self.view != View::Pseudocode && !self.workstation.split_view)
+        let dock_wants_pseudo = self.workstation.dock.enabled
+            && self
+                .workstation
+                .dock
+                .active_panes()
+                .contains(&dock::PaneKind::Pseudocode);
+        if (self.view != View::Pseudocode && !self.workstation.split_view && !dock_wants_pseudo)
             || self.decompile_job.is_some()
         {
             return;
@@ -1400,7 +1607,7 @@ impl Zeus {
             }
             return;
         }
-        if command(Key::K) {
+        if command(Key::K) || control(Key::K) {
             if self.search.is_some() {
                 self.search = None;
             } else {
@@ -1418,10 +1625,12 @@ impl Zeus {
             self.choose_binary(ctx, false);
         }
         if !ctx.wants_keyboard_input() {
-            if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) {
+            if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || shortcut(ctx, Modifiers::CTRL | Modifiers::SHIFT, Key::Z)
+            {
                 self.redo();
                 return;
-            } else if command(Key::Z) {
+            } else if command(Key::Z) || control(Key::Z) {
                 self.undo();
                 return;
             }
@@ -1447,15 +1656,71 @@ impl Zeus {
             }
             return;
         }
+        let focused_id = ctx.memory(|m| m.focused());
+        let text_input_focused =
+            focused_id.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if text_input_focused {
+            return;
+        }
         let code = !self.document.image_only();
+        let in_dock_code = self.workstation.dock.enabled
+            && self.workstation.dock.active_panes().iter().any(|p| {
+                matches!(
+                    p,
+                    dock::PaneKind::Disassembly
+                        | dock::PaneKind::CfgGraph
+                        | dock::PaneKind::Pseudocode
+                )
+            });
+        let in_pseudo = self.view == View::Pseudocode
+            || (self.workstation.dock.enabled
+                && self
+                    .workstation
+                    .dock
+                    .active_panes()
+                    .contains(&dock::PaneKind::Pseudocode));
+        let in_code_or_dock = self.view.is_code() || in_dock_code;
+
         if plain(self.keymap.jump_key()) {
             self.open_jump();
+        } else if shift(Key::E) {
+            self.open_export_bytes();
         } else if code && plain(self.keymap.xref_key()) {
-            if let Some(address) = self.selected_address() {
-                self.open_references(address);
+            let xref_target = self
+                .active_token
+                .as_ref()
+                .and_then(|sel| {
+                    if matches!(
+                        sel.kind,
+                        Some(decompiler::TokenKind::Func | decompiler::TokenKind::Addr)
+                    ) {
+                        sel.address
+                            .filter(|&a| self.document.analysis.layout.section(a).is_some())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| self.selected_address());
+            if let Some(address) = xref_target {
+                if self.active_token.is_some() && !self.view.is_code() {
+                    self.open_references_at(address, true);
+                } else {
+                    self.open_references(address);
+                }
             }
         } else if plain(self.keymap.rename_key()) {
-            if let Some(address) = self.selected_address() {
+            if let Some(sel) = self.active_token.clone()
+                && sel.kind == Some(decompiler::TokenKind::Var)
+                && let (Some(fn_addr), Some(var_id)) = (sel.function_addr, sel.var_id)
+            {
+                self.open_inline_rename_var(fn_addr, var_id, sel.text);
+            } else if let Some(address) = self
+                .active_token
+                .as_ref()
+                .and_then(|s| s.address)
+                .filter(|&a| self.document.analysis.layout.section(a).is_some())
+                .or_else(|| self.selected_address())
+            {
                 self.open_annotation(address, AnnotationField::Name);
             }
         } else if plain(self.keymap.comment_key())
@@ -1463,15 +1728,26 @@ impl Zeus {
             || shift(Key::Colon)
             || shift(Key::Semicolon)
         {
-            if let Some(address) = self.selected_address() {
+            if let Some(address) = self
+                .active_token
+                .as_ref()
+                .and_then(|s| s.address)
+                .filter(|&a| self.document.analysis.layout.section(a).is_some())
+                .or_else(|| self.selected_address())
+            {
                 self.open_annotation(address, AnnotationField::Comment);
             }
         } else if code && plain(Key::Y) {
-            if let Some(func) = self.document.analysis.function(self.address) {
+            if let Some(sel) = self.active_token.clone()
+                && sel.kind == Some(decompiler::TokenKind::Var)
+                && let (Some(fn_addr), Some(var_id)) = (sel.function_addr, sel.var_id)
+            {
+                self.open_inline_retype_var(fn_addr, var_id, sel.text);
+            } else if let Some(func) = self.document.analysis.function(self.address) {
                 let name = func.name.clone();
                 self.open_prototype_editor(name);
             }
-        } else if self.view == View::Pseudocode && plain(Key::L) {
+        } else if in_pseudo && plain(Key::L) {
             if let Some(func) = self.document.analysis.function(self.address) {
                 let start = func.start;
                 let name = self
@@ -1480,7 +1756,7 @@ impl Zeus {
                     .to_owned();
                 self.open_local_vars_editor(start, name);
             }
-        } else if self.view.is_code() && code && plain(Key::C) {
+        } else if in_code_or_dock && code && plain(Key::C) {
             let addr = self.address;
             if Arc::make_mut(&mut self.document)
                 .analysis
@@ -1492,10 +1768,10 @@ impl Zeus {
                 self.dirty = true;
                 self.notify(format!("Defined code at {}", address_text(addr)), false);
             }
-        } else if self.view.is_code() && code && shift(Key::D) {
+        } else if in_code_or_dock && code && shift(Key::D) {
             let addr = self.address;
             self.open_struct_overlay(addr);
-        } else if self.view.is_code() && code && plain(Key::D) {
+        } else if in_code_or_dock && code && plain(Key::D) {
             let addr = self.address;
             let next_width = match self.document.analysis.data_overrides.get(&addr).copied() {
                 Some(1) => 2,
@@ -1516,7 +1792,7 @@ impl Zeus {
                     false,
                 );
             }
-        } else if self.view.is_code() && code && plain(Key::U) {
+        } else if in_code_or_dock && code && plain(Key::U) {
             let addr = self.address;
             if Arc::make_mut(&mut self.document).analysis.undefine_at(addr) {
                 self.graph = None;
@@ -1543,12 +1819,44 @@ impl Zeus {
             self.browse_history(true);
         } else if code && plain(Key::F5) {
             self.show_pseudocode(ctx, true);
-        } else if self.view.is_code() && plain(Key::Space) {
-            self.set_graph_mode(self.view != View::Flow);
-        } else if self.view == View::Pseudocode && plain(Key::Tab) {
-            self.set_view(self.preferred_code(self.address));
-        } else if self.view.is_code() && plain(Key::Tab) {
-            self.show_pseudocode(ctx, false);
+        } else if (self.view.is_code() || self.workstation.dock.enabled) && plain(Key::Space) {
+            if self.workstation.dock.enabled {
+                if !self
+                    .workstation
+                    .dock
+                    .replace_pane_in_place(dock::PaneKind::Disassembly, dock::PaneKind::CfgGraph)
+                {
+                    let _ = self.workstation.dock.replace_pane_in_place(
+                        dock::PaneKind::CfgGraph,
+                        dock::PaneKind::Disassembly,
+                    );
+                }
+                self.set_graph_mode(!self.graph_mode);
+            } else {
+                self.set_graph_mode(self.view != View::Flow);
+            }
+        } else if (self.view == View::Pseudocode
+            || self.view.is_code()
+            || self.workstation.dock.enabled)
+            && plain(Key::Tab)
+        {
+            if self.workstation.dock.enabled {
+                if self.view == View::Pseudocode {
+                    self.workstation
+                        .dock
+                        .focus_or_open_pane(dock::PaneKind::Disassembly);
+                    self.set_view(self.preferred_code(self.address));
+                } else {
+                    self.workstation
+                        .dock
+                        .focus_or_open_pane(dock::PaneKind::Pseudocode);
+                    self.show_pseudocode(ctx, false);
+                }
+            } else if self.view == View::Pseudocode {
+                self.set_view(self.preferred_code(self.address));
+            } else {
+                self.show_pseudocode(ctx, false);
+            }
         } else if self.view.is_code() && plain(Key::Enter) {
             self.follow_operand();
         }
@@ -1622,14 +1930,28 @@ impl Zeus {
         self.navigation_band(ctx, &document);
         self.status_bar(ctx, &document.analysis);
         self.output_pane(ctx);
-        if !document.image_only() && !matches!(self.view, View::Firmware | View::Contents) {
+        let dock_mode = self.workstation.dock.enabled && !document.image_only();
+        let dock_has_functions = dock_mode
+            && self
+                .workstation
+                .dock
+                .contains_pane(dock::PaneKind::Functions);
+        let dock_has_inspector = dock_mode
+            && self
+                .workstation
+                .dock
+                .contains_pane(dock::PaneKind::Inspector);
+        if !document.image_only()
+            && !matches!(self.view, View::Firmware | View::Contents)
+            && !dock_has_functions
+        {
             egui::SidePanel::left("functions")
                 .default_width(235.0)
                 .width_range(205.0..=340.0)
                 .frame(surface(palette().nav))
                 .show(ctx, |ui| self.functions(ui, &document.analysis));
         }
-        if self.view.has_inspector() && self.inspector_visible(ctx) {
+        if self.view.has_inspector() && self.inspector_visible(ctx) && !dock_has_inspector {
             egui::SidePanel::right("inspector")
                 .default_width(254.0)
                 .width_range(220.0..=350.0)
@@ -1639,7 +1961,40 @@ impl Zeus {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette().canvas))
             .show(ctx, |ui| {
-                if self.workstation.split_view
+                if dock_mode {
+                    let rect = ui.available_rect_before_wrap();
+                    let mut root = self.workstation.dock.root.clone();
+                    let focused_leaf = self.workstation.dock.focused_leaf;
+                    let mut actions = Vec::new();
+                    dock::render_dock_node(
+                        ui,
+                        rect,
+                        &mut root,
+                        focused_leaf,
+                        &mut actions,
+                        &mut |ui, pane| self.render_dock_pane(ui, ctx, &document, pane),
+                    );
+                    self.workstation.dock.root = root;
+                    for act in actions {
+                        match act {
+                            dock::DockAction::SplitLeaf(leaf_id, axis, pane) => {
+                                self.workstation.dock.split_leaf(leaf_id, axis, pane);
+                                self.dirty = true;
+                            }
+                            dock::DockAction::AddTab(leaf_id, pane) => {
+                                self.workstation.dock.add_tab(leaf_id, pane);
+                                self.dirty = true;
+                            }
+                            dock::DockAction::CloseTab(leaf_id, idx) => {
+                                self.workstation.dock.close_tab(leaf_id, idx);
+                                self.dirty = true;
+                            }
+                            dock::DockAction::FocusLeaf(leaf_id) => {
+                                self.workstation.dock.focused_leaf = leaf_id;
+                            }
+                        }
+                    }
+                } else if self.workstation.split_view
                     && !document.image_only()
                     && (self.view.is_code() || self.view == View::Pseudocode)
                 {
@@ -1672,6 +2027,8 @@ impl Zeus {
         self.patch_manager_window(ctx);
         self.security_forensics_window(ctx);
         self.types_editor_window(ctx);
+        self.struct_editor_window(ctx);
+        self.crdt_diff_window(ctx);
         self.emulation_taint_window(ctx);
         self.script_console_window(ctx);
         self.bindiff_window(ctx);
@@ -1680,6 +2037,69 @@ impl Zeus {
         self.m16_panel_window(ctx);
         self.search_window(ctx);
         self.workspace_dialog(ctx);
+    }
+
+    fn render_dock_pane(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        document: &Document,
+        pane: dock::PaneKind,
+    ) {
+        let analysis = &document.analysis;
+        match pane {
+            dock::PaneKind::Disassembly => self.disassembly(ui, analysis),
+            dock::PaneKind::CfgGraph => self.control_flow(ui, analysis),
+            dock::PaneKind::Pseudocode => {
+                self.prepare_pseudocode(ctx, false);
+                self.pseudocode(ui, analysis);
+            }
+            dock::PaneKind::Hex => self.hex(ui, analysis),
+            dock::PaneKind::Functions => self.functions(ui, analysis),
+            dock::PaneKind::Inspector => self.inspector(ui, analysis),
+            dock::PaneKind::StructEditor => self.draw_struct_editor_ui(ui),
+            dock::PaneKind::CrdtDiff => self.draw_crdt_diff_ui(ui),
+            dock::PaneKind::BinDiff => self.draw_bindiff_ui(ui, ctx),
+            dock::PaneKind::Debugger => self.draw_live_debugger_contents(ui),
+            dock::PaneKind::Strings => {
+                let prev = self.view;
+                self.view = View::Strings;
+                self.location_list(ui, analysis);
+                self.view = prev;
+            }
+            dock::PaneKind::Symbols => {
+                let prev = self.view;
+                self.view = View::Names;
+                self.location_list(ui, analysis);
+                self.view = prev;
+            }
+            dock::PaneKind::CollabPlugins => self.draw_m16_panel_contents(ui),
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedWorkstationConfig {
+    #[serde(default)]
+    collab_server_url: String,
+    #[serde(default)]
+    collab_peer_id: String,
+    #[serde(default)]
+    sync_security: zeus_core::collab::SyncSecurityConfig,
+    #[serde(default)]
+    symbol_server_dirs: Vec<String>,
+    #[serde(default)]
+    plugin_registry_dir: String,
+    #[serde(default)]
+    plugin_trusted_keys_path: String,
+}
+
+fn parse_offset_expr(raw: &str) -> Option<u64> {
+    let t = raw.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
     }
 }
 
@@ -1759,6 +2179,34 @@ fn initial() -> Result<(Opened, Option<PathBuf>), String> {
 }
 
 pub fn run() -> ExitCode {
+    let raw_args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if let Some(pos) = raw_args.iter().position(|a| a == "--ui-script") {
+        let Some(script_path) = raw_args.get(pos + 1).map(PathBuf::from) else {
+            eprintln!("Give --ui-script a JSON script path.");
+            return ExitCode::FAILURE;
+        };
+        let input_path = raw_args
+            .iter()
+            .enumerate()
+            .find(|(idx, arg)| {
+                *idx != pos && *idx != pos + 1 && !arg.to_string_lossy().starts_with('-')
+            })
+            .map(|(_, arg)| PathBuf::from(arg));
+        return match headless_driver::run_script_file(&script_path, input_path.as_deref()) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let (opened, screenshot) = match initial() {
         Ok(value) => value,
         Err(error) => {
@@ -2500,5 +2948,367 @@ mod tests {
         desktop_frame(&context, &mut app, vec![]);
         assert_eq!(app.workstation.graph_zoom, 1.25);
         assert!(app.workstation.trace_overlay.is_some());
+    }
+
+    #[test]
+    fn n8_tokenized_pseudocode_click_highlights_and_syncs_all_panes() {
+        let context = Context::default();
+        let document = Document::sample().unwrap();
+        let mut app = Zeus::new(
+            &context,
+            Opened {
+                document,
+                project: None,
+            },
+            None,
+        );
+        assert_eq!(app.view, View::Pseudocode);
+        for _ in 0..80 {
+            app.poll_jobs();
+            desktop_frame(&context, &mut app, vec![]);
+            if app.decompile_job.is_none() && !app.last_token_rects.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.last_token_rects.is_empty());
+        let var_rect = app
+            .last_token_rects
+            .iter()
+            .find(|r| r.token.kind == decompiler::TokenKind::Var && r.token.var_id.is_some())
+            .cloned()
+            .expect("expected a Var token rect");
+        let pos = var_rect.rect.center();
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        desktop_frame(&context, &mut app, vec![]);
+        let sel = app.active_token.as_ref().expect("active token selected");
+        assert_eq!(sel.text, var_rect.token.text);
+        if let Some(expected_addr) = var_rect.token.address
+            && app
+                .document
+                .analysis
+                .layout
+                .section(expected_addr)
+                .is_some()
+        {
+            assert_eq!(app.address, expected_addr);
+            if let Some(off) = app.document.analysis.layout.file_offset(expected_addr) {
+                assert_eq!(app.hex_offset, off);
+            }
+        }
+        // Tab toggles to Disassembly/CFG at the exact synced address, Space toggles Graph/Linear, Tab returns
+        let synced = app.address;
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![key_event(Key::Tab, Modifiers::NONE)],
+        );
+        assert!(app.view.is_code());
+        assert_eq!(app.address, synced);
+        let prev_view = app.view;
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![key_event(Key::Space, Modifiers::NONE)],
+        );
+        assert_ne!(app.view, prev_view);
+        assert_eq!(app.address, synced);
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![key_event(Key::Tab, Modifiers::NONE)],
+        );
+        assert_eq!(app.view, View::Pseudocode);
+    }
+
+    #[test]
+    fn n8_inline_var_rename_retype_comment_undo_redo_and_export_bytes() {
+        let context = Context::default();
+        let document = Document::sample().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("n8_hotkeys.zeusdb");
+        let mut app = Zeus::new(
+            &context,
+            Opened {
+                document,
+                project: None,
+            },
+            None,
+        );
+        for _ in 0..80 {
+            app.poll_jobs();
+            desktop_frame(&context, &mut app, vec![]);
+            if app.decompile_job.is_none() && !app.last_token_rects.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let var_rect = app
+            .last_token_rects
+            .iter()
+            .find(|r| r.token.kind == decompiler::TokenKind::Var && r.token.var_id.is_some())
+            .cloned()
+            .expect("expected Var token");
+        let pos = var_rect.rect.center();
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        // N -> inline rename var
+        desktop_frame(&context, &mut app, vec![key_event(Key::N, Modifiers::NONE)]);
+        assert!(matches!(
+            app.workspace_dialog,
+            Some(WorkspaceDialog::InlineRenameVar { .. })
+        ));
+        if let Some(WorkspaceDialog::InlineRenameVar { ref mut text, .. }) = app.workspace_dialog {
+            *text = "sample_cursor".into();
+        }
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        assert!(app.workspace_dialog.is_none());
+        let fn_addr = app.document.analysis.function(app.address).unwrap().start;
+        let code = app.decompile_result[&fn_addr].as_ref().unwrap();
+        assert!(code.lines.iter().any(|l| l.text.contains("sample_cursor")));
+
+        // Y -> inline retype var
+        desktop_frame(&context, &mut app, vec![key_event(Key::Y, Modifiers::NONE)]);
+        assert!(matches!(
+            app.workspace_dialog,
+            Some(WorkspaceDialog::InlineRetypeVar { .. })
+        ));
+        if let Some(WorkspaceDialog::InlineRetypeVar { ref mut c_type, .. }) = app.workspace_dialog
+        {
+            *c_type = "uint32_t".into();
+        }
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        assert!(app.workspace_dialog.is_none());
+
+        // ; -> inline comment
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![key_event(Key::Semicolon, Modifiers::NONE)],
+        );
+        assert!(matches!(
+            app.workspace_dialog,
+            Some(WorkspaceDialog::Annotate {
+                field: AnnotationField::Comment,
+                ..
+            })
+        ));
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![egui::Event::Text("verified loop var".into())],
+        );
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        assert!(
+            app.annotations
+                .values()
+                .any(|a| a.note == "verified loop var")
+        );
+
+        // Shift+E -> byte export
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![key_event(Key::E, Modifiers::SHIFT)],
+        );
+        assert!(matches!(
+            app.workspace_dialog,
+            Some(WorkspaceDialog::ExportBytes { .. })
+        ));
+        desktop_frame(&context, &mut app, vec![]);
+        assert!(
+            app.workstation
+                .last_export_preview
+                .as_ref()
+                .is_some_and(|s| s.contains("static const uint8_t data"))
+        );
+        app.workspace_dialog = None;
+
+        // Undo & Redo
+        assert!(app.undo_stack.can_undo());
+        app.undo();
+        assert!(
+            !app.annotations
+                .values()
+                .any(|a| a.note == "verified loop var")
+        );
+        app.redo();
+        assert!(
+            app.annotations
+                .values()
+                .any(|a| a.note == "verified loop var")
+        );
+
+        // Save & reopen .zeusdb
+        app.project_path = Some(db_path.clone());
+        assert!(app.save_project(false));
+        let reopened = open_project(db_path, &mut |_| {}).unwrap();
+        let restored = Zeus::new(&context, reopened, None);
+        assert!(
+            restored
+                .annotations
+                .values()
+                .any(|a| a.note == "verified loop var")
+        );
+        assert!(restored.workstation.collab_log.is_some());
+    }
+
+    #[test]
+    fn n8_dock_presets_struct_editor_crdt_diff_and_fuzzy_palette_work_end_to_end() {
+        let context = Context::default();
+        let document = Document::sample().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("n8_dock.zeusdb");
+        let mut app = Zeus::new(
+            &context,
+            Opened {
+                document,
+                project: None,
+            },
+            None,
+        );
+        for preset in dock::LayoutPreset::ALL {
+            app.workstation.dock.apply_preset(preset);
+            desktop_frame(&context, &mut app, vec![]);
+            assert!(app.workstation.dock.enabled);
+        }
+        // Fuzzy command palette switches preset
+        desktop_frame(&context, &mut app, vec![key_event(Key::K, Modifiers::CTRL)]);
+        assert!(app.search.is_some());
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![egui::Event::Text("Decompiler Focus".into())],
+        );
+        desktop_frame(
+            &context,
+            &mut app,
+            vec![key_event(Key::Enter, Modifiers::NONE)],
+        );
+        assert_eq!(
+            app.workstation.dock.preset,
+            dock::LayoutPreset::DecompilerFocus
+        );
+
+        // Struct editor split + apply
+        app.workstation.struct_editor.split_field(2).unwrap();
+        let msg = app.apply_struct_editor().unwrap();
+        assert!(msg.contains("Packet"));
+        assert!(app.workstation.type_library.get("Packet").is_some());
+
+        // CRDT 3-way conflict & Edit Merged resolution
+        let sha = app.document.analysis.hash.clone();
+        let mut base = zeus_core::collab::CrdtLog::new(&sha, "base");
+        base.record_local(
+            1,
+            zeus_core::collab::MutationKind::SetSymbolName {
+                address: app.address,
+                name: "base_fn".into(),
+            },
+        );
+        let mut ours =
+            zeus_core::collab::CrdtLog::import_jsonl(&sha, "a", &base.export_jsonl()).unwrap();
+        ours.record_local(
+            1,
+            zeus_core::collab::MutationKind::SetSymbolName {
+                address: app.address,
+                name: "ours_fn".into(),
+            },
+        );
+        let mut theirs =
+            zeus_core::collab::CrdtLog::import_jsonl(&sha, "b", &base.export_jsonl()).unwrap();
+        theirs.record_local(
+            1,
+            zeus_core::collab::MutationKind::SetSymbolName {
+                address: app.address,
+                name: "theirs_fn".into(),
+            },
+        );
+        let conflicts = app
+            .run_crdt_merge3(
+                &base.export_jsonl(),
+                &ours.export_jsonl(),
+                &theirs.export_jsonl(),
+            )
+            .unwrap();
+        assert_eq!(conflicts, 1);
+        app.resolve_crdt_card(0, "edit_merged", Some("consensus_fn"))
+            .unwrap();
+        assert_eq!(app.annotations[&app.address].label, "consensus_fn");
+
+        app.project_path = Some(db_path.clone());
+        assert!(app.save_project(false));
+        let reopened = open_project(db_path, &mut |_| {}).unwrap();
+        let restored = Zeus::new(&context, reopened, None);
+        assert!(restored.workstation.dock.enabled);
+        assert_eq!(
+            restored.workstation.dock.preset,
+            dock::LayoutPreset::DecompilerFocus
+        );
+        assert_eq!(
+            restored.annotations[&restored.address].label,
+            "consensus_fn"
+        );
     }
 }

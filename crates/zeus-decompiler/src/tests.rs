@@ -252,7 +252,18 @@ fn high_ir_recovers_the_type_of_a_call_to_an_undeclared_field_reader() {
             .iter()
             .any(|line| line.text == "return;")
     );
-    assert_eq!(hir.render(), result.pseudocode.lines);
+    let rendered: Vec<_> = hir
+        .render()
+        .into_iter()
+        .map(|l| (l.address, l.indent, l.text, l.kind))
+        .collect();
+    let expected: Vec<_> = result
+        .pseudocode
+        .lines
+        .iter()
+        .map(|l| (l.address, l.indent, l.text.clone(), l.kind))
+        .collect();
+    assert_eq!(rendered, expected);
 }
 
 #[test]

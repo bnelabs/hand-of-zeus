@@ -72,6 +72,18 @@ impl Zeus {
                     if menu_action(ui, "Types & C headers…", "", true) {
                         self.workstation.show_types_panel = true;
                     }
+                    if menu_action(ui, "Inline Struct & Enum Editor…", "", true) {
+                        if self.workstation.dock.enabled {
+                            self.workstation
+                                .dock
+                                .focus_or_open_pane(dock::PaneKind::StructEditor);
+                        } else {
+                            self.workstation.struct_editor.show_window = true;
+                        }
+                    }
+                    if menu_action(ui, "Export / Decode Bytes…", "Shift+E", true) {
+                        self.open_export_bytes();
+                    }
                     ui.separator();
                     if menu_action(
                         ui,
@@ -88,7 +100,22 @@ impl Zeus {
                         self.workstation.show_script_panel = true;
                     }
                     if menu_action(ui, "Structural binary diff (BinDiff)…", "", true) {
-                        self.workstation.show_bindiff_panel = true;
+                        if self.workstation.dock.enabled {
+                            self.workstation
+                                .dock
+                                .focus_or_open_pane(dock::PaneKind::BinDiff);
+                        } else {
+                            self.workstation.show_bindiff_panel = true;
+                        }
+                    }
+                    if menu_action(ui, "Visual CRDT 3-Way Conflict Diff…", "", true) {
+                        if self.workstation.dock.enabled {
+                            self.workstation
+                                .dock
+                                .focus_or_open_pane(dock::PaneKind::CrdtDiff);
+                        } else {
+                            self.workstation.diff_view.show_crdt_window = true;
+                        }
                     }
                     if menu_action(ui, "Firmware tree, DTB & SVD…", "", true) {
                         self.workstation.show_firmware_forensics_panel = true;
@@ -219,20 +246,56 @@ impl Zeus {
                     self.open_view(ctx, view);
                 }
             }
-            if self.view.has_inspector() {
+            if !document.image_only() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let visible = self.inspector_visible(ctx);
-                    if ui
-                        .add(egui::Button::new("Inspector").selected(visible))
-                        .on_hover_text(if visible {
-                            "Hide inspector"
-                        } else {
-                            "Show inspector"
-                        })
-                        .clicked()
-                    {
-                        self.show_inspector = Some(!visible);
+                    if self.view.has_inspector() {
+                        let visible = self.inspector_visible(ctx);
+                        if ui
+                            .add(egui::Button::new("Inspector").selected(visible))
+                            .on_hover_text(if visible {
+                                "Hide inspector"
+                            } else {
+                                "Show inspector"
+                            })
+                            .clicked()
+                        {
+                            self.show_inspector = Some(!visible);
+                        }
                     }
+                    let dock_label = if self.workstation.dock.enabled {
+                        format!("Dock: {}", self.workstation.dock.preset.label())
+                    } else {
+                        "Dock Presets".to_owned()
+                    };
+                    ui.menu_button(dock_label, |ui| {
+                        for preset in dock::LayoutPreset::ALL {
+                            if ui
+                                .selectable_label(
+                                    self.workstation.dock.enabled
+                                        && self.workstation.dock.preset == preset,
+                                    preset.label(),
+                                )
+                                .clicked()
+                            {
+                                self.workstation.dock.apply_preset(preset);
+                                self.dirty = true;
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .button(if self.workstation.dock.enabled {
+                                "Exit Docked Mode"
+                            } else {
+                                "Enable Docked Mode"
+                            })
+                            .clicked()
+                        {
+                            self.workstation.dock.enabled = !self.workstation.dock.enabled;
+                            self.dirty = true;
+                            ui.close();
+                        }
+                    });
                 });
             }
         });

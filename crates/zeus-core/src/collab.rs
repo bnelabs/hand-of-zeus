@@ -1824,10 +1824,35 @@ fn write_http_json(
         .map_err(|e| format!("Failed to write sync HTTP response: {e}"))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SyncSecurityConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+    #[serde(default = "default_verify_tls")]
+    pub verify_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_issuer: Option<String>,
+}
+
+fn default_verify_tls() -> bool {
+    true
+}
+
+impl Default for SyncSecurityConfig {
+    fn default() -> Self {
+        Self {
+            ca_cert_path: None,
+            verify_tls: true,
+            oidc_issuer: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SyncClient {
     base_url: String,
     auth_token: Option<String>,
+    security: SyncSecurityConfig,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1854,7 +1879,49 @@ impl SyncClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             auth_token,
+            security: SyncSecurityConfig::default(),
         }
+    }
+
+    pub fn with_security(mut self, security: SyncSecurityConfig) -> Self {
+        self.security = security;
+        self
+    }
+
+    pub fn security(&self) -> &SyncSecurityConfig {
+        &self.security
+    }
+
+    pub fn validate_security(&self) -> Result<(), String> {
+        if let Some(ca_path) = self
+            .security
+            .ca_cert_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let content = std::fs::read_to_string(ca_path)
+                .map_err(|e| format!("Could not read TLS CA certificate '{ca_path}': {e}"))?;
+            if !content.contains("-----BEGIN CERTIFICATE-----") {
+                return Err(format!(
+                    "TLS CA certificate '{ca_path}' does not contain a PEM certificate block."
+                ));
+            }
+        }
+        if self.base_url.starts_with("https://")
+            && self.security.verify_tls
+            && self
+                .security
+                .ca_cert_path
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(
+                "HTTPS sync requires a valid CA certificate path or disabling TLS verification."
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     pub fn health(&self) -> Result<serde_json::Value, String> {
@@ -2021,6 +2088,15 @@ impl SyncClient {
                 "Authorization: Bearer {tok}\r\nX-Zeus-Signature: {sig}\r\n"
             );
         }
+        if let Some(issuer) = self
+            .security
+            .oidc_issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(req, "X-Zeus-OIDC-Issuer: {issuer}\r\n");
+        }
         req.push_str("\r\n");
         stream
             .write_all(req.as_bytes())
@@ -2105,6 +2181,10 @@ impl SyncClient {
     }
 
     fn request(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, String), String> {
+        self.validate_security()?;
+        if self.base_url.starts_with("https://") {
+            return Err("Direct TLS transport requires an HTTPS-terminating proxy or stunnel when using the pure-Rust TCP SyncClient.".into());
+        }
         let host_port = self
             .base_url
             .strip_prefix("http://")
@@ -2125,6 +2205,15 @@ impl SyncClient {
                 req,
                 "Authorization: Bearer {tok}\r\nX-Zeus-Signature: {sig}\r\n"
             );
+        }
+        if let Some(issuer) = self
+            .security
+            .oidc_issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(req, "X-Zeus-OIDC-Issuer: {issuer}\r\n");
         }
         req.push_str("\r\n");
         stream

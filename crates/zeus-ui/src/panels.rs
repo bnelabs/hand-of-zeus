@@ -3,7 +3,6 @@
 
 use super::*;
 use eframe::egui::{Align2, RichText, ScrollArea, TextEdit, vec2};
-use zeus_analysis::{MatchStatus, diff_analyses};
 use zeus_core::memory::AddressSpace;
 use zeus_dynamic::{
     EmulatedDebugSession, TaintSource, TraceOverlay, ZirEmulator, analyze_intervals,
@@ -398,138 +397,16 @@ impl Zeus {
     }
 
     pub(super) fn bindiff_window(&mut self, ctx: &Context) {
-        if let Some(rx) = &self.workstation.bindiff_job {
-            match rx.try_recv() {
-                Ok(res) => {
-                    self.workstation.bindiff_result = Some(res);
-                    self.workstation.bindiff_job = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint();
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.workstation.bindiff_job = None;
-                }
-            }
-        }
         if !self.workstation.show_bindiff_panel {
             return;
         }
         let mut open = self.workstation.show_bindiff_panel;
-
         egui::Window::new("Structural Binary Diffing (BinDiff)")
             .open(&mut open)
-            .default_width(680.0)
+            .default_width(720.0)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let idle = self.workstation.bindiff_job.is_none();
-                    if ui
-                        .add_enabled_ui(idle, |ui| primary(ui, "Compare with Second Binary…"))
-                        .inner
-                        .clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title("Choose binary revision to diff against")
-                            .pick_file()
-                    {
-                        self.workstation.bindiff_other_title = Some(file_title(&path));
-                        self.workstation.bindiff_selected = None;
-                        self.workstation.bindiff_result = None;
-                        let base = self.document.analysis.clone();
-                        let ctx_clone = ctx.clone();
-                        let (tx, rx) = mpsc::channel();
-                        self.workstation.bindiff_job = Some(rx);
-                        std::thread::spawn(move || {
-                            let res =
-                                Document::read(&path, Selection::default(), true, &mut |_| {})
-                                    .map(|other| diff_analyses(&base, &other.analysis));
-                            let _ = tx.send(res);
-                            ctx_clone.request_repaint();
-                        });
-                    }
-                    if let Some(name) = &self.workstation.bindiff_other_title {
-                        small(ui, format!("{} vs {name}", self.document.title));
-                    }
-                    if self.workstation.bindiff_job.is_some() {
-                        ui.spinner();
-                        small(ui, "Comparing binaries in background…");
-                    }
-                });
-
-                if let Some(Ok(diff)) = &self.workstation.bindiff_result {
-                    ui.add_space(4.0);
-                    if diff.partial {
-                        small(ui, "Results cover only the loaded function bodies.");
-                    }
-                    ui.horizontal(|ui| {
-                        mono(ui, format!("Identical: {}", diff.identical), palette().teal);
-                        ui.separator();
-                        mono(ui, format!("Modified: {}", diff.modified), palette().warm);
-                        ui.separator();
-                        mono(ui, format!("Added: {}", diff.added), palette().blue);
-                        ui.separator();
-                        mono(ui, format!("Removed: {}", diff.removed), palette().muted);
-                        ui.separator();
-                        ui.add(
-                            TextEdit::singleline(&mut self.workstation.bindiff_filter)
-                                .hint_text("Filter function…")
-                                .desired_width(160.0),
-                        );
-                    });
-                    ui.separator();
-                    let query = self.workstation.bindiff_filter.trim().to_ascii_lowercase();
-                    ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
-                        for (i, f) in diff.functions.iter().enumerate() {
-                            let name = f
-                                .before_name
-                                .as_deref()
-                                .or(f.after_name.as_deref())
-                                .unwrap_or("?");
-                            if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
-                                continue;
-                            }
-                            let badge = match f.status {
-                                MatchStatus::Identical => "==",
-                                MatchStatus::Modified => "~",
-                                MatchStatus::Added => "+",
-                                MatchStatus::Removed => "-",
-                            };
-                            let selected = self.workstation.bindiff_selected == Some(i);
-                            if ui
-                                .selectable_label(
-                                    selected,
-                                    format!("[{badge}] {name}  ({:.0}% sim)", f.similarity * 100.0),
-                                )
-                                .clicked()
-                            {
-                                self.workstation.bindiff_selected = Some(i);
-                            }
-                        }
-                    });
-                    if let Some(idx) = self.workstation.bindiff_selected
-                        && let Some(func) = diff.functions.get(idx)
-                        && !func.instruction_diff.is_empty()
-                    {
-                        ui.separator();
-                        ui.label(RichText::new("Instruction Diff").strong());
-                        ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                            for d in &func.instruction_diff {
-                                let color = match d.op.as_str() {
-                                    "+" => palette().teal,
-                                    "-" => palette().warm,
-                                    _ => palette().muted,
-                                };
-                                mono(
-                                    ui,
-                                    format!("{} {}  {}", d.op, address_text(d.address), d.text),
-                                    color,
-                                );
-                            }
-                        });
-                    }
-                } else if let Some(Err(e)) = &self.workstation.bindiff_result {
-                    ui.label(RichText::new(e).color(palette().warm));
-                }
+                self.draw_bindiff_ui(ui, ctx);
             });
         self.workstation.show_bindiff_panel = open;
     }

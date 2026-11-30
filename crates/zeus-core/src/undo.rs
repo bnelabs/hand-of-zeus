@@ -27,6 +27,14 @@ pub enum UndoAction {
         before: Option<String>,
         after: Option<String>,
     },
+    SetLocalVar {
+        func_addr: u64,
+        slot: String,
+        before_name: Option<String>,
+        before_type: Option<String>,
+        after_name: Option<String>,
+        after_type: Option<String>,
+    },
 }
 
 /// Bounded reversible command history for workspace mutations.

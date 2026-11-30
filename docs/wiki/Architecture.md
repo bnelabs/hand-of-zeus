@@ -42,7 +42,7 @@ flowchart LR
 | `zeus-dynamic` | `crates/zeus-dynamic` | `ZirEmulator` CoW VM + shadow-clean-read anti-tamper, forward & backward taint backslice, interval opaque predicates, GDB RSP (`zeus-stub`), ARM64 + x86_64 JIT `@stalk_ttd` & ObjC/Swift/C probe templates, streaming LZ4+`redb` 2M-step TTD, nested VM devirtualizer, exception CFG (`exception_cfg.rs`), W^X unpacker, KDNET, Hypervisor.framework |
 | `zeus-script` | `crates/zeus-script` | Sandboxed mutable Rhai scripting, `wasmi` Wasm/WAT host, out-of-process JSON-RPC plugins (`sdk/`, `ida_compat.py`, `binja_compat.py`), P-256 signed `PluginRegistry` (`registry.rs`), capability enforcement |
 | `zeus-agent` | `crates/zeus-agent` | MCP JSON-RPC stdio server (`38` tools), CLI `zeus tools` / `zeus tool` handlers, and closed-loop `zeus_verify` engine |
-| `zeus-ui` | `crates/zeus-ui` | Native `egui`/`eframe` workstation UI with CFG zoom, split Assembly+Pseudocode view, firmware Hilbert viewer, debugger, and CRDT panels |
+| `zeus-ui` | `crates/zeus-ui` | Native `egui`/`eframe` pro workstation UI with span-tagged clickable pseudocode, dockable split-tree layouts, fuzzy palette, inline struct editor, CRDT/BinDiff viewers, CFG zoom, firmware Hilbert viewer, debugger, and `--ui-script` headless driver |
 | `zeus` (bin) | `binaries/zeus` | Ships `zeus` (GUI+CLI+MCP), `zeus-headless` (`--no-default-features` headless CLI+MCP), `zeus-stub` (remote debug agent), and `zeus-sync` (CRDT server) |
 
 ---

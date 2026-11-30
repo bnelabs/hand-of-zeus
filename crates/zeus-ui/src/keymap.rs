@@ -29,10 +29,7 @@ impl KeymapPreset {
     }
 
     pub fn comment_key(self) -> Key {
-        match self {
-            Self::Ida | Self::Ghidra => Key::Semicolon,
-            Self::Hoz => Key::Colon,
-        }
+        Key::Semicolon
     }
 
     pub fn jump_key(self) -> Key {

@@ -502,11 +502,16 @@ impl HirFunction {
                 Task::Visit(id) => id,
             };
             let statement = &self.statements[id];
-            let line = |address, text, kind| Line {
-                address,
-                indent: statement.indent,
-                text,
-                kind,
+            let default_ctx = crate::tokens::TokenizeContext::with_builtins();
+            let line = |address, text: String, kind| {
+                let tokens = crate::tokens::tokenize_line(&text, address, kind, &default_ctx);
+                Line {
+                    address,
+                    indent: statement.indent,
+                    text,
+                    kind,
+                    tokens,
+                }
             };
             let (text, kind) = match &statement.kind {
                 StatementKind::Declaration { text, .. } => (text.clone(), LineKind::Statement),

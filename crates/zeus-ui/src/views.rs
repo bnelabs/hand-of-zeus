@@ -241,7 +241,7 @@ impl Zeus {
             });
     }
 
-    fn location_list(&mut self, ui: &mut Ui, analysis: &Analysis) {
+    pub(super) fn location_list(&mut self, ui: &mut Ui, analysis: &Analysis) {
         let view = self.view;
         let mut enter = false;
         Frame::NONE
@@ -921,7 +921,7 @@ impl Zeus {
         }
     }
 
-    fn hex(&mut self, ui: &mut Ui, analysis: &Analysis) {
+    pub(super) fn hex(&mut self, ui: &mut Ui, analysis: &Analysis) {
         let total = analysis.bytes.len();
         let bytes_per_row = HEX_ROW_BYTES;
         let row_height = 25.0;

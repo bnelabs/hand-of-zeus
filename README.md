@@ -8,9 +8,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Workspace Crates](https://img.shields.io/badge/workspace-16%20crates-2ea44f.svg)](Cargo.toml)
 [![MCP Server](https://img.shields.io/badge/MCP%20tools-38%20agent--ready-6f42c1.svg)](docs/wiki/MCP-and-AI-Agents.md)
-[![Host Suites](https://img.shields.io/badge/verified%20suites-69%20%2F%2069-brightgreen.svg)](docs/N7_5_COMPARISON.md)
+[![Host Suites](https://img.shields.io/badge/verified%20suites-73%20%2F%2073-brightgreen.svg)](docs/N8_COMPARISON.md)
 
-[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N7.5 Benchmarks](docs/N7_5_COMPARISON.md)
+[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N8 Benchmarks](docs/N8_COMPARISON.md)
 
 </div>
 
@@ -76,9 +76,10 @@ zeus plugin run capa-attck --registry plugins --trusted-keys plugins/TRUSTED_KEY
 
 Launch `zeus` and drop any native binary, `dyld_shared_cache`, firmware dump, APK/DEX/.NET/Wasm package, or `.zeusdb` project into the window:
 
-- `⌘K` / `Ctrl+K` global fuzzy workspace search (functions, symbols, strings, notes, `offset 0x...`)
-- `F5` split Assembly + SSA Pseudocode, `Y` C prototype editor, `L` local variable retyping, `C`/`D`/`Shift+D`/`U` interactive data & struct overlays
-- **HoZ**, **IDA**, and **Ghidra** keymaps + Dark/Light themes, CFG zoom, 2D Hilbert entropy maps, inline hex/asm CoW patch manager (`⌘Z`/`⌘⇧Z`), and Live Debugger panel
+- `⌘K` / `Ctrl+K` scored fuzzy Command, Symbol, String, Plugin & Layout Palette (`offset 0x...`, layout presets, signed plugins)
+- Span-tagged clickable AST pseudocode (`Var`, `Func`, `Field`, `Type`, `Const`, `Addr`) with multi-occurrence highlighting & synchronized Disassembly/CFG/Hex panes
+- Analyst muscle-memory hotkeys (`G` jump w/ `func+0x10`/`file:0x...`, `Tab` Pseudocode/Disasm, `Space` CFG/Linear, `N` inline var/symbol rename, `Y` inline retype/prototype, `;` inline comment, `X` Xrefs w/ live preview, `Shift+E` byte export/XOR/AES-128 preview)
+- Serializable dockable split-tree layouts (`Static Triage`, `Decompiler Focus`, `Live Debug + TTD`, `Multiplayer Review`), Inline Struct/Enum offset-ruler Editor, Visual 3-way CRDT Conflict Diff & Structural BinDiff + Pseudocode Diff, TLS/OIDC `zeus-sync` settings, Symbol Server / `.dSYM` cache, and Live Debugger panel (`⌘Z`/`⌘⇧Z` Undo/Redo)
 
 ---
 
@@ -135,9 +136,9 @@ YRX_REGENERATE_MODULES_RS=false cargo build --release -p zeus \
 
 ## Verification & Engineering Reports
 
-Hand of Zeus is verified across **69 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, the live macOS `dyld_shared_cache`, and signed first-party + IDAPython/Binary Ninja plugins:
+Hand of Zeus is verified across **73 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, the live macOS `dyld_shared_cache`, signed first-party + IDAPython/Binary Ninja plugins, and deterministic headless `egui` UI workstation flows:
 
-- Latest Milestone: **[Phase N7.5 Hardening & Ecosystem Polish](docs/N7_5_COMPARISON.md)** — `69` cumulative host suites (`5 / 5` Phase N7/N7.5 suites passing at `16.5–17.6 MiB < 256 MiB` Peak RSS: `zeus-plugin-v2` full-package tree + limits/interpreter ECDSA P-256 signing, persisted `.zeusdb` `get_comment` + `EvidenceChain` plugin recording, `ida_hexrays`/`patch_bytes` & `BinaryView.hlil`/`write` shims, `zeus_ttd action="register_history"`, native `zeus-stub` `mode: "native"`, and Desktop UI Signed Plugin Registry panel).
+- Latest Milestone: **[Phase N8 Pro-Grade Interactive Desktop Workstation (`zeus-ui`)](docs/N8_COMPARISON.md)** — `73` cumulative host suites (`4 / 4` Phase N8 headless `egui` desktop suites passing at `26.06–29.34 MiB < 200 MiB` Peak RSS: span-tagged AST pseudocode tokens + multi-pane sync, `N`/`Y`/`;`/`X`/`G`/`Tab`/`Space`/`Shift+E` + `Ctrl/Cmd+K` fuzzy palette, dockable split-tree presets + Inline Struct/Enum Editor + 3-way CRDT Conflict Diff + Structural BinDiff + `.zeusdb` layout/CRDT persistence).
 - Full Milestone History:
-  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md) · [N7](docs/N7_COMPARISON.md) · [N7.5](docs/N7_5_COMPARISON.md)
+  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md) · [N7](docs/N7_COMPARISON.md) · [N7.5](docs/N7_5_COMPARISON.md) · [N8](docs/N8_COMPARISON.md)
 - Dependencies & Attribution: [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) (`MIT`)

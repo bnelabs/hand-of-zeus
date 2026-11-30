@@ -1,14 +1,24 @@
 use super::*;
+use crate::tokens::{
+    ActiveTokenSelection, RenderedTokenRect, count_highlighted_occurrences, paint_tokenized_line,
+};
 use eframe::egui::{
     Align2, Frame, Label, Margin, RichText, ScrollArea, Sense, Stroke, TextFormat, UiBuilder, pos2,
     text::LayoutJob, vec2,
 };
-use zeus_decompiler::{LineKind, Pseudocode};
+use zeus_decompiler::{LineKind, Pseudocode, Token, TokenKind};
 
 enum Action {
     Select(u64),
     Follow(u64),
     FollowTarget(u64),
+    ClickToken {
+        line_index: usize,
+        token_index: usize,
+        token: Token,
+        line_address: u64,
+        double_click: bool,
+    },
     Rename(u64),
     Comment(u64),
     EditPrototype(String),
@@ -133,9 +143,23 @@ impl Zeus {
                                 }
                             }
                         }
+                        if let Some(sel) = &self.active_token {
+                            let occ = count_highlighted_occurrences(code, sel);
+                            ui.separator();
+                            mono(
+                                ui,
+                                format!(
+                                    "Token: {} ({occ} hit{})",
+                                    sel.text,
+                                    if occ == 1 { "" } else { "s" }
+                                ),
+                                palette().accent,
+                            );
+                        }
                     });
                     ui.add_space(8.0);
                     let height = ui.available_height();
+                    self.last_token_rects.clear();
                     if let Some(edit_action) = editor(
                         ui,
                         code,
@@ -144,6 +168,8 @@ impl Zeus {
                         &self.annotations,
                         scroll_to,
                         height,
+                        self.active_token.as_ref(),
+                        &mut self.last_token_rects,
                     ) {
                         action = Some(edit_action);
                     }
@@ -174,6 +200,34 @@ impl Zeus {
                 self.select_row(address);
                 ui.ctx().request_repaint();
             }
+            Some(Action::ClickToken {
+                line_index,
+                token_index,
+                token,
+                line_address,
+                double_click,
+            }) => {
+                self.active_token = Some(ActiveTokenSelection::from_token(
+                    &token,
+                    line_index,
+                    token_index,
+                    Some(address),
+                ));
+                let sync_addr = token
+                    .address
+                    .filter(|&a| self.document.analysis.layout.section(a).is_some())
+                    .unwrap_or(line_address);
+                if double_click
+                    && matches!(token.kind, TokenKind::Func | TokenKind::Addr)
+                    && sync_addr != line_address
+                    && self.document.analysis.layout.section(sync_addr).is_some()
+                {
+                    self.jump(sync_addr, None);
+                } else {
+                    self.sync_all_panes_to(sync_addr);
+                }
+                ui.ctx().request_repaint();
+            }
             Some(Action::Follow(address)) => self.jump(address, None),
             Some(Action::FollowTarget(address)) => {
                 if let Some(target) = self.operand_target(address) {
@@ -196,6 +250,7 @@ impl Zeus {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn editor(
     ui: &mut Ui,
     code: &Pseudocode,
@@ -204,6 +259,8 @@ fn editor(
     annotations: &BTreeMap<u64, Annotation>,
     scroll_to: Option<usize>,
     height: f32,
+    active_token: Option<&ActiveTokenSelection>,
+    token_rects_out: &mut Vec<RenderedTokenRect>,
 ) -> Option<Action> {
     let mut action = None;
     let rect = ui.available_rect_before_wrap();
@@ -341,26 +398,31 @@ fn editor(
                                     palette().muted
                                 },
                             );
-                            let (text, indent, kind) =
-                                line.map_or(("}".to_owned(), 0, LineKind::Control), |line| {
-                                    let rendered = if let Some(note) = annotations
-                                        .get(&line.address)
-                                        .map(|a| a.note.trim())
-                                        .filter(|n| !n.is_empty())
-                                        && line.kind != LineKind::Block
-                                    {
-                                        format!("{}  // {note}", line.text)
-                                    } else {
-                                        line.text.clone()
-                                    };
-                                    (rendered, line.indent, line.kind)
-                                });
-                            paint_code(
-                                &painter,
-                                pos2(gutter + 12.0 + indent as f32 * 28.0, rect.top() + 3.0),
-                                &text,
-                                kind,
+                            let clicked_pos = if response.clicked() || response.double_clicked() {
+                                response.interact_pointer_pos()
+                            } else {
+                                None
+                            };
+                            let text_pos = pos2(
+                                gutter + 12.0 + line.map_or(0, |l| l.indent) as f32 * 28.0,
+                                rect.top() + 3.0,
                             );
+                            let hit_token = if let Some(line_ref) = line {
+                                let note =
+                                    annotations.get(&line_ref.address).map(|a| a.note.as_str());
+                                paint_tokenized_line(
+                                    &painter,
+                                    text_pos,
+                                    line_ref,
+                                    note,
+                                    active_token,
+                                    token_rects_out,
+                                    clicked_pos,
+                                )
+                            } else {
+                                paint_code(&painter, text_pos, "}", LineKind::Control);
+                                None
+                            };
                             if let Some(line) = line {
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
@@ -369,7 +431,15 @@ fn editor(
                                         format!("{} at {}", line.text, address_text(line.address)),
                                     )
                                 });
-                                if response.double_clicked() {
+                                if let Some((token_index, token)) = hit_token {
+                                    action = Some(Action::ClickToken {
+                                        line_index: index,
+                                        token_index,
+                                        token,
+                                        line_address: line.address,
+                                        double_click: response.double_clicked(),
+                                    });
+                                } else if response.double_clicked() {
                                     action = Some(Action::FollowTarget(line.address));
                                 } else if response.clicked() {
                                     action = Some(Action::Select(line.address));

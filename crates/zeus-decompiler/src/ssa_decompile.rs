@@ -516,6 +516,42 @@ pub fn decompile_ssa_with_options(
         }
     }
 
+    let mut param_var_overrides: Vec<(String, String, Option<String>)> = Vec::new();
+    if let Some(overrides) = local_overrides {
+        for (reg, pname) in &mut param_map {
+            let orig = pname.clone();
+            if let Some(ov) = overrides.get(&orig) {
+                if let Some(new_name) = ov.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let ident = identifier(new_name);
+                    if let Some(fields) = param_structs.remove(&orig) {
+                        param_structs.insert(ident.clone(), fields);
+                    }
+                    *pname = ident;
+                }
+                if let Some(cty) = ov
+                    .c_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(fields) = struct_fields_from_c_type_str(cty, types, ptr_bytes)
+                {
+                    param_structs.insert(reg.clone(), fields.clone());
+                    param_structs.insert(pname.clone(), fields);
+                }
+                param_var_overrides.push((
+                    orig,
+                    pname.clone(),
+                    ov.c_type
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                ));
+            }
+        }
+    }
+
     let use_counts = count_ssa_uses(&zir);
     let sp_fp_regs_used = collect_non_frame_uses(&zir);
     let stack_addrs = collect_stack_addrs(&zir);
@@ -690,6 +726,7 @@ pub fn decompile_ssa_with_options(
                     indent: 1,
                     kind: LineKind::Statement,
                     text: text.clone(),
+                    tokens: Vec::new(),
                 });
                 declarations.push(hir.statements.len());
                 hir.statements.push(crate::hir::HirStatement {
@@ -710,6 +747,18 @@ pub fn decompile_ssa_with_options(
         hir.body = declarations;
         declaration_lines.append(&mut lines);
         lines = declaration_lines;
+    }
+    let mut tok_ctx = crate::tokens::TokenizeContext::for_ssa(
+        Some(analysis),
+        Some(library),
+        &hir,
+        &active_locals,
+    );
+    for (orig_key, disp_name, c_type) in param_var_overrides {
+        tok_ctx.var_ids.insert(disp_name, (orig_key, c_type));
+    }
+    for line in &mut lines {
+        line.tokens = crate::tokens::tokenize_line(&line.text, line.address, line.kind, &tok_ctx);
     }
     let review = lines
         .iter()
@@ -922,6 +971,7 @@ pub fn decompile_zir_function(
                     indent: 1,
                     kind: LineKind::Statement,
                     text: text.clone(),
+                    tokens: Vec::new(),
                 });
                 declarations.push(hir.statements.len());
                 hir.statements.push(crate::hir::HirStatement {
@@ -942,6 +992,15 @@ pub fn decompile_zir_function(
         hir.body = declarations;
         declaration_lines.append(&mut lines);
         lines = declaration_lines;
+    }
+    let tok_ctx = crate::tokens::TokenizeContext::for_ssa(
+        Some(analysis),
+        Some(library),
+        &hir,
+        &active_locals,
+    );
+    for line in &mut lines {
+        line.tokens = crate::tokens::tokenize_line(&line.text, line.address, line.kind, &tok_ctx);
     }
     let review = lines
         .iter()

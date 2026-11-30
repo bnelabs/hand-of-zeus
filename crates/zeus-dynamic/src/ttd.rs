@@ -8,10 +8,15 @@ use crate::probe::{
 };
 use crate::trace::{ExecutionTrace, TraceEvent, TraceSourceKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use zeus_analysis::analysis::Analysis;
 use zeus_arch::decode::Flow;
 use zeus_core::arch::Architecture;
+use zeus_core::db::{
+    DEFAULT_TTD_CHECKPOINT_INTERVAL, DEFAULT_TTD_CHUNK_SIZE, StreamingMemRead, StreamingMemWrite,
+    StreamingTtdMeta, StreamingTtdStep, StreamingTtdStore, StreamingTtdWriter,
+};
 
 /// Intel PT PSB 16-byte synchronization pattern (`0x02 0x82` repeated 8 times).
 pub const PT_PSB_PATTERN: [u8; 16] = [
@@ -1647,6 +1652,39 @@ impl TimeTravelSession {
         }
     }
 
+    pub fn taint_backslice(
+        &self,
+        target_seq: u64,
+        target_reg: Option<&str>,
+        target_addr: Option<(u64, u64)>,
+        max_hops: usize,
+    ) -> Result<TaintBacksliceResult, String> {
+        let mut state = BacksliceTracker::new(target_reg, target_addr, max_hops)?;
+        let start = (target_seq as usize).min(self.trace.events.len().saturating_sub(1));
+        for idx in (0..=start).rev() {
+            let ev = &self.trace.events[idx];
+            let writes: Vec<(u64, &[u8])> = ev
+                .mem_writes
+                .iter()
+                .map(|w| (w.addr, w.new_bytes.as_slice()))
+                .collect();
+            let reads: Vec<(u64, &[u8])> = ev
+                .mem_reads
+                .iter()
+                .map(|r| (r.addr, r.bytes.as_slice()))
+                .collect();
+            let regs: Vec<(&str, u64, u64)> = ev
+                .reg_deltas
+                .iter()
+                .map(|(k, &(old_v, new_v))| (k.as_str(), old_v, new_v))
+                .collect();
+            if state.process_step(ev.seq, ev.pc, &regs, &writes, &reads, ev.note.as_deref()) {
+                break;
+            }
+        }
+        Ok(state.finish(target_seq, target_reg, target_addr.map(|(a, _)| a)))
+    }
+
     /// Project recorded indirect branch targets and written printable strings into a [`DynamicFeedbackBundle`].
     pub fn to_dynamic_feedback(&self, analysis: Option<&Analysis>) -> DynamicFeedbackBundle {
         let mut recs = Vec::new();
@@ -1691,6 +1729,773 @@ impl TimeTravelSession {
         }
         aggregate_probe_feedback(&recs, analysis)
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TaintSliceStep {
+    pub seq: u64,
+    pub pc: u64,
+    pub reason: String,
+    pub writes: Vec<(u64, Vec<u8>)>,
+    pub reads: Vec<(u64, Vec<u8>)>,
+    pub reg_deltas: BTreeMap<String, (u64, u64)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TaintBacksliceResult {
+    pub target_seq: u64,
+    pub target_reg: Option<String>,
+    pub target_addr: Option<u64>,
+    pub steps: Vec<TaintSliceStep>,
+    pub root_sources: Vec<String>,
+}
+
+struct BacksliceTracker {
+    tainted_regs: BTreeSet<String>,
+    tainted_mem: Vec<(u64, u64)>,
+    max_hops: usize,
+    steps: Vec<TaintSliceStep>,
+}
+
+impl BacksliceTracker {
+    fn new(
+        target_reg: Option<&str>,
+        target_addr: Option<(u64, u64)>,
+        max_hops: usize,
+    ) -> Result<Self, String> {
+        let mut tainted_regs = BTreeSet::new();
+        if let Some(r) = target_reg.map(str::trim).filter(|s| !s.is_empty()) {
+            tainted_regs.insert(r.to_owned());
+        }
+        let mut tainted_mem = Vec::new();
+        if let Some((addr, size)) = target_addr {
+            tainted_mem.push((addr, addr.saturating_add(size.max(1))));
+        }
+        if tainted_regs.is_empty() && tainted_mem.is_empty() {
+            return Err("Specify target_reg and/or target_addr for taint_backslice.".into());
+        }
+        Ok(Self {
+            tainted_regs,
+            tainted_mem,
+            max_hops: max_hops.clamp(1, 512),
+            steps: Vec::new(),
+        })
+    }
+
+    fn process_step(
+        &mut self,
+        seq: u64,
+        pc: u64,
+        reg_deltas: &[(&str, u64, u64)],
+        mem_writes: &[(u64, &[u8])],
+        mem_reads: &[(u64, &[u8])],
+        note: Option<&str>,
+    ) -> bool {
+        let mut hit_reasons = Vec::new();
+        let mut reg_map = BTreeMap::new();
+        let mut reg_hit = false;
+        for &(rname, old_v, new_v) in reg_deltas {
+            reg_map.insert(rname.to_owned(), (old_v, new_v));
+            if self.tainted_regs.contains(rname) {
+                hit_reasons.push(format!("reg:{rname}"));
+                reg_hit = true;
+            }
+        }
+        let mut matched_writes = Vec::new();
+        let mut mem_hit = false;
+        for &(w_addr, w_bytes) in mem_writes {
+            let w_end = w_addr.saturating_add(w_bytes.len().max(1) as u64);
+            if self
+                .tainted_mem
+                .iter()
+                .any(|&(ts, te)| w_addr < te && w_end > ts)
+            {
+                hit_reasons.push(format!("mem:0x{w_addr:X}"));
+                matched_writes.push((w_addr, w_bytes.to_vec()));
+                mem_hit = true;
+            }
+        }
+        if hit_reasons.is_empty() {
+            return false;
+        }
+
+        let reads_out: Vec<(u64, Vec<u8>)> =
+            mem_reads.iter().map(|&(a, b)| (a, b.to_vec())).collect();
+        self.steps.push(TaintSliceStep {
+            seq,
+            pc,
+            reason: hit_reasons.join(","),
+            writes: matched_writes,
+            reads: reads_out,
+            reg_deltas: reg_map,
+        });
+
+        for &(r_addr, r_bytes) in mem_reads {
+            let r_end = r_addr.saturating_add(r_bytes.len().max(1) as u64);
+            if !self
+                .tainted_mem
+                .iter()
+                .any(|&(s, e)| s == r_addr && e == r_end)
+            {
+                self.tainted_mem.push((r_addr, r_end));
+            }
+        }
+        if reg_hit || (mem_hit && mem_reads.is_empty() && reg_deltas.len() == 1) {
+            for &(rname, _, _) in reg_deltas {
+                self.tainted_regs.insert(rname.to_owned());
+            }
+        }
+        if let Some(n) = note
+            && let Some(rest) = n.strip_prefix("src_reg=")
+        {
+            for tok in rest.split(',') {
+                let t = tok.trim();
+                if !t.is_empty() {
+                    self.tainted_regs.insert(t.to_owned());
+                }
+            }
+        }
+
+        self.steps.len() >= self.max_hops
+    }
+
+    fn finish(
+        self,
+        target_seq: u64,
+        target_reg: Option<&str>,
+        target_addr: Option<u64>,
+    ) -> TaintBacksliceResult {
+        let mut root_sources = Vec::new();
+        for &(a, _) in &self.tainted_mem {
+            root_sources.push(format!("0x{a:X}"));
+        }
+        for r in &self.tainted_regs {
+            root_sources.push(r.clone());
+        }
+        TaintBacksliceResult {
+            target_seq,
+            target_reg: target_reg.map(str::to_owned),
+            target_addr,
+            steps: self.steps,
+            root_sources,
+        }
+    }
+}
+
+/// Disk-backed streaming Time-Travel Debugging session with bounded 4-chunk LRU cache.
+pub struct StreamingTtdSession {
+    store: StreamingTtdStore,
+    chunk_cache: VecDeque<(u64, Vec<StreamingTtdStep>)>,
+    cursor: u64,
+    regs: BTreeMap<String, u64>,
+    memory: BTreeMap<u64, u8>,
+    last_pc: u64,
+}
+
+impl StreamingTtdSession {
+    pub fn open(db_path: &Path, trace_id: &str) -> Result<Self, String> {
+        let store = StreamingTtdStore::open(db_path, trace_id)?;
+        let regs = store.meta().initial_regs.clone();
+        Ok(Self {
+            store,
+            chunk_cache: VecDeque::with_capacity(4),
+            cursor: 0,
+            regs,
+            memory: BTreeMap::new(),
+            last_pc: 0,
+        })
+    }
+
+    pub fn meta(&self) -> &StreamingTtdMeta {
+        self.store.meta()
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.cursor
+    }
+
+    pub fn total_steps(&self) -> u64 {
+        self.store.meta().total_steps
+    }
+
+    pub fn registers(&self) -> &BTreeMap<String, u64> {
+        &self.regs
+    }
+
+    pub fn read_memory(&self, addr: u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|off| {
+                self.memory
+                    .get(&addr.wrapping_add(off as u64))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    fn load_chunk(&mut self, chunk_id: u64) -> Result<Vec<StreamingTtdStep>, String> {
+        if let Some(pos) = self.chunk_cache.iter().position(|(id, _)| *id == chunk_id) {
+            return Ok(self.chunk_cache[pos].1.clone());
+        }
+        let steps = self.store.read_chunk(chunk_id)?;
+        if self.chunk_cache.len() >= 4 {
+            self.chunk_cache.pop_front();
+        }
+        self.chunk_cache.push_back((chunk_id, steps.clone()));
+        Ok(steps)
+    }
+
+    fn get_step(&mut self, seq: u64) -> Result<StreamingTtdStep, String> {
+        let csz = self.store.meta().chunk_size.max(1);
+        let cid = seq / csz;
+        let idx = (seq % csz) as usize;
+        let chunk = self.load_chunk(cid)?;
+        chunk
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| format!("Step {seq} missing inside chunk {cid}."))
+    }
+
+    pub fn current_pc(&mut self) -> u64 {
+        let total = self.store.meta().total_steps;
+        if total == 0 {
+            return 0;
+        }
+        let target = if self.cursor < total {
+            self.cursor
+        } else {
+            total - 1
+        };
+        if let Ok(step) = self.get_step(target) {
+            self.last_pc = step.pc;
+            step.pc
+        } else {
+            self.last_pc
+        }
+    }
+
+    fn apply_step_forward(&mut self, step: &StreamingTtdStep) {
+        let reg_names = self.store.meta().reg_names.clone();
+        for &(rid, _, new_v) in &step.reg_deltas {
+            if let Some(name) = reg_names.get(rid as usize) {
+                self.regs.insert(name.clone(), new_v);
+            }
+        }
+        for w in &step.mem_writes {
+            for (off, &b) in w.new_bytes.iter().enumerate() {
+                self.memory.insert(w.addr.wrapping_add(off as u64), b);
+            }
+        }
+        self.last_pc = step.pc;
+    }
+
+    fn apply_step_reverse(&mut self, step: &StreamingTtdStep) {
+        let reg_names = self.store.meta().reg_names.clone();
+        for &(rid, old_v, _) in &step.reg_deltas {
+            if let Some(name) = reg_names.get(rid as usize) {
+                self.regs.insert(name.clone(), old_v);
+            }
+        }
+        for w in step.mem_writes.iter().rev() {
+            for (off, &b) in w.old_bytes.iter().enumerate() {
+                self.memory.insert(w.addr.wrapping_add(off as u64), b);
+            }
+        }
+        self.last_pc = step.pc;
+    }
+
+    pub fn step_forward(&mut self) -> Result<u64, String> {
+        let total = self.store.meta().total_steps;
+        if self.cursor >= total {
+            return Err("Already at end of streaming TTD trace.".into());
+        }
+        let step = self.get_step(self.cursor)?;
+        self.apply_step_forward(&step);
+        self.cursor += 1;
+        Ok(self.cursor)
+    }
+
+    pub fn reverse_step(&mut self) -> Result<u64, String> {
+        if self.cursor == 0 {
+            return Err("Already at start of streaming TTD trace (seq 0).".into());
+        }
+        self.cursor -= 1;
+        let step = self.get_step(self.cursor)?;
+        self.apply_step_reverse(&step);
+        Ok(self.cursor)
+    }
+
+    pub fn seek(&mut self, target_seq: u64) -> Result<u64, String> {
+        let total = self.store.meta().total_steps;
+        if target_seq > total {
+            return Err(format!(
+                "Target sequence {target_seq} exceeds streaming trace length {total}."
+            ));
+        }
+        let csz = self.store.meta().chunk_size.max(64);
+        if target_seq.abs_diff(self.cursor) > csz {
+            let cp = self.store.read_checkpoint_at_or_before(target_seq)?;
+            let reg_names = self.store.meta().reg_names.clone();
+            self.regs.clear();
+            for &(rid, val) in &cp.regs {
+                if let Some(name) = reg_names.get(rid as usize) {
+                    self.regs.insert(name.clone(), val);
+                }
+            }
+            self.memory.clear();
+            for (base, bytes) in cp.memory_runs {
+                for (off, &b) in bytes.iter().enumerate() {
+                    self.memory.insert(base.wrapping_add(off as u64), b);
+                }
+            }
+            self.cursor = cp.seq;
+        }
+        while self.cursor < target_seq {
+            self.step_forward()?;
+        }
+        while self.cursor > target_seq {
+            self.reverse_step()?;
+        }
+        Ok(self.cursor)
+    }
+
+    pub fn watch_history(
+        &mut self,
+        addr: u64,
+        size: u64,
+        limit: usize,
+    ) -> Result<Vec<WatchHistoryHit>, String> {
+        let idx_hits = self
+            .store
+            .query_mem_writes(addr, size, None, limit.clamp(1, 256))?;
+        let mut out = Vec::with_capacity(idx_hits.len());
+        for hit in idx_hits {
+            let step = self.get_step(hit.seq)?;
+            for w in step.mem_writes {
+                let w_end = w.addr.saturating_add(w.new_bytes.len().max(1) as u64);
+                let q_end = addr.saturating_add(size.max(1));
+                if w.addr < q_end && w_end > addr {
+                    out.push(WatchHistoryHit {
+                        seq: hit.seq,
+                        pc: step.pc,
+                        addr: w.addr,
+                        old_bytes: w.old_bytes,
+                        new_bytes: w.new_bytes,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn reverse_watchpoint(
+        &mut self,
+        addr: u64,
+        size: u64,
+    ) -> Result<Option<WatchHistoryHit>, String> {
+        let hits = self
+            .store
+            .query_mem_writes(addr, size, Some(self.cursor), 1)?;
+        let Some(hit) = hits.into_iter().next() else {
+            return Ok(None);
+        };
+        self.seek(hit.seq)?;
+        let step = self.get_step(hit.seq)?;
+        let q_end = addr.saturating_add(size.max(1));
+        for w in step.mem_writes {
+            let w_end = w.addr.saturating_add(w.new_bytes.len().max(1) as u64);
+            if w.addr < q_end && w_end > addr {
+                return Ok(Some(WatchHistoryHit {
+                    seq: hit.seq,
+                    pc: step.pc,
+                    addr: w.addr,
+                    old_bytes: w.old_bytes,
+                    new_bytes: w.new_bytes,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn taint_backslice(
+        &self,
+        target_seq: u64,
+        target_reg: Option<&str>,
+        target_addr: Option<(u64, u64)>,
+        max_hops: usize,
+    ) -> Result<TaintBacksliceResult, String> {
+        let mut tracker = BacksliceTracker::new(target_reg, target_addr, max_hops)?;
+        let total = self.store.meta().total_steps;
+        if total == 0 {
+            return Ok(tracker.finish(target_seq, target_reg, target_addr.map(|(a, _)| a)));
+        }
+        let start = target_seq.min(total - 1);
+        let csz = self.store.meta().chunk_size.max(1);
+        let reg_names = &self.store.meta().reg_names;
+        let max_cid = start / csz;
+
+        'outer: for cid in (0..=max_cid).rev() {
+            let chunk = self.store.read_chunk(cid)?;
+            for step in chunk.iter().rev() {
+                if step.seq > start {
+                    continue;
+                }
+                let regs: Vec<(&str, u64, u64)> = step
+                    .reg_deltas
+                    .iter()
+                    .filter_map(|&(rid, old_v, new_v)| {
+                        reg_names
+                            .get(rid as usize)
+                            .map(|n| (n.as_str(), old_v, new_v))
+                    })
+                    .collect();
+                let writes: Vec<(u64, &[u8])> = step
+                    .mem_writes
+                    .iter()
+                    .map(|w| (w.addr, w.new_bytes.as_slice()))
+                    .collect();
+                let reads: Vec<(u64, &[u8])> = step
+                    .mem_reads
+                    .iter()
+                    .map(|r| (r.addr, r.bytes.as_slice()))
+                    .collect();
+                if tracker.process_step(
+                    step.seq,
+                    step.pc,
+                    &regs,
+                    &writes,
+                    &reads,
+                    step.note.as_deref(),
+                ) {
+                    break 'outer;
+                }
+            }
+        }
+        Ok(tracker.finish(target_seq, target_reg, target_addr.map(|(a, _)| a)))
+    }
+}
+
+/// Stream an existing in-memory [`TtdTrace`] into `.zeusdb` LZ4 chunks.
+pub fn stream_ingest_ttd_trace(
+    db_path: &Path,
+    trace: &TtdTrace,
+) -> Result<StreamingTtdMeta, String> {
+    let mut writer = StreamingTtdWriter::create(
+        db_path,
+        trace.trace_id.clone(),
+        trace.architecture.label(),
+        trace.initial_regs.clone(),
+        &trace.initial_memory,
+        DEFAULT_TTD_CHUNK_SIZE,
+        DEFAULT_TTD_CHECKPOINT_INTERVAL,
+    )?;
+    for ev in &trace.events {
+        let regs: Vec<(&str, u64, u64)> = ev
+            .reg_deltas
+            .iter()
+            .map(|(k, &(o, n))| (k.as_str(), o, n))
+            .collect();
+        let writes: Vec<StreamingMemWrite> = ev
+            .mem_writes
+            .iter()
+            .map(|w| StreamingMemWrite {
+                addr: w.addr,
+                old_bytes: w.old_bytes.clone(),
+                new_bytes: w.new_bytes.clone(),
+            })
+            .collect();
+        let reads: Vec<StreamingMemRead> = ev
+            .mem_reads
+            .iter()
+            .map(|r| StreamingMemRead {
+                addr: r.addr,
+                bytes: r.bytes.clone(),
+            })
+            .collect();
+        writer.push_step(
+            ev.tid as u32,
+            ev.pc,
+            &regs,
+            &writes,
+            &reads,
+            ev.indirect_target,
+            ev.note.as_deref(),
+        )?;
+    }
+    writer.finish()
+}
+
+/// Stream-generate a realistic multi-million-step TTD workload directly to `.zeusdb` with constant RAM,
+/// embedding a multi-hop memory/register taint chain for backward watchpoint & slice verification.
+pub fn stream_generate_synthetic_workload(
+    db_path: &Path,
+    trace_id: &str,
+    architecture: Architecture,
+    total_steps: u64,
+) -> Result<StreamingTtdMeta, String> {
+    let init_regs = BTreeMap::from([
+        ("rax".to_owned(), 0u64),
+        ("rbx".to_owned(), 0x1000u64),
+        ("rcx".to_owned(), 0u64),
+        ("rdx".to_owned(), 0u64),
+    ]);
+    let mut writer = StreamingTtdWriter::create(
+        db_path,
+        trace_id,
+        architecture.label(),
+        init_regs,
+        &BTreeMap::new(),
+        DEFAULT_TTD_CHUNK_SIZE,
+        DEFAULT_TTD_CHECKPOINT_INTERVAL,
+    )?;
+    let rax_id = writer.intern_reg("rax");
+    let rcx_id = writer.intern_reg("rcx");
+    let rdx_id = writer.intern_reg("rdx");
+    let total = total_steps.max(16);
+    let hop1_seq = total / 4;
+    let hop2_seq = total / 2;
+    let hop3_seq = total - 3;
+
+    let mut prev_rax = 0u64;
+    for seq in 0..total {
+        let pc = 0x40_1000 + ((seq & 0xFF) * 4);
+        let next_rax = seq.wrapping_mul(3).wrapping_add(1);
+        let mut reg_deltas = vec![(rax_id, prev_rax, next_rax)];
+        let mut mem_writes = Vec::new();
+        let mut mem_reads = Vec::new();
+        let mut note = None;
+
+        if seq == hop1_seq {
+            mem_writes.push(StreamingMemWrite {
+                addr: 0x70_0000,
+                old_bytes: vec![0, 0, 0, 0],
+                new_bytes: b"KEY1".to_vec(),
+            });
+            reg_deltas.push((rcx_id, 0, 0x4B45_5931));
+            note = Some("taint_hop_1".to_owned());
+        } else if seq == hop2_seq {
+            mem_reads.push(StreamingMemRead {
+                addr: 0x70_0000,
+                bytes: b"KEY1".to_vec(),
+            });
+            mem_writes.push(StreamingMemWrite {
+                addr: 0x70_1000,
+                old_bytes: vec![0, 0, 0, 0],
+                new_bytes: b"BUF2".to_vec(),
+            });
+            reg_deltas.push((rdx_id, 0, 0x4255_4632));
+            note = Some("taint_hop_2".to_owned());
+        } else if seq == hop3_seq {
+            mem_reads.push(StreamingMemRead {
+                addr: 0x70_1000,
+                bytes: b"BUF2".to_vec(),
+            });
+            mem_writes.push(StreamingMemWrite {
+                addr: 0x70_2000,
+                old_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                new_bytes: b"SINK".to_vec(),
+            });
+            note = Some("taint_hop_3".to_owned());
+        } else if (seq & 0x3FF) == 0 {
+            mem_writes.push(StreamingMemWrite {
+                addr: 0x71_0000 + ((seq >> 10) & 0x3F) * 8,
+                old_bytes: vec![0; 4],
+                new_bytes: (seq as u32).to_le_bytes().to_vec(),
+            });
+        }
+
+        writer.push_step_interned(1, pc, reg_deltas, mem_writes, mem_reads, None, note)?;
+        prev_rax = next_rax;
+    }
+    writer.finish()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SymbolicationConfig {
+    #[serde(default)]
+    pub dsym_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub dwarf_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub pdb_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub debuginfod_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub build_id: Option<String>,
+    #[serde(default)]
+    pub image_base: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SymbolicatedFrame {
+    pub address: u64,
+    pub symbol: Option<String>,
+    pub demangled: Option<String>,
+    pub source_file: Option<String>,
+    pub line: Option<u32>,
+    pub source: String,
+}
+
+fn collect_dwarf_artifacts(cfg: &SymbolicationConfig) -> Vec<PathBuf> {
+    let mut paths = cfg.dwarf_paths.clone();
+    for dsym in &cfg.dsym_paths {
+        let dwarf_dir = dsym.join("Contents/Resources/DWARF");
+        if dwarf_dir.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&dwarf_dir)
+        {
+            for e in entries.flatten() {
+                if e.path().is_file() {
+                    paths.push(e.path());
+                }
+            }
+        } else if dsym.is_file() {
+            paths.push(dsym.clone());
+        }
+    }
+    if let Some(bid) = cfg.build_id.as_deref() {
+        let clean: String = bid
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if clean.len() >= 4 {
+            let (prefix, rest) = clean.split_at(2);
+            for dir in &cfg.debuginfod_dirs {
+                let c1 = dir
+                    .join(".build-id")
+                    .join(prefix)
+                    .join(format!("{rest}.debug"));
+                if c1.is_file() {
+                    paths.push(c1);
+                }
+                let c2 = dir.join(&clean).join("debuginfo");
+                if c2.is_file() {
+                    paths.push(c2);
+                }
+                let c3 = dir.join(format!("{clean}.debug"));
+                if c3.is_file() {
+                    paths.push(c3);
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Offline/local symbolication over `.dSYM`/DWARF, `.pdb`, local `debuginfod` build-id dirs, and `Analysis`.
+pub fn symbolicate_addresses(
+    addrs: &[u64],
+    analysis: Option<&Analysis>,
+    cfg: &SymbolicationConfig,
+) -> Result<Vec<SymbolicatedFrame>, String> {
+    let mut dwarf_funcs = Vec::new();
+    let mut dwarf_lines = Vec::new();
+    for p in collect_dwarf_artifacts(cfg) {
+        if let Ok(bytes) = std::fs::read(&p)
+            && let Ok(layout) = zeus_formats::binary::parse(&bytes, None, None)
+        {
+            if let Some(di) = zeus_formats::debuginfo::parse_dwarf_from_layout(&bytes, &layout) {
+                dwarf_funcs.extend(di.functions);
+            }
+            dwarf_lines.extend(zeus_formats::debuginfo::parse_dwarf_line_rows(
+                &bytes, &layout,
+            ));
+        }
+    }
+    dwarf_lines.sort_by_key(|r| r.address);
+
+    let mut pdb_funcs = Vec::new();
+    for p in &cfg.pdb_paths {
+        if let Ok(bytes) = std::fs::read(p)
+            && let Ok(di) = zeus_formats::debuginfo::parse_pdb(&bytes)
+        {
+            let base = cfg.image_base.unwrap_or(0);
+            for mut f in di.functions {
+                f.low_pc = f.low_pc.saturating_add(base);
+                f.high_pc = f.high_pc.map(|h| h.saturating_add(base));
+                pdb_funcs.push(f);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(addrs.len());
+    for &addr in addrs {
+        let mut sym = None;
+        let mut dem = None;
+        let mut file = None;
+        let mut line = None;
+        let mut source = "unresolved".to_owned();
+
+        if let Some(df) = dwarf_funcs.iter().find(|f| {
+            let hi = f.high_pc.unwrap_or(f.low_pc.saturating_add(4));
+            addr >= f.low_pc && addr < hi
+        }) {
+            sym = Some(df.name.clone());
+            dem = df
+                .demangled
+                .clone()
+                .or_else(|| zeus_formats::demangle::demangle(&df.name));
+            file = df.source_file.clone();
+            line = df.line.map(|l| l as u32);
+            source = "dwarf".to_owned();
+        }
+        if let Some(lr) = dwarf_lines
+            .iter()
+            .rfind(|r| r.address <= addr && addr.saturating_sub(r.address) < 0x1000)
+        {
+            if !lr.file.is_empty() {
+                file = Some(lr.file.clone());
+            }
+            line = Some(lr.line);
+            if source == "unresolved" {
+                source = "dwarf_line".to_owned();
+            }
+        }
+        if sym.is_none()
+            && let Some(pf) = pdb_funcs.iter().find(|f| {
+                let hi = f.high_pc.unwrap_or(f.low_pc.saturating_add(64));
+                addr >= f.low_pc && addr < hi
+            })
+        {
+            sym = Some(pf.name.clone());
+            dem = pf
+                .demangled
+                .clone()
+                .or_else(|| zeus_formats::demangle::demangle(&pf.name));
+            source = "pdb".to_owned();
+        }
+        if sym.is_none()
+            && let Some(an) = analysis
+        {
+            if let Some(f) = an
+                .functions
+                .iter()
+                .find(|f| addr >= f.start && addr < f.end)
+            {
+                sym = Some(f.name.clone());
+                dem = zeus_formats::demangle::demangle(&f.name);
+                if source == "unresolved" {
+                    source = "analysis".to_owned();
+                }
+            } else if let Some(s) = an.display_name(addr) {
+                sym = Some(s.to_owned());
+                dem = zeus_formats::demangle::demangle(s);
+                if source == "unresolved" {
+                    source = "analysis".to_owned();
+                }
+            }
+        }
+        out.push(SymbolicatedFrame {
+            address: addr,
+            symbol: sym,
+            demangled: dem,
+            source_file: file,
+            line,
+            source,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2002,5 +2807,52 @@ mod tests {
             st_sess.read_memory(0x60_0000, 4),
             vec![0xAA, 0xBB, 0xCC, 0xDD]
         );
+    }
+
+    #[test]
+    fn streaming_ttd_session_seek_reverse_watchpoint_taint_backslice_and_symbolicate() {
+        let db_path = std::env::temp_dir().join(format!(
+            "zeus_stream_ttd_test_{}.zeusdb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let meta =
+            stream_generate_synthetic_workload(&db_path, "wk1", Architecture::X86_64, 10_000)
+                .unwrap();
+        assert_eq!(meta.total_steps, 10_000);
+
+        let mut sess = StreamingTtdSession::open(&db_path, "wk1").unwrap();
+        assert_eq!(sess.seek(10_000).unwrap(), 10_000);
+        assert_eq!(sess.read_memory(0x70_2000, 4), b"SINK");
+
+        let hit = sess.reverse_watchpoint(0x70_2000, 4).unwrap().unwrap();
+        assert_eq!(hit.seq, 9_997);
+        assert_eq!(sess.read_memory(0x70_2000, 4), vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let slice = sess
+            .taint_backslice(9_997, None, Some((0x70_2000, 4)), 16)
+            .unwrap();
+        assert_eq!(slice.steps.len(), 3);
+        assert!(slice.root_sources.iter().any(|s| s == "0x700000"));
+
+        let mut an = Analysis::analyze(
+            std::sync::Arc::from(&[0xC3u8; 16][..]),
+            None,
+            Some(zeus_core::arch::RawOptions {
+                architecture: Architecture::X86_64,
+                base: 0x40_1000,
+                endian: None,
+            }),
+        )
+        .unwrap();
+        an.set_symbol_name(0x40_1000, "_$s4Main8decrypt1yys6UInt64VF");
+        let frames =
+            symbolicate_addresses(&[0x40_1000], Some(&an), &SymbolicationConfig::default())
+                .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].source, "analysis");
+        assert!(frames[0].symbol.is_some());
+        drop(sess);
+        let _ = std::fs::remove_file(&db_path);
     }
 }

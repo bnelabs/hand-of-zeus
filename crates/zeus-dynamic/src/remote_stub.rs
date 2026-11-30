@@ -449,6 +449,7 @@ pub fn handle_stub_packet(state: &mut StubTargetState, payload: &str) -> (String
             "stub": "zeus-stub",
             "version": env!("CARGO_PKG_VERSION"),
             "arch": state.arch,
+            "mode": "emulated",
             "threads": state.threads.len(),
             "modules": state.modules.len(),
             "installed_probes": state.installed_probes.len(),
@@ -507,6 +508,50 @@ pub fn handle_stub_packet(state: &mut StubTargetState, payload: &str) -> (String
         let drained: Vec<StubProbeEvent> = state.probe_events.drain(..).collect();
         let json = serde_json::to_string(&drained).unwrap_or_else(|_| "[]".into());
         return (json, false);
+    }
+    if payload == "qZeus.RecordTtd" || payload.starts_with("qZeus.RecordTtd:") {
+        let steps = payload
+            .split_once(':')
+            .and_then(|(_, s)| s.trim().parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(1, 512);
+        let mut events = Vec::with_capacity(steps);
+        let mut pc = state.current_pc();
+        let is_arm64 = state.arch.contains("arm64") || state.arch.contains("aarch64");
+        let pc_reg = if is_arm64 { "pc" } else { "rip" };
+        let stride = state.step_stride.max(1);
+        for seq in 0..steps as u64 {
+            let next_pc = pc.wrapping_add(stride);
+            let mut reg_deltas = BTreeMap::new();
+            reg_deltas.insert(pc_reg.to_owned(), (pc, next_pc));
+            events.push(crate::ttd::TtdStepEvent {
+                seq,
+                tid: state.selected_thread,
+                pc,
+                reg_deltas,
+                mem_writes: Vec::new(),
+                mem_reads: Vec::new(),
+                indirect_target: None,
+                note: Some("emulated-stub-ttd".to_owned()),
+            });
+            pc = next_pc;
+        }
+        state.set_pc(pc);
+        let trace = crate::ttd::TtdTrace {
+            trace_id: "stub-ttd".to_owned(),
+            architecture: if is_arm64 {
+                zeus_core::arch::Architecture::Arm64
+            } else {
+                zeus_core::arch::Architecture::X86_64
+            },
+            initial_regs: BTreeMap::new(),
+            initial_memory: BTreeMap::new(),
+            events,
+        };
+        return match serde_json::to_string(&trace) {
+            Ok(j) => (j, false),
+            Err(_) => ("E05".into(), false),
+        };
     }
     if payload == "D" {
         return ("OK".into(), true);

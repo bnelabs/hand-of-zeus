@@ -471,6 +471,10 @@ struct X86DebugState64 {
     dr7: u64,
 }
 
+#[cfg(target_os = "windows")]
+#[repr(C, align(16))]
+struct AlignedContext(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
+
 /// Safety gate preventing headless/autonomous tools from attaching to live host processes
 /// without explicit interactive user confirmation.
 pub fn validate_live_attach_consent(pid: u32, explicit_user_consent: bool) -> Result<(), String> {
@@ -1474,13 +1478,15 @@ impl NativeProcessHandle {
             if th.is_null() {
                 return Err(format!("OpenThread({tid}) failed"));
             }
-            let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+            let mut aligned: AlignedContext = unsafe { core::mem::zeroed() };
+            let ctx = &mut aligned.0;
             ctx.ContextFlags = 0x0010_001F; // CONTEXT_ALL
-            let ok = unsafe { GetThreadContext(th, &mut ctx) };
+            let ok = unsafe { GetThreadContext(th, ctx) };
             unsafe { CloseHandle(th) };
             if ok == 0 {
                 return Err(format!("GetThreadContext({tid}) failed"));
             }
+            let _ = core::mem::size_of::<CONTEXT>();
             let mut regs = BTreeMap::new();
             #[cfg(target_arch = "x86_64")]
             {
@@ -1644,17 +1650,41 @@ impl NativeProcessHandle {
                 if th.is_null() {
                     return Err(format!("OpenThread({tid}) failed"));
                 }
-                let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+                let mut aligned: AlignedContext = unsafe { core::mem::zeroed() };
+                let ctx = &mut aligned.0;
                 ctx.ContextFlags = 0x0010_001F;
-                let ok = unsafe { GetThreadContext(th, &mut ctx) };
+                let ok = unsafe { GetThreadContext(th, ctx) };
                 if ok == 0 {
                     unsafe { CloseHandle(th) };
                     return Err("GetThreadContext failed".into());
                 }
                 #[cfg(target_arch = "x86_64")]
                 {
-                    if let Some(&v) = state.registers.get("rax") {
-                        ctx.Rax = v;
+                    let _ = core::mem::size_of::<CONTEXT>();
+                    for (name, slot) in [
+                        ("rax", &mut ctx.Rax),
+                        ("rbx", &mut ctx.Rbx),
+                        ("rcx", &mut ctx.Rcx),
+                        ("rdx", &mut ctx.Rdx),
+                        ("rdi", &mut ctx.Rdi),
+                        ("rsi", &mut ctx.Rsi),
+                        ("rbp", &mut ctx.Rbp),
+                        ("rsp", &mut ctx.Rsp),
+                        ("r8", &mut ctx.R8),
+                        ("r9", &mut ctx.R9),
+                        ("r10", &mut ctx.R10),
+                        ("r11", &mut ctx.R11),
+                        ("r12", &mut ctx.R12),
+                        ("r13", &mut ctx.R13),
+                        ("r14", &mut ctx.R14),
+                        ("r15", &mut ctx.R15),
+                    ] {
+                        if let Some(&v) = state.registers.get(name) {
+                            *slot = v;
+                        }
+                    }
+                    if let Some(&v) = state.registers.get("eflags") {
+                        ctx.EFlags = v as u32;
                     }
                     if let Some(&v) = state.registers.get("rip") {
                         ctx.Rip = v;
@@ -1662,14 +1692,63 @@ impl NativeProcessHandle {
                         ctx.Rip = state.pc;
                     }
                 }
-                let sok = unsafe { SetThreadContext(th, &ctx) };
+                let sok = unsafe { SetThreadContext(th, ctx) };
                 unsafe { CloseHandle(th) };
                 if sok == 0 {
                     return Err("SetThreadContext failed".into());
                 }
                 return Ok(());
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                any(target_env = "gnu", target_env = "musl")
+            ))]
+            {
+                use nix::sys::ptrace;
+                let _ = thread_id;
+                let mut ur = ptrace::getregs(self.nix_pid)
+                    .map_err(|e| format!("ptrace(PTRACE_GETREGS) failed: {e}"))?;
+                for (name, slot) in [
+                    ("rax", &mut ur.rax),
+                    ("rbx", &mut ur.rbx),
+                    ("rcx", &mut ur.rcx),
+                    ("rdx", &mut ur.rdx),
+                    ("rdi", &mut ur.rdi),
+                    ("rsi", &mut ur.rsi),
+                    ("rbp", &mut ur.rbp),
+                    ("rsp", &mut ur.rsp),
+                    ("r8", &mut ur.r8),
+                    ("r9", &mut ur.r9),
+                    ("r10", &mut ur.r10),
+                    ("r11", &mut ur.r11),
+                    ("r12", &mut ur.r12),
+                    ("r13", &mut ur.r13),
+                    ("r14", &mut ur.r14),
+                    ("r15", &mut ur.r15),
+                    ("eflags", &mut ur.eflags),
+                ] {
+                    if let Some(&v) = state.registers.get(name) {
+                        *slot = v;
+                    }
+                }
+                if let Some(&v) = state.registers.get("rip") {
+                    ur.rip = v;
+                } else if state.pc != 0 {
+                    ur.rip = state.pc;
+                }
+                ptrace::setregs(self.nix_pid, ur)
+                    .map_err(|e| format!("ptrace(PTRACE_SETREGS) failed: {e}"))?;
+                return Ok(());
+            }
+            #[cfg(not(any(
+                target_os = "windows",
+                all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    any(target_env = "gnu", target_env = "musl")
+                )
+            )))]
             Err("write_registers on this host uses GdbRspClient or target-specific ptrace.".into())
         }
     }
@@ -2146,12 +2225,41 @@ impl NativeProcessHandle {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let dr_off = (106 + usize::from(slot)) * 8; // offsetof(user, u_debugreg[slot])
+            let dr7_off = (106 + 7) * 8;
+            let rw = match kind {
+                BreakpointKind::HardwareExec => 0u64,
+                BreakpointKind::WatchWrite => 1u64,
+                BreakpointKind::WatchRead => 3u64,
+                BreakpointKind::Software => 0,
+            };
+            let len_enc = match watch_size {
+                0 | 1 => 0u64,
+                2 => 1u64,
+                4 => 3u64,
+                _ => 2u64,
+            };
             unsafe {
                 libc::ptrace(
                     libc::PTRACE_POKEUSER,
                     self.pid as libc::pid_t,
                     dr_off as *mut libc::c_void,
                     addr as *mut libc::c_void,
+                );
+                let prev_dr7 = libc::ptrace(
+                    libc::PTRACE_PEEKUSER,
+                    self.pid as libc::pid_t,
+                    dr7_off as *mut libc::c_void,
+                    core::ptr::null_mut::<libc::c_void>(),
+                ) as u64;
+                let shift = 16 + u64::from(slot) * 4;
+                let mut next_dr7 = prev_dr7 & !(0xFu64 << shift);
+                next_dr7 |= (rw | (len_enc << 2)) << shift;
+                next_dr7 |= 1u64 << (u64::from(slot) * 2);
+                libc::ptrace(
+                    libc::PTRACE_POKEUSER,
+                    self.pid as libc::pid_t,
+                    dr7_off as *mut libc::c_void,
+                    next_dr7 as *mut libc::c_void,
                 );
             }
         }
@@ -2164,14 +2272,16 @@ impl NativeProcessHandle {
             use windows_sys::Win32::System::Threading::{
                 OpenThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
             };
+            let _ = core::mem::size_of::<CONTEXT>();
             for tid in self.threads()? {
                 let th = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, tid) };
                 if th.is_null() {
                     continue;
                 }
-                let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+                let mut aligned: AlignedContext = unsafe { core::mem::zeroed() };
+                let ctx = &mut aligned.0;
                 ctx.ContextFlags = 0x0010_0010; // CONTEXT_DEBUG_REGISTERS
-                if unsafe { GetThreadContext(th, &mut ctx) } != 0 {
+                if unsafe { GetThreadContext(th, ctx) } != 0 {
                     #[cfg(target_arch = "x86_64")]
                     {
                         match slot {
@@ -2186,12 +2296,18 @@ impl NativeProcessHandle {
                             BreakpointKind::WatchRead => 3u64,
                             BreakpointKind::Software => 0,
                         };
+                        let len_enc = match watch_size {
+                            0 | 1 => 0u64,
+                            2 => 1u64,
+                            4 => 3u64,
+                            _ => 2u64,
+                        };
                         let shift = 16 + u64::from(slot) * 4;
                         ctx.Dr7 &= !(0xF << shift);
-                        ctx.Dr7 |= rw << shift;
+                        ctx.Dr7 |= (rw | (len_enc << 2)) << shift;
                         ctx.Dr7 |= 1u64 << (u64::from(slot) * 2);
                     }
-                    unsafe { SetThreadContext(th, &ctx) };
+                    unsafe { SetThreadContext(th, ctx) };
                 }
                 unsafe { CloseHandle(th) };
             }
@@ -2276,6 +2392,68 @@ impl NativeProcessHandle {
                 }
             }
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let dr_off = (106 + usize::from(slot)) * 8;
+            let dr7_off = (106 + 7) * 8;
+            unsafe {
+                libc::ptrace(
+                    libc::PTRACE_POKEUSER,
+                    self.pid as libc::pid_t,
+                    dr_off as *mut libc::c_void,
+                    core::ptr::null_mut::<libc::c_void>(),
+                );
+                let prev_dr7 = libc::ptrace(
+                    libc::PTRACE_PEEKUSER,
+                    self.pid as libc::pid_t,
+                    dr7_off as *mut libc::c_void,
+                    core::ptr::null_mut::<libc::c_void>(),
+                ) as u64;
+                let next_dr7 = prev_dr7
+                    & !(3u64 << (u64::from(slot) * 2))
+                    & !(0xFu64 << (16 + u64::from(slot) * 4));
+                libc::ptrace(
+                    libc::PTRACE_POKEUSER,
+                    self.pid as libc::pid_t,
+                    dr7_off as *mut libc::c_void,
+                    next_dr7 as *mut libc::c_void,
+                );
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                GetThreadContext, SetThreadContext,
+            };
+            use windows_sys::Win32::System::Threading::{
+                OpenThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
+            };
+            for tid in self.threads()? {
+                let th = unsafe { OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, tid) };
+                if th.is_null() {
+                    continue;
+                }
+                let mut aligned: AlignedContext = unsafe { core::mem::zeroed() };
+                let ctx = &mut aligned.0;
+                ctx.ContextFlags = 0x0010_0010;
+                if unsafe { GetThreadContext(th, ctx) } != 0 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        match slot {
+                            0 => ctx.Dr0 = 0,
+                            1 => ctx.Dr1 = 0,
+                            2 => ctx.Dr2 = 0,
+                            _ => ctx.Dr3 = 0,
+                        }
+                        ctx.Dr7 &= !(3u64 << (u64::from(slot) * 2));
+                        ctx.Dr7 &= !(0xFu64 << (16 + u64::from(slot) * 4));
+                    }
+                    unsafe { SetThreadContext(th, ctx) };
+                }
+                unsafe { CloseHandle(th) };
+            }
+        }
         Ok(())
     }
 
@@ -2333,9 +2511,10 @@ impl NativeProcessHandle {
             if th.is_null() {
                 return Err(format!("OpenThread({tid}) failed"));
             }
-            let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+            let mut aligned: AlignedContext = unsafe { core::mem::zeroed() };
+            let ctx = &mut aligned.0;
             ctx.ContextFlags = 0x0010_0001; // CONTEXT_CONTROL
-            if unsafe { GetThreadContext(th, &mut ctx) } == 0 {
+            if unsafe { GetThreadContext(th, ctx) } == 0 {
                 unsafe { CloseHandle(th) };
                 return Err("GetThreadContext failed".into());
             }
@@ -2344,7 +2523,7 @@ impl NativeProcessHandle {
                 ctx.EFlags |= 0x100;
             }
             unsafe {
-                SetThreadContext(th, &ctx);
+                SetThreadContext(th, ctx);
                 CloseHandle(th);
             }
             let mut ev: DEBUG_EVENT = unsafe { core::mem::zeroed() };
@@ -2802,10 +2981,8 @@ impl NativeProcessHandle {
                     self.pid
                 ));
             }
-            let mut me = MODULEENTRY32W {
-                dwSize: core::mem::size_of::<MODULEENTRY32W>() as u32,
-                ..Default::default()
-            };
+            let mut me: MODULEENTRY32W = unsafe { core::mem::zeroed() };
+            me.dwSize = core::mem::size_of::<MODULEENTRY32W>() as u32;
             let mut out = Vec::new();
             if unsafe { Module32FirstW(snap, &mut me) } != 0 {
                 loop {

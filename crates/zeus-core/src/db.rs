@@ -31,6 +31,7 @@ const CODE_BODIES: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("co
 
 mod dsc_index;
 mod index;
+mod ttd_store;
 pub use dsc_index::{
     DSC_INDEX_SCHEMA_VERSION, DscCrossIndex, DscCrossIndexWriter, DscEdgeDir, DscEdgeKind,
     DscEdgeRow, DscIndexEdge, DscIndexMeta, DscIndexedImage, DscProtocolQueryResult,
@@ -38,6 +39,11 @@ pub use dsc_index::{
     DscSymbolQueryResult, DscSymbolRole, DscSymbolRow,
 };
 pub use index::{IndexCounts, IndexEntry, IndexKind, IndexMetadata, IndexReference, ProjectIndex};
+pub use ttd_store::{
+    DEFAULT_TTD_CHECKPOINT_INTERVAL, DEFAULT_TTD_CHUNK_SIZE, StreamingCheckpoint, StreamingMemRead,
+    StreamingMemWrite, StreamingMemWriteIndexHit, StreamingTtdMeta, StreamingTtdStep,
+    StreamingTtdStore, StreamingTtdWriter, TTD_STORE_SCHEMA_VERSION,
+};
 
 fn project_builder() -> Builder {
     let mut builder = Database::builder();

@@ -97,8 +97,8 @@ All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools
 | `zeus_debug_info` | Yes | `{}` | Host live-debugging capability check (Mach / `ptrace` / GDB RSP) |
 | `zeus_debug_gdb` | No | `host_port`, `endian`, `step`, `memory_address`, `memory_length` | GDB RSP stub inspection, registers, memory & stepping |
 | `zeus_debug_dump` | No | `action` (`inspect`, `mount`, `read_memory`, `threads`, `backtrace`, `peb_teb`, `kdbg_deobfuscate`, `kernel_objects`), `path`, `pdb_path`, `cr3`, ... | Windows Minidump (`.dmp`) & Kernel Dump (`PAGEDU64`) offline forensics |
-| `zeus_probe` | No | `action` (`compile_plan`, `ingest_ring`, `apply_feedback`, `feedback_status`, `live_attach_check`, `stub_query`, `export_runtime_c`), ... | Stealth hooks, `ZEUSPRB1` ring ingest, consent checks & remote `zeus-stub` |
-| `zeus_ttd` | No | `action` (`decode_pt`, `decode_coresight`, `decode_perf_data`, `from_probe_ring`, `hv_run`, `load`, `step`, `reverse_step`, `continue`, `reverse_continue`, `seek`, `watch_history`, `query_state`, `hypervisor_qmp`, `kdnet_probe`), ... | Intel PT / ARM ETMv4 / `perf.data` TTD replay, Hypervisor & KDNet |
+| `zeus_probe` | No | `action` (`compile_plan`, `compile_template`, `ingest_ring`, `apply_feedback`, `feedback_status`, `live_attach_check`, `stub_query`, `export_runtime_c`), ... | Stealth hooks, ARM64/`x86_64` `@stalk_ttd`, ObjC/Swift/C templates, `ZEUSPRB1` ring ingest & remote `zeus-stub` |
+| `zeus_ttd` | No | `action` (`decode_pt`, `decode_coresight`, `decode_perf_data`, `from_probe_ring`, `stream_ingest`, `stream_open`, `taint_backslice`, `symbolicate`, `hv_run`, `load`, `step`, `reverse_step`, `continue`, `reverse_continue`, `seek`, `watch_history`, `reverse_watchpoint`, `query_state`, `hypervisor_qmp`, `kdnet_probe`), ... | Intel PT / ARM ETMv4 / `perf.data` / LZ4 streaming 2M-step TTD, `taint_backslice`, `.dSYM`/Build-ID symbolication, Hypervisor & KDNet |
 
 ### E. Firmware, Banks, SLEIGH, Patching, Scripting, Collab & Proof (`9` Tools)
 

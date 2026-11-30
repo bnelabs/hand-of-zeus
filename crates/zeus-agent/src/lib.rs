@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod evidence;
 mod mcp;
 mod report;
@@ -1179,11 +1181,12 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_probe",
-            "Compile stealth dynamic instrumentation plans (Rhai/Wasm, ARM64/x86_64 relocating detours, zero-.text-patch HW-BP hooks), export the live C probe runtime (libzeus_probe), ingest lock-free ZEUSPRB1 shared-memory ring buffers into static analysis feedback, check consent gates, and query remote zeus-stub targets.",
+            "Compile stealth dynamic instrumentation plans (Rhai/Wasm, ARM64/x86_64 relocating detours, zero-.text-patch HW-BP hooks, declarative ObjC/Swift/C-buffer templates), export the live C probe runtime (libzeus_probe), ingest lock-free ZEUSPRB1 shared-memory ring buffers into static analysis feedback and .zeusdb notes/evidence, check consent gates, and query remote zeus-stub targets.",
             json!({
-                "action": {"enum": ["compile_plan", "ingest_ring", "apply_feedback", "feedback_status", "live_attach_check", "stub_query", "export_runtime_c"]},
+                "action": {"enum": ["compile_plan", "compile_template", "ingest_ring", "apply_feedback", "feedback_status", "live_attach_check", "stub_query", "export_runtime_c"]},
                 "script": {"type": "string"},
                 "specs": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                "templates": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
                 "arch": {"type": "string"},
                 "trampoline_base": {"type": "string"},
                 "wasm_filter_wat": {"type": "string"},
@@ -1192,6 +1195,8 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "hex": {"type": "string"},
                 "events": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
                 "apply": {"type": "boolean", "default": true},
+                "persist_notes": {"type": "boolean", "default": false},
+                "record_evidence": {"type": "boolean", "default": false},
                 "pid": {"type": "integer", "minimum": 0},
                 "explicit_user_consent": {"type": "boolean", "default": false},
                 "host_port": {"type": "string"},
@@ -1207,10 +1212,16 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_ttd",
-            "Decode Intel PT, Linux perf.data (PERFILE2, including per-CPU demux + sideband) AUX, ARM CoreSight ETMv4, and live ZEUSPRB1 probe/stalker rings into deterministic Time-Travel Debugging sessions, execute native EL2 hardware VMs via Apple Hypervisor.framework (`hv_run`), and control QEMU QMP / Windows KDNet-EXDI targets.",
+            "Decode Intel PT, Linux perf.data (PERFILE2, including per-CPU demux + sideband) AUX, ARM CoreSight ETMv4, and live ZEUSPRB1 probe/stalker rings into deterministic or disk-backed streaming multi-million-step Time-Travel Debugging sessions, run reverse watchpoints, backward taint slices, offline .dSYM/DWARF/PDB/debuginfod symbolication, native EL2 hardware VMs via Apple Hypervisor.framework (`hv_run`), and control QEMU QMP / Windows KDNet-EXDI targets.",
             json!({
-                "action": {"enum": ["decode_pt", "decode_coresight", "decode_perf_data", "from_probe_ring", "hv_run", "load", "step", "reverse_step", "continue", "reverse_continue", "seek", "watch_history", "query_state", "hypervisor_qmp", "kdnet_probe"]},
+                "action": {"enum": [
+                    "decode_pt", "decode_coresight", "decode_perf_data", "from_probe_ring", "hv_run",
+                    "load", "stream_ingest", "stream_open", "step", "reverse_step", "continue",
+                    "reverse_continue", "seek", "watch_history", "reverse_watchpoint",
+                    "taint_backslice", "symbolicate", "query_state", "hypervisor_qmp", "kdnet_probe"
+                ]},
                 "path": {"type": "string"},
+                "db_path": {"type": "string"},
                 "output_path": {"type": "string"},
                 "aux_format": {"type": "string"},
                 "cpu": {"type": "integer", "minimum": 0},
@@ -1225,11 +1236,24 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "trace": {"type": "object", "additionalProperties": true},
                 "trace_id": {"type": "string"},
                 "seq": {"type": "integer", "minimum": 0},
+                "steps": {"type": "integer", "minimum": 1},
+                "stream": {"type": "boolean"},
+                "target_reg": {"type": "string"},
+                "max_hops": {"type": "integer", "minimum": 1, "maximum": 512},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 256},
                 "breakpoints": {"type": "array", "items": {"type": "string"}},
                 "address": {"type": "string"},
+                "addresses": {"type": "array", "items": {"type": "string"}},
                 "size": {"type": "integer", "minimum": 1, "maximum": 4096},
                 "length": {"type": "integer", "minimum": 1, "maximum": 4096},
                 "apply_feedback": {"type": "boolean", "default": false},
+                "persist_notes": {"type": "boolean", "default": false},
+                "dsym_paths": {"type": "array", "items": {"type": "string"}},
+                "dwarf_paths": {"type": "array", "items": {"type": "string"}},
+                "pdb_paths": {"type": "array", "items": {"type": "string"}},
+                "debuginfod_dirs": {"type": "array", "items": {"type": "string"}},
+                "build_id": {"type": "string"},
+                "image_base": {"type": "string"},
                 "host_port": {"type": "string"},
                 "gdb_host_port": {"type": "string"},
                 "qmp_command": {"type": "string"},

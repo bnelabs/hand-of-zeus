@@ -136,14 +136,14 @@ impl Drop for LiveShmRing {
 }
 
 /// Execute relocated trampoline machine code in a live JIT/executable page to verify CPU execution.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn execute_trampoline_u64(machine_code: &[u8], arg0: u64) -> Result<u64, String> {
     if machine_code.is_empty() || machine_code.len() > 4096 {
         return Err("Trampoline machine code length out of bounds (1..=4096).".into());
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let flags = libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_JIT;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let flags = libc::MAP_ANON | libc::MAP_PRIVATE;
 
     let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
@@ -153,13 +153,13 @@ pub fn execute_trampoline_u64(machine_code: &[u8], arg0: u64) -> Result<u64, Str
         return Err("mmap executable page failed for trampoline verification.".into());
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     unsafe extern "C" {
         fn pthread_jit_write_protect_np(enabled: libc::c_int);
         fn sys_icache_invalidate(start: *mut core::ffi::c_void, len: libc::size_t);
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     // SAFETY: Toggles per-thread MAP_JIT W^X to write code, restores RX, and flushes I-cache.
     unsafe {
         pthread_jit_write_protect_np(0);
@@ -172,8 +172,8 @@ pub fn execute_trampoline_u64(machine_code: &[u8], arg0: u64) -> Result<u64, Str
         sys_icache_invalidate(page, machine_code.len());
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
-    // SAFETY: Copies code into RWX page on x86_64.
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    // SAFETY: Copies code into RWX page on x86_64 / Linux.
     unsafe {
         core::ptr::copy_nonoverlapping(
             machine_code.as_ptr(),

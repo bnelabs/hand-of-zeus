@@ -6769,6 +6769,7 @@ dependencies = [
 name = "zeus-core"
 version = "0.2.0"
 dependencies = [
+ "lz4_flex",
  "memmap2",
  "p256",
  "redb",

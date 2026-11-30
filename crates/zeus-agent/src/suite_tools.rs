@@ -5942,6 +5942,8 @@ pub(crate) struct ProbeArgs {
     #[serde(default)]
     pub specs: Option<Vec<zeus_dynamic::HookSpec>>,
     #[serde(default)]
+    pub templates: Option<Vec<zeus_dynamic::ProbeTemplate>>,
+    #[serde(default)]
     pub arch: Option<String>,
     #[serde(default)]
     pub trampoline_base: Option<String>,
@@ -5957,6 +5959,10 @@ pub(crate) struct ProbeArgs {
     pub events: Option<Vec<zeus_dynamic::ProbeEventRecord>>,
     #[serde(default)]
     pub apply: Option<bool>,
+    #[serde(default)]
+    pub persist_notes: Option<bool>,
+    #[serde(default)]
+    pub record_evidence: Option<bool>,
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
@@ -6032,9 +6038,34 @@ fn merge_dynamic_feedback(
 pub(crate) fn run_probe(
     ws: &mut Workspace,
     document: &mut Arc<Document>,
+    notes: &mut BTreeMap<u64, zeus_core::project::Annotation>,
+    revision: u64,
     args: ProbeArgs,
 ) -> ToolResult {
     match args.action.as_str() {
+        "compile_template" => {
+            let templates = args
+                .templates
+                .ok_or("Provide `templates` array for zeus_probe action='compile_template'.")?;
+            let arch = args
+                .arch
+                .as_deref()
+                .and_then(Architecture::from_name)
+                .unwrap_or(document.analysis.layout.architecture);
+            let tramp_base = args
+                .trampoline_base
+                .as_deref()
+                .map(evidence::address)
+                .transpose()?
+                .unwrap_or(0x1000_0000);
+            let compiled = zeus_dynamic::compile_probe_template(
+                &templates,
+                arch,
+                Some(&document.analysis),
+                tramp_base,
+            )?;
+            Ok(serde_json::to_value(compiled).map_err(|e| e.to_string())?)
+        }
         "compile_plan" => {
             let mut specs = if let Some(script) = args.script.as_deref() {
                 zeus_dynamic::compile_rhai_hook_script(script)?
@@ -6100,10 +6131,65 @@ pub(crate) fn run_probe(
             } else {
                 bundle
             };
+            let mut notes_added = 0usize;
+            if args.persist_notes.unwrap_or(false) {
+                for ev in &events {
+                    if ev.pc == 0 {
+                        continue;
+                    }
+                    let txt = if !ev.payload.is_empty() {
+                        String::from_utf8_lossy(&ev.payload).into_owned()
+                    } else {
+                        format!(
+                            "{:?} hook_id={} ret=0x{:X}",
+                            ev.event_kind, ev.hook_id, ev.ret_val
+                        )
+                    };
+                    let entry = notes.entry(ev.pc).or_default();
+                    if entry.note.is_empty() {
+                        entry.note = txt;
+                        notes_added += 1;
+                    } else if !entry.note.contains(&txt) && entry.note.len() < 1024 {
+                        entry.note.push_str("; ");
+                        entry.note.push_str(&txt);
+                        notes_added += 1;
+                    }
+                }
+            }
+            let evidence_seq = if args.record_evidence.unwrap_or(false) {
+                let chain = ws.ensure_evidence_chain();
+                let entry = chain.append(zeus_core::evidence_chain::NewEvidenceRecord {
+                    mapping_revision: revision,
+                    hypothesis_kind: "live_probe_capture".into(),
+                    location: events.first().map(|e| format!("0x{:X}", e.pc)),
+                    claim: format!("Captured {} live probe events", events.len()),
+                    engine: "zeus_probe".into(),
+                    status: zeus_core::evidence_chain::VerificationStatus::Verified,
+                    bounds: zeus_core::evidence_chain::ExperimentBounds {
+                        max_steps: events.len(),
+                        timeout_ms: 0,
+                        steps_used: events.len(),
+                        elapsed_ms: 0,
+                    },
+                    inputs: json!({ "events_count": events.len() }),
+                    outputs: serde_json::to_value(&merged).unwrap_or(Value::Null),
+                    witness: merged
+                        .recovered_strings
+                        .first()
+                        .map(|s| s.utf8_preview.clone()),
+                    committed: true,
+                    committed_op_ids: Vec::new(),
+                });
+                Some(entry.seq)
+            } else {
+                None
+            };
             Ok(json!({
                 "action": "ingest_ring",
                 "applied": applied,
                 "events_ingested": events.len(),
+                "notes_added": notes_added,
+                "evidence_seq": evidence_seq,
                 "feedback": merged,
             }))
         }
@@ -6217,7 +6303,7 @@ pub(crate) fn run_probe(
             }))
         }
         other => Err(format!(
-            "Unknown zeus_probe action '{other}'. Use 'compile_plan', 'ingest_ring', 'apply_feedback', 'feedback_status', 'live_attach_check', 'stub_query', or 'export_runtime_c'."
+            "Unknown zeus_probe action '{other}'. Use 'compile_plan', 'compile_template', 'ingest_ring', 'apply_feedback', 'feedback_status', 'live_attach_check', 'stub_query', or 'export_runtime_c'."
         )),
     }
 }
@@ -6228,6 +6314,8 @@ pub(crate) struct TtdArgs {
     pub action: String,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub db_path: Option<String>,
     #[serde(default)]
     pub output_path: Option<String>,
     #[serde(default)]
@@ -6257,15 +6345,41 @@ pub(crate) struct TtdArgs {
     #[serde(default)]
     pub seq: Option<usize>,
     #[serde(default)]
+    pub steps: Option<u64>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub target_reg: Option<String>,
+    #[serde(default)]
+    pub max_hops: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
     pub breakpoints: Option<Vec<String>>,
     #[serde(default)]
     pub address: Option<String>,
+    #[serde(default)]
+    pub addresses: Option<Vec<String>>,
     #[serde(default)]
     pub size: Option<u64>,
     #[serde(default)]
     pub length: Option<usize>,
     #[serde(default)]
     pub apply_feedback: Option<bool>,
+    #[serde(default)]
+    pub persist_notes: Option<bool>,
+    #[serde(default)]
+    pub dsym_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub dwarf_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub pdb_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub debuginfod_dirs: Option<Vec<String>>,
+    #[serde(default)]
+    pub build_id: Option<String>,
+    #[serde(default)]
+    pub image_base: Option<String>,
     #[serde(default)]
     pub host_port: Option<String>,
     #[serde(default)]
@@ -6298,6 +6412,9 @@ pub(crate) fn run_ttd(
     ws: &mut Workspace,
     document: &Document,
     ttd_session: &mut Option<zeus_dynamic::TimeTravelSession>,
+    streaming_ttd: &mut Option<zeus_dynamic::StreamingTtdSession>,
+    project_path: Option<&Path>,
+    notes: &mut BTreeMap<u64, zeus_core::project::Annotation>,
     args: TtdArgs,
 ) -> ToolResult {
     match args.action.as_str() {
@@ -6319,6 +6436,7 @@ pub(crate) fn run_ttd(
                 ws.m15_ttd_traces.push(v);
             }
             *ttd_session = Some(zeus_dynamic::TimeTravelSession::new(ttd));
+            *streaming_ttd = None;
             Ok(json!({
                 "action": "decode_pt",
                 "packets_count": pkts.len(),
@@ -6348,6 +6466,7 @@ pub(crate) fn run_ttd(
                 ws.m15_ttd_traces.push(v);
             }
             *ttd_session = Some(zeus_dynamic::TimeTravelSession::new(ttd));
+            *streaming_ttd = None;
             Ok(json!({
                 "action": "decode_coresight",
                 "packets_count": pkts.len(),
@@ -6400,6 +6519,7 @@ pub(crate) fn run_ttd(
                 ws.m15_ttd_traces.push(v);
             }
             *ttd_session = Some(zeus_dynamic::TimeTravelSession::new(ttd));
+            *streaming_ttd = None;
             Ok(json!({
                 "action": "decode_perf_data",
                 "aux_format": aux_fmt,
@@ -6438,6 +6558,7 @@ pub(crate) fn run_ttd(
                 None
             };
             *ttd_session = Some(sess);
+            *streaming_ttd = None;
             Ok(json!({
                 "action": "from_probe_ring",
                 "trace_id": tid,
@@ -6469,16 +6590,326 @@ pub(crate) fn run_ttd(
                 merge_dynamic_feedback(ws, fb);
             }
             *ttd_session = Some(sess);
+            *streaming_ttd = None;
             Ok(json!({
                 "action": "load",
                 "trace_id": id,
                 "events_count": count,
             }))
         }
+        "stream_ingest" => {
+            let db_p = args
+                .db_path
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| project_path.map(Path::to_path_buf))
+                .ok_or(
+                    "Provide `db_path` (or open a .zeusdb project) for action='stream_ingest'.",
+                )?;
+            let tid = args
+                .trace_id
+                .clone()
+                .unwrap_or_else(|| "streaming_ttd_1".to_owned());
+            let arch = args
+                .arch
+                .as_deref()
+                .and_then(Architecture::from_name)
+                .unwrap_or(document.analysis.layout.architecture);
+            let meta = if let Some(n_steps) = args.steps {
+                zeus_dynamic::stream_generate_synthetic_workload(&db_p, &tid, arch, n_steps)?
+            } else if let Some(t) = args.trace {
+                zeus_dynamic::stream_ingest_ttd_trace(&db_p, &t)?
+            } else if args.path.is_some() || args.hex.is_some() {
+                let bytes = read_bytes_from_path_or_hex(args.path.as_deref(), args.hex.as_deref())?;
+                let trace = if bytes.starts_with(&zeus_dynamic::PROBE_RING_MAGIC.to_le_bytes()) {
+                    let snap = zeus_dynamic::decode_probe_ring(&bytes)?;
+                    zeus_dynamic::TtdTrace::from_probe_events(&snap.events, arch, &tid)
+                } else if bytes.starts_with(&zeus_dynamic::HZTT_MAGIC) {
+                    zeus_dynamic::TtdTrace::decode_hztt(&bytes)?
+                } else {
+                    serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("Invalid TtdTrace JSON: {e}"))?
+                };
+                zeus_dynamic::stream_ingest_ttd_trace(&db_p, &trace)?
+            } else if let Some(sess) = ttd_session.as_ref() {
+                zeus_dynamic::stream_ingest_ttd_trace(&db_p, sess.trace())?
+            } else {
+                return Err(
+                    "Provide `steps`, `trace`, `path`, `hex`, or load a TTD trace first for stream_ingest."
+                        .into(),
+                );
+            };
+            let opened = zeus_dynamic::StreamingTtdSession::open(&db_p, &meta.trace_id)?;
+            *streaming_ttd = Some(opened);
+            *ttd_session = None;
+            Ok(json!({
+                "action": "stream_ingest",
+                "db_path": db_p,
+                "meta": meta,
+            }))
+        }
+        "stream_open" => {
+            let db_p = args
+                .db_path
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| args.path.as_deref().map(PathBuf::from))
+                .or_else(|| project_path.map(Path::to_path_buf))
+                .ok_or("Provide `db_path` (or open a .zeusdb project) for action='stream_open'.")?;
+            let tid = if let Some(id) = args.trace_id.clone() {
+                id
+            } else {
+                zeus_core::db::StreamingTtdStore::list_traces(&db_p)?
+                    .last()
+                    .map(|m| m.trace_id.clone())
+                    .ok_or_else(|| format!("No streaming TTD traces found in {}", db_p.display()))?
+            };
+            let sess = zeus_dynamic::StreamingTtdSession::open(&db_p, &tid)?;
+            let meta = sess.meta().clone();
+            *streaming_ttd = Some(sess);
+            *ttd_session = None;
+            Ok(json!({
+                "action": "stream_open",
+                "db_path": db_p,
+                "meta": meta,
+            }))
+        }
+        "reverse_watchpoint" => {
+            let addr_s = args
+                .address
+                .as_deref()
+                .ok_or("Provide `address` for action='reverse_watchpoint'.")?;
+            let va = evidence::address(addr_s)?;
+            let size = args.size.unwrap_or(4).clamp(1, 4096);
+            if (args.stream.unwrap_or(false) || ttd_session.is_none())
+                && let Some(ss) = streaming_ttd.as_mut()
+            {
+                let hit = ss.reverse_watchpoint(va, size)?;
+                let mem_after = ss.read_memory(va, size as usize);
+                return Ok(json!({
+                    "action": "reverse_watchpoint",
+                    "streaming": true,
+                    "seq": ss.current_seq(),
+                    "pc": format!("0x{:X}", ss.current_pc()),
+                    "hit": hit,
+                    "memory_hex": zeus_dynamic::gdb_rsp::hex_encode(&mem_after),
+                }));
+            }
+            let sess = ttd_session
+                .as_mut()
+                .ok_or("No active TTD trace loaded; call `load` or `stream_open` first.")?;
+            let hit = sess.reverse_watchpoint(va, size)?;
+            let mem_after = sess.read_memory(va, size as usize);
+            Ok(json!({
+                "action": "reverse_watchpoint",
+                "streaming": false,
+                "seq": sess.current_seq(),
+                "pc": format!("0x{:X}", sess.current_pc()),
+                "hit": hit,
+                "memory_hex": zeus_dynamic::gdb_rsp::hex_encode(&mem_after),
+            }))
+        }
+        "taint_backslice" => {
+            let target_addr = if let Some(addr_s) = args.address.as_deref() {
+                let va = evidence::address(addr_s)?;
+                Some((va, args.size.unwrap_or(4).clamp(1, 4096)))
+            } else {
+                None
+            };
+            let max_hops = args.max_hops.unwrap_or(32).clamp(1, 512);
+            if (args.stream.unwrap_or(false) || ttd_session.is_none())
+                && let Some(ss) = streaming_ttd.as_ref()
+            {
+                let target_seq = args
+                    .seq
+                    .map(|s| s as u64)
+                    .unwrap_or_else(|| ss.total_steps().saturating_sub(1));
+                let res = ss.taint_backslice(
+                    target_seq,
+                    args.target_reg.as_deref(),
+                    target_addr,
+                    max_hops,
+                )?;
+                return Ok(json!({
+                    "action": "taint_backslice",
+                    "streaming": true,
+                    "slice": res,
+                }));
+            }
+            let sess = ttd_session
+                .as_ref()
+                .ok_or("No active TTD trace loaded; call `load` or `stream_open` first.")?;
+            let target_seq = args
+                .seq
+                .map(|s| s as u64)
+                .unwrap_or_else(|| (sess.total_events() as u64).saturating_sub(1));
+            let res = sess.taint_backslice(
+                target_seq,
+                args.target_reg.as_deref(),
+                target_addr,
+                max_hops,
+            )?;
+            Ok(json!({
+                "action": "taint_backslice",
+                "streaming": false,
+                "slice": res,
+            }))
+        }
+        "symbolicate" => {
+            let mut addrs = Vec::new();
+            if let Some(list) = args.addresses {
+                for s in list {
+                    addrs.push(evidence::address(&s)?);
+                }
+            } else if let Some(addr_s) = args.address.as_deref() {
+                addrs.push(evidence::address(addr_s)?);
+            } else if let Some(sess) = ttd_session.as_ref() {
+                let mut seen = std::collections::BTreeSet::new();
+                for ev in &sess.trace().events {
+                    if ev.pc != 0 && seen.insert(ev.pc) {
+                        addrs.push(ev.pc);
+                        if addrs.len() >= 128 {
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(ss) = streaming_ttd.as_mut() {
+                let pc = ss.current_pc();
+                if pc != 0 {
+                    addrs.push(pc);
+                }
+            }
+            if addrs.is_empty() {
+                return Err("Provide `addresses`, `address`, or load a TTD trace first.".into());
+            }
+            let image_base = args
+                .image_base
+                .as_deref()
+                .map(evidence::address)
+                .transpose()?;
+            let cfg = zeus_dynamic::SymbolicationConfig {
+                dsym_paths: args
+                    .dsym_paths
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                dwarf_paths: args
+                    .dwarf_paths
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                pdb_paths: args
+                    .pdb_paths
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                debuginfod_dirs: args
+                    .debuginfod_dirs
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                build_id: args.build_id,
+                image_base,
+            };
+            let frames =
+                zeus_dynamic::symbolicate_addresses(&addrs, Some(&document.analysis), &cfg)?;
+            let mut notes_added = 0usize;
+            if args.persist_notes.unwrap_or(false) {
+                for f in &frames {
+                    if let Some(name) = f.demangled.as_ref().or(f.symbol.as_ref()) {
+                        let loc = match (&f.source_file, f.line) {
+                            (Some(sf), Some(ln)) => format!("{name} ({sf}:{ln})"),
+                            _ => name.clone(),
+                        };
+                        let entry = notes.entry(f.address).or_default();
+                        if entry.note.is_empty() {
+                            entry.note = loc;
+                            notes_added += 1;
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "action": "symbolicate",
+                "frames_count": frames.len(),
+                "notes_added": notes_added,
+                "frames": frames,
+            }))
+        }
         "step" | "reverse_step" | "continue" | "reverse_continue" | "seek" | "query_state"
         | "watch_history" => {
+            if (args.stream.unwrap_or(false) || ttd_session.is_none())
+                && let Some(ss) = streaming_ttd.as_mut()
+            {
+                match args.action.as_str() {
+                    "step" => {
+                        ss.step_forward()?;
+                    }
+                    "reverse_step" => {
+                        ss.reverse_step()?;
+                    }
+                    "seek" => {
+                        let target = args.seq.ok_or("Provide `seq` for action='seek'.")? as u64;
+                        ss.seek(target)?;
+                    }
+                    "watch_history" => {
+                        let addr_s = args
+                            .address
+                            .as_deref()
+                            .ok_or("Provide `address` for action='watch_history'.")?;
+                        let va = evidence::address(addr_s)?;
+                        let size = args.size.unwrap_or(4).clamp(1, 4096);
+                        let limit = args.limit.unwrap_or(64).clamp(1, 256);
+                        let hits = ss.watch_history(va, size, limit)?;
+                        return Ok(json!({
+                            "action": "watch_history",
+                            "streaming": true,
+                            "address": format!("0x{va:X}"),
+                            "hits_count": hits.len(),
+                            "hits": hits,
+                        }));
+                    }
+                    "query_state" => {}
+                    other => {
+                        return Err(format!(
+                            "Action '{other}' is only supported for in-memory bounded TTD sessions; use 'seek', 'step', 'reverse_step', 'watch_history', 'reverse_watchpoint', or 'taint_backslice' for streaming TTD."
+                        ));
+                    }
+                }
+                let mem_preview = if let Some(addr_s) = args.address.as_deref() {
+                    let va = evidence::address(addr_s)?;
+                    let len = args.length.unwrap_or(16).clamp(1, 4096);
+                    let bytes = ss.read_memory(va, len);
+                    Some(json!({
+                        "address": format!("0x{va:X}"),
+                        "hex": zeus_dynamic::gdb_rsp::hex_encode(&bytes),
+                        "ascii": bytes.iter().map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' }).collect::<String>(),
+                    }))
+                } else {
+                    None
+                };
+                let trace_id = ss.meta().trace_id.clone();
+                let seq = ss.current_seq();
+                let total_events = ss.total_steps();
+                let pc = ss.current_pc();
+                let regs = ss.registers().clone();
+                return Ok(json!({
+                    "action": args.action,
+                    "streaming": true,
+                    "trace_id": trace_id,
+                    "seq": seq,
+                    "total_events": total_events,
+                    "pc": format!("0x{pc:X}"),
+                    "registers": regs,
+                    "memory": mem_preview,
+                }));
+            }
             let sess = ttd_session.as_mut().ok_or(
-                "No active TTD trace loaded in session; call `zeus_ttd` action='load' first.",
+                "No active TTD trace loaded in session; call `zeus_ttd` action='load' or 'stream_open' first.",
             )?;
             let bps: Vec<u64> = args
                 .breakpoints
@@ -6742,6 +7173,7 @@ pub(crate) fn run_ttd(
                 ws.m15_ttd_traces.push(v);
             }
             *ttd_session = Some(zeus_dynamic::TimeTravelSession::new(summary.trace.clone()));
+            *streaming_ttd = None;
             Ok(json!({
                 "action": "hv_run",
                 "stop_reason": summary.stop_reason,
@@ -6754,7 +7186,7 @@ pub(crate) fn run_ttd(
             }))
         }
         other => Err(format!(
-            "Unknown zeus_ttd action '{other}'. Use 'decode_pt', 'decode_coresight', 'decode_perf_data', 'from_probe_ring', 'hv_run', 'load', 'step', 'reverse_step', 'continue', 'reverse_continue', 'seek', 'watch_history', 'query_state', 'hypervisor_qmp', or 'kdnet_probe'."
+            "Unknown zeus_ttd action '{other}'. Use 'decode_pt', 'decode_coresight', 'decode_perf_data', 'from_probe_ring', 'hv_run', 'load', 'stream_ingest', 'stream_open', 'step', 'reverse_step', 'continue', 'reverse_continue', 'seek', 'watch_history', 'reverse_watchpoint', 'taint_backslice', 'symbolicate', 'query_state', 'hypervisor_qmp', or 'kdnet_probe'."
         )),
     }
 }

@@ -131,6 +131,8 @@ struct Case {
     patches: PatchLayer,
     dump_session: Option<zeus_dynamic::DumpDebugSession>,
     ttd_session: Option<zeus_dynamic::TimeTravelSession>,
+    streaming_ttd: Option<zeus_dynamic::StreamingTtdSession>,
+    project_path: Option<std::path::PathBuf>,
 }
 
 struct Draft {
@@ -628,7 +630,13 @@ impl Session {
                 stage("dynamic_probe_instrumentation");
                 let args: suite_tools::ProbeArgs = inputs(arguments)?;
                 let mutates_fb = matches!(args.action.as_str(), "ingest_ring" | "apply_feedback");
-                let res = suite_tools::run_probe(&mut case.workspace, &mut case.document, args)?;
+                let res = suite_tools::run_probe(
+                    &mut case.workspace,
+                    &mut case.document,
+                    &mut case.draft.notes,
+                    case.revision,
+                    args,
+                )?;
                 if mutates_fb {
                     case.cached_code = None;
                     case.cached_ssa.clear();
@@ -638,11 +646,15 @@ impl Session {
             "zeus_ttd" => {
                 stage("time_travel_debug");
                 let args: suite_tools::TtdArgs = inputs(arguments)?;
-                let mutates_fb = args.apply_feedback.unwrap_or(false);
+                let mutates_fb =
+                    args.apply_feedback.unwrap_or(false) || args.persist_notes.unwrap_or(false);
                 let res = suite_tools::run_ttd(
                     &mut case.workspace,
                     &case.document,
                     &mut case.ttd_session,
+                    &mut case.streaming_ttd,
+                    case.project_path.as_deref(),
+                    &mut case.draft.notes,
                     args,
                 )?;
                 if mutates_fb {
@@ -946,6 +958,18 @@ impl Case {
             Some(&mut document.analysis),
         );
         let _ = suite_tools::apply_jni_recovery(&mut workspace, Some(&mut document.analysis));
+        let project_path = launch
+            .project()
+            .filter(|path| project::is_zeusdb(path))
+            .map(Path::to_path_buf);
+        let streaming_ttd = project_path.as_deref().and_then(|p| {
+            zeus_core::db::StreamingTtdStore::list_traces(p)
+                .ok()
+                .and_then(|list| {
+                    list.last()
+                        .and_then(|m| zeus_dynamic::StreamingTtdSession::open(p, &m.trace_id).ok())
+                })
+        });
         let ttd_session = workspace
             .m15_ttd_traces
             .last()
@@ -967,6 +991,8 @@ impl Case {
             patches,
             dump_session: None,
             ttd_session,
+            streaming_ttd,
+            project_path,
         })
     }
 

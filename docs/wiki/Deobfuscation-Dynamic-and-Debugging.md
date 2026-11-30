@@ -32,8 +32,8 @@ Pass `"deobfuscate": true` directly to `zeus_decompile_ssa` (plus optional `"smt
 | Subsystem | Tool / Binary | Highlights |
 |---|---|---|
 | **Remote GDB RSP & Target Stub** | `zeus-stub`, `zeus_debug_gdb`, `zeus debug gdb` | Asynchronous TCP GDB RSP client & standalone `zeus-stub` agent (`--spawn ... --consent`, multi-thread `qfThreadInfo`/`Hg`, `vCont?`, `target.xml`, non-blocking `0x03` interrupt, `qZeus.*` extensions) |
-| **Stealth Dynamic Probe** | `zeus_probe` | Relocating ARM64/x86-64 detours, zero-`.text`-patch hardware-breakpoint hooks, Wasm/Rhai filter compilation, `libzeus_probe` export, and lock-free `ZEUSPRB1` shared-memory feedback rings |
-| **Time-Travel Debugging (TTD)** | `zeus_ttd` | Ingests Intel PT, Linux `perf.data` (`PERFILE2` multi-CPU AUX + sideband), ARM CoreSight ETMv4, and `ZEUSPRB1` probe rings; supports forward/reverse step, reverse continue, seek, and memory watch history |
+| **Stealth Dynamic Probe** | `zeus_probe` | Relocating ARM64/x86-64 detours, ARM64 + x86_64 `@stalk`/`@stalk_ttd` JIT basic-block stalkers, zero-`.text`-patch hardware-breakpoint hooks, declarative ObjC/Swift/C buffer templates (`compile_template`), Wasm/Rhai filter compilation, `libzeus_probe` export, lock-free `ZEUSPRB1` rings, and `.zeusdb`/`EvidenceChain` persistence |
+| **Time-Travel Debugging (TTD)** | `zeus_ttd` | Ingests Intel PT, Linux `perf.data` (`PERFILE2` multi-CPU AUX + sideband), ARM CoreSight ETMv4, and `ZEUSPRB1` probe rings; disk-backed LZ4+`redb` streaming store (`2M` steps at `26.0 MiB` Peak RSS), forward/reverse step, reverse watchpoint, backward `taint_backslice`, seek, and offline `.dSYM`/`.pdb`/`.build-id` symbolication |
 | **Kernel, Crash Dumps & Hypervisor** | `zeus_debug_dump`, `zeus_ttd` (`hv_run`, `hypervisor_qmp`, `kdnet_probe`) | Pure-Rust Windows Minidump (`.dmp`) & Kernel Crash Dump (`PAGEDU64`/`FDMPDUMP`) with explicit CR3 virtual translation, `PsActiveProcessHead`/`ETHREAD` walks, KDBG deobfuscation; Apple `Hypervisor.framework` native EL2 VM execution; QEMU QMP & KDNet-EXDI |
 
 > [!NOTE]

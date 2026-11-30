@@ -28,7 +28,7 @@ flowchart LR
 
 | Crate / Binary | Path | Role & Key Guarantees |
 |---|---|---|
-| `zeus-core` | `crates/zeus-core` | Read-only `ByteSource`, `AddressSpace`/`Layout`, CoW `PatchLayer`, SHA-256 digests, `redb` `.zeusdb` & `dsc_*_v1` cross-index, CRDT log (`collab.rs` `#![forbid(unsafe_code)]`), ECDSA P-256 `evidence_chain.rs` (`#![forbid(unsafe_code)]`) |
+| `zeus-core` | `crates/zeus-core` | Read-only `ByteSource`, `AddressSpace`/`Layout`, CoW `PatchLayer`, SHA-256 digests, `redb` `.zeusdb`, `dsc_*_v1` cross-index & LZ4 `ttd_*_v1` (`ttd_store.rs` `#![forbid(unsafe_code)]`), CRDT log (`collab.rs` `#![forbid(unsafe_code)]`), ECDSA P-256 `evidence_chain.rs` (`#![forbid(unsafe_code)]`) |
 | `zeus-sleigh` | `crates/zeus-sleigh` | Pure-Rust `#![forbid(unsafe_code)]` SLEIGH `.slaspec`/`.sla` compiler, preprocessor, `TableDecisionTree` bitmask trie, and `.zsla` v2 LZ4+SHA-256 binary cache |
 | `zeus-formats` | `crates/zeus-formats` | `#![forbid(unsafe_code)]` crate for Mach-O, ELF, PE, `dsc`, Swift 5/6 (`metadata/swift.rs`), ObjC blocks (`metadata/objc_blocks.rs`), DWARF, PDB, `minidump`, `wasm` (`"linking"`), `rebuild`, ZIP/APK/IPA/ASAR |
 | `zeus-android` | `crates/zeus-android` | `#![forbid(unsafe_code)]` DEX/ODEX/VDEX/OAT/AXML/ARSC parser, Smali disassembler, SSA Java/Kotlin decompiler, JNI `RegisterNatives` & taint bridge |
@@ -39,7 +39,7 @@ flowchart LR
 | `zeus-firmware` | `crates/zeus-firmware` | Recursive pure-Rust Matryoshka firmware extraction (SquashFS, CramFS, JFFS2, U-Boot, UEFI, DTB→DTS, SVD, secrets, Hilbert entropy) |
 | `zeus-analysis` | `crates/zeus-analysis` | Parallel section analysis, on-demand decode windows, multi-image `Workspace`, WARP v2 / FLIRT signatures, YARA-X, BinDiff, ObjC stack/`__block` scanner, streaming DSC index |
 | `zeus-decompiler` | `crates/zeus-decompiler` | Structured HIR + SSA pseudocode emitter, Apple runtime (`apple_runtime.rs` `#![forbid(unsafe_code)]` ARC/witness/VWT/block/async folding), C++ vtables & EH |
-| `zeus-dynamic` | `crates/zeus-dynamic` | `ZirEmulator` CoW VM + shadow-clean-read anti-tamper, forward taint, interval opaque predicates, GDB RSP, OS Mach/`ptrace` probe, TTD, nested VM devirtualizer, exception CFG (`exception_cfg.rs`), W^X unpacker, KDNET, Hypervisor.framework |
+| `zeus-dynamic` | `crates/zeus-dynamic` | `ZirEmulator` CoW VM + shadow-clean-read anti-tamper, forward & backward taint backslice, interval opaque predicates, GDB RSP (`zeus-stub`), ARM64 + x86_64 JIT `@stalk_ttd` & ObjC/Swift/C probe templates, streaming LZ4+`redb` 2M-step TTD, nested VM devirtualizer, exception CFG (`exception_cfg.rs`), W^X unpacker, KDNET, Hypervisor.framework |
 | `zeus-script` | `crates/zeus-script` | Sandboxed mutable Rhai scripting, `wasmi` Wasm/WAT host, out-of-process JSON-RPC plugins (`sdk/`), capability enforcement |
 | `zeus-agent` | `crates/zeus-agent` | MCP JSON-RPC stdio server (`38` tools), CLI `zeus tools` / `zeus tool` handlers, and closed-loop `zeus_verify` engine |
 | `zeus-ui` | `crates/zeus-ui` | Native `egui`/`eframe` workstation UI with CFG zoom, split Assembly+Pseudocode view, firmware Hilbert viewer, debugger, and CRDT panels |
@@ -49,7 +49,7 @@ flowchart LR
 
 ## 3. Zero-`unsafe` Safety & Bounded-Footprint Guarantees
 
-- **Strict memory safety at attack surfaces**: `#![forbid(unsafe_code)]` is enforced on `crates/zeus-formats/src`, `crates/zeus-sleigh/src`, `crates/zeus-android/src`, `crates/zeus-dotnet/src`, and every newly added core analysis/decompiler/crypto module (`mba.rs`, `smt.rs`, `deobf.rs`, `devirt.rs`, `unpack.rs`, `trace.rs`, `exception_cfg.rs`, `rebuild.rs`, `warp.rs`, `symbol_resolver.rs`, `dsc_index.rs`, `objc_blocks.rs`, `apple_runtime.rs`, `verify.rs`, `collab.rs`, `evidence_chain.rs`).
+- **Strict memory safety at attack surfaces**: `#![forbid(unsafe_code)]` is enforced on `crates/zeus-formats/src`, `crates/zeus-sleigh/src`, `crates/zeus-android/src`, `crates/zeus-dotnet/src`, and every newly added core analysis/decompiler/crypto module (`mba.rs`, `smt.rs`, `deobf.rs`, `devirt.rs`, `unpack.rs`, `trace.rs`, `exception_cfg.rs`, `probe.rs`, `ttd.rs`, `remote_stub.rs`, `ttd_store.rs`, `rebuild.rs`, `warp.rs`, `symbol_resolver.rs`, `dsc_index.rs`, `objc_blocks.rs`, `apple_runtime.rs`, `verify.rs`, `collab.rs`, `evidence_chain.rs`).
 - **Large-file scaling (`redb` + `ByteSource`)**:
   - Files `> 32 MiB` use immutable file-backed memory mapping (`ByteSource`) rather than copying multi-GB images into heap vectors.
   - Files `> 64 MiB` or executable sections `> 16 MiB` activate on-demand decoding (`demand.rs`) backed by a 16-window `redb` cache.

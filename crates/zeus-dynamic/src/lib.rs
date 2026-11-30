@@ -55,12 +55,13 @@ pub use native::{
     NativeProcessHandle, TraceOverlay, native_platform_info, validate_live_attach_consent,
 };
 pub use probe::{
-    CompiledDetour, CompiledProbePlan, DynamicBufferObservation, DynamicFeedbackBundle,
-    DynamicFunctionObservation, DynamicIndirectObservation, HookKind, HookSpec, PROBE_RING_MAGIC,
-    ProbeEventKind, ProbeEventRecord, ProbeRingSnapshot, aggregate_probe_feedback,
-    assemble_arm64_detour, assemble_x86_64_detour, compile_probe_plan, compile_rhai_hook_script,
-    decode_probe_ring, emit_arm64_hook_bridge, emit_x86_64_hook_bridge, encode_probe_ring,
-    probe_runtime_c_source, validate_wasm_hook_filter,
+    CompiledDetour, CompiledProbePlan, CompiledProbeTemplate, DynamicBufferObservation,
+    DynamicFeedbackBundle, DynamicFunctionObservation, DynamicIndirectObservation, HookKind,
+    HookSpec, PROBE_RING_MAGIC, ProbeEventKind, ProbeEventRecord, ProbeRingSnapshot, ProbeTemplate,
+    X64StalkBlockPlan, X64StalkInsnKind, X64StalkInsnPlan, aggregate_probe_feedback,
+    assemble_arm64_detour, assemble_x86_64_detour, compile_probe_plan, compile_probe_template,
+    compile_rhai_hook_script, decode_probe_ring, emit_arm64_hook_bridge, emit_x86_64_hook_bridge,
+    encode_probe_ring, plan_x86_64_stalk_block, probe_runtime_c_source, validate_wasm_hook_filter,
 };
 pub use remote_stub::{
     StubProbeEvent, StubProbeInstall, StubTargetState, UsbmuxHeader, ZeusStubServer,
@@ -77,11 +78,13 @@ pub use trace::{
 };
 pub use ttd::{
     ETMV4_ASYNC_PATTERN, Etmv4Packet, HZTT_MAGIC, PT_PSB_PATTERN, PerfAuxChunk, PerfDataAux,
-    PerfMmapRecord, PerfSidebandEvent, PtPacket, TimeTravelSession, TtdMemRead, TtdMemWrite,
-    TtdStepEvent, TtdTrace, WatchHistoryHit, build_synthetic_perf_data,
+    PerfMmapRecord, PerfSidebandEvent, PtPacket, StreamingTtdSession, SymbolicatedFrame,
+    SymbolicationConfig, TaintBacksliceResult, TaintSliceStep, TimeTravelSession, TtdMemRead,
+    TtdMemWrite, TtdStepEvent, TtdTrace, WatchHistoryHit, build_synthetic_perf_data,
     build_synthetic_perf_data_multicpu, decode_coresight_etmv4, decode_intel_pt,
     encode_etmv4_sample, encode_intel_pt_sample, parse_perf_data_aux, reconstruct_etmv4_trace,
     reconstruct_etmv4_trace_with_analysis, reconstruct_pt_trace,
+    stream_generate_synthetic_workload, stream_ingest_ttd_trace, symbolicate_addresses,
 };
 pub use unpack::{
     AntiTamperDetection, MemoryTimelineSnapshot, UnpackConfig, UnpackResult, WxTransition,

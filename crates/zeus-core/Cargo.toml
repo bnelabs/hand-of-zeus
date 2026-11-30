@@ -6,6 +6,7 @@ license.workspace = true
 description = "Core memory model, patching, undo history, and transactional .zeusdb persistence for Hand of Zeus"
 
 [dependencies]
+lz4_flex.workspace = true
 memmap2.workspace = true
 p256.workspace = true
 redb.workspace = true

@@ -75,6 +75,13 @@ pub struct DebugInfo {
     pub source_files: Vec<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DebugLineRow {
+    pub address: u64,
+    pub file: String,
+    pub line: u32,
+}
+
 /// Extract function starts from an ELF/Mach-O `.eh_frame` section via pure-Rust `gimli`.
 pub fn parse_eh_frame_starts(
     eh_frame_bytes: &[u8],
@@ -218,6 +225,52 @@ pub fn parse_dwarf(
         Ok(())
     })?;
     Ok(info)
+}
+
+/// Extract address -> `(file, line)` rows from DWARF `.debug_line` tables in `layout`.
+pub fn parse_dwarf_line_rows(bytes: &[u8], layout: &Layout) -> Vec<DebugLineRow> {
+    let Some(payload) = bytes.get(layout.slice.clone()) else {
+        return Vec::new();
+    };
+    let sections = dwarf_sections(payload, layout);
+    if !sections.contains_key(".debug_line") || !sections.contains_key(".debug_info") {
+        return Vec::new();
+    }
+    let Ok(dwarf) = load_dwarf(&sections, layout.endian) else {
+        return Vec::new();
+    };
+    let mut rows_out = Vec::new();
+    let mut units = dwarf.units();
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else {
+            continue;
+        };
+        let Some(program) = unit.line_program.clone() else {
+            continue;
+        };
+        let mut rows = program.rows();
+        while let Ok(Some((hdr, row))) = rows.next_row() {
+            if row.end_sequence() {
+                continue;
+            }
+            let Some(line) = row.line().map(|l| l.get() as u32) else {
+                continue;
+            };
+            let file = row
+                .file(hdr)
+                .and_then(|f| dwarf.attr_string(&unit, f.path_name()).ok())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            rows_out.push(DebugLineRow {
+                address: row.address(),
+                file,
+                line,
+            });
+        }
+    }
+    rows_out.sort_by_key(|r| r.address);
+    rows_out.dedup_by_key(|r| r.address);
+    rows_out
 }
 
 /// Emit types one compilation unit at a time from borrowed debug sections.

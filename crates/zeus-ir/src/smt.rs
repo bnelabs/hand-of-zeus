@@ -556,6 +556,20 @@ pub fn find_model(
         }
     }
 
+    // 3. External SMT-LIB2 model extraction fallback (e.g. Z3 for 9..16-var CEGIS counterexamples)
+    if let Some(bin) = &cfg.smtlib2_binary
+        && let Some(mut model) =
+            find_model_smtlib2(&simplified, assumptions, &vars, bin, cfg.smtlib2_timeout_ms)
+    {
+        for (&vid, &w) in &vars {
+            let e = model.entry(vid).or_insert(0);
+            *e &= bv_mask(w);
+        }
+        if eval_pred(&simplified, &model) && assumptions.iter().all(|a| eval_pred(a, &model)) {
+            return Some(model);
+        }
+    }
+
     None
 }
 
@@ -2596,6 +2610,63 @@ fn prove_via_smtlib2(
     } else {
         None
     }
+}
+
+fn find_model_smtlib2(
+    pred: &BvPred,
+    assumptions: &[BvPred],
+    vars: &BTreeMap<usize, u8>,
+    binary: &PathBuf,
+    timeout_ms: u64,
+) -> Option<BTreeMap<usize, u64>> {
+    if vars.is_empty() {
+        return None;
+    }
+    let mut query = String::from("(set-logic QF_BV)\n");
+    let mut var_list = String::new();
+    for (&id, &w) in vars {
+        query.push_str(&format!("(declare-const v_{id} (_ BitVec {w}))\n"));
+        if !var_list.is_empty() {
+            var_list.push(' ');
+        }
+        var_list.push_str(&format!("v_{id}"));
+    }
+    for a in assumptions {
+        query.push_str(&format!("(assert {})\n", pred_to_smt2(a)));
+    }
+    query.push_str(&format!("(assert {})\n", pred_to_smt2(pred)));
+    query.push_str(&format!("(check-sat)\n(get-value ({var_list}))\n"));
+
+    let out = run_smtlib2_query(binary, &query, timeout_ms)?;
+    let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty());
+    if lines.next() != Some("sat") {
+        return None;
+    }
+    let rest: String = lines.collect::<Vec<_>>().join(" ");
+    let mut model = BTreeMap::new();
+    for (&id, &w) in vars {
+        let needle = format!("(v_{id} ");
+        let Some(pos) = rest.find(&needle) else {
+            continue;
+        };
+        let after = rest[pos + needle.len()..].trim_start();
+        let val = if let Some(hex) = after.strip_prefix("#x") {
+            let tok: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            u64::from_str_radix(&tok, 16).ok()?
+        } else if let Some(bin_s) = after.strip_prefix("#b") {
+            let tok: String = bin_s
+                .chars()
+                .take_while(|c| *c == '0' || *c == '1')
+                .collect();
+            u64::from_str_radix(&tok, 2).ok()?
+        } else {
+            let bv_s = after.strip_prefix("(_ bv")?;
+            let tok: String = bv_s.chars().take_while(|c| c.is_ascii_digit()).collect();
+            tok.parse::<u64>().ok()?
+        };
+        model.insert(id, val & bv_mask(w));
+    }
+    (!model.is_empty()).then_some(model)
 }
 
 // ============================================================================

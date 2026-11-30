@@ -54,6 +54,8 @@ pub struct DeobfReport {
     pub cff_edges_recovered: usize,
     pub indirect_targets_resolved: usize,
     pub proofs_inconclusive_preserved: usize,
+    #[serde(default)]
+    pub dead_junk_ops_eliminated: usize,
     pub passes_run: usize,
     pub insns_before: usize,
     pub insns_after: usize,
@@ -118,6 +120,12 @@ pub fn deobfuscate_function(
         }
 
         if cfg.enable_unflatten && unflatten_control_flow(func, read_ro_mem, &mut report) {
+            changed = true;
+        }
+
+        let junk_removed = eliminate_mutated_handler_junk(func);
+        if junk_removed > 0 {
+            report.dead_junk_ops_eliminated += junk_removed;
             changed = true;
         }
 
@@ -3184,6 +3192,844 @@ fn evaluate_relative_state_node(
     None
 }
 
+/// Lower an SSA `ZirFunction` cleanly back to non-SSA form for interprocedural fusion/inlining.
+pub fn lower_ssa_for_fusion(func: &mut ZirFunction) {
+    if func.blocks.is_empty() {
+        func.is_ssa = false;
+        return;
+    }
+    if func.is_ssa {
+        crate::ssa::eliminate_phis(func);
+    }
+    let mut next_temp = 1u64;
+    for block in &func.blocks {
+        for insn in &block.insns {
+            for node in insn.inputs.iter().chain(insn.output.iter()) {
+                if node.space == Space::Temp {
+                    next_temp = next_temp.max(node.offset.saturating_add(1));
+                }
+            }
+        }
+    }
+    let mut temp_remap: BTreeMap<SsaKey, u64> = BTreeMap::new();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            if let Some(out) = &insn.output
+                && out.space == Space::Temp
+            {
+                let key = ssa_key(out);
+                temp_remap.entry(key).or_insert_with(|| {
+                    let id = next_temp;
+                    next_temp += 1;
+                    id
+                });
+            }
+        }
+    }
+    preserve_clobbered_ssa_versions(func);
+    for block in &mut func.blocks {
+        for insn in &mut block.insns {
+            for node in insn.inputs.iter_mut().chain(insn.output.iter_mut()) {
+                if node.space == Space::Temp
+                    && let Some(&mapped) = temp_remap.get(&ssa_key(node))
+                {
+                    node.offset = mapped;
+                    node.name = Some(format!("t{mapped}"));
+                }
+                if node.is_ssa_trackable() {
+                    node.version = 0;
+                }
+            }
+        }
+    }
+    rebuild_predecessors(func);
+    func.is_ssa = false;
+}
+
+fn is_sp_reg_name(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "sp" | "rsp" | "esp")
+}
+
+fn arch_ret_reg_name(arch: zeus_core::arch::Architecture) -> &'static str {
+    match arch {
+        zeus_core::arch::Architecture::Arm64 => "x0",
+        zeus_core::arch::Architecture::X86_64 => "rax",
+        zeus_core::arch::Architecture::X86 => "eax",
+        zeus_core::arch::Architecture::RiscV32 | zeus_core::arch::Architecture::RiscV64 => "a0",
+        _ => "r0",
+    }
+}
+
+/// Eliminate mutated VM handler junk: self-canceling arithmetic/bitwise pairs,
+/// no-op stack-pointer push/pop/adjustments, dead local stack-slot stores, and
+/// unreachable pure computations via backward slicing from observable side effects.
+pub fn eliminate_mutated_handler_junk(func: &mut ZirFunction) -> usize {
+    if func.blocks.is_empty() {
+        return 0;
+    }
+    let mut eliminated = 0usize;
+
+    // 1. Cancel inverse unary/binary SSA chains: `(x ^ k) ^ k`, `(x + c) - c`, `(x - c) + c`, `~~x`, `--x`
+    if func.is_ssa {
+        let mut ssa_defs: BTreeMap<SsaKey, ZirInsn> = BTreeMap::new();
+        for block in &func.blocks {
+            for insn in &block.insns {
+                if let Some(out) = &insn.output
+                    && out.is_ssa_trackable()
+                {
+                    ssa_defs.insert(ssa_key(out), insn.clone());
+                }
+            }
+        }
+        for block in &mut func.blocks {
+            for insn in &mut block.insns {
+                let Some(out) = &insn.output else {
+                    continue;
+                };
+                match (insn.op, insn.inputs.as_slice()) {
+                    (Op::Xor | Op::Add | Op::Sub | Op::Or, [a, b])
+                        if b.space == Space::Constant && b.offset == 0 && a.size == out.size =>
+                    {
+                        insn.op = Op::Copy;
+                        insn.inputs = vec![a.clone()];
+                        eliminated += 1;
+                    }
+                    (Op::Xor, [a, b]) if b.space == Space::Constant => {
+                        if let Some(prev) = ssa_defs.get(&ssa_key(a))
+                            && prev.op == Op::Xor
+                            && prev.inputs.len() == 2
+                            && prev.inputs[1].space == Space::Constant
+                            && prev.inputs[1].offset == b.offset
+                            && prev.inputs[0].size == out.size
+                        {
+                            insn.op = Op::Copy;
+                            insn.inputs = vec![prev.inputs[0].clone()];
+                            eliminated += 1;
+                        }
+                    }
+                    (Op::Sub, [a, b]) if b.space == Space::Constant => {
+                        if let Some(prev) = ssa_defs.get(&ssa_key(a))
+                            && prev.op == Op::Add
+                            && prev.inputs.len() == 2
+                            && prev.inputs[1].space == Space::Constant
+                            && prev.inputs[1].offset == b.offset
+                            && prev.inputs[0].size == out.size
+                        {
+                            insn.op = Op::Copy;
+                            insn.inputs = vec![prev.inputs[0].clone()];
+                            eliminated += 1;
+                        }
+                    }
+                    (Op::Add, [a, b]) if b.space == Space::Constant => {
+                        if let Some(prev) = ssa_defs.get(&ssa_key(a))
+                            && prev.op == Op::Sub
+                            && prev.inputs.len() == 2
+                            && prev.inputs[1].space == Space::Constant
+                            && prev.inputs[1].offset == b.offset
+                            && prev.inputs[0].size == out.size
+                        {
+                            insn.op = Op::Copy;
+                            insn.inputs = vec![prev.inputs[0].clone()];
+                            eliminated += 1;
+                        }
+                    }
+                    (Op::Not, [a]) => {
+                        if let Some(prev) = ssa_defs.get(&ssa_key(a))
+                            && prev.op == Op::Not
+                            && prev.inputs.len() == 1
+                            && prev.inputs[0].size == out.size
+                        {
+                            insn.op = Op::Copy;
+                            insn.inputs = vec![prev.inputs[0].clone()];
+                            eliminated += 1;
+                        }
+                    }
+                    (Op::Neg, [a]) => {
+                        if let Some(prev) = ssa_defs.get(&ssa_key(a))
+                            && prev.op == Op::Neg
+                            && prev.inputs.len() == 1
+                            && prev.inputs[0].size == out.size
+                        {
+                            insn.op = Op::Copy;
+                            insn.inputs = vec![prev.inputs[0].clone()];
+                            eliminated += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 2. Eliminate paired no-op SP adjustments (`sp = sp - K; ...; sp = sp + K`) with no intervening memory/call uses
+    for block in &mut func.blocks {
+        let len = block.insns.len();
+        let mut nop_mask = vec![false; len];
+        for i in 0..len {
+            if nop_mask[i] {
+                continue;
+            }
+            let insn = &block.insns[i];
+            let is_sp_out = insn.output.as_ref().is_some_and(|o| {
+                o.space == Space::Register && o.name.as_deref().is_some_and(is_sp_reg_name)
+            });
+            if !is_sp_out || !matches!(insn.op, Op::Add | Op::Sub) || insn.inputs.len() != 2 {
+                continue;
+            }
+            if insn.inputs[1].space != Space::Constant {
+                continue;
+            }
+            let delta_i = if insn.op == Op::Add {
+                insn.inputs[1].offset as i64
+            } else {
+                -(insn.inputs[1].offset as i64)
+            };
+            let Some(out_i) = insn.output.clone() else {
+                continue;
+            };
+            for j in (i + 1)..len {
+                let mid = &block.insns[j];
+                let mid_is_sp_out = mid.output.as_ref().is_some_and(|o| {
+                    o.space == Space::Register && o.name.as_deref().is_some_and(is_sp_reg_name)
+                });
+                if mid_is_sp_out
+                    && matches!(mid.op, Op::Add | Op::Sub)
+                    && mid.inputs.len() == 2
+                    && mid.inputs[0].base_key() == out_i.base_key()
+                    && mid.inputs[1].space == Space::Constant
+                {
+                    let delta_j = if mid.op == Op::Add {
+                        mid.inputs[1].offset as i64
+                    } else {
+                        -(mid.inputs[1].offset as i64)
+                    };
+                    if delta_i.wrapping_add(delta_j) == 0 {
+                        nop_mask[i] = true;
+                        nop_mask[j] = true;
+                    }
+                    break;
+                }
+                if matches!(mid.op, Op::Load | Op::Store | Op::Call | Op::CallInd)
+                    || mid.inputs.iter().any(|v| {
+                        v.space == Space::Stack
+                            || (v.space == Space::Register
+                                && v.name.as_deref().is_some_and(is_sp_reg_name))
+                    })
+                {
+                    break;
+                }
+            }
+        }
+        for (idx, &rm) in nop_mask.iter().enumerate() {
+            if rm && block.insns[idx].op != Op::Nop {
+                block.insns[idx].op = Op::Nop;
+                block.insns[idx].output = None;
+                block.insns[idx].inputs.clear();
+                eliminated += 1;
+            }
+        }
+    }
+
+    // 3. Dead local stack-slot store elimination (when no `addr_of` escapes stack pointers)
+    let stack_escaped = func.blocks.iter().flat_map(|b| &b.insns).any(|i| {
+        i.note.as_deref() == Some("addr_of") && i.inputs.iter().any(|n| n.space == Space::Stack)
+    });
+    if !stack_escaped {
+        let mut read_stack_offsets: BTreeSet<u64> = BTreeSet::new();
+        for block in &func.blocks {
+            for insn in &block.insns {
+                for (idx, inp) in insn.inputs.iter().enumerate() {
+                    if inp.space == Space::Stack && !(idx == 0 && insn.op == Op::Store) {
+                        read_stack_offsets.insert(inp.offset);
+                    }
+                }
+            }
+        }
+        for block in &mut func.blocks {
+            for insn in &mut block.insns {
+                let is_dead_local_store = match insn.op {
+                    Op::Store => insn.inputs.first().is_some_and(|addr| {
+                        addr.space == Space::Stack
+                            && (addr.offset as i64) < 0
+                            && !read_stack_offsets.contains(&addr.offset)
+                    }),
+                    _ => insn.output.as_ref().is_some_and(|out| {
+                        out.space == Space::Stack
+                            && (out.offset as i64) < 0
+                            && !read_stack_offsets.contains(&out.offset)
+                    }),
+                };
+                if is_dead_local_store {
+                    insn.op = Op::Nop;
+                    insn.output = None;
+                    insn.inputs.clear();
+                    eliminated += 1;
+                }
+            }
+        }
+    }
+
+    // 4. Backward slice from observable side effects when in SSA
+    if func.is_ssa {
+        let ret_reg = arch_ret_reg_name(func.architecture);
+        let mut defs: BTreeMap<SsaKey, Vec<VarNode>> = BTreeMap::new();
+        let mut live: BTreeSet<SsaKey> = BTreeSet::new();
+        let mut work: VecDeque<SsaKey> = VecDeque::new();
+        let mut has_empty_ret = false;
+
+        for block in &func.blocks {
+            for insn in &block.insns {
+                if let Some(out) = &insn.output
+                    && out.is_ssa_trackable()
+                {
+                    defs.insert(ssa_key(out), insn.inputs.clone());
+                }
+                let is_root = matches!(
+                    insn.op,
+                    Op::Return
+                        | Op::CBranch
+                        | Op::BranchInd
+                        | Op::Branch
+                        | Op::Call
+                        | Op::CallInd
+                        | Op::Store
+                        | Op::X86InvalidOpcode
+                        | Op::X86Breakpoint
+                );
+                if insn.op == Op::Return && insn.inputs.is_empty() {
+                    has_empty_ret = true;
+                }
+                if is_root {
+                    for inp in &insn.inputs {
+                        if inp.is_ssa_trackable() && live.insert(ssa_key(inp)) {
+                            work.push_back(ssa_key(inp));
+                        }
+                    }
+                    if let Some(out) = &insn.output
+                        && out.is_ssa_trackable()
+                        && live.insert(ssa_key(out))
+                    {
+                        work.push_back(ssa_key(out));
+                    }
+                }
+            }
+        }
+
+        if has_empty_ret {
+            for block in &func.blocks {
+                for insn in &block.insns {
+                    if let Some(out) = &insn.output
+                        && out.space == Space::Register
+                        && out
+                            .name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(ret_reg))
+                        && live.insert(ssa_key(out))
+                    {
+                        work.push_back(ssa_key(out));
+                    }
+                }
+            }
+        }
+
+        while let Some(k) = work.pop_front() {
+            if let Some(inputs) = defs.get(&k) {
+                for inp in inputs {
+                    if inp.is_ssa_trackable() && live.insert(ssa_key(inp)) {
+                        work.push_back(ssa_key(inp));
+                    }
+                }
+            }
+        }
+
+        for block in &mut func.blocks {
+            let mut kept = Vec::with_capacity(block.insns.len());
+            for insn in std::mem::take(&mut block.insns) {
+                if insn.op == Op::Nop {
+                    continue;
+                }
+                let pure_removable = !matches!(
+                    insn.op,
+                    Op::Return
+                        | Op::CBranch
+                        | Op::BranchInd
+                        | Op::Branch
+                        | Op::Call
+                        | Op::CallInd
+                        | Op::Store
+                        | Op::X86InvalidOpcode
+                        | Op::X86Breakpoint
+                );
+                if pure_removable
+                    && let Some(out) = &insn.output
+                    && out.is_ssa_trackable()
+                    && !(out.space == Space::Register
+                        && out.name.as_deref().is_some_and(is_sp_reg_name))
+                    && !live.contains(&ssa_key(out))
+                {
+                    eliminated += 1;
+                    continue;
+                }
+                kept.push(insn);
+            }
+            block.insns = kept;
+        }
+    } else {
+        for block in &mut func.blocks {
+            block.insns.retain(|i| i.op != Op::Nop);
+        }
+    }
+
+    eliminated
+}
+
+// ============================================================================
+// Exception-Driven CFG Lifting (SEH / VEH / POSIX Signals -> Explicit ZIR CFG)
+// ============================================================================
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ExceptionRegMutation {
+    SetConst { reg: String, value: u64 },
+    AddConst { reg: String, delta: u64 },
+    XorConst { reg: String, mask: u64 },
+    LinearMulAdd { reg: String, mul: u64, add: u64 },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExceptionCfgEdge {
+    pub fault_pc: u64,
+    pub resume_pc: u64,
+    pub handler_pc: u64,
+    pub fault_kind: String,
+    pub signal_or_code: u32,
+    pub reg_mutations: Vec<(String, u64, u64)>,
+    pub inferred_reg_ops: Vec<ExceptionRegMutation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_regs_sample: BTreeMap<String, u64>,
+}
+
+fn split_block_at_pc(func: &mut ZirFunction, target_pc: u64) -> Option<usize> {
+    if let Some(b) = func.blocks.iter().find(|b| b.start_address == target_pc) {
+        return Some(b.id);
+    }
+    let mut split_loc: Option<(usize, usize)> = None;
+    for (bid, block) in func.blocks.iter().enumerate() {
+        for (iidx, insn) in block.insns.iter().enumerate() {
+            if insn.address == target_pc && iidx > 0 {
+                split_loc = Some((bid, iidx));
+                break;
+            }
+        }
+        if split_loc.is_some() {
+            break;
+        }
+    }
+    let (bid, split_idx) = split_loc?;
+    let new_bid = func.blocks.len();
+    let tail_insns = func.blocks[bid].insns.split_off(split_idx);
+    let old_succs = std::mem::take(&mut func.blocks[bid].successors);
+    let last_addr = func.blocks[bid]
+        .insns
+        .last()
+        .map_or(target_pc, |i| i.address);
+    func.blocks[bid].insns.push(ZirInsn {
+        address: last_addr,
+        op: Op::Branch,
+        output: None,
+        inputs: vec![VarNode::constant(target_pc, 8)],
+        note: Some("exc_split_fallthrough".into()),
+    });
+    func.blocks[bid].successors = vec![new_bid];
+    func.blocks.push(ZirBlock {
+        id: new_bid,
+        start_address: target_pc,
+        insns: tail_insns,
+        predecessors: vec![bid],
+        successors: old_succs,
+    });
+    rebuild_predecessors(func);
+    Some(new_bid)
+}
+
+fn emit_reg_mutations(
+    insns: &mut Vec<ZirInsn>,
+    addr: u64,
+    ops: &[ExceptionRegMutation],
+    next_temp: &mut u64,
+) {
+    for m in ops {
+        match m {
+            ExceptionRegMutation::SetConst { reg, value } => {
+                insns.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(VarNode::reg(reg.clone(), 8)),
+                    inputs: vec![VarNode::constant(*value, 8)],
+                    note: Some("exc_ctx_set".into()),
+                });
+            }
+            ExceptionRegMutation::AddConst { reg, delta } => {
+                *next_temp += 1;
+                let tmp = VarNode::temp(*next_temp, 8);
+                let rnode = VarNode::reg(reg.clone(), 8);
+                insns.push(ZirInsn {
+                    address: addr,
+                    op: Op::Add,
+                    output: Some(tmp.clone()),
+                    inputs: vec![rnode.clone(), VarNode::constant(*delta, 8)],
+                    note: Some("exc_ctx_add".into()),
+                });
+                insns.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(rnode),
+                    inputs: vec![tmp],
+                    note: None,
+                });
+            }
+            ExceptionRegMutation::XorConst { reg, mask } => {
+                *next_temp += 1;
+                let tmp = VarNode::temp(*next_temp, 8);
+                let rnode = VarNode::reg(reg.clone(), 8);
+                insns.push(ZirInsn {
+                    address: addr,
+                    op: Op::Xor,
+                    output: Some(tmp.clone()),
+                    inputs: vec![rnode.clone(), VarNode::constant(*mask, 8)],
+                    note: Some("exc_ctx_xor".into()),
+                });
+                insns.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(rnode),
+                    inputs: vec![tmp],
+                    note: None,
+                });
+            }
+            ExceptionRegMutation::LinearMulAdd { reg, mul, add } => {
+                *next_temp += 1;
+                let tmp1 = VarNode::temp(*next_temp, 8);
+                *next_temp += 1;
+                let tmp2 = VarNode::temp(*next_temp, 8);
+                let rnode = VarNode::reg(reg.clone(), 8);
+                insns.push(ZirInsn {
+                    address: addr,
+                    op: Op::Mul,
+                    output: Some(tmp1.clone()),
+                    inputs: vec![rnode.clone(), VarNode::constant(*mul, 8)],
+                    note: Some("exc_ctx_mul".into()),
+                });
+                insns.push(ZirInsn {
+                    address: addr,
+                    op: Op::Add,
+                    output: Some(tmp2.clone()),
+                    inputs: vec![tmp1, VarNode::constant(*add, 8)],
+                    note: Some("exc_ctx_add".into()),
+                });
+                insns.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(rnode),
+                    inputs: vec![tmp2],
+                    note: None,
+                });
+            }
+        }
+    }
+}
+
+/// Lift runtime-observed hardware/OS exception edges (`ud2`, `int3`, `brk`, `udf`, null-deref, div-by-zero)
+/// into explicit ZIR CFG edges + register context mutations, and neutralize handler registration calls.
+pub fn lift_exception_edges_into_zir(
+    func: &mut ZirFunction,
+    edges: &[ExceptionCfgEdge],
+    arch: zeus_core::arch::Architecture,
+    handler_setup_returns: &BTreeMap<u64, u64>,
+) -> (usize, usize) {
+    if func.blocks.is_empty() {
+        return (0, 0);
+    }
+    if func.is_ssa {
+        lower_ssa_for_fusion(func);
+    }
+
+    // 1. Neutralize handler registration calls (e.g. sigaction/signal/AddVectoredExceptionHandler)
+    let ret_reg = arch_ret_reg_name(arch);
+    if !handler_setup_returns.is_empty() {
+        let mut const_loads: BTreeMap<SsaKey, u64> = BTreeMap::new();
+        for block in &func.blocks {
+            for insn in &block.insns {
+                if insn.op == Op::Load
+                    && let (Some(out), Some(addr)) = (&insn.output, insn.inputs.first())
+                    && addr.space == Space::Constant
+                {
+                    const_loads.insert(ssa_key(out), addr.offset);
+                } else if insn.op == Op::Copy
+                    && let (Some(out), Some(src)) = (&insn.output, insn.inputs.first())
+                {
+                    if src.space == Space::Constant {
+                        const_loads.insert(ssa_key(out), src.offset);
+                    } else if let Some(&v) = const_loads.get(&ssa_key(src)) {
+                        const_loads.insert(ssa_key(out), v);
+                    }
+                }
+            }
+        }
+        for block in &mut func.blocks {
+            for insn in &mut block.insns {
+                if matches!(insn.op, Op::Call | Op::CallInd)
+                    && let Some(tgt) = insn.inputs.first()
+                {
+                    let resolved = if tgt.space == Space::Constant {
+                        Some(tgt.offset)
+                    } else {
+                        const_loads.get(&ssa_key(tgt)).copied()
+                    };
+                    if let Some(addr) = resolved
+                        && let Some(&ret_val) = handler_setup_returns.get(&addr)
+                    {
+                        let out = insn
+                            .output
+                            .clone()
+                            .unwrap_or_else(|| VarNode::reg(ret_reg, 8));
+                        insn.op = Op::Copy;
+                        insn.output = Some(out);
+                        insn.inputs = vec![VarNode::constant(ret_val, 8)];
+                        insn.note = Some("exc_setup_neutralized".into());
+                    }
+                }
+            }
+        }
+    }
+
+    if edges.is_empty() {
+        return (0, 0);
+    }
+
+    let mut next_temp = 0x50_0000_u64;
+    for b in &func.blocks {
+        for i in &b.insns {
+            for n in i.inputs.iter().chain(i.output.iter()) {
+                if n.space == Space::Temp {
+                    next_temp = next_temp.max(n.offset.saturating_add(1));
+                }
+            }
+        }
+    }
+
+    // 2. Ensure every `resume_pc` has a dedicated block start_address
+    let mut addr_to_bid: BTreeMap<u64, usize> = BTreeMap::new();
+    for edge in edges {
+        if let Some(bid) = split_block_at_pc(func, edge.resume_pc) {
+            addr_to_bid.insert(edge.resume_pc, bid);
+        }
+    }
+    for b in &func.blocks {
+        addr_to_bid.entry(b.start_address).or_insert(b.id);
+    }
+
+    // 3. Group edges by `fault_pc`
+    let mut by_fault: BTreeMap<u64, Vec<&ExceptionCfgEdge>> = BTreeMap::new();
+    for edge in edges {
+        by_fault.entry(edge.fault_pc).or_default().push(edge);
+    }
+
+    let mut edges_lifted = 0usize;
+    let mut mutations_lifted = 0usize;
+
+    for (fault_pc, group) in by_fault {
+        // Deduplicate distinct `(resume_pc, inferred_reg_ops)` outcomes
+        let mut unique_outcomes: Vec<&ExceptionCfgEdge> = Vec::new();
+        for e in group {
+            if !unique_outcomes
+                .iter()
+                .any(|u| u.resume_pc == e.resume_pc && u.inferred_reg_ops == e.inferred_reg_ops)
+            {
+                unique_outcomes.push(e);
+            }
+        }
+
+        // Find the faulting instruction at `fault_pc`
+        let mut found_loc: Option<(usize, usize)> = None;
+        for (bid, block) in func.blocks.iter().enumerate() {
+            // Prefer explicit trap/faulting memory/div ops at `fault_pc`
+            if let Some(pos) = block.insns.iter().position(|i| {
+                i.address == fault_pc
+                    && matches!(
+                        i.op,
+                        Op::X86InvalidOpcode
+                            | Op::X86Breakpoint
+                            | Op::Load
+                            | Op::Store
+                            | Op::UDiv
+                            | Op::SDiv
+                    )
+            }) {
+                found_loc = Some((bid, pos));
+                break;
+            }
+            if let Some(pos) = block.insns.iter().position(|i| i.address == fault_pc) {
+                found_loc = Some((bid, pos));
+            }
+        }
+        let Some((bid, f_idx)) = found_loc else {
+            continue;
+        };
+
+        // Ensure all resume targets exist
+        if !unique_outcomes
+            .iter()
+            .all(|e| addr_to_bid.contains_key(&e.resume_pc))
+        {
+            continue;
+        }
+
+        func.blocks[bid].insns.truncate(f_idx);
+        if unique_outcomes.len() == 1 {
+            let edge = unique_outcomes[0];
+            let target_bid = addr_to_bid[&edge.resume_pc];
+            emit_reg_mutations(
+                &mut func.blocks[bid].insns,
+                fault_pc,
+                &edge.inferred_reg_ops,
+                &mut next_temp,
+            );
+            mutations_lifted += edge.inferred_reg_ops.len();
+            func.blocks[bid].insns.push(ZirInsn {
+                address: fault_pc,
+                op: Op::Branch,
+                output: None,
+                inputs: vec![VarNode::constant(edge.resume_pc, 8)],
+                note: Some(format!("exc_cfg_{}", edge.fault_kind)),
+            });
+            func.blocks[bid].successors = vec![target_bid];
+            edges_lifted += 1;
+        } else {
+            // Multi-target exception dispatch: find a discriminating pre-fault register
+            let disc_reg = unique_outcomes[0]
+                .pre_regs_sample
+                .keys()
+                .find(|r| {
+                    let vals: BTreeSet<u64> = unique_outcomes
+                        .iter()
+                        .filter_map(|e| e.pre_regs_sample.get(*r).copied())
+                        .collect();
+                    vals.len() == unique_outcomes.len()
+                })
+                .cloned();
+
+            if let Some(dreg) = disc_reg {
+                let mut cur_bid = bid;
+                let n = unique_outcomes.len();
+                for (idx, edge) in unique_outcomes.iter().enumerate() {
+                    let target_bid = addr_to_bid[&edge.resume_pc];
+                    if idx + 1 == n {
+                        emit_reg_mutations(
+                            &mut func.blocks[cur_bid].insns,
+                            fault_pc,
+                            &edge.inferred_reg_ops,
+                            &mut next_temp,
+                        );
+                        mutations_lifted += edge.inferred_reg_ops.len();
+                        func.blocks[cur_bid].insns.push(ZirInsn {
+                            address: fault_pc,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(edge.resume_pc, 8)],
+                            note: Some(format!("exc_cfg_default_{}", edge.fault_kind)),
+                        });
+                        func.blocks[cur_bid].successors = vec![target_bid];
+                        edges_lifted += 1;
+                    } else {
+                        let sample_val = edge.pre_regs_sample.get(&dreg).copied().unwrap_or(0);
+                        let arm_bid = func.blocks.len();
+                        let arm_addr = 0x7000_0000_u64 + (arm_bid as u64) * 0x10;
+                        let mut arm_insns = Vec::new();
+                        emit_reg_mutations(
+                            &mut arm_insns,
+                            fault_pc,
+                            &edge.inferred_reg_ops,
+                            &mut next_temp,
+                        );
+                        mutations_lifted += edge.inferred_reg_ops.len();
+                        arm_insns.push(ZirInsn {
+                            address: fault_pc,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(edge.resume_pc, 8)],
+                            note: Some(format!("exc_cfg_arm_{}", edge.fault_kind)),
+                        });
+                        func.blocks.push(ZirBlock {
+                            id: arm_bid,
+                            start_address: arm_addr,
+                            insns: arm_insns,
+                            predecessors: vec![cur_bid],
+                            successors: vec![target_bid],
+                        });
+
+                        let next_chk_bid = func.blocks.len();
+                        let next_chk_addr = 0x7000_0000_u64 + (next_chk_bid as u64) * 0x10;
+                        func.blocks.push(ZirBlock {
+                            id: next_chk_bid,
+                            start_address: next_chk_addr,
+                            insns: Vec::new(),
+                            predecessors: vec![cur_bid],
+                            successors: Vec::new(),
+                        });
+
+                        next_temp += 1;
+                        let cmp_t = VarNode::temp(next_temp, 1);
+                        func.blocks[cur_bid].insns.push(ZirInsn {
+                            address: fault_pc,
+                            op: Op::Eq,
+                            output: Some(cmp_t.clone()),
+                            inputs: vec![
+                                VarNode::reg(dreg.clone(), 8),
+                                VarNode::constant(sample_val, 8),
+                            ],
+                            note: None,
+                        });
+                        func.blocks[cur_bid].insns.push(ZirInsn {
+                            address: fault_pc,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cmp_t, VarNode::constant(arm_addr, 8)],
+                            note: Some("exc_cfg_dispatch".into()),
+                        });
+                        func.blocks[cur_bid].successors = vec![next_chk_bid, arm_bid];
+                        edges_lifted += 1;
+                        cur_bid = next_chk_bid;
+                    }
+                }
+            } else {
+                let edge = unique_outcomes[0];
+                let target_bid = addr_to_bid[&edge.resume_pc];
+                emit_reg_mutations(
+                    &mut func.blocks[bid].insns,
+                    fault_pc,
+                    &edge.inferred_reg_ops,
+                    &mut next_temp,
+                );
+                mutations_lifted += edge.inferred_reg_ops.len();
+                func.blocks[bid].insns.push(ZirInsn {
+                    address: fault_pc,
+                    op: Op::Branch,
+                    output: None,
+                    inputs: vec![VarNode::constant(edge.resume_pc, 8)],
+                    note: Some(format!("exc_cfg_{}", edge.fault_kind)),
+                });
+                func.blocks[bid].successors = vec![target_bid];
+                edges_lifted += 1;
+            }
+        }
+    }
+
+    rebuild_predecessors(func);
+    compact_unreachable_blocks(func);
+    (edges_lifted, mutations_lifted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5255,5 +6101,94 @@ mod tests {
         assert_eq!(func.blocks[0].insns[0].inputs[0].offset, 99);
         assert_eq!(func.blocks[0].insns[1].op, Op::Nop);
         assert_eq!(func.blocks[0].insns[2].op, Op::Branch);
+    }
+
+    #[test]
+    fn eliminates_mutated_handler_junk_and_dead_stack_stores() {
+        let x0 = VarNode::reg("x0", 8);
+        let sp = VarNode::reg("sp", 8);
+        let t1 = VarNode::temp(1, 8);
+        let t2 = VarNode::temp(2, 8);
+        let t3 = VarNode::temp(3, 8);
+        let dead_slot = VarNode::stack(-0x20, 8);
+        let mut func = ZirFunction {
+            name: "mutated_handler".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Sub,
+                        output: Some(sp.clone()),
+                        inputs: vec![sp.clone(), VarNode::constant(16, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1004,
+                        op: Op::Add,
+                        output: Some(sp.clone()),
+                        inputs: vec![sp, VarNode::constant(16, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1008,
+                        op: Op::Store,
+                        output: None,
+                        inputs: vec![dead_slot, VarNode::constant(0xdead, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x100c,
+                        op: Op::Xor,
+                        output: Some(t1.clone()),
+                        inputs: vec![x0.clone(), VarNode::constant(0x5A, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1010,
+                        op: Op::Xor,
+                        output: Some(t2.clone()),
+                        inputs: vec![t1, VarNode::constant(0x5A, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1014,
+                        op: Op::Add,
+                        output: Some(t3.clone()),
+                        inputs: vec![t2, VarNode::constant(7, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1018,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![t3],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+        to_ssa(&mut func);
+        let mut direct = func.clone();
+        let direct_elim = eliminate_mutated_handler_junk(&mut direct);
+        assert!(
+            direct_elim >= 3,
+            "direct_elim={direct_elim}, direct={direct:?}"
+        );
+        let report = deobfuscate_function(&mut func, &DeobfConfig::default(), None);
+        assert_eq!(report.insns_after, 2, "{report:?}");
+        assert!(
+            func.blocks[0]
+                .insns
+                .iter()
+                .all(|i| i.op != Op::Store && i.op != Op::Xor),
+            "expected dead store and self-canceling XORs eliminated: {func:?}"
+        );
     }
 }

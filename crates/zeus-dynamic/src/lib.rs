@@ -3,6 +3,7 @@
 pub mod devirt;
 pub mod dump_session;
 pub mod emu;
+pub mod exception_cfg;
 pub mod gdb_rsp;
 pub mod hvf;
 pub mod hypervisor;
@@ -19,8 +20,9 @@ pub mod ttd;
 pub mod unpack;
 
 pub use devirt::{
-    DevirtResult, EquivalenceCheck, VmStructureReport, devirtualize_from_traces,
-    devirtualize_from_traces_verified, explore_and_devirtualize,
+    DevirtResult, EquivalenceCheck, VmLayerReport, VmStructureReport, devirtualize_from_traces,
+    devirtualize_from_traces_layered, devirtualize_from_traces_verified, explore_and_devirtualize,
+    explore_and_devirtualize_layered,
 };
 pub use dump_session::DumpDebugSession;
 pub use emu::{
@@ -30,6 +32,7 @@ pub use emu::{
     emulate_workspace_function, emulate_workspace_function_with_setup, lift_analysis_function,
     load_windows_dependencies, load_windows_dependencies_with_search, load_windows_modules,
 };
+pub use exception_cfg::{ExceptionCfgResult, lift_exception_driven_cfg};
 pub use gdb_rsp::{
     GdbRspClient, RegisterDesc, StackFrame, StopReply, decode_g_packet, eval_watch_expr,
     parse_target_xml_registers, unwind_backtrace,
@@ -81,7 +84,8 @@ pub use ttd::{
     reconstruct_etmv4_trace_with_analysis, reconstruct_pt_trace,
 };
 pub use unpack::{
-    MemoryTimelineSnapshot, UnpackConfig, UnpackResult, WxTransition, unpack_binary_via_emu,
+    AntiTamperDetection, MemoryTimelineSnapshot, UnpackConfig, UnpackResult, WxTransition,
+    unpack_binary_via_emu,
 };
 
 use serde::{Deserialize, Serialize};

@@ -8,9 +8,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Workspace Crates](https://img.shields.io/badge/workspace-16%20crates-2ea44f.svg)](Cargo.toml)
 [![MCP Server](https://img.shields.io/badge/MCP%20tools-38%20agent--ready-6f42c1.svg)](docs/wiki/MCP-and-AI-Agents.md)
-[![Host Suites](https://img.shields.io/badge/verified%20suites-52%20%2F%2052-brightgreen.svg)](docs/N4_COMPARISON.md)
+[![Host Suites](https://img.shields.io/badge/verified%20suites-56%20%2F%2056-brightgreen.svg)](docs/N5_COMPARISON.md)
 
-[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N4 Benchmarks](docs/N4_COMPARISON.md)
+[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N5 Benchmarks](docs/N5_COMPARISON.md)
 
 </div>
 
@@ -88,7 +88,7 @@ Launch `zeus` and drop any native binary, `dyld_shared_cache`, firmware dump, AP
 | **Static & Typed SSA Decompiler** | Parallel + on-demand decoding (`redb` working set), Value + Memory SSA, HIR typed expressions, inter-procedural arity & range inference, C++ RTTI/vtable dispatch, WARP v2 & FLIRT `.pat`, offline `.pdb`/`.dSYM`/`.debug`, **YARA-X**, structural **BinDiff** | [Architecture](docs/wiki/Architecture.md) |
 | **Apple Swift 5/6, ObjC & DSC** | `__swift5_types`/`_fieldmd`/`_protos`/`_proto`/`_assocty`/`_async`, `*WP`/`*WV`/`*Ma`/`*Tu`/`TY0_`/`TQ0_` recovery, VWT & witness-table call/tail resolution, `x20`/`x21`/`x22` ABI, `fold_arc` toggle, global/stack/`__block` reconstruction, **bounded streaming cross-image DSC `redb` graph (`191.73 MiB` RSS for 10 frameworks / `604,872` edges)** | [Apple Swift, ObjC & DSC](docs/wiki/Apple-Swift-ObjC-and-DSC.md) |
 | **Multi-ISA & SLEIGH Engine** | Native decoders & ZIR lifters for **x86/x64** (AVX-512/FMA), **ARM64/`arm64e`/SVE**, **ARM/Thumb-2** (`$a`/`$t`/`$d` + `blx`), **RISC-V 32/64 + RVV 1.0**, **PPC32/PPC64 VSX/AltiVec**, **MIPS32/64**, **AVR**, **eBPF**, **SH4/TriCore/Xtensa**, **Wasm 2.0** (all 236 `0xFD` SIMD128 + `"linking"`), plus `#![forbid(unsafe_code)]` `.slaspec` compiler & `.zsla` v2 bitmask decision tree (`1.180 ms` warm) | [Architectures & SLEIGH](docs/wiki/Architectures-and-SLEIGH.md) |
-| **Deobfuscation, VM & Debugging** | Algebraic + truth-table **MBA**, optional **Z3 SMT** bitvector proofs, **OLLVM** CFF/BCF unflattening, **VM devirtualizer**, **W^X unpacker** + clean Mach-O/ELF/PE rebuilder, **ZIR VM**, forward taint, **TTD** (Intel PT, `perf.data`, CoreSight ETMv4, probe rings), **`zeus-stub`** GDB RSP, Windows `.dmp`/`PAGEDU64` kernel dumps, Apple Hypervisor (`EL2`) | [Deobfuscation & Debugging](docs/wiki/Deobfuscation-Dynamic-and-Debugging.md) |
+| **Deobfuscation, VM & Debugging** | Multi-var (9–16) **MBA**, **GF(2) ANF**, **S-box** reduction & bounded **CEGIS**, optional **Z3 SMT** proofs, **OLLVM** CFF/BCF unflattening, multi-layer nested & rolling-key **VM devirtualizer**, **exception-driven CFG** (`lift_exceptions`), **shadow-clean-read** anti-tamper defeat & **W^X unpacker** + PE64 (`.idata2`/`.pdata2`/RIP IAT), ELF & Mach-O rebuilder, **ZIR VM**, forward taint, **TTD** (Intel PT, `perf.data`, CoreSight ETMv4, probe rings), **`zeus-stub`** GDB RSP, Windows `.dmp`/`PAGEDU64` kernel dumps, Apple Hypervisor (`EL2`) | [Deobfuscation & Debugging](docs/wiki/Deobfuscation-Dynamic-and-Debugging.md) |
 | **Android, .NET/NativeAOT & IL2CPP** | `#![forbid(unsafe_code)]` fuzz-hardened **Android** multi-DEX/AXML/ARSC + `@kotlin.Metadata` + coroutine/`String`-`switch`/R8 recovery + JNI `RegisterNatives`; modern **C#** (`async`/`await`, `yield`, LINQ closures, `using`/`foreach`/`lock`, `switch` expr, `record`s) + **.NET NativeAOT** (`RTR\0`/`DehydratedData`/`MethodTable`) & R2R; hardened **Unity IL2CPP** (stripped headers, `.init_array` ZIR probing, Wasm/IPC decryptors); plus **Binwalk++** recursive firmware extraction | [Managed, Mobile & Firmware](docs/wiki/Managed-Mobile-and-Firmware.md) |
 | **Plugins, Collab & Proof Chains** | Sandboxed **Rhai**, **Wasm (`wasmi`)**, and **IPC JSON-RPC** (`sdk/python`, `sdk/rust`) plugins; CRDT `.zeuslog` Git 3-way merges + **`zeus-sync`** server; closed-loop `zeus_verify` hypotheses + **ECDSA P-256** evidence chains | [Plugins, Collab & Verify](docs/wiki/Plugins-Collaboration-and-Verification.md) |
 
@@ -134,9 +134,9 @@ YRX_REGENERATE_MODULES_RS=false cargo build --release -p zeus \
 
 ## Verification & Engineering Reports
 
-Hand of Zeus is continuously verified across **52 host end-to-end verification suites** (`benchmarks/`) against real Clang, Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, and the live macOS `dyld_shared_cache`:
+Hand of Zeus is continuously verified across **56 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, and the live macOS `dyld_shared_cache`:
 
-- Latest Milestone: **[Phase N4 Evaluation (Wild Android/Kotlin/R8, Modern .NET/NativeAOT & Hardened IL2CPP)](docs/N4_COMPARISON.md)** — `52 / 52` host suites passing, `148.0 MiB` build / `22.8 MiB` reopen Peak RSS on combined NativeAOT + APK gauntlet.
+- Latest Milestone: **[Phase N5 Evaluation (Commercial-Protector Adversarial Deobfuscation & Complete Rebuilder)](docs/N5_COMPARISON.md)** — `56 / 56` host suites passing (`max_expr_ms=3ms < 2000ms` on 9–16 var nonlinear MBA/S-box, `17.4 MiB < 512 MiB` Peak RSS on combined Win64 PE64 + Mach-O arm64 rebuilder gauntlet).
 - Full Milestone History:
-  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md)
+  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md)
 - Dependencies & Attribution: [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) (`MIT`)

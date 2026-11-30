@@ -9,9 +9,13 @@ use crate::patch_export::{update_macho_code_signature, update_pe_checksum};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zeus_core::{
-    arch::{Endian, Layout},
+    arch::{Architecture, Endian, Layout},
     sha256_hex,
 };
+
+fn default_true_opt() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RecoveredImport {
@@ -24,12 +28,36 @@ pub struct RecoveredImport {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RebuildOptions {
+    #[serde(default = "default_true_opt")]
+    pub relocate_iat: bool,
+    #[serde(default = "default_true_opt")]
+    pub rebuild_pdata: bool,
+    #[serde(default)]
+    pub recovered_functions: Vec<(u64, u64)>,
+}
+
+impl Default for RebuildOptions {
+    fn default() -> Self {
+        Self {
+            relocate_iat: true,
+            rebuild_pdata: true,
+            recovered_functions: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RebuildReport {
     pub format: String,
     pub oep: u64,
     pub bytes_patched: usize,
     pub section_appended: bool,
     pub imports_rebuilt: usize,
+    #[serde(default)]
+    pub iat_relocs_rewritten: usize,
+    #[serde(default)]
+    pub pdata_entries_rebuilt: usize,
     pub checksum_updated: bool,
     pub signature_updated: bool,
     pub sha256: String,
@@ -42,22 +70,268 @@ pub fn rebuild_unpacked_binary(
     oep: u64,
     imports: &[RecoveredImport],
 ) -> Result<(Vec<u8>, RebuildReport), String> {
-    let slice_bytes = original.get(layout.slice.clone()).unwrap_or(original);
+    rebuild_unpacked_binary_with_options(
+        original,
+        layout,
+        memory_overlay,
+        oep,
+        imports,
+        &RebuildOptions::default(),
+    )
+}
+
+pub fn rebuild_unpacked_binary_with_options(
+    original: &[u8],
+    layout: &Layout,
+    memory_overlay: &BTreeMap<u64, u8>,
+    oep: u64,
+    imports: &[RecoveredImport],
+    options: &RebuildOptions,
+) -> Result<(Vec<u8>, RebuildReport), String> {
+    let slice_bytes = if layout.slice.is_empty() {
+        original
+    } else {
+        original.get(layout.slice.clone()).unwrap_or(original)
+    };
     match layout.format {
         "ELF" if layout.bits == 64 => {
-            rebuild_elf64(slice_bytes, layout, memory_overlay, oep, imports)
+            rebuild_elf64(slice_bytes, layout, memory_overlay, oep, imports, options)
         }
         "PE" if layout.bits == 64 => {
-            rebuild_pe64(slice_bytes, layout, memory_overlay, oep, imports)
+            rebuild_pe64(slice_bytes, layout, memory_overlay, oep, imports, options)
         }
         "Mach-O" if layout.bits == 64 => {
-            rebuild_macho64(slice_bytes, layout, memory_overlay, oep, imports)
+            rebuild_macho64(slice_bytes, layout, memory_overlay, oep, imports, options)
         }
         other => Err(format!(
             "Binary rebuild currently supports 64-bit ELF, PE, and Mach-O (got {other} {}-bit).",
             layout.bits
         )),
     }
+}
+
+fn build_got_slot_map(
+    imports: &[RecoveredImport],
+    got_map: &BTreeMap<u64, String>,
+) -> BTreeMap<u64, u64> {
+    let mut sym_to_got: BTreeMap<String, u64> = BTreeMap::new();
+    for (&slot, sym) in got_map {
+        sym_to_got.entry(sym.clone()).or_insert(slot);
+        if let Some(stripped) = sym.strip_prefix('_') {
+            sym_to_got.entry(stripped.to_string()).or_insert(slot);
+        }
+    }
+    let mut map = BTreeMap::new();
+    for imp in imports {
+        if imp.slot_va == 0 {
+            continue;
+        }
+        if let Some(tv) = imp.thunk_va
+            && tv != 0
+            && tv != imp.slot_va
+        {
+            map.insert(imp.slot_va, tv);
+            continue;
+        }
+        let clean_sym = imp.symbol.strip_prefix('_').unwrap_or(&imp.symbol);
+        if let Some(&target_got) = sym_to_got
+            .get(&imp.symbol)
+            .or_else(|| sym_to_got.get(clean_sym))
+            && target_got != imp.slot_va
+        {
+            map.insert(imp.slot_va, target_got);
+        }
+    }
+    map
+}
+
+fn rewrite_x86_64_rip_iat_slots(
+    buf: &mut [u8],
+    file_off: usize,
+    len: usize,
+    base_va: u64,
+    va_bias: i128,
+    slot_map: &BTreeMap<u64, u64>,
+) -> usize {
+    if slot_map.is_empty() || file_off.checked_add(len).is_none_or(|e| e > buf.len()) {
+        return 0;
+    }
+    let mut rewritten = 0usize;
+    let mut i = 0usize;
+    while i + 6 <= len {
+        let abs = file_off + i;
+        let (op_len, disp_rel) = if buf[abs] == 0xFF && matches!(buf[abs + 1], 0x15 | 0x25) {
+            (6usize, 2usize)
+        } else if i + 7 <= len
+            && matches!(buf[abs], 0x48 | 0x4C)
+            && matches!(buf[abs + 1], 0x8B | 0x8D)
+            && (buf[abs + 2] & 0xC7) == 0x05
+        {
+            (7usize, 3usize)
+        } else {
+            i += 1;
+            continue;
+        };
+        if i + op_len > len {
+            break;
+        }
+        let disp_abs = abs + disp_rel;
+        let Ok(d_bytes): Result<[u8; 4], _> = buf[disp_abs..disp_abs + 4].try_into() else {
+            break;
+        };
+        let disp32 = i32::from_le_bytes(d_bytes);
+        let new_insn_end = base_va.wrapping_add((i + op_len) as u64);
+        let old_insn_end = (i128::from(new_insn_end).wrapping_add(va_bias)) as u64;
+        let old_target = old_insn_end.wrapping_add(disp32 as i64 as u64);
+        if let Some(&new_slot_va) = slot_map.get(&old_target) {
+            let new_delta = i128::from(new_slot_va) - i128::from(new_insn_end);
+            if let Ok(new_disp) = i32::try_from(new_delta) {
+                buf[disp_abs..disp_abs + 4].copy_from_slice(&new_disp.to_le_bytes());
+                rewritten += 1;
+                i += op_len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    rewritten
+}
+
+fn rewrite_arm64_adrp_got_slots(
+    buf: &mut [u8],
+    file_off: usize,
+    len: usize,
+    base_va: u64,
+    va_bias: i128,
+    slot_map: &BTreeMap<u64, u64>,
+) -> usize {
+    if slot_map.is_empty() || len < 8 || file_off.checked_add(len).is_none_or(|e| e > buf.len()) {
+        return 0;
+    }
+    let mut rewritten = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let abs = file_off + i;
+        let Some(w1) = read_u32(buf, abs, Endian::Little) else {
+            break;
+        };
+        if (w1 & 0x9F00_0000) != 0x9000_0000 {
+            i += 4;
+            continue;
+        }
+        let rd = w1 & 0x1F;
+        if rd == 31 {
+            i += 4;
+            continue;
+        }
+        let immlo = i64::from((w1 >> 29) & 0x3);
+        let immhi = i64::from((w1 >> 5) & 0x7_FFFF);
+        let imm21 = (immhi << 2) | immlo;
+        let sext_pages = (imm21 << 43) >> 43;
+        let pc_new = base_va.wrapping_add(i as u64);
+        let pc_old = (i128::from(pc_new).wrapping_add(va_bias)) as u64;
+        let old_page = (pc_old & !0xFFF).wrapping_add((sext_pages << 12) as u64);
+
+        let mut matched_pair = false;
+        for step in 1usize..=4 {
+            let j = i + step * 4;
+            if j + 4 > len {
+                break;
+            }
+            let Some(w2) = read_u32(buf, file_off + j, Endian::Little) else {
+                break;
+            };
+            let is_ldr64 = (w2 & 0xFFC0_0000) == 0xF940_0000;
+            let is_add64 = (w2 & 0xFFC0_0000) == 0x9100_0000;
+            if !(is_ldr64 || is_add64) {
+                continue;
+            }
+            let rn = (w2 >> 5) & 0x1F;
+            if rn != rd {
+                continue;
+            }
+            let imm12 = u64::from((w2 >> 10) & 0xFFF);
+            let page_off = if is_ldr64 { imm12 * 8 } else { imm12 };
+            let old_target = old_page.wrapping_add(page_off);
+            if let Some(&new_va) = slot_map.get(&old_target) {
+                let delta_pages = (i128::from(new_va & !0xFFF) - i128::from(pc_new & !0xFFF)) >> 12;
+                if (-1_048_576..=1_048_575).contains(&delta_pages)
+                    && (!is_ldr64 || (new_va & 7) == 0)
+                {
+                    let u21 = (delta_pages as i64 as u64) & 0x1F_FFFF;
+                    let new_immlo = ((u21 & 0x3) as u32) << 29;
+                    let new_immhi = (((u21 >> 2) & 0x7_FFFF) as u32) << 5;
+                    let new_w1 = (w1 & 0x9F00_001F) | new_immlo | new_immhi;
+
+                    let new_page_off = new_va & 0xFFF;
+                    let new_imm12 = if is_ldr64 {
+                        (new_page_off >> 3) as u32
+                    } else {
+                        new_page_off as u32
+                    };
+                    let new_w2 = (w2 & 0xFFC0_03FF) | ((new_imm12 & 0xFFF) << 10);
+                    write_u32(buf, abs, new_w1, Endian::Little);
+                    write_u32(buf, file_off + j, new_w2, Endian::Little);
+                    rewritten += 1;
+                    matched_pair = true;
+                    i = j + 4;
+                    break;
+                }
+            }
+        }
+        if !matched_pair {
+            i += 4;
+        }
+    }
+    rewritten
+}
+
+fn collect_x86_64_e8_targets(code: &[u8], base_va: u64, min_va: u64, max_va: u64) -> Vec<u64> {
+    let mut targets = Vec::new();
+    let mut i = 0usize;
+    while i + 5 <= code.len() {
+        if code[i] == 0xE8 {
+            if let Ok(b) = code[i + 1..i + 5].try_into() {
+                let disp = i32::from_le_bytes(b);
+                let target = base_va
+                    .wrapping_add((i + 5) as u64)
+                    .wrapping_add(disp as i64 as u64);
+                if target >= min_va && target < max_va {
+                    targets.push(target);
+                }
+            }
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+    targets
+}
+
+fn pe_rva_to_file_off(
+    buf: &[u8],
+    sec_table_off: usize,
+    section_count: usize,
+    rva: u32,
+) -> Option<usize> {
+    for i in 0..section_count {
+        let sh = sec_table_off + i * 40;
+        if sh + 40 > buf.len() {
+            break;
+        }
+        let sec_va = read_u32(buf, sh + 12, Endian::Little)?;
+        let sec_vsize = read_u32(buf, sh + 8, Endian::Little).unwrap_or(0);
+        let sec_raw_size = read_u32(buf, sh + 16, Endian::Little).unwrap_or(0);
+        let sec_raw_ptr = read_u32(buf, sh + 20, Endian::Little)?;
+        let span = sec_vsize.max(sec_raw_size);
+        if rva >= sec_va && rva < sec_va.saturating_add(span) {
+            let delta = (rva - sec_va) as usize;
+            if delta < sec_raw_size as usize {
+                return Some(sec_raw_ptr as usize + delta);
+            }
+        }
+    }
+    None
 }
 
 fn read_u16(buf: &[u8], off: usize, endian: Endian) -> Option<u16> {
@@ -203,6 +477,7 @@ fn rebuild_elf64(
     memory_overlay: &BTreeMap<u64, u8>,
     oep: u64,
     imports: &[RecoveredImport],
+    options: &RebuildOptions,
 ) -> Result<(Vec<u8>, RebuildReport), String> {
     if original.len() < 64 || !original.starts_with(b"\x7fELF") || original[4] != 2 {
         return Err("Invalid 64-bit ELF header.".into());
@@ -277,6 +552,7 @@ fn rebuild_elf64(
     // If unmapped bytes exist (e.g. heap/anon unpacked code) or OEP isn't file-backed in PT_LOAD,
     // append a clean page-aligned PT_LOAD and relocate the phdr table to EOF.
     let mut section_appended = false;
+    let mut unpack_region: Option<(usize, usize, u64, i128)> = None;
     let needs_extra_load = !unmapped.is_empty() || !oep_in_pt_load;
     if needs_extra_load
         && let Some((min_va, max_va, unpack_bytes)) = select_unpack_cluster(&unmapped, oep)
@@ -295,6 +571,7 @@ fn rebuild_elf64(
                     bytes_patched += 1;
                 }
             }
+            unpack_region = Some((page_off, payload_len, page_va, 0));
 
             // Relocate program headers to EOF + append 1 PT_LOAD
             let new_phoff = out.len().next_multiple_of(8);
@@ -317,6 +594,35 @@ fn rebuild_elf64(
                 write_u64(&mut out, 32, new_phoff as u64, endian);
                 write_u16(&mut out, 56, (e_phnum + 1) as u16, endian);
                 section_appended = true;
+            }
+        }
+    }
+
+    // Optional GOT / IAT relocation rewriting inside unpacked & OEP executable PT_LOAD regions
+    let mut iat_relocs_rewritten = 0usize;
+    if options.relocate_iat {
+        let slot_map = build_got_slot_map(imports, &layout.elf_got_imports);
+        if !slot_map.is_empty() {
+            let rewrite_span =
+                |buf: &mut [u8], foff: usize, len: usize, va: u64, bias: i128| match layout
+                    .architecture
+                {
+                    Architecture::X86_64 => {
+                        rewrite_x86_64_rip_iat_slots(buf, foff, len, va, bias, &slot_map)
+                    }
+                    Architecture::Arm64 => {
+                        rewrite_arm64_adrp_got_slots(buf, foff, len, va, bias, &slot_map)
+                    }
+                    _ => 0,
+                };
+            if let Some((foff, len, va, bias)) = unpack_region {
+                iat_relocs_rewritten += rewrite_span(&mut out, foff, len, va, bias);
+            }
+            for &(_, _, _, p_off, p_vaddr, p_filesz, _) in &pt_loads {
+                if p_filesz > 0 && oep >= p_vaddr && oep < p_vaddr.saturating_add(p_filesz) {
+                    iat_relocs_rewritten +=
+                        rewrite_span(&mut out, p_off as usize, p_filesz as usize, p_vaddr, 0);
+                }
             }
         }
     }
@@ -355,6 +661,8 @@ fn rebuild_elf64(
             bytes_patched,
             section_appended,
             imports_rebuilt: imports.len(),
+            iat_relocs_rewritten,
+            pdata_entries_rebuilt: 0,
             checksum_updated: false,
             signature_updated: false,
             sha256,
@@ -372,6 +680,7 @@ fn rebuild_pe64(
     memory_overlay: &BTreeMap<u64, u8>,
     oep: u64,
     imports: &[RecoveredImport],
+    options: &RebuildOptions,
 ) -> Result<(Vec<u8>, RebuildReport), String> {
     if original.len() < 0x100 || !original.starts_with(b"MZ") {
         return Err("Invalid PE header.".into());
@@ -430,6 +739,7 @@ fn rebuild_pe64(
     let mut next_rva = (max_end_rva as usize).next_multiple_of(sec_align);
     let mut cur_sec_count = section_count;
     let mut final_oep_rva = oep_rva;
+    let mut unpack_region: Option<(usize, usize, u64, i128, usize, usize)> = None;
 
     // Append `.unpack` section if there are unmapped overlay bytes (e.g. VirtualAlloc buffer)
     if let Some((min_va, max_va, unpack_bytes)) = select_unpack_cluster(&unmapped, oep) {
@@ -456,6 +766,16 @@ fn rebuild_pe64(
             if oep >= page_va && oep <= max_va {
                 final_oep_rva = (target_rva as u64) + (oep - page_va);
             }
+            let unpack_base_va = image_base.saturating_add(target_rva as u64);
+            let va_bias = i128::from(page_va) - i128::from(unpack_base_va);
+            unpack_region = Some((
+                raw_off,
+                payload_len,
+                unpack_base_va,
+                va_bias,
+                target_rva,
+                ((min_va - page_va) as usize + span),
+            ));
             let sh = sec_table_off + cur_sec_count * 40;
             out[sh..sh + 8].copy_from_slice(b".unpack\0");
             write_u32(&mut out, sh + 8, payload_len as u32, Endian::Little);
@@ -471,6 +791,7 @@ fn rebuild_pe64(
 
     // Reconstruct PE Import Directory (`.idata2`) if `imports` non-empty and header has room
     let mut imports_rebuilt = 0usize;
+    let mut old_slot_to_new_iat: BTreeMap<u64, u64> = BTreeMap::new();
     if !imports.is_empty() && sec_table_off + (cur_sec_count + 1) * 40 <= size_of_headers {
         let mut by_dll: BTreeMap<String, Vec<&RecoveredImport>> = BTreeMap::new();
         for imp in imports {
@@ -520,6 +841,20 @@ fn rebuild_pe64(
                     u64::from(ibn_rva),
                     Endian::Little,
                 );
+                if imp.slot_va != 0 {
+                    let new_iat_va = image_base
+                        .saturating_add(u64::from(iat_rva))
+                        .saturating_add((j as u64) * 8);
+                    old_slot_to_new_iat.insert(imp.slot_va, new_iat_va);
+                }
+                if let Some(tv) = imp.thunk_va
+                    && tv != 0
+                {
+                    let new_iat_va = image_base
+                        .saturating_add(u64::from(iat_rva))
+                        .saturating_add((j as u64) * 8);
+                    old_slot_to_new_iat.insert(tv, new_iat_va);
+                }
                 imports_rebuilt += 1;
             }
 
@@ -560,6 +895,179 @@ fn rebuild_pe64(
         }
     }
 
+    // Rewrite x86-64 RIP-relative IAT accesses (`call/jmp/mov/lea [rip+disp32]`) to point at `.idata2`
+    let mut iat_relocs_rewritten = 0usize;
+    if options.relocate_iat && !old_slot_to_new_iat.is_empty() {
+        if let Some((raw_off, len, base_va, va_bias, _, _)) = unpack_region {
+            iat_relocs_rewritten += rewrite_x86_64_rip_iat_slots(
+                &mut out,
+                raw_off,
+                len,
+                base_va,
+                va_bias,
+                &old_slot_to_new_iat,
+            );
+        }
+        for i in 0..section_count {
+            let sh = sec_table_off + i * 40;
+            if sh + 40 > out.len() {
+                break;
+            }
+            let rva = u64::from(read_u32(&out, sh + 12, Endian::Little).unwrap_or(0));
+            let vsize = u64::from(read_u32(&out, sh + 8, Endian::Little).unwrap_or(0));
+            let raw_size = read_u32(&out, sh + 16, Endian::Little).unwrap_or(0) as usize;
+            let raw_ptr = read_u32(&out, sh + 20, Endian::Little).unwrap_or(0) as usize;
+            let span = vsize.max(raw_size as u64);
+            if raw_size > 0 && oep_rva >= rva && oep_rva < rva + span {
+                iat_relocs_rewritten += rewrite_x86_64_rip_iat_slots(
+                    &mut out,
+                    raw_ptr,
+                    raw_size,
+                    image_base.saturating_add(rva),
+                    0,
+                    &old_slot_to_new_iat,
+                );
+            }
+        }
+    }
+
+    // Rebuild Win64 `.pdata2` (`RUNTIME_FUNCTION` + minimal 4-byte-aligned `UNWIND_INFO`)
+    let mut pdata_entries_rebuilt = 0usize;
+    if options.rebuild_pdata && sec_table_off + (cur_sec_count + 1) * 40 <= size_of_headers {
+        let mut rf_map: BTreeMap<u32, (u32, Option<u32>)> = BTreeMap::new();
+        let num_dirs = read_u32(&out, opt_off + 108, Endian::Little).unwrap_or(0);
+        if num_dirs >= 4 && opt_off + 112 + 32 <= out.len() {
+            let ex_rva = read_u32(&out, opt_off + 112 + 24, Endian::Little).unwrap_or(0);
+            let ex_size = read_u32(&out, opt_off + 112 + 28, Endian::Little).unwrap_or(0);
+            if ex_rva != 0
+                && ex_size >= 12
+                && let Some(ex_off) = pe_rva_to_file_off(&out, sec_table_off, section_count, ex_rva)
+            {
+                let count = ((ex_size as usize) / 12).min(4096);
+                for k in 0..count {
+                    let row = ex_off + k * 12;
+                    if row + 12 > out.len() {
+                        break;
+                    }
+                    let b = read_u32(&out, row, Endian::Little).unwrap_or(0);
+                    let e = read_u32(&out, row + 4, Endian::Little).unwrap_or(0);
+                    let u = read_u32(&out, row + 8, Endian::Little).unwrap_or(0);
+                    if b > 0 && e > b && u > 0 {
+                        rf_map.insert(b, (e, Some(u)));
+                    }
+                }
+            }
+        }
+
+        // Collect recovered unpacked function candidates
+        let mut new_cands: Vec<(u32, Option<u32>)> = Vec::new();
+        let oep32 = u32::try_from(final_oep_rva).unwrap_or(0);
+        if oep32 > 0 {
+            new_cands.push((oep32, None));
+        }
+        let bias_delta = unpack_region.map(|(_, _, _, b, _, _)| b).unwrap_or(0);
+        for &(s_va, e_va) in &options.recovered_functions {
+            let adj_s = (i128::from(s_va) - bias_delta) as u64;
+            let adj_e = (i128::from(e_va) - bias_delta) as u64;
+            if let Ok(sr) = u32::try_from(adj_s.saturating_sub(image_base))
+                && sr > 0
+            {
+                let er = u32::try_from(adj_e.saturating_sub(image_base))
+                    .ok()
+                    .filter(|&x| x > sr);
+                new_cands.push((sr, er));
+            }
+        }
+        if let Some((raw_off, _, base_va, _, target_rva, actual_span)) = unpack_region
+            && raw_off + actual_span <= out.len()
+        {
+            let unpack_max_va = base_va.saturating_add(actual_span as u64);
+            for t_va in collect_x86_64_e8_targets(
+                &out[raw_off..raw_off + actual_span],
+                base_va,
+                base_va,
+                unpack_max_va,
+            ) {
+                if let Ok(r) = u32::try_from(t_va.saturating_sub(image_base))
+                    && r >= target_rva as u32
+                {
+                    new_cands.push((r, None));
+                }
+            }
+        }
+
+        let mut added_starts = Vec::new();
+        for (sr, er_opt) in new_cands {
+            if let std::collections::btree_map::Entry::Vacant(e) = rf_map.entry(sr) {
+                e.insert((er_opt.unwrap_or(0), None));
+                added_starts.push(sr);
+            }
+        }
+
+        if !added_starts.is_empty() && !rf_map.is_empty() {
+            let pdata2_rva = next_rva as u32;
+            let entries: Vec<u32> = rf_map.keys().copied().collect();
+            let rf_table_bytes = entries.len() * 12;
+            let mut pdata_sec = vec![0u8; rf_table_bytes];
+            let max_code_end = unpack_region
+                .map(|(_, _, _, _, trva, span)| (trva + span) as u32)
+                .unwrap_or(next_rva as u32);
+
+            for (idx, &begin_rva) in entries.iter().enumerate() {
+                let (mut end_rva, orig_unwind) = rf_map[&begin_rva];
+                if end_rva <= begin_rva {
+                    let next_begin = entries.get(idx + 1).copied().unwrap_or(max_code_end);
+                    end_rva = if next_begin > begin_rva {
+                        next_begin.min(begin_rva.saturating_add(0x4000))
+                    } else {
+                        begin_rva.saturating_add(16)
+                    };
+                }
+                let unwind_rva = if let Some(u) = orig_unwind {
+                    u
+                } else {
+                    let u_rva = pdata2_rva + pdata_sec.len() as u32;
+                    // Minimal 4-byte aligned Win64 UNWIND_INFO: Version=1, Flags=0, Prolog=0, Codes=0
+                    pdata_sec.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+                    pdata_entries_rebuilt += 1;
+                    u_rva
+                };
+                let row = idx * 12;
+                write_u32(&mut pdata_sec, row, begin_rva, Endian::Little);
+                write_u32(&mut pdata_sec, row + 4, end_rva, Endian::Little);
+                write_u32(&mut pdata_sec, row + 8, unwind_rva, Endian::Little);
+            }
+
+            let vsize = pdata_sec.len() as u32;
+            let raw_off = out.len().next_multiple_of(file_align);
+            let raw_size = pdata_sec.len().next_multiple_of(file_align);
+            out.resize(raw_off, 0);
+            out.extend_from_slice(&pdata_sec);
+            out.resize(raw_off + raw_size, 0);
+
+            let sh = sec_table_off + cur_sec_count * 40;
+            out[sh..sh + 8].copy_from_slice(b".pdata2\0");
+            write_u32(&mut out, sh + 8, vsize, Endian::Little);
+            write_u32(&mut out, sh + 12, pdata2_rva, Endian::Little);
+            write_u32(&mut out, sh + 16, raw_size as u32, Endian::Little);
+            write_u32(&mut out, sh + 20, raw_off as u32, Endian::Little);
+            write_u32(&mut out, sh + 36, 0x4000_0040, Endian::Little); // Read-only initialized data
+            cur_sec_count += 1;
+            next_rva = (pdata2_rva as usize) + (vsize as usize).next_multiple_of(sec_align);
+            section_appended = true;
+
+            if num_dirs >= 4 && opt_off + 112 + 32 <= out.len() {
+                write_u32(&mut out, opt_off + 112 + 24, pdata2_rva, Endian::Little);
+                write_u32(
+                    &mut out,
+                    opt_off + 112 + 28,
+                    rf_table_bytes as u32,
+                    Endian::Little,
+                );
+            }
+        }
+    }
+
     // Update NumberOfSections, AddressOfEntryPoint, SizeOfImage, and PE CheckSum
     write_u16(&mut out, pe_off + 6, cur_sec_count as u16, Endian::Little);
     write_u32(
@@ -580,6 +1088,8 @@ fn rebuild_pe64(
             bytes_patched,
             section_appended,
             imports_rebuilt,
+            iat_relocs_rewritten,
+            pdata_entries_rebuilt,
             checksum_updated,
             signature_updated: false,
             sha256,
@@ -597,6 +1107,7 @@ fn rebuild_macho64(
     memory_overlay: &BTreeMap<u64, u8>,
     oep: u64,
     imports: &[RecoveredImport],
+    options: &RebuildOptions,
 ) -> Result<(Vec<u8>, RebuildReport), String> {
     const MH_MAGIC_64: u32 = 0xfeed_facf;
     const LC_SEGMENT_64: u32 = 0x19;
@@ -607,14 +1118,18 @@ fn rebuild_macho64(
     }
     let endian = Endian::Little;
     let mut out = original.to_vec();
-    let (bytes_patched, _) = patch_overlay_into_sections(&mut out, layout, memory_overlay);
+    let (mut bytes_patched, unmapped) =
+        patch_overlay_into_sections(&mut out, layout, memory_overlay);
 
-    let ncmds = read_u32(&out, 16, endian).unwrap_or(0);
-    let sizeofcmds = read_u32(&out, 20, endian).unwrap_or(0) as usize;
+    let mut ncmds = read_u32(&out, 16, endian).unwrap_or(0);
+    let mut sizeofcmds = read_u32(&out, 20, endian).unwrap_or(0) as usize;
     let cmds_end = 32usize.saturating_add(sizeofcmds).min(out.len());
 
     let mut text_vmaddr = None::<u64>;
     let mut oep_fileoff = None::<u64>;
+    let mut first_sec_fileoff = u64::MAX;
+    let mut max_vmend = 0u64;
+    let mut exec_segs: Vec<(u64, u64, u64)> = Vec::new();
     let mut cursor = 32usize;
     for _ in 0..ncmds.min(4096) {
         if cursor + 8 > cmds_end {
@@ -630,17 +1145,34 @@ fn rebuild_macho64(
             let vmaddr = read_u64(&out, cursor + 24, endian).unwrap_or(0);
             let vmsize = read_u64(&out, cursor + 32, endian).unwrap_or(0);
             let fileoff = read_u64(&out, cursor + 40, endian).unwrap_or(0);
+            let filesize = read_u64(&out, cursor + 48, endian).unwrap_or(0);
             if segname.starts_with(b"__TEXT") {
                 text_vmaddr = Some(vmaddr);
+            }
+            if !segname.starts_with(b"__PAGEZERO") {
+                max_vmend = max_vmend.max(vmaddr.saturating_add(vmsize));
+            }
+            let initprot = read_u32(&out, cursor + 60, endian).unwrap_or(0);
+            let nsects = read_u32(&out, cursor + 64, endian).unwrap_or(0) as usize;
+            for sidx in 0..nsects.min(256) {
+                let sec_off = cursor + 72 + sidx * 80;
+                if sec_off + 80 > cmds_end {
+                    break;
+                }
+                let foff_s = u64::from(read_u32(&out, sec_off + 48, endian).unwrap_or(0));
+                if foff_s > 0 {
+                    first_sec_fileoff = first_sec_fileoff.min(foff_s);
+                }
+            }
+            if vmsize > 0 && (initprot & 4 != 0 || (oep >= vmaddr && oep < vmaddr + vmsize)) {
+                exec_segs.push((fileoff, filesize, vmaddr));
             }
             if vmsize > 0 && oep >= vmaddr && oep < vmaddr.saturating_add(vmsize) {
                 oep_fileoff = Some(fileoff + (oep - vmaddr));
                 let maxprot = read_u32(&out, cursor + 56, endian).unwrap_or(0);
-                let initprot = read_u32(&out, cursor + 60, endian).unwrap_or(0);
                 write_u32(&mut out, cursor + 56, maxprot | 5, endian);
                 write_u32(&mut out, cursor + 60, initprot | 5, endian);
 
-                let nsects = read_u32(&out, cursor + 64, endian).unwrap_or(0) as usize;
                 for sidx in 0..nsects.min(256) {
                     let sec_off = cursor + 72 + sidx * 80;
                     if sec_off + 80 > cmds_end {
@@ -658,18 +1190,125 @@ fn rebuild_macho64(
         cursor += cmdsize;
     }
 
+    let mut section_appended = false;
+    let mut oep_final = oep;
+    let mut unpack_region: Option<(usize, usize, u64, i128)> = None;
+    if !unmapped.is_empty()
+        && let Some((min_va, max_va, unpack_bytes)) = select_unpack_cluster(&unmapped, oep)
+    {
+        let span = max_va.saturating_sub(min_va).saturating_add(1) as usize;
+        let cmd_end_pos = 32usize.saturating_add(sizeofcmds);
+        let needed_cmd_bytes = 72usize + 80usize;
+        if span <= 8 * 1024 * 1024
+            && u64::try_from(cmd_end_pos + needed_cmd_bytes).unwrap_or(u64::MAX)
+                <= first_sec_fileoff
+        {
+            let page_align = if layout.architecture == Architecture::Arm64 {
+                0x4000usize
+            } else {
+                0x1000usize
+            };
+            let page_va = min_va & !((page_align as u64) - 1);
+            let va_delta = (min_va - page_va) as usize;
+            let page_off = out.len().next_multiple_of(page_align);
+            let payload_len = (va_delta + span).next_multiple_of(page_align);
+            let unpack_vmaddr = if page_va >= max_vmend {
+                page_va
+            } else {
+                max_vmend.next_multiple_of(page_align as u64)
+            };
+            out.resize(page_off + payload_len, 0);
+            for (&va, &byte) in &unpack_bytes {
+                let off = page_off + (va - page_va) as usize;
+                if off < out.len() {
+                    out[off] = byte;
+                    bytes_patched += 1;
+                }
+            }
+            if oep >= page_va && oep <= max_va {
+                oep_final = unpack_vmaddr.saturating_add(oep - page_va);
+                oep_fileoff = Some((page_off as u64).saturating_add(oep - page_va));
+            }
+            let va_bias = i128::from(page_va) - i128::from(unpack_vmaddr);
+            unpack_region = Some((page_off, payload_len, unpack_vmaddr, va_bias));
+
+            // Write LC_SEGMENT_64 (`__UNPACK`) + 1 section_64 (`__text`)
+            let mut seg_cmd = vec![0u8; needed_cmd_bytes];
+            write_u32(&mut seg_cmd, 0, LC_SEGMENT_64, endian);
+            write_u32(&mut seg_cmd, 4, needed_cmd_bytes as u32, endian);
+            seg_cmd[8..8 + 8].copy_from_slice(b"__UNPACK");
+            write_u64(&mut seg_cmd, 24, unpack_vmaddr, endian);
+            write_u64(&mut seg_cmd, 32, payload_len as u64, endian);
+            write_u64(&mut seg_cmd, 40, page_off as u64, endian);
+            write_u64(&mut seg_cmd, 48, payload_len as u64, endian);
+            write_u32(&mut seg_cmd, 56, 7, endian); // maxprot RWX
+            write_u32(&mut seg_cmd, 60, 7, endian); // initprot RWX
+            write_u32(&mut seg_cmd, 64, 1, endian); // nsects
+
+            let sec = 72usize;
+            seg_cmd[sec..sec + 6].copy_from_slice(b"__text");
+            seg_cmd[sec + 16..sec + 24].copy_from_slice(b"__UNPACK");
+            write_u64(
+                &mut seg_cmd,
+                sec + 32,
+                unpack_vmaddr + va_delta as u64,
+                endian,
+            );
+            write_u64(&mut seg_cmd, sec + 40, span as u64, endian);
+            write_u32(&mut seg_cmd, sec + 48, (page_off + va_delta) as u32, endian);
+            write_u32(&mut seg_cmd, sec + 52, 4, endian);
+            write_u32(&mut seg_cmd, sec + 64, 0x8000_0400, endian);
+
+            out[cmd_end_pos..cmd_end_pos + needed_cmd_bytes].copy_from_slice(&seg_cmd);
+            ncmds += 1;
+            sizeofcmds += needed_cmd_bytes;
+            write_u32(&mut out, 16, ncmds, endian);
+            write_u32(&mut out, 20, sizeofcmds as u32, endian);
+            section_appended = true;
+        }
+    }
+
+    let mut iat_relocs_rewritten = 0usize;
+    if options.relocate_iat {
+        let slot_map = build_got_slot_map(imports, &layout.macho_got_imports);
+        if !slot_map.is_empty() {
+            let rewrite_span =
+                |buf: &mut [u8], foff: usize, len: usize, va: u64, bias: i128| match layout
+                    .architecture
+                {
+                    Architecture::Arm64 => {
+                        rewrite_arm64_adrp_got_slots(buf, foff, len, va, bias, &slot_map)
+                    }
+                    Architecture::X86_64 => {
+                        rewrite_x86_64_rip_iat_slots(buf, foff, len, va, bias, &slot_map)
+                    }
+                    _ => 0,
+                };
+            if let Some((foff, len, va, bias)) = unpack_region {
+                iat_relocs_rewritten += rewrite_span(&mut out, foff, len, va, bias);
+            }
+            for &(foff, fsz, vmaddr) in &exec_segs {
+                if fsz > 0 {
+                    iat_relocs_rewritten +=
+                        rewrite_span(&mut out, foff as usize, fsz as usize, vmaddr, 0);
+                }
+            }
+        }
+    }
+
+    let cmds_end2 = 32usize.saturating_add(sizeofcmds).min(out.len());
     if let Some(entry_off) = text_vmaddr
-        .and_then(|base| oep.checked_sub(base))
+        .and_then(|base| oep_final.checked_sub(base))
         .or(oep_fileoff)
     {
         let mut c2 = 32usize;
         for _ in 0..ncmds.min(4096) {
-            if c2 + 8 > cmds_end {
+            if c2 + 8 > cmds_end2 {
                 break;
             }
             let cmd = read_u32(&out, c2, endian).unwrap_or(0);
             let cmdsize = read_u32(&out, c2 + 4, endian).unwrap_or(0) as usize;
-            if cmdsize < 8 || c2 + cmdsize > cmds_end {
+            if cmdsize < 8 || c2 + cmdsize > cmds_end2 {
                 break;
             }
             if cmd == LC_MAIN && cmdsize >= 24 {
@@ -685,10 +1324,12 @@ fn rebuild_macho64(
         out,
         RebuildReport {
             format: "Mach-O64".into(),
-            oep,
+            oep: oep_final,
             bytes_patched,
-            section_appended: false,
+            section_appended,
             imports_rebuilt: imports.len(),
+            iat_relocs_rewritten,
+            pdata_entries_rebuilt: 0,
             checksum_updated: false,
             signature_updated,
             sha256,
@@ -863,5 +1504,124 @@ mod tests {
             .find(|s| s.name == ".unpack")
             .expect(".unpack section present");
         assert!(unpack_sec.contains_file_address(0x1_4001_0000));
+    }
+
+    #[test]
+    fn rewrites_pe64_rip_relative_iat_calls_and_rebuilds_pdata_entries() {
+        let mut pe = vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(b"MZ");
+        write_u32(&mut pe, 0x3c, 0x80, Endian::Little);
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        write_u16(&mut pe, 0x84, 0x8664, Endian::Little);
+        write_u16(&mut pe, 0x86, 1, Endian::Little);
+        write_u16(&mut pe, 0x94, 0xf0, Endian::Little);
+        write_u16(&mut pe, 0x96, 0x22, Endian::Little);
+        let opt = 0x98;
+        write_u16(&mut pe, opt, 0x20b, Endian::Little);
+        write_u32(&mut pe, opt + 16, 0x1000, Endian::Little);
+        write_u64(&mut pe, opt + 24, 0x1_4000_0000, Endian::Little);
+        write_u32(&mut pe, opt + 32, 0x1000, Endian::Little);
+        write_u32(&mut pe, opt + 36, 0x200, Endian::Little);
+        write_u32(&mut pe, opt + 56, 0x2000, Endian::Little);
+        write_u32(&mut pe, opt + 60, 0x400, Endian::Little);
+        write_u32(&mut pe, opt + 108, 16, Endian::Little);
+        let sh = opt + 0xf0;
+        pe[sh..sh + 8].copy_from_slice(b".text\0\0\0");
+        write_u32(&mut pe, sh + 8, 0x200, Endian::Little);
+        write_u32(&mut pe, sh + 12, 0x1000, Endian::Little);
+        write_u32(&mut pe, sh + 16, 0x200, Endian::Little);
+        write_u32(&mut pe, sh + 20, 0x200, Endian::Little);
+        write_u32(&mut pe, sh + 36, 0x6000_0020, Endian::Little);
+
+        let src = ByteSource::from(std::sync::Arc::<[u8]>::from(pe.as_slice()));
+        let layout = parse(&src, None, None).expect("parse minimal PE64");
+
+        // Unpacked code at 0x1_4001_0000:
+        // +0: E8 +10 (call internal callee 0x1_4001_000F)
+        // +5: FF 15 disp32 (call qword ptr [0x1_4001_8000]) -> insn end = 0x1_4001_000B, disp = +0x7FF5
+        // +11: C3
+        // +15: C3 (helper callee)
+        let mut overlay = BTreeMap::new();
+        let oep_va = 0x1_4001_0000u64;
+        let old_slot_va = 0x1_4001_8000u64;
+        let disp_old = (old_slot_va as i64 - (oep_va + 11) as i64) as i32;
+        let mut code = vec![0xE8, 0x0A, 0x00, 0x00, 0x00, 0xFF, 0x15];
+        code.extend_from_slice(&disp_old.to_le_bytes());
+        code.extend_from_slice(&[0xC3, 0x90, 0x90, 0x90, 0xC3]);
+        for (i, &b) in code.iter().enumerate() {
+            overlay.insert(oep_va + i as u64, b);
+        }
+
+        let imports = vec![RecoveredImport {
+            slot_va: old_slot_va,
+            thunk_va: None,
+            library: "kernel32.dll".into(),
+            symbol: "GetTickCount".into(),
+            resolved_va: 0x7FF0_1234,
+        }];
+        let opts = RebuildOptions {
+            relocate_iat: true,
+            rebuild_pdata: true,
+            recovered_functions: vec![(oep_va, oep_va + 12), (oep_va + 15, oep_va + 16)],
+        };
+        let (rebuilt, report) =
+            rebuild_unpacked_binary_with_options(&pe, &layout, &overlay, oep_va, &imports, &opts)
+                .expect("rebuild PE64 with IAT relocs + .pdata2");
+        assert!(report.iat_relocs_rewritten >= 1, "{report:?}");
+        assert!(report.pdata_entries_rebuilt >= 2, "{report:?}");
+
+        let src2 = ByteSource::from(std::sync::Arc::<[u8]>::from(rebuilt.as_slice()));
+        let layout2 = parse(&src2, None, None).expect("re-parse rebuilt PE64");
+        assert!(
+            !layout2.unwind_ends.is_empty(),
+            "expected .pdata unwind_ends"
+        );
+        assert!(layout2.libraries.iter().any(|l| l == "kernel32.dll"));
+
+        // Verify rewritten FF 15 displacement points to the newly generated .idata2 IAT slot
+        let idata_sec = layout2
+            .sections
+            .iter()
+            .find(|s| s.name == ".idata2")
+            .expect(".idata2 section");
+        let unpack_sec = layout2
+            .sections
+            .iter()
+            .find(|s| s.name == ".unpack")
+            .expect(".unpack section");
+        let call_off = unpack_sec.offset + 5;
+        let new_disp = i32::from_le_bytes(rebuilt[call_off + 2..call_off + 6].try_into().unwrap());
+        let target = (unpack_sec.address + 11).wrapping_add(new_disp as i64 as u64);
+        assert!(
+            idata_sec.contains_file_address(target),
+            "target {target:#x} should land inside .idata2 [{:#x}..{:#x})",
+            idata_sec.address,
+            idata_sec.address + idata_sec.size
+        );
+    }
+
+    #[test]
+    fn rewrites_arm64_adrp_ldr_got_slots() {
+        // Construct `ADRP X16, 0x410000` followed by `LDR X16, [X16, #0x100]` at PC 0x400100 -> 0x410100
+        // Rewrite `0x410100` -> `0x421208`:
+        // PC = 0x400100 (page 0x400000), old target page = 0x410000 (+16 pages), new target page = 0x421000 (+33 pages), off = 0x208 (/8 = 0x41)
+        // Build ADRP cleanly: bit31=1, op28..24=10000 => 0x9000_0000, rd=16, immhi=(16>>2)
+        let adrp_in: u32 = 0x9000_0010 | ((16u32 >> 2) << 5);
+        let ldr_in: u32 = 0xF940_0210 | ((0x100u32 >> 3) << 10); // LDR X16, [X16, #0x100]
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&adrp_in.to_le_bytes());
+        buf.extend_from_slice(&ldr_in.to_le_bytes());
+        let mut slot_map = BTreeMap::new();
+        slot_map.insert(0x410100u64, 0x421208u64);
+        let count = rewrite_arm64_adrp_got_slots(&mut buf, 0, 8, 0x400100, 0, &slot_map);
+        assert_eq!(count, 1);
+        let w1 = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let w2 = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        let immlo = i64::from((w1 >> 29) & 3);
+        let immhi = i64::from((w1 >> 5) & 0x7_FFFF);
+        let imm21 = (immhi << 2) | immlo;
+        let page = (0x400100u64 & !0xFFF).wrapping_add((imm21 << 12) as u64);
+        let off = u64::from((w2 >> 10) & 0xFFF) * 8;
+        assert_eq!(page + off, 0x421208);
     }
 }

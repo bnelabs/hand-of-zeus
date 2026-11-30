@@ -333,7 +333,7 @@ impl LoadedFunction {
                 if !page_is_executable(pc) {
                     break;
                 }
-                let buf = emu.read_memory(pc, 15);
+                let buf = emu.read_code_memory(pc, 15);
                 let Some(insn) = decoder.decode_one(&buf, pc) else {
                     break;
                 };
@@ -493,6 +493,14 @@ pub struct ZirEmulator {
     step_count: u64,
     pub record_detailed_trace: bool,
     pub detailed_events: Vec<crate::trace::TraceEvent>,
+    pub record_exception_cfg: bool,
+    pub exception_cfg_edges: Vec<zeus_ir::deobf::ExceptionCfgEdge>,
+    pub shadow_clean_read_enabled: bool,
+    exec_code_ranges: Vec<(u64, u64)>,
+    shadow_clean_addrs: BTreeSet<u64>,
+    code_read_pages: BTreeMap<u64, (u64, BTreeSet<u64>)>,
+    pub shadow_clean_reads_served: u64,
+    pub anti_tamper_detections: Vec<crate::unpack::AntiTamperDetection>,
     pub track_wx_unpack: bool,
     pub wx_transitions: Vec<crate::unpack::WxTransition>,
     pub memory_snapshots: Vec<crate::unpack::MemoryTimelineSnapshot>,
@@ -610,6 +618,14 @@ impl ZirEmulator {
             step_count: 0,
             record_detailed_trace: false,
             detailed_events: Vec::new(),
+            record_exception_cfg: false,
+            exception_cfg_edges: Vec::new(),
+            shadow_clean_read_enabled: false,
+            exec_code_ranges: Vec::new(),
+            shadow_clean_addrs: BTreeSet::new(),
+            code_read_pages: BTreeMap::new(),
+            shadow_clean_reads_served: 0,
+            anti_tamper_detections: Vec::new(),
             track_wx_unpack: false,
             wx_transitions: Vec::new(),
             memory_snapshots: Vec::new(),
@@ -1020,6 +1036,219 @@ impl ZirEmulator {
             .collect()
     }
 
+    pub fn set_exec_code_ranges(&mut self, ranges: Vec<(u64, u64)>) {
+        self.exec_code_ranges = ranges;
+    }
+
+    /// Patch executable code in `ram_overlay` for instruction fetch while recording the original
+    /// addresses in `shadow_clean_addrs` so `.text` anti-tamper reads can be served pristine bytes.
+    pub fn apply_code_patch(&mut self, address: u64, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            let addr = address.wrapping_add(i as u64);
+            self.ram_overlay.insert(addr, b);
+            self.shadow_clean_addrs.insert(addr);
+        }
+        if !bytes.is_empty() {
+            self.code_epoch = self.code_epoch.wrapping_add(1);
+        }
+    }
+
+    pub fn read_code_byte(&self, address: u64) -> u8 {
+        self.read_byte(address)
+    }
+
+    pub fn read_code_memory(&self, address: u64, len: usize) -> Vec<u8> {
+        self.read_memory(address, len)
+    }
+
+    fn read_backing_byte(&self, address: u64) -> u8 {
+        if let Some(&b) = self.synthetic_ro_ram.get(&address) {
+            return b;
+        }
+        if let Some(space) = &self.backing
+            && let Some(bytes) = space.read_virtual(address, 1)
+            && let Some(&b) = bytes.first()
+        {
+            return b;
+        }
+        self.windows_modules
+            .range(..=address)
+            .next_back()
+            .and_then(|(_, space)| space.read_virtual(address, 1))
+            .and_then(|bytes| bytes.first().copied())
+            .unwrap_or(0)
+    }
+
+    fn read_data_byte(&mut self, address: u64) -> u8 {
+        let in_exec = self
+            .exec_code_ranges
+            .iter()
+            .copied()
+            .find(|&(s, e)| address >= s && address < e);
+        if let Some((sec_start, sec_end)) = in_exec {
+            let page = address & !0xFFF;
+            let reader_pc = self.cpu.pc;
+            let entry = self
+                .code_read_pages
+                .entry(page)
+                .or_insert_with(|| (reader_pc, BTreeSet::new()));
+            entry.1.insert(address);
+            let distinct_count = entry.1.len();
+            let first_pc = entry.0;
+            let min_addr = *entry.1.iter().next().unwrap_or(&address);
+            let max_addr = entry
+                .1
+                .iter()
+                .next_back()
+                .map_or(address.saturating_add(1), |&a| a.saturating_add(1));
+
+            let shadow_hit = self.shadow_clean_read_enabled
+                && (self.shadow_clean_addrs.contains(&address)
+                    || (self.ram_overlay.contains_key(&address)
+                        && !self.written_addrs.contains(&address)));
+
+            if distinct_count >= 8 || shadow_hit {
+                if let Some(det) = self.anti_tamper_detections.iter_mut().find(|d| {
+                    d.range_start >= sec_start
+                        && d.range_end <= sec_end
+                        && (d.range_start & !0xFFF) == page
+                }) {
+                    det.range_start = det.range_start.min(min_addr);
+                    det.range_end = det.range_end.max(max_addr);
+                    det.bytes_read = distinct_count;
+                    if shadow_hit {
+                        det.shadow_bytes_served = det.shadow_bytes_served.saturating_add(1);
+                    }
+                } else {
+                    self.anti_tamper_detections
+                        .push(crate::unpack::AntiTamperDetection {
+                            pc: first_pc,
+                            range_start: min_addr,
+                            range_end: max_addr,
+                            bytes_read: distinct_count,
+                            shadow_bytes_served: u64::from(shadow_hit),
+                        });
+                }
+            }
+
+            if shadow_hit {
+                self.shadow_clean_reads_served = self.shadow_clean_reads_served.saturating_add(1);
+                return self.read_backing_byte(address);
+            }
+        }
+        self.read_byte(address)
+    }
+
+    fn read_data_int(&mut self, address: u64, size: u16) -> u64 {
+        let len = (size as usize).clamp(1, 8);
+        let bytes: Vec<u8> = (0..len)
+            .map(|i| self.read_data_byte(address.wrapping_add(i as u64)))
+            .collect();
+        let mut buf = [0u8; 8];
+        match self.endian {
+            Endian::Little => {
+                buf[..len].copy_from_slice(&bytes);
+                u64::from_le_bytes(buf)
+            }
+            Endian::Big => {
+                buf[8 - len..].copy_from_slice(&bytes);
+                u64::from_be_bytes(buf)
+            }
+        }
+    }
+
+    fn read_data_words_vec(&mut self, address: u64, len: usize) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let capped = len.min(64);
+        let bytes: Vec<u8> = (0..capped)
+            .map(|i| self.read_data_byte(address.wrapping_add(i as u64)))
+            .collect();
+        for (word_idx, chunk) in bytes.chunks(8).enumerate() {
+            let mut buf = [0u8; 8];
+            match self.endian {
+                Endian::Little => {
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    out[word_idx] = u64::from_le_bytes(buf);
+                }
+                Endian::Big => {
+                    buf[8 - chunk.len()..].copy_from_slice(chunk);
+                    out[word_idx] = u64::from_be_bytes(buf);
+                }
+            }
+        }
+        out
+    }
+
+    fn record_exception_transition(
+        &mut self,
+        fault_pc: u64,
+        resume_pc: u64,
+        handler_pc: u64,
+        fault_kind: &str,
+        signal_or_code: u32,
+        pre_regs: &BTreeMap<String, u64>,
+    ) {
+        if !self.record_exception_cfg {
+            return;
+        }
+        let mut reg_mutations = Vec::new();
+        let mut inferred_reg_ops = Vec::new();
+        let sp_name = stack_register(self.architecture);
+        for (reg, &post_v) in &self.cpu.registers {
+            if reg == sp_name || reg == "nzcv" || reg == "x86_flags" || reg == "pc" || reg == "rip"
+            {
+                continue;
+            }
+            let pre_v = pre_regs.get(reg).copied().unwrap_or(0);
+            if pre_v != post_v {
+                reg_mutations.push((reg.clone(), pre_v, post_v));
+                let op = if post_v <= 0x10000 && pre_v > 0x10000 {
+                    zeus_ir::deobf::ExceptionRegMutation::SetConst {
+                        reg: reg.clone(),
+                        value: post_v,
+                    }
+                } else {
+                    let delta = post_v.wrapping_sub(pre_v);
+                    let xmask = post_v ^ pre_v;
+                    if pre_v != 0 && xmask <= 0xFFFF {
+                        zeus_ir::deobf::ExceptionRegMutation::XorConst {
+                            reg: reg.clone(),
+                            mask: xmask,
+                        }
+                    } else if pre_v != 0 && (delta <= 0xFFFF || delta.wrapping_neg() <= 0xFFFF) {
+                        zeus_ir::deobf::ExceptionRegMutation::AddConst {
+                            reg: reg.clone(),
+                            delta,
+                        }
+                    } else {
+                        zeus_ir::deobf::ExceptionRegMutation::SetConst {
+                            reg: reg.clone(),
+                            value: post_v,
+                        }
+                    }
+                };
+                inferred_reg_ops.push(op);
+            }
+        }
+        let mut pre_regs_sample = BTreeMap::new();
+        for (r, &v) in pre_regs {
+            if r != sp_name && r != "nzcv" && r != "x86_flags" {
+                pre_regs_sample.insert(r.clone(), v);
+            }
+        }
+        self.exception_cfg_edges
+            .push(zeus_ir::deobf::ExceptionCfgEdge {
+                fault_pc,
+                resume_pc,
+                handler_pc,
+                fault_kind: fault_kind.to_owned(),
+                signal_or_code,
+                reg_mutations,
+                inferred_reg_ops,
+                pre_regs_sample,
+            });
+    }
+
     pub fn read_cstring(&self, address: u64, max_len: usize) -> String {
         let mut bytes = Vec::new();
         for i in 0..max_len {
@@ -1034,6 +1263,10 @@ impl ZirEmulator {
 
     pub fn register_call_stub(&mut self, target: u64, stub: CallStub) {
         self.call_stubs.insert(target, stub);
+    }
+
+    pub fn has_call_stub(&self, target: u64) -> bool {
+        self.call_stubs.contains_key(&target)
     }
 
     pub fn add_breakpoint(&mut self, address: u64) {
@@ -1969,7 +2202,7 @@ impl ZirEmulator {
                 if aligned && !address.is_multiple_of(u64::from(size)) {
                     return Some(alignment_fault());
                 }
-                self.read_words_vec(address, usize::from(size))
+                self.read_data_words_vec(address, usize::from(size))
             }
             Op::Copy | Op::ZExt | Op::Trunc => match self.try_read_vec512(insn.inputs.first()?) {
                 Ok(v) => v,
@@ -5892,7 +6125,7 @@ impl ZirEmulator {
                 {
                     return StepControl::Stop(stop);
                 }
-                let val = self.read_int(addr, out_size);
+                let val = self.read_data_int(addr, out_size);
                 if let Some(out) = &insn.output
                     && let Err(stop) = self.try_write_var(out, val)
                 {
@@ -7049,6 +7282,12 @@ impl ZirEmulator {
          -> Result<(u64, usize, usize), EmuStopReason> {
             let mut function = raise.function;
             let address = raise.address;
+            let exc_code = match raise.kind {
+                windows_seh::RaiseKind::Hardware { code, .. } => code,
+                _ => 0,
+            };
+            let pre_regs = emu.record_exception_cfg.then(|| emu.cpu.registers.clone());
+            let ev_start = emu.exception_events.len();
             if matches!(
                 raise.kind,
                 windows_seh::RaiseKind::Software | windows_seh::RaiseKind::RtlRaise
@@ -7153,7 +7392,27 @@ impl ZirEmulator {
                     return Ok((address, funcs[&address].code.entry, 0));
                 }
             };
-            resume_windows_frame(emu, runtime, callers, funcs, function, target)
+            let resume_rip = target.rip;
+            let res = resume_windows_frame(emu, runtime, callers, funcs, function, target)?;
+            if let Some(pre) = pre_regs.as_ref() {
+                let handler_pc = emu
+                    .exception_events
+                    .get(ev_start..)
+                    .and_then(|evs| evs.iter().rev().find_map(|e| e.target))
+                    .unwrap_or(0);
+                let fault_kind = match exc_code {
+                    0xc000_0005 => "win_access_violation",
+                    0xc000_001d => "win_illegal_instruction",
+                    0x8000_0003 => "win_breakpoint",
+                    0xc000_0094 | 0xc000_0095 => "win_divide_fault",
+                    0x8000_0001 => "win_guard_page",
+                    _ => "win_exception",
+                };
+                emu.record_exception_transition(
+                    address, resume_rip, handler_pc, fault_kind, exc_code, pre,
+                );
+            }
+            Ok(res)
         };
         let jump_posix_pc = |emu: &mut Self,
                              runtime: &posix_runtime::PosixRuntime<'_>,
@@ -7233,7 +7492,9 @@ impl ZirEmulator {
                                    fault_pc: u64,
                                    funcs: &mut BTreeMap<u64, LoadedFunction>|
          -> Result<(u64, usize, usize), EmuStopReason> {
-            let Some(next_pc) = runtime.dispatch_signal(emu, max_call_depth, fault, fault_pc)?
+            let pre_regs = emu.record_exception_cfg.then(|| emu.cpu.registers.clone());
+            let Some((next_pc, handler_pc)) =
+                runtime.dispatch_signal(emu, max_call_depth, fault, fault_pc)?
             else {
                 return Err(EmuStopReason::UnhandledPosixSignal {
                     signal: fault.signal,
@@ -7242,6 +7503,24 @@ impl ZirEmulator {
                     fault_address: fault.fault_address,
                 });
             };
+            if let Some(pre) = pre_regs.as_ref() {
+                let kind = match fault.signal {
+                    4 => "posix_sigill",
+                    5 => "posix_sigtrap",
+                    8 => "posix_sigfpe",
+                    7 | 10 => "posix_sigbus",
+                    11 => "posix_sigsegv",
+                    _ => "posix_signal",
+                };
+                emu.record_exception_transition(
+                    fault_pc,
+                    next_pc,
+                    handler_pc,
+                    kind,
+                    u32::try_from(fault.signal).unwrap_or(0),
+                    pre,
+                );
+            }
             jump_posix_pc(emu, runtime, function, funcs, next_pc)
         };
         let deliver_posix_catch = |emu: &mut Self,
@@ -10583,6 +10862,14 @@ pub fn emulate_workspace_function_with_setup(
             emu.win_extra_rw.push(start..end);
         }
     }
+    let exec_ranges: Vec<(u64, u64)> = root
+        .layout
+        .sections
+        .iter()
+        .filter(|s| s.executable && s.size > 0)
+        .map(|s| (s.address, s.address.saturating_add(s.size)))
+        .collect();
+    emu.set_exec_code_ranges(exec_ranges);
     setup(&mut emu);
     emu.run_with_workspace_images(root, &[], extra, address, 16, false)
 }
@@ -10621,6 +10908,14 @@ pub fn emulate_analysis_with_hooks<T>(
             emu.win_extra_rw.push(start..end);
         }
     }
+    let exec_ranges: Vec<(u64, u64)> = analysis
+        .layout
+        .sections
+        .iter()
+        .filter(|s| s.executable && s.size > 0)
+        .map(|s| (s.address, s.address.saturating_add(s.size)))
+        .collect();
+    emu.set_exec_code_ranges(exec_ranges);
     setup(&mut emu);
     let res = emu.run_with_images(analysis, &[], address, 16, initialize_executable)?;
     let extra = extract(&mut emu);

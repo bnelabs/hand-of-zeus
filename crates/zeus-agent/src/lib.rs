@@ -1321,64 +1321,120 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_deobf",
-            "Adversarial deobfuscation, MBA simplification, bitvector SMT theorem proving, trace recording/import, VM devirtualization, and W^X self-modifying binary unpacking/rebuilding (all traces and overlays persist to .zeusdb).",
-            json!({
-                "action": {"enum": ["mba_simplify", "prove", "deobfuscate", "trace_record", "trace_import", "trace_list", "devirt", "unpack"]},
-                "location": location,
-                "expr": {"type": "string"},
-                "width_bits": {"type": "integer", "minimum": 1, "maximum": 64},
-                "assumptions": {"type": "array", "items": {"type": "string"}},
-                "smt_solver": {"type": "string"},
-                "max_steps": {"type": "integer", "minimum": 1, "maximum": 500000},
-                "max_blocks": {"type": "integer", "minimum": 1, "maximum": 10000},
-                "enable_mba": {"type": "boolean"},
-                "enable_bcf": {"type": "boolean"},
-                "enable_cff": {"type": "boolean"},
-                "enable_indirect": {"type": "boolean"},
-                "emulate_strings": {"type": "boolean"},
-                "test_inputs": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
-                "trace_id": {"type": "string"},
-                "trace_ids": {"type": "array", "items": {"type": "string"}},
-                "format": {"enum": ["jsonl", "pc_list"]},
-                "path": {"type": "string"},
-                "data": {"type": "string"},
-                "regs": {"type": "object", "additionalProperties": true},
-                "memory": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "address": {"type": "string"},
-                            "hex": {"type": "string"}
-                        },
-                        "required": ["address", "hex"],
-                        "additionalProperties": false
+            "Adversarial deobfuscation, MBA simplification, bitvector SMT theorem proving, trace recording/import, VM devirtualization, exception-CFG lifting, and W^X self-modifying binary unpacking/rebuilding (all traces and overlays persist to .zeusdb).",
+            {
+                let mut props = json!({
+                    "action": {"enum": ["mba_simplify", "prove", "deobfuscate", "trace_record", "trace_import", "trace_list", "devirt", "lift_exceptions", "unpack"]},
+                    "location": location,
+                    "expr": {"type": "string"},
+                    "width_bits": {"type": "integer", "minimum": 1, "maximum": 64},
+                    "assumptions": {"type": "array", "items": {"type": "string"}},
+                    "smt_solver": {"type": "string"},
+                    "max_steps": {"type": "integer", "minimum": 1, "maximum": 500000},
+                    "max_blocks": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "enable_mba": {"type": "boolean"},
+                    "enable_bcf": {"type": "boolean"},
+                    "enable_cff": {"type": "boolean"},
+                    "enable_indirect": {"type": "boolean"},
+                    "emulate_strings": {"type": "boolean"},
+                    "test_inputs": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                    "trace_id": {"type": "string"},
+                    "trace_ids": {"type": "array", "items": {"type": "string"}},
+                    "format": {"enum": ["jsonl", "pc_list"]},
+                    "path": {"type": "string"},
+                    "data": {"type": "string"},
+                    "regs": {"type": "object", "additionalProperties": true},
+                    "memory": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "address": {"type": "string"},
+                                "hex": {"type": "string"}
+                            },
+                            "required": ["address", "hex"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "input_sets": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+                    "input_regs": {"type": "array", "items": {"type": "string"}},
+                    "stop_address": {"type": "string"},
+                    "api_stubs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "address": {"type": "string"},
+                                "library": {"type": "string"},
+                                "symbol": {"type": "string"}
+                            },
+                            "required": ["address", "library", "symbol"],
+                            "additionalProperties": false
+                        }
                     }
-                },
-                "input_sets": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
-                "input_regs": {"type": "array", "items": {"type": "string"}},
-                "stop_address": {"type": "string"},
-                "api_stubs": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "address": {"type": "string"},
-                            "library": {"type": "string"},
-                            "symbol": {"type": "string"}
-                        },
-                        "required": ["address", "library", "symbol"],
-                        "additionalProperties": false
-                    }
-                },
-                "output": {"type": "string"},
-                "mount": {"type": "boolean", "default": false},
-                "max_stages": {"type": "integer", "minimum": 1, "maximum": 16},
-                "verify_equivalence": {"type": "boolean", "default": true},
-                "auto_explore": {"type": "boolean", "default": false},
-                "max_paths": {"type": "integer", "minimum": 1, "maximum": 32},
-                "verify_inputs": {"type": "array", "items": {"type": "object", "additionalProperties": true}}
-            }),
+                });
+                if let Some(obj) = props.as_object_mut() {
+                    obj.insert("output".into(), json!({"type": "string"}));
+                    obj.insert("mount".into(), json!({"type": "boolean", "default": false}));
+                    obj.insert(
+                        "max_stages".into(),
+                        json!({"type": "integer", "minimum": 1, "maximum": 16}),
+                    );
+                    obj.insert(
+                        "verify_equivalence".into(),
+                        json!({"type": "boolean", "default": true}),
+                    );
+                    obj.insert(
+                        "auto_explore".into(),
+                        json!({"type": "boolean", "default": false}),
+                    );
+                    obj.insert(
+                        "max_paths".into(),
+                        json!({"type": "integer", "minimum": 1, "maximum": 32}),
+                    );
+                    obj.insert("verify_inputs".into(), json!({"type": "array", "items": {"type": "object", "additionalProperties": true}}));
+                    obj.insert(
+                        "max_layers".into(),
+                        json!({"type": "integer", "minimum": 1, "maximum": 16}),
+                    );
+                    obj.insert("shadow_clean_read".into(), json!({"type": "boolean"}));
+                    obj.insert(
+                        "code_patches".into(),
+                        json!({
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "address": {"type": "string"},
+                                    "bytes_hex": {"type": "string"}
+                                },
+                                "required": ["address", "bytes_hex"],
+                                "additionalProperties": false
+                            }
+                        }),
+                    );
+                    obj.insert(
+                        "sbox_tables".into(),
+                        json!({
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "array",
+                                "items": {"type": "integer"}
+                            }
+                        }),
+                    );
+                    obj.insert("enable_cegis".into(), json!({"type": "boolean"}));
+                    obj.insert(
+                        "timeout_ms".into(),
+                        json!({"type": "integer", "minimum": 10, "maximum": 60000}),
+                    );
+                    obj.insert("rebuild_pdata".into(), json!({"type": "boolean"}));
+                    obj.insert("relocate_iat".into(), json!({"type": "boolean"}));
+                    obj.insert("initialize_executable".into(), json!({"type": "boolean"}));
+                    obj.insert("commit".into(), json!({"type": "boolean"}));
+                }
+                props
+            },
             &["action"],
             false,
         ),
@@ -1995,5 +2051,36 @@ define token op(8) opc=(0,7);
         assert_eq!(chain["entry_count"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n5_deobf_schema_exposes_commercial_protector_options() {
+        let defs = tools_list(true);
+        let deobf = defs
+            .iter()
+            .find(|t| t["name"] == "zeus_deobf")
+            .expect("zeus_deobf tool definition");
+        let props = &deobf["inputSchema"]["properties"];
+        let actions = props["action"]["enum"]
+            .as_array()
+            .expect("action enum array");
+        assert!(actions.iter().any(|v| v == "lift_exceptions"));
+        for key in [
+            "max_layers",
+            "shadow_clean_read",
+            "code_patches",
+            "sbox_tables",
+            "enable_cegis",
+            "timeout_ms",
+            "rebuild_pdata",
+            "relocate_iat",
+            "initialize_executable",
+            "commit",
+        ] {
+            assert!(
+                props.get(key).is_some(),
+                "missing zeus_deobf property '{key}'"
+            );
+        }
     }
 }

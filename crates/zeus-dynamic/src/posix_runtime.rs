@@ -1062,7 +1062,7 @@ impl<'a> PosixRuntime<'a> {
         max_call_depth: usize,
         fault: PosixFault,
         fault_pc: u64,
-    ) -> Result<Option<u64>, EmuStopReason> {
+    ) -> Result<Option<(u64, u64)>, EmuStopReason> {
         let act = self
             .handlers
             .borrow()
@@ -1126,7 +1126,7 @@ impl<'a> PosixRuntime<'a> {
         } else {
             fault_pc
         };
-        Ok(Some(next_pc))
+        Ok(Some((next_pc, act.handler)))
     }
 
     fn write_siginfo(&self, emu: &mut ZirEmulator, ptr: u64, fault: PosixFault) {

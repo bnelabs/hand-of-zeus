@@ -32,7 +32,7 @@ Hand of Zeus supports three capability-gated extensibility tiers (all persisted 
 
 ---
 
-## 4. Verification Matrix (`52 / 52` Host Suites Passing)
+## 4. Verification Matrix (`56 / 56` Host Suites Passing)
 
 All suites compile real C, C++, Objective-C, Swift, Rust, Android, .NET, NativeAOT, WebAssembly, or RISC-V/PowerPC/ARM/Thumb targets or query live OS caches inside isolated temporary directories:
 
@@ -49,6 +49,7 @@ All suites compile real C, C++, Objective-C, Swift, Rust, Android, .NET, NativeA
 | **N2 + N2.5** | `8` | Upstream SLEIGH `.slaspec` + `TableDecisionTree` (`.zsla` v2 `1.18 ms`), ARM/Thumb interworking, RV64GCV/PPC64 VSX `-O2`, Wasm 2.0 SIMD128 + `"linking"` | [N2](../N2_COMPARISON.md) · [N2.5](../N2_5_COMPARISON.md) |
 | **N3** | `4` | Deep Swift 6.4 reflection & async (`__swift5_*`), ObjC ARC folding + stack/`__block`, 10-framework live DSC redb graph (`191.73 MiB` RSS), `< 512 MiB` stress | [N3_COMPARISON.md](../N3_COMPARISON.md) |
 | **N4** | `4` | Fuzz-hardened Android multi-DEX/Kotlin/R8/JNI, `.NET 10` C# sugar + static NativeAOT (`RTR\0`/`DehydratedData`), hardened IL2CPP (`.init_array`/Wasm/IPC), combined `< 150 MiB` RSS | [N4_COMPARISON.md](../N4_COMPARISON.md) |
+| **N5** | `4` | Multi-layer nested VM & rolling keys, exception-driven CFG + shadow-clean-read anti-tamper, dense 9–16 var ANF/S-box MBA + CEGIS (`max 3ms < 2000ms`), `rip`-relative IAT + Win64 `.pdata2` rebuild (`17.4 MiB < 512 MiB` RSS) | [N5_COMPARISON.md](../N5_COMPARISON.md) |
 
 ---
 

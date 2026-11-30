@@ -93,7 +93,7 @@ All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools
 |---|---:|---|---|
 | `zeus_emulate` | Yes | `location`, `registers`, `memory`, `max_steps`, `sve_vl_bytes`/`vlen_bytes`, `modules`, `load_dependencies`, `write_page`, `exception_page` | Bounded ZIR VM execution + Win64 DLL loader & SEH |
 | `zeus_taint` | Yes | `location`, `sources` (`[{location, label}]`) | Forward taint tracking & interval opaque-predicate detection |
-| `zeus_deobf` | No | `action` (`mba_simplify`, `prove`, `deobfuscate`, `trace_record`, `trace_import`, `trace_list`, `devirt`, `unpack`), `expr`, `smt_solver`, `location`, ... | Z3 bitvector proofs, OLLVM/BCF/CFF deobf, VM devirt, W^X unpacker |
+| `zeus_deobf` | No | `action` (`mba_simplify`, `prove`, `deobfuscate`, `trace_record`, `trace_import`, `trace_list`, `devirt`, `unpack`), `expr`, `sbox_tables`, `enable_cegis`, `timeout_ms`, `smt_solver`, `location`, `lift_exceptions`, `max_layers`, `shadow_clean_read`, `code_patches`, `relocate_iat`, `rebuild_pdata`, `commit`, ... | Z3/CEGIS bitvector proofs, 9–16 var/S-box MBA, OLLVM & exception CFG deobf, nested VM devirt, shadow-clean-read W^X unpacker + IAT/`.pdata` rebuild |
 | `zeus_debug_info` | Yes | `{}` | Host live-debugging capability check (Mach / `ptrace` / GDB RSP) |
 | `zeus_debug_gdb` | No | `host_port`, `endian`, `step`, `memory_address`, `memory_length` | GDB RSP stub inspection, registers, memory & stepping |
 | `zeus_debug_dump` | No | `action` (`inspect`, `mount`, `read_memory`, `threads`, `backtrace`, `peb_teb`, `kdbg_deobfuscate`, `kernel_objects`), `path`, `pdb_path`, `cr3`, ... | Windows Minidump (`.dmp`) & Kernel Dump (`PAGEDU64`) offline forensics |
@@ -125,7 +125,7 @@ All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools
 3. **macOS `dyld_shared_cache` Cross-Framework Investigation (`< 512 MiB` RSS)**:
    Open DSC → `zeus_dsc` (`action: "index_build"`, `images: [...]`, `output: "idx.zeusdb"`) → query via `query_symbol`, `query_selector`, `query_protocol` → selectively `mount` only the exact framework containing an interesting VA, then inspect with `zeus_decompile_ssa` and cross-image `zeus_call_path`.
 4. **Obfuscated / Packed Sample Recovery**:
-   `zeus_deobf` (`action: "unpack"` if packed/W^X) → `zeus_deobf` (`action: "deobfuscate"` or `zeus_decompile_ssa` with `deobfuscate: true`, optionally `smt_solver: "/opt/homebrew/bin/z3"`) → confirm behavior via `zeus_emulate` + `zeus_verify` (`vm_semantic_equivalence` / `decrypt_buffer`).
+   `zeus_deobf` (`action: "unpack"`, optionally `shadow_clean_read: true`, `relocate_iat: true`, `rebuild_pdata: true`) → `zeus_deobf` (`action: "devirt"` with `max_layers`, or `action: "deobfuscate"` with `lift_exceptions: true`, `commit: true`, or `zeus_decompile_ssa` with `deobfuscate: true`, optionally `smt_solver: "/opt/homebrew/bin/z3"`) → confirm behavior via `zeus_emulate` + `zeus_verify` (`vm_semantic_equivalence` / `decrypt_buffer`).
 
 ---
 

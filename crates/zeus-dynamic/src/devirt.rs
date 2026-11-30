@@ -20,10 +20,24 @@ use zeus_analysis::analysis::Analysis;
 use zeus_core::arch::Architecture;
 use zeus_core::memory::AddressSpace;
 use zeus_ir::arm64::{Condition as Arm64Cond, FlagOperation as Arm64FlagOp};
-use zeus_ir::deobf::{DeobfConfig, DeobfReport, deobfuscate_function};
+use zeus_ir::deobf::{DeobfConfig, DeobfReport, deobfuscate_function, lower_ssa_for_fusion};
 use zeus_ir::smt::{BvExpr, BvPred, find_model};
 use zeus_ir::x86::{Condition as X86Cond, FlagOperation as X86FlagOp};
 use zeus_ir::{Op, Space, VarNode, ZirBlock, ZirFunction, ZirInsn, optimize, to_ssa};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VmLayerReport {
+    pub layer_index: usize,
+    pub function_addr: u64,
+    pub dispatcher_pcs: Vec<u64>,
+    pub vpc_register: Option<String>,
+    pub vsp_register: Option<String>,
+    pub rolling_key_detected: bool,
+    pub rolling_key_updates: usize,
+    pub handlers_recovered: usize,
+    pub dead_ops_eliminated: usize,
+    pub surviving_insns: usize,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VmStructureReport {
@@ -35,6 +49,18 @@ pub struct VmStructureReport {
     pub total_trace_steps: usize,
     pub surviving_slice_insns: usize,
     pub noise_reduction_ratio: f64,
+    #[serde(default)]
+    pub layers_peeled: usize,
+    #[serde(default)]
+    pub layer_reports: Vec<VmLayerReport>,
+    #[serde(default)]
+    pub rolling_key_detected: bool,
+    #[serde(default)]
+    pub rolling_key_updates: usize,
+    #[serde(default)]
+    pub dead_junk_ops_eliminated: usize,
+    #[serde(default)]
+    pub converged: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -66,6 +92,13 @@ struct BranchPoint {
 }
 
 #[derive(Clone, Debug)]
+struct DiscoveredCallee {
+    target: u64,
+    arg_regs: BTreeMap<String, u64>,
+    ram_chunks: Vec<(u64, Vec<u8>)>,
+}
+
+#[derive(Clone, Debug)]
 struct SlicedTrace {
     trace_id: String,
     input_regs: BTreeMap<String, u64>,
@@ -74,9 +107,10 @@ struct SlicedTrace {
     branches: Vec<BranchPoint>,
     ret_var: VarNode,
     raw_steps: usize,
+    discovered_callees: Vec<DiscoveredCallee>,
 }
 
-/// Detect VM dispatcher PCs, handler targets, and `vPC`/`vSP` registers from traces.
+/// Detect VM dispatcher PCs, handler targets, rolling keys, and `vPC`/`vSP` registers from traces.
 pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmStructureReport {
     let mut dispatcher_set = BTreeSet::new();
     let mut handler_set = BTreeSet::new();
@@ -84,6 +118,8 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
     let mut reg_deltas: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     let mut mem_read_bases: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let mut handler_hits = 0usize;
+    let mut xor_mul_reg_updates: BTreeMap<String, usize> = BTreeMap::new();
+    let mut reg_val_history: BTreeMap<String, Vec<u64>> = BTreeMap::new();
 
     let sp_name = match arch {
         Architecture::X86_64 => "rsp",
@@ -121,6 +157,17 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
                 && !ev.is_mem_write
             {
                 mem_read_bases.entry(ev.pc).or_default().insert(maddr);
+            }
+            if matches!(ev.op.as_str(), "Xor" | "Mul")
+                && let Some(dst) = ev.dst_reg.as_deref()
+            {
+                let canon = canonical_reg(arch, dst);
+                if canon != sp_name && canon != "nzcv" && canon != "x86_flags" {
+                    *xor_mul_reg_updates.entry(canon.clone()).or_default() += 1;
+                    if let Some(v) = ev.dst_val {
+                        reg_val_history.entry(canon).or_default().push(v);
+                    }
+                }
             }
             if !ev.regs_snapshot.is_empty() {
                 if let Some(prev) = prev_snap {
@@ -163,6 +210,38 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
         .max_by_key(|(c, _)| *c)
         .map(|(_, r)| r);
 
+    // Rolling-key detection: non-vPC/non-vSP register repeatedly transformed by XOR/MUL
+    // alongside bytecode/table reads in a dispatcher loop.
+    let mut rolling_key_updates = 0usize;
+    for (r, cnt) in &xor_mul_reg_updates {
+        if Some(r.as_str()) == vpc_register.as_deref()
+            || Some(r.as_str()) == vsp_register.as_deref()
+        {
+            continue;
+        }
+        let distinct = reg_val_history.get(r).map_or(0, |vals| {
+            vals.iter().copied().collect::<BTreeSet<_>>().len()
+        });
+        if *cnt >= 2 && distinct >= 2 {
+            rolling_key_updates += *cnt;
+        }
+    }
+    if rolling_key_updates == 0 && !dispatcher_set.is_empty() && !mem_read_bases.is_empty() {
+        for (r, diffs) in &reg_deltas {
+            if Some(r.as_str()) == vpc_register.as_deref()
+                || Some(r.as_str()) == vsp_register.as_deref()
+            {
+                continue;
+            }
+            let non_unit = diffs.iter().filter(|&&d| d.abs() > 16).count();
+            if non_unit >= 3 {
+                rolling_key_updates += non_unit;
+            }
+        }
+    }
+    let rolling_key_detected =
+        (!dispatcher_set.is_empty() || handler_hits >= 2) && rolling_key_updates >= 2;
+
     VmStructureReport {
         dispatcher_pcs: dispatcher_set.into_iter().collect(),
         vpc_register,
@@ -172,6 +251,12 @@ pub fn detect_vm_structure(traces: &[ExecutionTrace], arch: Architecture) -> VmS
         total_trace_steps: total_steps,
         surviving_slice_insns: 0,
         noise_reduction_ratio: 0.0,
+        layers_peeled: 1,
+        layer_reports: Vec::new(),
+        rolling_key_detected,
+        rolling_key_updates,
+        dead_junk_ops_eliminated: 0,
+        converged: false,
     }
 }
 
@@ -183,13 +268,14 @@ pub fn devirtualize_from_traces(
     input_reg_names: Option<&[String]>,
     deobf_cfg: &DeobfConfig,
 ) -> Result<DevirtResult, String> {
-    devirtualize_from_traces_verified(
+    devirtualize_from_traces_layered(
         analysis,
         function_addr,
         traces,
         &[],
         input_reg_names,
         deobf_cfg,
+        4,
     )
 }
 
@@ -203,6 +289,27 @@ pub fn devirtualize_from_traces_verified(
     input_reg_names: Option<&[String]>,
     deobf_cfg: &DeobfConfig,
 ) -> Result<DevirtResult, String> {
+    devirtualize_from_traces_layered(
+        analysis,
+        function_addr,
+        traces,
+        extra_verify_inputs,
+        input_reg_names,
+        deobf_cfg,
+        4,
+    )
+}
+
+/// Multi-layer / nested VM devirtualization from recorded traces with configurable `max_layers`.
+pub fn devirtualize_from_traces_layered(
+    analysis: &Analysis,
+    function_addr: u64,
+    traces: &[ExecutionTrace],
+    extra_verify_inputs: &[BTreeMap<String, u64>],
+    input_reg_names: Option<&[String]>,
+    deobf_cfg: &DeobfConfig,
+    max_layers: usize,
+) -> Result<DevirtResult, String> {
     if traces.is_empty() {
         return Err("Provide at least one execution trace for devirtualization.".into());
     }
@@ -215,31 +322,39 @@ pub fn devirtualize_from_traces_verified(
         _ => default_inputs.iter().map(|&r| r.to_owned()).collect(),
     };
 
+    let max_l = max_layers.clamp(1, 8);
     let func = lift_analysis_function(analysis, function_addr)?;
     let vpc_reg = vm_structure.vpc_register.as_deref();
     let mut sliced_traces = Vec::with_capacity(traces.len());
     for trace in traces {
-        sliced_traces.push(shadow_slice_trace(
+        sliced_traces.push(shadow_slice_trace_with_options(
             analysis,
             &func,
             trace,
             &tainted_regs,
             vpc_reg,
+            &[],
+            max_l > 1,
         )?);
     }
 
-    devirtualize_from_slices(
+    devirtualize_nested_from_slices(
         analysis,
+        function_addr,
         &func,
         &sliced_traces,
         extra_verify_inputs,
         deobf_cfg,
         vm_structure,
+        max_l,
+        false,
+        8,
     )
 }
 
 fn devirtualize_from_slices(
     analysis: &Analysis,
+    function_addr: u64,
     func: &ZirFunction,
     sliced_traces: &[SlicedTrace],
     extra_verify_inputs: &[BTreeMap<String, u64>],
@@ -266,8 +381,15 @@ fn devirtualize_from_slices(
         optimize(&mut loop_zir);
         let loop_report = deobfuscate_function(&mut loop_zir, deobf_cfg, Some(&reader));
         optimize(&mut loop_zir);
-        let (_, matched_all) =
-            verify_devirt_equivalence(analysis, func, &loop_zir, sliced_traces, &[]);
+        let (_, matched_all) = verify_devirt_equivalence(
+            analysis,
+            function_addr,
+            func,
+            &loop_zir,
+            sliced_traces,
+            &[],
+            false,
+        );
         if matched_all {
             chosen_zir = Some((loop_zir, loop_report));
         }
@@ -286,6 +408,7 @@ fn devirtualize_from_slices(
 
     let surviving = devirt_zir.instruction_count();
     vm_structure.surviving_slice_insns = surviving;
+    vm_structure.dead_junk_ops_eliminated = deobf_report.dead_junk_ops_eliminated;
     if raw_total > 0 {
         vm_structure.noise_reduction_ratio = 1.0
             - (surviving as f64 / (raw_total as f64 / sliced_traces.len().max(1) as f64)).min(1.0);
@@ -293,10 +416,12 @@ fn devirtualize_from_slices(
 
     let (equivalence_checks, all_equivalent) = verify_devirt_equivalence(
         analysis,
+        function_addr,
         func,
         &devirt_zir,
         sliced_traces,
         extra_verify_inputs,
+        true,
     );
 
     Ok(DevirtResult {
@@ -308,12 +433,633 @@ fn devirtualize_from_slices(
     })
 }
 
+fn collect_call_targets_in_zir(func: &ZirFunction) -> Vec<u64> {
+    let mut targets = BTreeSet::new();
+    for block in &func.blocks {
+        for insn in &block.insns {
+            if matches!(insn.op, Op::Call)
+                && let Some(t) = insn.inputs.first()
+                && t.space == Space::Constant
+            {
+                targets.insert(t.offset);
+            }
+        }
+    }
+    targets.into_iter().collect()
+}
+
+fn has_embedded_vm_dispatcher(func: &ZirFunction) -> bool {
+    let mut has_non_devirt_cycle = false;
+    let mut cbranch_count = 0usize;
+    for block in &func.blocks {
+        for insn in &block.insns {
+            if insn.op == Op::BranchInd {
+                return true;
+            }
+            if insn.op == Op::CBranch {
+                cbranch_count += 1;
+            }
+        }
+        if block.successors.iter().any(|&s| s <= block.id) {
+            let is_clean_devirt_loop = block.insns.last().is_some_and(|i| {
+                i.note
+                    .as_deref()
+                    .is_some_and(|n| n == "devirt_loop_backedge")
+            });
+            if !is_clean_devirt_loop {
+                has_non_devirt_cycle = true;
+            }
+        }
+    }
+    has_non_devirt_cycle && cbranch_count >= 3 && func.blocks.len() >= 4
+}
+
+#[allow(clippy::too_many_arguments)]
+fn devirtualize_nested_from_slices(
+    analysis: &Analysis,
+    function_addr: u64,
+    func: &ZirFunction,
+    sliced_traces: &[SlicedTrace],
+    extra_verify_inputs: &[BTreeMap<String, u64>],
+    deobf_cfg: &DeobfConfig,
+    mut vm_structure: VmStructureReport,
+    max_layers: usize,
+    auto_explore_inner: bool,
+    max_paths: usize,
+) -> Result<DevirtResult, String> {
+    let base = devirtualize_from_slices(
+        analysis,
+        function_addr,
+        func,
+        sliced_traces,
+        &[],
+        deobf_cfg,
+        vm_structure.clone(),
+    )?;
+
+    let arch = analysis.layout.architecture;
+    let endian = analysis.layout.endian;
+    let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
+    let default_inputs = default_abi_input_regs(arch, analysis.layout.format);
+    let tainted_regs: Vec<String> = default_inputs.iter().map(|&r| r.to_owned()).collect();
+    let reader = |addr: u64, len: usize| -> Option<Vec<u8>> {
+        let sec = analysis.layout.section(addr)?;
+        if sec.writable {
+            return None;
+        }
+        let off = analysis.layout.file_offset(addr)?;
+        analysis
+            .bytes
+            .get(off..off.saturating_add(len))
+            .map(|s| s.to_vec())
+    };
+
+    let mut current_zir = base.devirt_zir;
+    let mut deobf_report = base.deobf_report;
+    let mut layer_reports = vec![VmLayerReport {
+        layer_index: 1,
+        function_addr,
+        dispatcher_pcs: vm_structure.dispatcher_pcs.clone(),
+        vpc_register: vm_structure.vpc_register.clone(),
+        vsp_register: vm_structure.vsp_register.clone(),
+        rolling_key_detected: vm_structure.rolling_key_detected,
+        rolling_key_updates: vm_structure.rolling_key_updates,
+        handlers_recovered: vm_structure
+            .unique_handlers
+            .len()
+            .max(vm_structure.handler_count),
+        dead_ops_eliminated: deobf_report.dead_junk_ops_eliminated,
+        surviving_insns: current_zir.instruction_count(),
+    }];
+
+    let mut callee_pool: BTreeMap<u64, Vec<DiscoveredCallee>> = BTreeMap::new();
+    for st in sliced_traces {
+        for dc in &st.discovered_callees {
+            callee_pool.entry(dc.target).or_default().push(dc.clone());
+        }
+    }
+
+    let mut fused_targets: BTreeSet<u64> = BTreeSet::new();
+    let mut inline_seq = 1usize;
+    let mut converged = false;
+
+    while layer_reports.len() < max_layers {
+        let call_targets = collect_call_targets_in_zir(&current_zir);
+        let next_callee = call_targets
+            .into_iter()
+            .find(|t| !fused_targets.contains(t) && callee_pool.contains_key(t));
+
+        if let Some(callee_va) = next_callee {
+            fused_targets.insert(callee_va);
+            let entries = callee_pool.get(&callee_va).cloned().unwrap_or_default();
+            let ram_chunks = entries
+                .first()
+                .map(|e| e.ram_chunks.clone())
+                .unwrap_or_default();
+            let seed_regs: Vec<BTreeMap<String, u64>> =
+                entries.into_iter().map(|e| e.arg_regs).collect();
+
+            let inner_res = if auto_explore_inner {
+                explore_and_devirtualize_internal(
+                    analysis,
+                    callee_va,
+                    &seed_regs,
+                    &[],
+                    None,
+                    deobf_cfg,
+                    max_paths,
+                    &ram_chunks,
+                    1,
+                )
+                .map(|(r, _)| r)
+            } else {
+                let mut inner_traces = Vec::new();
+                for (idx, sregs) in seed_regs.iter().take(max_paths).enumerate() {
+                    let tid = format!("inner_0x{callee_va:X}_{}", idx + 1);
+                    if let Ok((tr, _)) = record_function_trace(
+                        analysis,
+                        callee_va,
+                        &tid,
+                        sregs,
+                        &ram_chunks,
+                        100_000,
+                    ) {
+                        inner_traces.push(tr);
+                    }
+                }
+                if inner_traces.is_empty() {
+                    Err("No inner traces".into())
+                } else {
+                    let inner_vm = detect_vm_structure(&inner_traces, arch);
+                    let inner_fn = lift_analysis_function(analysis, callee_va)?;
+                    let mut inner_sliced = Vec::with_capacity(inner_traces.len());
+                    for tr in &inner_traces {
+                        inner_sliced.push(shadow_slice_trace_with_options(
+                            analysis,
+                            &inner_fn,
+                            tr,
+                            &tainted_regs,
+                            inner_vm.vpc_register.as_deref(),
+                            &ram_chunks,
+                            false,
+                        )?);
+                    }
+                    devirtualize_from_slices(
+                        analysis,
+                        callee_va,
+                        &inner_fn,
+                        &inner_sliced,
+                        &[],
+                        deobf_cfg,
+                        inner_vm,
+                    )
+                }
+            };
+
+            if let Ok(callee_devirt) = inner_res
+                && callee_devirt.all_equivalent
+                && inline_callee_zir(
+                    &mut current_zir,
+                    callee_va,
+                    &callee_devirt.devirt_zir,
+                    arch,
+                    analysis.layout.format,
+                    &mut inline_seq,
+                )
+            {
+                to_ssa(&mut current_zir);
+                optimize(&mut current_zir);
+                let rep = deobfuscate_function(&mut current_zir, deobf_cfg, Some(&reader));
+                optimize(&mut current_zir);
+                deobf_report.mba_rewrites += rep.mba_rewrites;
+                deobf_report.opaque_branches_pruned += rep.opaque_branches_pruned;
+                deobf_report.cff_dispatchers_removed += rep.cff_dispatchers_removed;
+                deobf_report.dead_junk_ops_eliminated += rep.dead_junk_ops_eliminated;
+                deobf_report.insns_after = current_zir.instruction_count();
+                deobf_report.blocks_after = current_zir.blocks.len();
+
+                vm_structure.rolling_key_detected |=
+                    callee_devirt.vm_structure.rolling_key_detected;
+                vm_structure.rolling_key_updates += callee_devirt.vm_structure.rolling_key_updates;
+                for pc in &callee_devirt.vm_structure.dispatcher_pcs {
+                    if !vm_structure.dispatcher_pcs.contains(pc) {
+                        vm_structure.dispatcher_pcs.push(*pc);
+                    }
+                }
+                for h in &callee_devirt.vm_structure.unique_handlers {
+                    if !vm_structure.unique_handlers.contains(h) {
+                        vm_structure.unique_handlers.push(*h);
+                    }
+                }
+                vm_structure.handler_count += callee_devirt.vm_structure.handler_count;
+                layer_reports.push(VmLayerReport {
+                    layer_index: layer_reports.len() + 1,
+                    function_addr: callee_va,
+                    dispatcher_pcs: callee_devirt.vm_structure.dispatcher_pcs,
+                    vpc_register: callee_devirt.vm_structure.vpc_register,
+                    vsp_register: callee_devirt.vm_structure.vsp_register,
+                    rolling_key_detected: callee_devirt.vm_structure.rolling_key_detected,
+                    rolling_key_updates: callee_devirt.vm_structure.rolling_key_updates,
+                    handlers_recovered: callee_devirt.vm_structure.unique_handlers.len(),
+                    dead_ops_eliminated: rep.dead_junk_ops_eliminated
+                        + callee_devirt.deobf_report.dead_junk_ops_eliminated,
+                    surviving_insns: current_zir.instruction_count(),
+                });
+                continue;
+            }
+        }
+
+        // Case B: Embedded inlined inner VM dispatcher still present in `current_zir`
+        if has_embedded_vm_dispatcher(&current_zir) {
+            let mut inner_traces = Vec::new();
+            let mut inner_sliced = Vec::new();
+            for (idx, st) in sliced_traces.iter().enumerate() {
+                let mut emu = ZirEmulator::new(arch, endian)
+                    .with_address_space(space.clone())
+                    .with_max_steps(100_000);
+                emu.record_detailed_trace = true;
+                for (r, &v) in &st.input_regs {
+                    emu.set_reg(r, v);
+                }
+                let er = emu.run_function(&current_zir);
+                if er.unlifted_steps == 0 && matches!(er.stop_reason, EmuStopReason::Returned(_)) {
+                    let events = std::mem::take(&mut emu.detailed_events);
+                    let tr = ExecutionTrace {
+                        trace_id: format!("inlined_layer_{}_{}", layer_reports.len() + 1, idx + 1),
+                        architecture: arch,
+                        function_addr,
+                        source: crate::trace::TraceSourceKind::ZirEmulator,
+                        input_regs: st.input_regs.clone(),
+                        return_value: er.return_value,
+                        total_steps: events.len(),
+                        unlifted_steps: 0,
+                        events,
+                        indirect_targets: std::mem::take(&mut emu.indirect_observations),
+                        recovered_strings: er.recovered_strings,
+                    };
+                    if let Ok(sl) = shadow_slice_func_with_session(
+                        Some(analysis),
+                        &current_zir,
+                        &st.input_regs,
+                        &tr.trace_id,
+                        Some(er.return_value),
+                        true,
+                        &tainted_regs,
+                        None,
+                        &[],
+                        false,
+                        arch,
+                        endian,
+                        space.clone(),
+                    ) {
+                        inner_traces.push(tr);
+                        inner_sliced.push(sl);
+                    }
+                }
+            }
+            if !inner_traces.is_empty() {
+                let inner_vm = detect_vm_structure(&inner_traces, arch);
+                if (!inner_vm.dispatcher_pcs.is_empty() || inner_vm.handler_count >= 2)
+                    && let Ok(peeled) = devirtualize_from_slices(
+                        analysis,
+                        function_addr,
+                        &current_zir,
+                        &inner_sliced,
+                        &[],
+                        deobf_cfg,
+                        inner_vm.clone(),
+                    )
+                    && peeled.all_equivalent
+                {
+                    current_zir = peeled.devirt_zir;
+                    deobf_report.mba_rewrites += peeled.deobf_report.mba_rewrites;
+                    deobf_report.dead_junk_ops_eliminated +=
+                        peeled.deobf_report.dead_junk_ops_eliminated;
+                    deobf_report.insns_after = current_zir.instruction_count();
+                    deobf_report.blocks_after = current_zir.blocks.len();
+                    vm_structure.rolling_key_detected |= inner_vm.rolling_key_detected;
+                    vm_structure.rolling_key_updates += inner_vm.rolling_key_updates;
+                    layer_reports.push(VmLayerReport {
+                        layer_index: layer_reports.len() + 1,
+                        function_addr,
+                        dispatcher_pcs: inner_vm.dispatcher_pcs,
+                        vpc_register: inner_vm.vpc_register,
+                        vsp_register: inner_vm.vsp_register,
+                        rolling_key_detected: inner_vm.rolling_key_detected,
+                        rolling_key_updates: inner_vm.rolling_key_updates,
+                        handlers_recovered: inner_vm.unique_handlers.len(),
+                        dead_ops_eliminated: peeled.deobf_report.dead_junk_ops_eliminated,
+                        surviving_insns: current_zir.instruction_count(),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        converged = true;
+        break;
+    }
+
+    if !converged && !has_embedded_vm_dispatcher(&current_zir) {
+        let remaining_vm_calls = collect_call_targets_in_zir(&current_zir)
+            .into_iter()
+            .any(|t| !fused_targets.contains(&t) && callee_pool.contains_key(&t));
+        if !remaining_vm_calls {
+            converged = true;
+        }
+    }
+
+    let final_surviving = current_zir.instruction_count();
+    vm_structure.surviving_slice_insns = final_surviving;
+    vm_structure.layers_peeled = layer_reports.len();
+    vm_structure.layer_reports = layer_reports;
+    vm_structure.dead_junk_ops_eliminated = deobf_report.dead_junk_ops_eliminated;
+    vm_structure.converged = converged;
+
+    let raw_total: usize = sliced_traces.iter().map(|s| s.raw_steps).sum();
+    if raw_total > 0 {
+        vm_structure.noise_reduction_ratio = 1.0
+            - (final_surviving as f64 / (raw_total as f64 / sliced_traces.len().max(1) as f64))
+                .min(1.0);
+    }
+
+    let (equivalence_checks, all_equivalent) = verify_devirt_equivalence(
+        analysis,
+        function_addr,
+        func,
+        &current_zir,
+        sliced_traces,
+        extra_verify_inputs,
+        true,
+    );
+
+    Ok(DevirtResult {
+        vm_structure,
+        devirt_zir: current_zir,
+        deobf_report,
+        equivalence_checks,
+        all_equivalent,
+    })
+}
+
+fn inline_callee_zir(
+    caller: &mut ZirFunction,
+    callee_va: u64,
+    callee: &ZirFunction,
+    arch: Architecture,
+    format: &str,
+    inline_seq: &mut usize,
+) -> bool {
+    if callee.blocks.is_empty() {
+        return false;
+    }
+    lower_ssa_for_fusion(caller);
+    let mut inlined_any = false;
+    let abi_regs = default_abi_input_regs(arch, format);
+    let ret_reg_name = ret_reg_for_arch(arch);
+
+    loop {
+        let mut call_site: Option<(usize, usize)> = None;
+        for (bid, block) in caller.blocks.iter().enumerate() {
+            for (iidx, insn) in block.insns.iter().enumerate() {
+                if insn.op == Op::Call
+                    && insn
+                        .inputs
+                        .first()
+                        .is_some_and(|v| v.space == Space::Constant && v.offset == callee_va)
+                {
+                    call_site = Some((bid, iidx));
+                    break;
+                }
+            }
+            if call_site.is_some() {
+                break;
+            }
+        }
+        let Some((bid, iidx)) = call_site else {
+            break;
+        };
+
+        let seq = *inline_seq;
+        *inline_seq += 1;
+
+        let mut next_temp = 0x10_0000_u64;
+        for b in &caller.blocks {
+            for insn in &b.insns {
+                for n in insn.inputs.iter().chain(insn.output.iter()) {
+                    if n.space == Space::Temp {
+                        next_temp = next_temp.max(n.offset.saturating_add(1));
+                    }
+                }
+            }
+        }
+        let mut callee_copy = callee.clone();
+        lower_ssa_for_fusion(&mut callee_copy);
+
+        let mut temp_remap: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut remap_node = |node: &mut VarNode, temp_remap: &mut BTreeMap<u64, u64>| {
+            node.version = 0;
+            match node.space {
+                Space::Temp => {
+                    let mapped = *temp_remap.entry(node.offset).or_insert_with(|| {
+                        let id = next_temp;
+                        next_temp += 1;
+                        id
+                    });
+                    node.offset = mapped;
+                    node.name = Some(format!("t{mapped}"));
+                }
+                Space::Register => {
+                    let rname = canonical_reg(arch, node.name.as_deref().unwrap_or("r0"));
+                    if !matches!(rname.as_str(), "sp" | "rsp" | "esp") {
+                        let scoped = format!("__inl_{seq}_{rname}");
+                        *node = VarNode::reg(scoped, node.size);
+                    }
+                }
+                Space::Stack => {
+                    let shifted = (node.offset as i64).saturating_sub(0x4000 * (seq as i64));
+                    *node = VarNode::stack(shifted, node.size);
+                }
+                Space::Constant | Space::Ram => {}
+            }
+        };
+
+        let base_bid = caller.blocks.len();
+        let base_addr = 0x8000_0000_u64 + (seq as u64) * 0x10_0000;
+        let mut addr_map: BTreeMap<u64, u64> = BTreeMap::new();
+        for (cb_idx, cb) in callee_copy.blocks.iter().enumerate() {
+            addr_map.insert(cb.start_address, base_addr + (cb_idx as u64) * 0x100);
+        }
+        let cont_bid = base_bid + callee_copy.blocks.len();
+        let cont_addr = base_addr + (callee_copy.blocks.len() as u64) * 0x100;
+
+        let call_insn = caller.blocks[bid].insns[iidx].clone();
+        let call_args: Vec<VarNode> = call_insn.inputs.iter().skip(1).cloned().collect();
+        let pre_insns = caller.blocks[bid].insns[..iidx].to_vec();
+        let post_insns = caller.blocks[bid].insns[iidx + 1..].to_vec();
+        let orig_succs = std::mem::take(&mut caller.blocks[bid].successors);
+
+        let mut callee_reads_abi: BTreeSet<String> = BTreeSet::new();
+        for cb in &callee_copy.blocks {
+            for ci in &cb.insns {
+                for inp in &ci.inputs {
+                    if inp.space == Space::Register {
+                        let cname = canonical_reg(arch, inp.name.as_deref().unwrap_or("r0"));
+                        if abi_regs.contains(&cname.as_str()) {
+                            callee_reads_abi.insert(cname);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut caller_pre = pre_insns;
+        for (arg_idx, arg_val) in call_args.iter().enumerate() {
+            if let Some(&abi_name) = abi_regs.get(arg_idx) {
+                let target_reg = VarNode::reg(format!("__inl_{seq}_{abi_name}"), arg_val.size);
+                caller_pre.push(ZirInsn {
+                    address: call_insn.address,
+                    op: Op::Copy,
+                    output: Some(target_reg),
+                    inputs: vec![arg_val.clone()],
+                    note: None,
+                });
+            }
+        }
+        for &abi_name in abi_regs.iter().skip(call_args.len()) {
+            if callee_reads_abi.contains(abi_name) {
+                let src_reg = VarNode::reg(abi_name, 8);
+                let target_reg = VarNode::reg(format!("__inl_{seq}_{abi_name}"), 8);
+                caller_pre.push(ZirInsn {
+                    address: call_insn.address,
+                    op: Op::Copy,
+                    output: Some(target_reg),
+                    inputs: vec![src_reg],
+                    note: None,
+                });
+            }
+        }
+        let callee_entry_bid = base_bid + callee_copy.entry;
+        let callee_entry_addr = addr_map
+            .get(&callee_copy.blocks[callee_copy.entry].start_address)
+            .copied()
+            .unwrap_or(base_addr);
+        caller_pre.push(ZirInsn {
+            address: call_insn.address,
+            op: Op::Branch,
+            output: None,
+            inputs: vec![VarNode::constant(callee_entry_addr, 8)],
+            note: Some("devirt_inline_enter".into()),
+        });
+        caller.blocks[bid].insns = caller_pre;
+        caller.blocks[bid].successors = vec![callee_entry_bid];
+
+        let scoped_ret_reg = VarNode::reg(format!("__inl_{seq}_{ret_reg_name}"), 8);
+        for cb in &mut callee_copy.blocks {
+            cb.id += base_bid;
+            if let Some(&new_sa) = addr_map.get(&cb.start_address) {
+                cb.start_address = new_sa;
+            }
+            cb.predecessors = cb.predecessors.iter().map(|&p| p + base_bid).collect();
+            cb.successors = cb.successors.iter().map(|&s| s + base_bid).collect();
+
+            let mut new_insns = Vec::with_capacity(cb.insns.len() + 2);
+            let mut returned = false;
+            for mut insn in std::mem::take(&mut cb.insns) {
+                if insn.op == Op::Return {
+                    let ret_src = if let Some(mut v) = insn.inputs.into_iter().next() {
+                        remap_node(&mut v, &mut temp_remap);
+                        v
+                    } else {
+                        scoped_ret_reg.clone()
+                    };
+                    let out_dst = call_insn
+                        .output
+                        .clone()
+                        .unwrap_or_else(|| VarNode::reg(ret_reg_name, 8));
+                    new_insns.push(ZirInsn {
+                        address: insn.address,
+                        op: Op::Copy,
+                        output: Some(out_dst),
+                        inputs: vec![ret_src],
+                        note: None,
+                    });
+                    new_insns.push(ZirInsn {
+                        address: insn.address,
+                        op: Op::Branch,
+                        output: None,
+                        inputs: vec![VarNode::constant(cont_addr, 8)],
+                        note: Some("devirt_inline_exit".into()),
+                    });
+                    returned = true;
+                    break;
+                }
+                if insn.op == Op::Branch
+                    && let Some(tgt) = insn.inputs.first_mut()
+                    && tgt.space == Space::Constant
+                    && let Some(&mapped_addr) = addr_map.get(&tgt.offset)
+                {
+                    tgt.offset = mapped_addr;
+                } else if insn.op == Op::CBranch
+                    && let Some(tgt) = insn.inputs.get_mut(1)
+                    && tgt.space == Space::Constant
+                    && let Some(&mapped_addr) = addr_map.get(&tgt.offset)
+                {
+                    tgt.offset = mapped_addr;
+                }
+                if let Some(out) = &mut insn.output {
+                    remap_node(out, &mut temp_remap);
+                }
+                for inp in &mut insn.inputs {
+                    remap_node(inp, &mut temp_remap);
+                }
+                new_insns.push(insn);
+            }
+            cb.insns = new_insns;
+            if returned {
+                cb.successors = vec![cont_bid];
+            }
+        }
+
+        caller.blocks.extend(callee_copy.blocks);
+        caller.blocks.push(ZirBlock {
+            id: cont_bid,
+            start_address: cont_addr,
+            insns: post_insns,
+            predecessors: Vec::new(),
+            successors: orig_succs,
+        });
+        inlined_any = true;
+    }
+
+    if inlined_any {
+        for b in &mut caller.blocks {
+            b.predecessors.clear();
+        }
+        let edges: Vec<(usize, usize)> = caller
+            .blocks
+            .iter()
+            .flat_map(|b| b.successors.iter().map(move |&s| (b.id, s)))
+            .collect();
+        for (u, v) in edges {
+            if let Some(t) = caller.blocks.get_mut(v)
+                && !t.predecessors.contains(&u)
+            {
+                t.predecessors.push(u);
+            }
+        }
+    }
+    inlined_any
+}
+
 fn verify_devirt_equivalence(
     analysis: &Analysis,
+    orig_func_addr: u64,
     orig_func: &ZirFunction,
     devirt_zir: &ZirFunction,
     sliced_traces: &[SlicedTrace],
     extra_verify_inputs: &[BTreeMap<String, u64>],
+    use_interproc_orig: bool,
 ) -> (Vec<EquivalenceCheck>, bool) {
     let arch = analysis.layout.architecture;
     let endian = analysis.layout.endian;
@@ -351,13 +1097,32 @@ fn verify_devirt_equivalence(
             canon_regs.insert(canonical_reg(arch, r), v);
         }
 
-        let mut emu_orig = ZirEmulator::new(arch, endian)
-            .with_address_space(space.clone())
-            .with_max_steps(100_000);
-        for (r, &v) in &canon_regs {
-            emu_orig.set_reg(r, v);
-        }
-        let orig_res = emu_orig.run_function(orig_func);
+        let orig_res = if use_interproc_orig && analysis.function(orig_func_addr).is_some() {
+            crate::emu::emulate_analysis_function(
+                analysis,
+                orig_func_addr,
+                &canon_regs,
+                &[],
+                200_000,
+            )
+            .unwrap_or_else(|_| {
+                let mut emu_orig = ZirEmulator::new(arch, endian)
+                    .with_address_space(space.clone())
+                    .with_max_steps(100_000);
+                for (r, &v) in &canon_regs {
+                    emu_orig.set_reg(r, v);
+                }
+                emu_orig.run_function(orig_func)
+            })
+        } else {
+            let mut emu_orig = ZirEmulator::new(arch, endian)
+                .with_address_space(space.clone())
+                .with_max_steps(100_000);
+            for (r, &v) in &canon_regs {
+                emu_orig.set_reg(r, v);
+            }
+            emu_orig.run_function(orig_func)
+        };
 
         let mut emu_dev = ZirEmulator::new(arch, endian)
             .with_address_space(space.clone())
@@ -401,7 +1166,57 @@ pub fn explore_and_devirtualize(
     deobf_cfg: &DeobfConfig,
     max_paths: usize,
 ) -> Result<(DevirtResult, Vec<ExecutionTrace>), String> {
+    explore_and_devirtualize_layered(
+        analysis,
+        function_addr,
+        seed_inputs,
+        extra_verify_inputs,
+        input_reg_names,
+        deobf_cfg,
+        max_paths,
+        4,
+    )
+}
+
+/// Multi-layer / nested VM concolic exploration and iterative outer->inner devirtualization.
+#[allow(clippy::too_many_arguments)]
+pub fn explore_and_devirtualize_layered(
+    analysis: &Analysis,
+    function_addr: u64,
+    seed_inputs: &[BTreeMap<String, u64>],
+    extra_verify_inputs: &[BTreeMap<String, u64>],
+    input_reg_names: Option<&[String]>,
+    deobf_cfg: &DeobfConfig,
+    max_paths: usize,
+    max_layers: usize,
+) -> Result<(DevirtResult, Vec<ExecutionTrace>), String> {
+    explore_and_devirtualize_internal(
+        analysis,
+        function_addr,
+        seed_inputs,
+        extra_verify_inputs,
+        input_reg_names,
+        deobf_cfg,
+        max_paths,
+        &[],
+        max_layers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn explore_and_devirtualize_internal(
+    analysis: &Analysis,
+    function_addr: u64,
+    seed_inputs: &[BTreeMap<String, u64>],
+    extra_verify_inputs: &[BTreeMap<String, u64>],
+    input_reg_names: Option<&[String]>,
+    deobf_cfg: &DeobfConfig,
+    max_paths: usize,
+    initial_mem: &[(u64, Vec<u8>)],
+    max_layers: usize,
+) -> Result<(DevirtResult, Vec<ExecutionTrace>), String> {
     let cap = max_paths.clamp(1, 32);
+    let max_l = max_layers.clamp(1, 8);
     let arch = analysis.layout.architecture;
     let default_inputs = default_abi_input_regs(arch, analysis.layout.format);
     let tainted_regs: Vec<String> = match input_reg_names {
@@ -448,8 +1263,17 @@ pub fn explore_and_devirtualize(
         eval_count += 1;
 
         let tid = format!("concolic_0x{function_addr:X}_{eval_count}");
-        let (trace, _) = record_function_trace(analysis, function_addr, &tid, &regs, &[], 50_000)?;
-        let sliced = shadow_slice_trace(analysis, &func, &trace, &tainted_regs, None)?;
+        let (trace, _) =
+            record_function_trace(analysis, function_addr, &tid, &regs, initial_mem, 100_000)?;
+        let sliced = shadow_slice_trace_with_options(
+            analysis,
+            &func,
+            &trace,
+            &tainted_regs,
+            None,
+            initial_mem,
+            max_l > 1,
+        )?;
         let sig: Vec<(u64, bool)> = sliced.branches.iter().map(|b| (b.pc, b.taken)).collect();
         if !seen_sigs.insert(sig) {
             continue;
@@ -504,14 +1328,30 @@ pub fn explore_and_devirtualize(
         return Err("Concolic exploration produced zero execution traces.".into());
     }
     let vm_structure = detect_vm_structure(&traces, arch);
-    let res = devirtualize_from_slices(
-        analysis,
-        &func,
-        &sliced_traces,
-        extra_verify_inputs,
-        deobf_cfg,
-        vm_structure,
-    )?;
+    let res = if max_l > 1 {
+        devirtualize_nested_from_slices(
+            analysis,
+            function_addr,
+            &func,
+            &sliced_traces,
+            extra_verify_inputs,
+            deobf_cfg,
+            vm_structure,
+            max_l,
+            true,
+            cap,
+        )?
+    } else {
+        devirtualize_from_slices(
+            analysis,
+            function_addr,
+            &func,
+            &sliced_traces,
+            extra_verify_inputs,
+            deobf_cfg,
+            vm_structure,
+        )?
+    };
     Ok((res, traces))
 }
 
@@ -536,45 +1376,118 @@ fn ret_reg_for_arch(arch: Architecture) -> &'static str {
     }
 }
 
-/// Shadow-execute `func` along concrete `trace`, performing forward taint,
-/// VM stack store-to-load forwarding, symbolic-address forwarding, immutable bytecode
-/// constant folding, and backward slicing.
-fn shadow_slice_trace(
+fn pack_ram_overlay_chunks(ram: &BTreeMap<u64, u8>) -> Vec<(u64, Vec<u8>)> {
+    let mut chunks: Vec<(u64, Vec<u8>)> = Vec::new();
+    for (&addr, &b) in ram {
+        match chunks.last_mut() {
+            Some((start, buf)) if start.saturating_add(buf.len() as u64) == addr => {
+                buf.push(b);
+            }
+            _ => chunks.push((addr, vec![b])),
+        }
+    }
+    chunks
+}
+
+fn shadow_slice_trace_with_options(
     analysis: &Analysis,
     func: &ZirFunction,
     trace: &ExecutionTrace,
     tainted_regs: &[String],
     vpc_reg: Option<&str>,
+    initial_mem: &[(u64, Vec<u8>)],
+    layered_mode: bool,
 ) -> Result<SlicedTrace, String> {
     let arch = analysis.layout.architecture;
     let endian = analysis.layout.endian;
     let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
+    let ret_override = if trace.source == crate::trace::TraceSourceKind::ZirEmulator {
+        Some(trace.return_value)
+    } else {
+        None
+    };
+    shadow_slice_func_with_session(
+        Some(analysis),
+        func,
+        &trace.input_regs,
+        &trace.trace_id,
+        ret_override,
+        trace.source == crate::trace::TraceSourceKind::ZirEmulator,
+        tainted_regs,
+        vpc_reg,
+        initial_mem,
+        layered_mode,
+        arch,
+        endian,
+        space,
+    )
+}
 
+/// Shadow-execute `func` along concrete `trace`, performing forward taint,
+/// VM stack store-to-load forwarding, symbolic-address forwarding, immutable bytecode
+/// constant folding, and backward slicing.
+#[allow(clippy::too_many_arguments)]
+fn shadow_slice_func_with_session(
+    analysis_opt: Option<&Analysis>,
+    func: &ZirFunction,
+    input_regs: &BTreeMap<String, u64>,
+    trace_id: &str,
+    trace_return_value: Option<u64>,
+    is_emu_trace: bool,
+    tainted_regs: &[String],
+    vpc_reg: Option<&str>,
+    initial_mem: &[(u64, Vec<u8>)],
+    layered_mode: bool,
+    arch: Architecture,
+    endian: zeus_core::arch::Endian,
+    space: AddressSpace,
+) -> Result<SlicedTrace, String> {
     let mut emu = ZirEmulator::new(arch, endian)
         .with_address_space(space.clone())
         .with_max_steps(100_000);
-    for (r, &v) in &trace.input_regs {
+    for (r, &v) in input_regs {
         emu.set_reg(r, v);
+    }
+    for (addr, data) in initial_mem {
+        emu.seed_memory(*addr, data);
     }
 
     // Concrete execution to establish exact baseline return value if trace was imported without one
-    let mut emu_probe = ZirEmulator::new(arch, endian)
-        .with_address_space(space)
-        .with_max_steps(100_000);
-    for (r, &v) in &trace.input_regs {
-        emu_probe.set_reg(r, v);
-    }
-    let concrete_res = emu_probe.run_function(func);
-    let orig_ret = if trace.return_value != 0
-        || matches!(concrete_res.stop_reason, EmuStopReason::Halted(_))
+    let orig_ret = if is_emu_trace && let Some(rv) = trace_return_value {
+        rv
+    } else if let Some(analysis) = analysis_opt
+        && layered_mode
+        && func
+            .blocks
+            .first()
+            .is_some_and(|b| analysis.function(b.start_address).is_some())
     {
-        if trace.source == crate::trace::TraceSourceKind::ZirEmulator {
-            trace.return_value
-        } else {
-            concrete_res.return_value
-        }
+        let entry_va = func.blocks[0].start_address;
+        crate::emu::emulate_analysis_function(analysis, entry_va, input_regs, initial_mem, 100_000)
+            .map(|r| r.return_value)
+            .unwrap_or_else(|_| {
+                let mut emu_probe = ZirEmulator::new(arch, endian)
+                    .with_address_space(space)
+                    .with_max_steps(100_000);
+                for (r, &v) in input_regs {
+                    emu_probe.set_reg(r, v);
+                }
+                for (addr, data) in initial_mem {
+                    emu_probe.seed_memory(*addr, data);
+                }
+                emu_probe.run_function(func).return_value
+            })
     } else {
-        concrete_res.return_value
+        let mut emu_probe = ZirEmulator::new(arch, endian)
+            .with_address_space(space)
+            .with_max_steps(100_000);
+        for (r, &v) in input_regs {
+            emu_probe.set_reg(r, v);
+        }
+        for (addr, data) in initial_mem {
+            emu_probe.seed_memory(*addr, data);
+        }
+        emu_probe.run_function(func).return_value
     };
 
     // Symbolic state
@@ -591,6 +1504,7 @@ fn shadow_slice_trace(
     let mut next_temp_id = 0x1000_u64;
     let mut emitted: Vec<ZirInsn> = Vec::new();
     let mut branches: Vec<BranchPoint> = Vec::new();
+    let mut discovered_callees: Vec<DiscoveredCallee> = Vec::new();
 
     // Map blocks by start_address and initialize emulator root frame
     let addr_to_block: BTreeMap<u64, usize> = func
@@ -611,13 +1525,9 @@ fn shadow_slice_trace(
     let entry_sp = emu.get_reg(sp_name);
     let mut temp_shadow: BTreeMap<u64, u64> = BTreeMap::new();
 
-    // Execute using `ZirEmulator::run_function`? Wait: `ZirEmulator::exec_insn` is crate-private (`pub(crate)`),
-    // so let's evaluate concrete + symbolic side by side using `emu` helpers OR step via `EmulatedDebugSession`!
-    // Using `EmulatedDebugSession` gives exact concrete CPU/RAM state after every single ZIR step!
     let mut dbg_sess = crate::native::EmulatedDebugSession::new(func.clone(), emu);
-
-    // Build quick lookup from trace PC -> branch target hint for externally imported traces
-    let mut trace_pos = 0usize;
+    let format_str = analysis_opt.map_or("ELF", |a| a.layout.format);
+    let abi_regs = default_abi_input_regs(arch, format_str);
 
     while steps < 100_000 {
         let Some(block) = func.blocks.get(block_id) else {
@@ -633,25 +1543,6 @@ fn shadow_slice_trace(
         }
         let insn = block.insns[insn_idx].clone();
         steps += 1;
-
-        // Advance external trace hint cursor if matching PC
-        while trace_pos < trace.events.len() && trace.events[trace_pos].pc != insn.address {
-            // Do not advance past if this is just another ZIR micro-op at same PC
-            if trace_pos > 0 && trace.events[trace_pos - 1].pc == insn.address {
-                break;
-            }
-            if trace
-                .events
-                .iter()
-                .skip(trace_pos)
-                .take(8)
-                .any(|e| e.pc == insn.address)
-            {
-                trace_pos += 1;
-            } else {
-                break;
-            }
-        }
 
         let pre_cpu = dbg_sess.cpu_state().clone();
         let pre_mem_addr = match insn.op {
@@ -688,6 +1579,126 @@ fn shadow_slice_trace(
             sym_inputs.push((sv, t));
         }
 
+        // For layered devirtualization, concretely emulate internal binary callees before stepping `Op::Call`
+        type InternalCallInfo = (
+            u64,
+            u64,
+            Vec<(VarNode, bool)>,
+            BTreeMap<String, u64>,
+            Vec<(u64, Vec<u8>)>,
+        );
+        let mut internal_call_info: Option<InternalCallInfo> = None;
+        if layered_mode
+            && matches!(insn.op, Op::Call | Op::CallInd)
+            && let Some(analysis) = analysis_opt
+            && let Some(target_inp) = insn.inputs.first()
+        {
+            let target = resolve_concrete_val(target_inp, &pre_cpu, &temp_shadow, arch);
+            let is_internal = target != 0
+                && !dbg_sess.emulator().has_call_stub(target)
+                && analysis
+                    .layout
+                    .section(target)
+                    .is_some_and(|s| s.executable)
+                && (analysis.function(target).is_some()
+                    || lift_analysis_function(analysis, target).is_ok());
+            if is_internal {
+                let ram_snap = dbg_sess.emulator().ram_overlay_snapshot();
+                let ram_chunks = pack_ram_overlay_chunks(&ram_snap);
+                let mut callee_regs = BTreeMap::new();
+                for (r, &v) in &pre_cpu.registers {
+                    if !matches!(
+                        r.as_str(),
+                        "pc" | "nzcv" | "x86_flags" | "sp" | "rsp" | "esp"
+                    ) {
+                        callee_regs.insert(r.clone(), v);
+                    }
+                }
+                if let Ok((callee_res, ())) = crate::emu::emulate_analysis_with_hooks(
+                    analysis,
+                    target,
+                    &callee_regs,
+                    &ram_chunks,
+                    100_000,
+                    false,
+                    |_| {},
+                    |_| (),
+                ) && matches!(callee_res.stop_reason, EmuStopReason::Returned(_))
+                {
+                    let stack_lo = crate::emu::DEFAULT_STACK_BASE.saturating_sub(0x10_0000);
+                    let stack_hi = crate::emu::DEFAULT_STACK_BASE.saturating_add(0x1000);
+                    for (start, bytes) in &callee_res.written_ranges {
+                        if *start < stack_lo || *start >= stack_hi {
+                            dbg_sess.emulator_mut().write_memory(*start, bytes);
+                        }
+                    }
+                    let rv = callee_res.return_value;
+                    dbg_sess
+                        .emulator_mut()
+                        .register_call_stub(target, std::sync::Arc::new(move |_| rv));
+
+                    // Keep tainted ABI args plus any constant ABI args that the callee actually reads before writing.
+                    let mut callee_live_in = BTreeSet::new();
+                    if let Ok(cz) = lift_analysis_function(analysis, target) {
+                        let mut defined = BTreeSet::new();
+                        if let Some(entry_blk) = cz.blocks.get(cz.entry) {
+                            for ci in &entry_blk.insns {
+                                for inp in &ci.inputs {
+                                    if inp.space == Space::Register {
+                                        let cname = canonical_reg(
+                                            arch,
+                                            inp.name.as_deref().unwrap_or("r0"),
+                                        );
+                                        if !defined.contains(&cname) {
+                                            callee_live_in.insert(cname);
+                                        }
+                                    }
+                                }
+                                if let Some(out) = &ci.output
+                                    && out.space == Space::Register
+                                {
+                                    defined.insert(canonical_reg(
+                                        arch,
+                                        out.name.as_deref().unwrap_or("r0"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    let mut max_arg_idx: Option<usize> = None;
+                    let mut sym_args = Vec::new();
+                    let mut any_tainted_arg = false;
+                    for (idx, &abi_r) in abi_regs.iter().take(6).enumerate() {
+                        let canon = canonical_reg(arch, abi_r);
+                        let (sv, t) = if let Some((v, true)) = sym_regs.get(&canon) {
+                            any_tainted_arg = true;
+                            max_arg_idx = Some(idx);
+                            (v.clone(), true)
+                        } else {
+                            let cval = pre_cpu.registers.get(&canon).copied().unwrap_or(0);
+                            if callee_live_in.contains(&canon) && sym_regs.contains_key(&canon) {
+                                max_arg_idx = Some(idx);
+                            }
+                            (VarNode::constant(cval, 8), false)
+                        };
+                        sym_args.push((sv, t));
+                    }
+                    if any_tainted_arg && let Some(max_idx) = max_arg_idx {
+                        sym_args.truncate(max_idx + 1);
+                        let mut abi_only_regs = BTreeMap::new();
+                        for &abi_r in abi_regs.iter().take(max_idx + 1) {
+                            let canon = canonical_reg(arch, abi_r);
+                            let cval = pre_cpu.registers.get(&canon).copied().unwrap_or(0);
+                            abi_only_regs.insert(canon, cval);
+                        }
+                        internal_call_info =
+                            Some((target, rv, sym_args, abi_only_regs, ram_chunks));
+                    }
+                }
+            }
+        }
+
         // Step concrete emulator one instruction
         let stop_opt = dbg_sess.step();
         let post_cpu = dbg_sess.cpu_state();
@@ -695,17 +1706,15 @@ fn shadow_slice_trace(
         // Update concrete temp shadow from dst if Temp
         if let Some(out) = &insn.output
             && out.space == Space::Temp
-        {
-            // Infer concrete temp value by evaluating or reading from post state
-            if let Some(val) = eval_concrete_temp(
+            && let Some(val) = eval_concrete_temp(
                 &insn,
                 &pre_cpu,
                 dbg_sess.emulator(),
                 &temp_shadow,
                 pre_mem_addr,
-            ) {
-                temp_shadow.insert(out.offset, val);
-            }
+            )
+        {
+            temp_shadow.insert(out.offset, val);
         }
 
         // Apply symbolic shadow semantics
@@ -838,7 +1847,6 @@ fn shadow_slice_trace(
                 break;
             }
             Op::BranchInd => {
-                // Concrete jump target comes from concrete emulator register/temp state
                 let target = resolve_concrete_val(&insn.inputs[0], &pre_cpu, &temp_shadow, arch);
                 if let Some(&next) = addr_to_block.get(&target) {
                     block_id = next;
@@ -883,8 +1891,34 @@ fn shadow_slice_trace(
                 }
             }
             Op::Call | Op::CallInd => {
-                // Keep concrete side effects from emulator stub / call
-                if let Some(out) = &insn.output {
+                if let Some((target, _rv, sym_args, arg_regs, ram_chunks)) = internal_call_info {
+                    let out_sz = insn.output.as_ref().map_or(8, |o| o.size);
+                    next_temp_id += 1;
+                    let dst = VarNode::temp(next_temp_id, out_sz);
+                    let mut call_inputs = Vec::with_capacity(1 + sym_args.len());
+                    call_inputs.push(VarNode::constant(target, 8));
+                    for (sv, _) in sym_args {
+                        call_inputs.push(sv);
+                    }
+                    emitted.push(ZirInsn {
+                        address: insn.address,
+                        op: Op::Call,
+                        output: Some(dst.clone()),
+                        inputs: call_inputs,
+                        note: Some("devirt_nested_call".into()),
+                    });
+                    if let Some(out) = &insn.output {
+                        bind_sym_out(arch, &mut sym_regs, &mut sym_temps, out, (dst, true));
+                    } else {
+                        let rreg = VarNode::reg(ret_reg_for_arch(arch), out_sz);
+                        bind_sym_out(arch, &mut sym_regs, &mut sym_temps, &rreg, (dst, true));
+                    }
+                    discovered_callees.push(DiscoveredCallee {
+                        target,
+                        arg_regs,
+                        ram_chunks,
+                    });
+                } else if let Some(out) = &insn.output {
                     let cval = if out.space == Space::Register {
                         post_cpu
                             .registers
@@ -905,7 +1939,6 @@ fn shadow_slice_trace(
             }
             _ => {
                 if let Some(out) = &insn.output {
-                    // Self-canceling algebraic shortcut even on tainted inputs: x ^ x = 0, x - x = 0
                     let self_zero = matches!(insn.op, Op::Xor | Op::Sub)
                         && sym_inputs.len() == 2
                         && sym_inputs[0].0 == sym_inputs[1].0;
@@ -1027,13 +2060,14 @@ fn shadow_slice_trace(
     }
 
     Ok(SlicedTrace {
-        trace_id: trace.trace_id.clone(),
-        input_regs: trace.input_regs.clone(),
+        trace_id: trace_id.to_owned(),
+        input_regs: input_regs.clone(),
         original_return: orig_ret,
         insns: kept_insns,
         branches,
         ret_var,
         raw_steps: steps,
+        discovered_callees,
     })
 }
 
@@ -2390,6 +3424,7 @@ mod tests {
                 branches,
                 ret_var: sum_var,
                 raw_steps: 100,
+                discovered_callees: Vec::new(),
             }
         };
 
@@ -2419,6 +3454,133 @@ mod tests {
             emu.set_reg("x0", a);
             emu.set_reg("x1", n);
             let res = emu.run_function(&loop_zir);
+            assert_eq!(res.stop_reason, EmuStopReason::Returned(expected));
+            assert_eq!(res.return_value, expected);
+        }
+    }
+
+    #[test]
+    fn detect_vm_structure_flags_rolling_key_updates() {
+        let jsonl = r#"
+{"step":1,"pc":"0x401000","op":"branch_ind","branch_target":"0x401100","regs":{"x0":"1","x9":"0x5d","sp":"0x7fff0000"}}
+{"step":2,"pc":"0x401100","op":"Xor","dst_reg":"x9","dst_val":"0x33","regs":{"x0":"1","x9":"0x33","sp":"0x7fff0000"}}
+{"step":3,"pc":"0x401000","op":"branch_ind","branch_target":"0x401200","regs":{"x0":"2","x9":"0x33","sp":"0x7fff0000"}}
+{"step":4,"pc":"0x401200","op":"Mul","dst_reg":"x9","dst_val":"0xa7","regs":{"x0":"2","x9":"0xa7","sp":"0x7fff0000"}}
+{"step":5,"pc":"0x401000","op":"branch_ind","branch_target":"0x401100","regs":{"x0":"3","x9":"0xa7","sp":"0x7fff0000"}}
+"#;
+        let tr = import_jsonl_trace(jsonl, Architecture::Arm64, "vm_rk", 0x401000).expect("jsonl");
+        let report = detect_vm_structure(&[tr], Architecture::Arm64);
+        assert!(report.rolling_key_detected, "{report:?}");
+        assert!(report.rolling_key_updates >= 2, "{report:?}");
+    }
+
+    #[test]
+    fn inline_callee_zir_fuses_two_layer_vm_into_single_ssa_function() {
+        // Outer function: computes arg0 = x0 + 5, calls inner(0x5000, arg0), returns (res ^ 0x11)
+        let x0 = VarNode::reg("x0", 8);
+        let t1 = VarNode::temp(10, 8);
+        let t2 = VarNode::temp(11, 8);
+        let t3 = VarNode::temp(12, 8);
+        let mut outer = ZirFunction {
+            name: "outer_vm".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x10_0000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x10_0000,
+                        op: Op::Add,
+                        output: Some(t1.clone()),
+                        inputs: vec![x0.clone(), VarNode::constant(5, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x10_0004,
+                        op: Op::Call,
+                        output: Some(t2.clone()),
+                        inputs: vec![VarNode::constant(0x5000, 8), t1],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x10_0008,
+                        op: Op::Xor,
+                        output: Some(t3.clone()),
+                        inputs: vec![t2, VarNode::constant(0x11, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x10_000c,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![t3],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+
+        // Inner function: computes (x0 * 3) + 1
+        let it1 = VarNode::temp(20, 8);
+        let it2 = VarNode::temp(21, 8);
+        let inner = ZirFunction {
+            name: "inner_vm".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x20_0000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x20_0000,
+                        op: Op::Mul,
+                        output: Some(it1.clone()),
+                        inputs: vec![x0, VarNode::constant(3, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x20_0004,
+                        op: Op::Add,
+                        output: Some(it2.clone()),
+                        inputs: vec![it1, VarNode::constant(1, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x20_0008,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![it2],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+
+        let mut seq = 1usize;
+        assert!(inline_callee_zir(
+            &mut outer,
+            0x5000,
+            &inner,
+            Architecture::Arm64,
+            "Mach-O",
+            &mut seq
+        ));
+        to_ssa(&mut outer);
+        optimize(&mut outer);
+
+        for x in [0u64, 1, 7, 42] {
+            let expected = (x.wrapping_add(5).wrapping_mul(3).wrapping_add(1)) ^ 0x11;
+            let mut emu = ZirEmulator::new(Architecture::Arm64, zeus_core::arch::Endian::Little)
+                .with_max_steps(10_000);
+            emu.set_reg("x0", x);
+            let res = emu.run_function(&outer);
             assert_eq!(res.stop_reason, EmuStopReason::Returned(expected));
             assert_eq!(res.return_value, expected);
         }

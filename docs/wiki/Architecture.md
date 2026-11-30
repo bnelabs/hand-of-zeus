@@ -34,12 +34,12 @@ flowchart LR
 | `zeus-android` | `crates/zeus-android` | `#![forbid(unsafe_code)]` DEX/ODEX/VDEX/OAT/AXML/ARSC parser, Smali disassembler, SSA Java/Kotlin decompiler, JNI `RegisterNatives` & taint bridge |
 | `zeus-dotnet` | `crates/zeus-dotnet` | `#![forbid(unsafe_code)]` ECMA-335 CLI metadata, CIL disassembler, SSA C# decompiler, .NET ReadyToRun (R2R), Unity IL2CPP (`global-metadata.dat`) |
 | `zeus-arch` | `crates/zeus-arch` | Pure-Rust instruction decoders, encoders & embedded `.slaspec` specs (`ppc32`, `ppc64`, `sh4`, `tricore`, `xtensa`, `wasm.rs` `#![forbid(unsafe_code)]`) |
-| `zeus-ir` | `crates/zeus-ir` | Zeus IR (ZIR) lifters, IEEE-754 float/SIMD, frame tracker, Value & Memory SSA, MBA/SMT (Z3), magic-div, OLLVM deobfuscation |
+| `zeus-ir` | `crates/zeus-ir` | Zeus IR (ZIR) lifters, IEEE-754 float/SIMD, frame tracker, Value & Memory SSA, dense 9–16 var ANF/S-box MBA & CEGIS/SMT (Z3), magic-div, OLLVM & exception CFG/junk deobfuscation |
 | `zeus-types` | `crates/zeus-types` | C declaration parser, ABI layout engine, `STDLIB_DECLS`, ObjC type/block encodings, DWARF/PDB type import, `.zeusdb` type packs |
 | `zeus-firmware` | `crates/zeus-firmware` | Recursive pure-Rust Matryoshka firmware extraction (SquashFS, CramFS, JFFS2, U-Boot, UEFI, DTB→DTS, SVD, secrets, Hilbert entropy) |
 | `zeus-analysis` | `crates/zeus-analysis` | Parallel section analysis, on-demand decode windows, multi-image `Workspace`, WARP v2 / FLIRT signatures, YARA-X, BinDiff, ObjC stack/`__block` scanner, streaming DSC index |
 | `zeus-decompiler` | `crates/zeus-decompiler` | Structured HIR + SSA pseudocode emitter, Apple runtime (`apple_runtime.rs` `#![forbid(unsafe_code)]` ARC/witness/VWT/block/async folding), C++ vtables & EH |
-| `zeus-dynamic` | `crates/zeus-dynamic` | `ZirEmulator` CoW VM, forward taint, interval opaque predicates, GDB RSP, OS Mach/`ptrace` probe, TTD, devirtualizer, unpacker, KDNET, Hypervisor.framework |
+| `zeus-dynamic` | `crates/zeus-dynamic` | `ZirEmulator` CoW VM + shadow-clean-read anti-tamper, forward taint, interval opaque predicates, GDB RSP, OS Mach/`ptrace` probe, TTD, nested VM devirtualizer, exception CFG (`exception_cfg.rs`), W^X unpacker, KDNET, Hypervisor.framework |
 | `zeus-script` | `crates/zeus-script` | Sandboxed mutable Rhai scripting, `wasmi` Wasm/WAT host, out-of-process JSON-RPC plugins (`sdk/`), capability enforcement |
 | `zeus-agent` | `crates/zeus-agent` | MCP JSON-RPC stdio server (`38` tools), CLI `zeus tools` / `zeus tool` handlers, and closed-loop `zeus_verify` engine |
 | `zeus-ui` | `crates/zeus-ui` | Native `egui`/`eframe` workstation UI with CFG zoom, split Assembly+Pseudocode view, firmware Hilbert viewer, debugger, and CRDT panels |
@@ -49,7 +49,7 @@ flowchart LR
 
 ## 3. Zero-`unsafe` Safety & Bounded-Footprint Guarantees
 
-- **Strict memory safety at attack surfaces**: `#![forbid(unsafe_code)]` is enforced on `crates/zeus-formats/src`, `crates/zeus-sleigh/src`, `crates/zeus-android/src`, `crates/zeus-dotnet/src`, and every newly added core analysis/decompiler/crypto module (`mba.rs`, `smt.rs`, `deobf.rs`, `warp.rs`, `symbol_resolver.rs`, `dsc_index.rs`, `objc_blocks.rs`, `apple_runtime.rs`, `verify.rs`, `collab.rs`, `evidence_chain.rs`).
+- **Strict memory safety at attack surfaces**: `#![forbid(unsafe_code)]` is enforced on `crates/zeus-formats/src`, `crates/zeus-sleigh/src`, `crates/zeus-android/src`, `crates/zeus-dotnet/src`, and every newly added core analysis/decompiler/crypto module (`mba.rs`, `smt.rs`, `deobf.rs`, `devirt.rs`, `unpack.rs`, `trace.rs`, `exception_cfg.rs`, `rebuild.rs`, `warp.rs`, `symbol_resolver.rs`, `dsc_index.rs`, `objc_blocks.rs`, `apple_runtime.rs`, `verify.rs`, `collab.rs`, `evidence_chain.rs`).
 - **Large-file scaling (`redb` + `ByteSource`)**:
   - Files `> 32 MiB` use immutable file-backed memory mapping (`ByteSource`) rather than copying multi-GB images into heap vectors.
   - Files `> 64 MiB` or executable sections `> 16 MiB` activate on-demand decoding (`demand.rs`) backed by a 16-window `redb` cache.

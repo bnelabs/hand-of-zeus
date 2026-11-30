@@ -10,11 +10,11 @@ All core simplification and SMT passes enforce `#![forbid(unsafe_code)]`:
 
 | Pass / Action | Implementation | Purpose |
 |---|---|---|
-| **MBA Simplification** (`mba_simplify`) | `crates/zeus-ir/src/mba.rs` | Algebraic rule engine + truth-table equivalence collapsing Mixed Boolean-Arithmetic expressions (`(x ^ y) + 2*(x & y)` → `x + y`) |
-| **Bitvector SMT Proving** (`prove`) | `crates/zeus-ir/src/smt.rs` | Pure-Rust SMT-LIB2 bridge to external Z3 (`/opt/homebrew/bin/z3` optional) to prove opaque predicates and MBA equivalences |
-| **OLLVM Unflattening & Indirect Branches** (`deobfuscate`) | `crates/zeus-ir/src/deobf.rs` | Recovers original CFGs from Control-Flow Flattening (CFF) dispatcher state variables, bogus control flow (`enable_bcf`), and indirect jump tables |
-| **VM Devirtualization** (`devirt`) | `crates/zeus-dynamic/src/devirt.rs` | Extracts bytecode handler semantics from VM dispatcher loops and reconstructs clean ZIR/pseudocode (`verify_equivalence`) |
-| **Self-Modifying / W^X Unpacker** (`unpack`) | `crates/zeus-dynamic/src/unpack.rs`, `zeus-formats/src/rebuild.rs` | Executes multi-stage W^X unpacking stubs inside `ZirEmulator` (`max_stages`), captures unpacked code/IATs, and rebuilds clean Mach-O/ELF/PE executables |
+| **MBA Simplification** (`mba_simplify`) | `crates/zeus-ir/src/mba.rs` | Algebraic rule engine, truth-table/GF(2) ANF synthesis, affine S-box lookup reduction (`sbox_tables`), and bounded CEGIS (`enable_cegis`, `timeout_ms`) for 1–16 var MBA (`(x ^ y) + 2*(x & y)` → `x + y`) |
+| **Bitvector SMT Proving** (`prove`) | `crates/zeus-ir/src/smt.rs` | Pure-Rust SMT-LIB2 bridge + `find_model_smtlib2` to external Z3 (`/opt/homebrew/bin/z3` optional) to prove opaque predicates and synthesize CEGIS MBA witnesses |
+| **OLLVM, Exception CFG & Junk Cleanup** (`deobfuscate`, `lift_exceptions`) | `crates/zeus-ir/src/deobf.rs`, `crates/zeus-dynamic/src/exception_cfg.rs` | Recovers CFGs from CFF dispatcher loops, BCF (`enable_bcf`), indirect jump tables, SEH/VEH/POSIX fault edges (`ud2`/`int3`/SIGSEGV/SIGILL), and mutated handler junk |
+| **Multi-Layer VM Devirtualization** (`devirt`) | `crates/zeus-dynamic/src/devirt.rs` | Peels nested outer→inner VM bytecode layers (`max_layers`), tracks rolling handler keys, lifts handlers to fused ZIR/pseudocode (`verify_equivalence`, `commit`) |
+| **Self-Modifying / W^X Unpacker & Rebuilder** (`unpack`) | `crates/zeus-dynamic/src/unpack.rs`, `zeus-formats/src/rebuild.rs` | Executes multi-stage W^X unpacking stubs inside `ZirEmulator` (`max_stages`) with anti-tamper shadow-clean-read (`shadow_clean_read`), rewrites `rip`-relative/GOT IAT slots (`relocate_iat`), rebuilds Win64 `.pdata` unwind tables (`rebuild_pdata`), and emits clean PE64/ELF/Mach-O executables |
 
 Pass `"deobfuscate": true` directly to `zeus_decompile_ssa` (plus optional `"smt_solver": "/opt/homebrew/bin/z3"`) to view deobfuscated C pseudocode immediately without modifying the underlying image.
 

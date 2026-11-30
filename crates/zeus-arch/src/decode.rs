@@ -55,6 +55,7 @@ pub struct Decoder {
     invalid_stride: usize,
     custom_sleigh: Option<Arc<SleighEngine>>,
     context: u32,
+    thumb_it_remaining: u8,
 }
 
 impl Decoder {
@@ -119,6 +120,7 @@ impl Decoder {
             invalid_stride,
             custom_sleigh: None,
             context: 0,
+            thumb_it_remaining: 0,
         })
     }
 
@@ -134,6 +136,7 @@ impl Decoder {
             invalid_stride,
             custom_sleigh: Some(engine),
             context: 0,
+            thumb_it_remaining: 0,
         }
     }
 
@@ -200,7 +203,26 @@ impl Decoder {
             }
             Architecture::Arm64 => arm64::decode_one(self.endian, bytes, address),
             Architecture::Arm | Architecture::Thumb => {
-                armv7::decode_one(self.architecture, bytes, address)
+                let mut insn = armv7::decode_one(self.architecture, bytes, address)?;
+                if self.architecture == Architecture::Thumb {
+                    let mnem = insn.mnemonic.trim_end_matches(".w");
+                    if mnem.starts_with("it")
+                        && (2..=5).contains(&mnem.len())
+                        && mnem.as_bytes()[2..].iter().all(|&b| b == b't' || b == b'e')
+                    {
+                        self.thumb_it_remaining = (mnem.len() - 1) as u8;
+                    } else if self.thumb_it_remaining > 0 {
+                        self.thumb_it_remaining -= 1;
+                        if insn.flow == Flow::Return
+                            || (insn.flow == Flow::Jump && insn.target.is_none())
+                        {
+                            insn.flow = Flow::Linear;
+                        } else if insn.flow == Flow::Jump && insn.target.is_some() {
+                            insn.flow = Flow::Conditional;
+                        }
+                    }
+                }
+                Some(insn)
             }
             Architecture::RiscV32 | Architecture::RiscV64 => {
                 riscv::decode_one(self.architecture, bytes, address)
@@ -221,6 +243,7 @@ impl Decoder {
         limit: usize,
         output: &mut Vec<Instruction>,
     ) -> bool {
+        self.thumb_it_remaining = 0;
         let mut offset = 0;
         while offset < code.len() && output.len() < limit {
             let address = base + offset as u64;
@@ -232,6 +255,7 @@ impl Decoder {
                 output.push(insn);
                 offset += size;
             } else {
+                self.thumb_it_remaining = 0;
                 let size = self.invalid_stride.min(code.len() - offset);
                 let operands = code[offset..offset + size]
                     .iter()

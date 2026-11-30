@@ -88,6 +88,8 @@ pub enum PatternExpr {
     And(Box<PatternExpr>, Box<PatternExpr>),
     Or(Box<PatternExpr>, Box<PatternExpr>),
     Concat(Box<PatternExpr>, Box<PatternExpr>),
+    EllipsisLeft(Box<PatternExpr>),
+    EllipsisRight(Box<PatternExpr>),
     Any,
 }
 
@@ -190,6 +192,11 @@ pub enum PcodeExpr {
     Trunc {
         expr: Box<PcodeExpr>,
         bytes: u16,
+    },
+    Subpiece {
+        expr: Box<PcodeExpr>,
+        byte_offset: u16,
+        size: Option<u16>,
     },
     Load {
         space: String,

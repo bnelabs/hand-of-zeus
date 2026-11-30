@@ -52,16 +52,21 @@ fn parse_blocktype(op: &str, wasm: &WasmModuleInfo) -> (Vec<u16>, Vec<u16>) {
     }
 }
 
-fn parse_memarg_offset(operands: &str) -> u64 {
+fn parse_memarg_full(operands: &str) -> (u64, u32, u8) {
+    let mut offset = 0u64;
+    let mut mem = 0u32;
+    let mut lane = 0u8;
     for part in operands.split(',') {
         let p = part.trim();
-        if let Some(rest) = p.strip_prefix("offset=")
-            && let Ok(v) = rest.trim().parse::<u64>()
-        {
-            return v;
+        if let Some(rest) = p.strip_prefix("offset=") {
+            offset = rest.trim().parse::<u64>().unwrap_or(0);
+        } else if let Some(rest) = p.strip_prefix("mem=") {
+            mem = rest.trim().parse::<u32>().unwrap_or(0);
+        } else if let Some(rest) = p.strip_prefix("lane=") {
+            lane = rest.trim().parse::<u8>().unwrap_or(0);
         }
     }
-    0
+    (offset, mem, lane)
 }
 
 fn parse_call_indirect_args(operands: &str) -> (u32, u32) {
@@ -331,10 +336,11 @@ impl LiftCtx {
         self.stack.push(out);
     }
 
-    fn emit_load(
+    fn emit_load_mem(
         &mut self,
         addr: u64,
         offset: u64,
+        mem_idx: u32,
         load_bytes: u16,
         target_bytes: u16,
         signed: bool,
@@ -355,13 +361,27 @@ impl LiftCtx {
             sum
         };
         let loaded = self.alloc_temp(load_bytes);
-        self.emit(ZirInsn {
-            address: addr,
-            op: Op::Load,
-            output: Some(loaded.clone()),
-            inputs: vec![ea],
-            note: Some(format!("wasm_mem_bytes:{load_bytes}")),
-        });
+        if mem_idx == 0 {
+            self.emit(ZirInsn {
+                address: addr,
+                op: Op::Load,
+                output: Some(loaded.clone()),
+                inputs: vec![ea],
+                note: Some(format!("wasm_mem_bytes:{load_bytes}")),
+            });
+        } else {
+            self.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(loaded.clone()),
+                inputs: vec![
+                    ea,
+                    VarNode::constant(u64::from(load_bytes), 4),
+                    VarNode::constant(u64::from(mem_idx), 4),
+                ],
+                note: Some("pcodeop:wasm_mem_load".into()),
+            });
+        }
         if load_bytes == target_bytes {
             self.stack.push(loaded);
         } else {
@@ -377,7 +397,14 @@ impl LiftCtx {
         }
     }
 
-    fn emit_store(&mut self, addr: u64, offset: u64, val_bytes: u16, mem_bytes: u16) {
+    fn emit_store_mem(
+        &mut self,
+        addr: u64,
+        offset: u64,
+        mem_idx: u32,
+        val_bytes: u16,
+        mem_bytes: u16,
+    ) {
         let val_raw = self.pop(val_bytes);
         let base_raw = self.pop(4);
         let val = self.coerce(addr, val_raw, mem_bytes);
@@ -395,13 +422,28 @@ impl LiftCtx {
             });
             sum
         };
-        self.emit(ZirInsn {
-            address: addr,
-            op: Op::Store,
-            output: None,
-            inputs: vec![ea, val],
-            note: Some(format!("wasm_mem_bytes:{mem_bytes}")),
-        });
+        if mem_idx == 0 {
+            self.emit(ZirInsn {
+                address: addr,
+                op: Op::Store,
+                output: None,
+                inputs: vec![ea, val],
+                note: Some(format!("wasm_mem_bytes:{mem_bytes}")),
+            });
+        } else {
+            self.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![
+                    ea,
+                    val,
+                    VarNode::constant(u64::from(mem_bytes), 4),
+                    VarNode::constant(u64::from(mem_idx), 4),
+                ],
+                note: Some("pcodeop:wasm_mem_store".into()),
+            });
+        }
     }
 
     fn emit_call_seq(
@@ -540,7 +582,7 @@ pub fn lift_wasm_function(
 
         // Control frame delimiters ALWAYS update ctrl stack even in unreachable code
         match m {
-            "block" => {
+            "block" | "try_table" => {
                 let (p_sz, r_sz) = parse_blocktype(ops, wasm);
                 let arity_in = p_sz.len();
                 let arity_out = r_sz.len();
@@ -844,6 +886,70 @@ pub fn lift_wasm_function(
                 );
                 ctx.emit_call_seq(addr, Op::CallInd, slot, params, results, note);
             }
+            "return_call" => {
+                let fidx = ops.trim().parse::<u32>().unwrap_or(0);
+                let tgt_va = wasm.func_va(fidx).unwrap_or(0);
+                let ft = wasm.func_type_idx(fidx).and_then(|t| wasm.func_type(t));
+                let params = ft.map_or(&[][..], |t| &t.params[..]);
+                let results = ft.map_or(&[][..], |t| &t.results[..]);
+                let note = format!(
+                    "wasm_return_call:{}:{}:{}",
+                    fidx,
+                    params.len(),
+                    results.len()
+                );
+                ctx.emit_call_seq(
+                    addr,
+                    Op::Call,
+                    VarNode::constant(tgt_va, 8),
+                    params,
+                    results,
+                    note,
+                );
+                ctx.emit_function_return(addr, &result_sizes);
+                ctx.unreachable = true;
+            }
+            "return_call_indirect" => {
+                let (type_idx, table_idx) = parse_call_indirect_args(ops);
+                let slot_raw = ctx.pop(4);
+                let slot = ctx.coerce(addr, slot_raw, 4);
+                let ft = wasm.func_type(type_idx);
+                let params = ft.map_or(&[][..], |t| &t.params[..]);
+                let results = ft.map_or(&[][..], |t| &t.results[..]);
+                let note = format!(
+                    "wasm_return_call_indirect:{}:{}:{}:{}",
+                    table_idx,
+                    type_idx,
+                    params.len(),
+                    results.len()
+                );
+                ctx.emit_call_seq(addr, Op::CallInd, slot, params, results, note);
+                ctx.emit_function_return(addr, &result_sizes);
+                ctx.unreachable = true;
+            }
+            "throw" | "throw_ref" => {
+                let inputs = if m == "throw" {
+                    let tag = ops.trim().parse::<u64>().unwrap_or(0);
+                    vec![VarNode::constant(tag, 4)]
+                } else {
+                    vec![ctx.pop(4)]
+                };
+                ctx.emit(ZirInsn {
+                    address: addr,
+                    op: Op::CallOther,
+                    output: None,
+                    inputs,
+                    note: Some(format!("pcodeop:wasm_{m}")),
+                });
+                ctx.emit(ZirInsn {
+                    address: addr,
+                    op: Op::Return,
+                    output: None,
+                    inputs: Vec::new(),
+                    note: None,
+                });
+                ctx.unreachable = true;
+            }
             "drop" => {
                 let _ = ctx.pop(4);
             }
@@ -856,13 +962,23 @@ pub fn lift_wasm_function(
                 let v2 = ctx.coerce(addr, val2, sz);
                 let cbool = ctx.emit_cond_bool(addr, cond_raw);
                 let out = ctx.alloc_temp(sz);
-                ctx.emit(ZirInsn {
-                    address: addr,
-                    op: Op::Select,
-                    output: Some(out.clone()),
-                    inputs: vec![cbool, v1, v2],
-                    note: None,
-                });
+                if sz > 8 {
+                    ctx.emit(ZirInsn {
+                        address: addr,
+                        op: Op::CallOther,
+                        output: Some(out.clone()),
+                        inputs: vec![cbool, v1, v2],
+                        note: Some("pcodeop:wasm_v128_select".into()),
+                    });
+                } else {
+                    ctx.emit(ZirInsn {
+                        address: addr,
+                        op: Op::Select,
+                        output: Some(out.clone()),
+                        inputs: vec![cbool, v1, v2],
+                        note: None,
+                    });
+                }
                 ctx.stack.push(out);
             }
             "local.get" => {
@@ -937,27 +1053,90 @@ pub fn lift_wasm_function(
                     note: Some("pcodeop:wasm_global_set".into()),
                 });
             }
-            "i32.load" => ctx.emit_load(addr, parse_memarg_offset(ops), 4, 4, false),
-            "i64.load" => ctx.emit_load(addr, parse_memarg_offset(ops), 8, 8, false),
-            "f32.load" => ctx.emit_load(addr, parse_memarg_offset(ops), 4, 4, false),
-            "f64.load" => ctx.emit_load(addr, parse_memarg_offset(ops), 8, 8, false),
-            "i32.load8_s" => ctx.emit_load(addr, parse_memarg_offset(ops), 1, 4, true),
-            "i32.load8_u" => ctx.emit_load(addr, parse_memarg_offset(ops), 1, 4, false),
-            "i32.load16_s" => ctx.emit_load(addr, parse_memarg_offset(ops), 2, 4, true),
-            "i32.load16_u" => ctx.emit_load(addr, parse_memarg_offset(ops), 2, 4, false),
-            "i64.load8_s" => ctx.emit_load(addr, parse_memarg_offset(ops), 1, 8, true),
-            "i64.load8_u" => ctx.emit_load(addr, parse_memarg_offset(ops), 1, 8, false),
-            "i64.load16_s" => ctx.emit_load(addr, parse_memarg_offset(ops), 2, 8, true),
-            "i64.load16_u" => ctx.emit_load(addr, parse_memarg_offset(ops), 2, 8, false),
-            "i64.load32_s" => ctx.emit_load(addr, parse_memarg_offset(ops), 4, 8, true),
-            "i64.load32_u" => ctx.emit_load(addr, parse_memarg_offset(ops), 4, 8, false),
-            "i32.store" | "f32.store" => ctx.emit_store(addr, parse_memarg_offset(ops), 4, 4),
-            "i64.store" | "f64.store" => ctx.emit_store(addr, parse_memarg_offset(ops), 8, 8),
-            "i32.store8" => ctx.emit_store(addr, parse_memarg_offset(ops), 4, 1),
-            "i32.store16" => ctx.emit_store(addr, parse_memarg_offset(ops), 4, 2),
-            "i64.store8" => ctx.emit_store(addr, parse_memarg_offset(ops), 8, 1),
-            "i64.store16" => ctx.emit_store(addr, parse_memarg_offset(ops), 8, 2),
-            "i64.store32" => ctx.emit_store(addr, parse_memarg_offset(ops), 8, 4),
+            "i32.load" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 4, 4, false);
+            }
+            "i64.load" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 8, 8, false);
+            }
+            "f32.load" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 4, 4, false);
+            }
+            "f64.load" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 8, 8, false);
+            }
+            "i32.load8_s" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 1, 4, true);
+            }
+            "i32.load8_u" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 1, 4, false);
+            }
+            "i32.load16_s" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 2, 4, true);
+            }
+            "i32.load16_u" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 2, 4, false);
+            }
+            "i64.load8_s" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 1, 8, true);
+            }
+            "i64.load8_u" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 1, 8, false);
+            }
+            "i64.load16_s" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 2, 8, true);
+            }
+            "i64.load16_u" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 2, 8, false);
+            }
+            "i64.load32_s" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 4, 8, true);
+            }
+            "i64.load32_u" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_load_mem(addr, off, mem, 4, 8, false);
+            }
+            "i32.store" | "f32.store" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_store_mem(addr, off, mem, 4, 4);
+            }
+            "i64.store" | "f64.store" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_store_mem(addr, off, mem, 8, 8);
+            }
+            "i32.store8" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_store_mem(addr, off, mem, 4, 1);
+            }
+            "i32.store16" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_store_mem(addr, off, mem, 4, 2);
+            }
+            "i64.store8" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_store_mem(addr, off, mem, 8, 1);
+            }
+            "i64.store16" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_store_mem(addr, off, mem, 8, 2);
+            }
+            "i64.store32" => {
+                let (off, mem, _) = parse_memarg_full(ops);
+                ctx.emit_store_mem(addr, off, mem, 8, 4);
+            }
             "memory.size" => {
                 let out = ctx.alloc_temp(4);
                 ctx.emit(ZirInsn {
@@ -1302,6 +1481,7 @@ pub fn lift_wasm_function(
                 };
                 ctx.stack.push(VarNode::constant(val, 4));
             }
+            _ if lift_wasm_simd(addr, m, ops, &mut ctx) => {}
             _ => {
                 ctx.emit(ZirInsn {
                     address: addr,
@@ -1358,4 +1538,319 @@ pub fn lift_wasm_function(
         blocks: ctx.blocks,
         is_ssa: false,
     }
+}
+
+fn lift_wasm_simd(addr: u64, m: &str, ops: &str, ctx: &mut LiftCtx) -> bool {
+    if !(m.starts_with("v128.")
+        || m.starts_with("i8x16.")
+        || m.starts_with("i16x8.")
+        || m.starts_with("i32x4.")
+        || m.starts_with("i64x2.")
+        || m.starts_with("f32x4.")
+        || m.starts_with("f64x2."))
+    {
+        return false;
+    }
+    let note = format!("pcodeop:wasm_{}", m.replace('.', "_"));
+    match m {
+        "v128.const" => {
+            let mut parts = ops.split(',').map(str::trim);
+            let lo = parts
+                .next()
+                .and_then(|s| s.strip_prefix("0x"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                .unwrap_or(0);
+            let hi = parts
+                .next()
+                .and_then(|s| s.strip_prefix("0x"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                .unwrap_or(0);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![VarNode::constant(lo, 8), VarNode::constant(hi, 8)],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        "i8x16.shuffle" => {
+            let mut lo = 0u64;
+            let mut hi = 0u64;
+            for (i, part) in ops.split(',').take(16).enumerate() {
+                let idx = u64::from(part.trim().parse::<u8>().unwrap_or(0));
+                if i < 8 {
+                    lo |= idx << (i * 8);
+                } else {
+                    hi |= idx << ((i - 8) * 8);
+                }
+            }
+            let v2 = ctx.pop(16);
+            let v1 = ctx.pop(16);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![v1, v2, VarNode::constant(lo, 8), VarNode::constant(hi, 8)],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        "v128.load" | "v128.load8x8_s" | "v128.load8x8_u" | "v128.load16x4_s"
+        | "v128.load16x4_u" | "v128.load32x2_s" | "v128.load32x2_u" | "v128.load8_splat"
+        | "v128.load16_splat" | "v128.load32_splat" | "v128.load64_splat" | "v128.load32_zero"
+        | "v128.load64_zero" => {
+            let (off, mem, _) = parse_memarg_full(ops);
+            let base = ctx.pop(4);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![
+                    base,
+                    VarNode::constant(off, 8),
+                    VarNode::constant(u64::from(mem), 4),
+                ],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        "v128.load8_lane" | "v128.load16_lane" | "v128.load32_lane" | "v128.load64_lane" => {
+            let (off, mem, lane) = parse_memarg_full(ops);
+            let vec_in = ctx.pop(16);
+            let base = ctx.pop(4);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![
+                    base,
+                    vec_in,
+                    VarNode::constant(off, 8),
+                    VarNode::constant(u64::from(lane), 4),
+                    VarNode::constant(u64::from(mem), 4),
+                ],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        "v128.store" => {
+            let (off, mem, _) = parse_memarg_full(ops);
+            let val = ctx.pop(16);
+            let base = ctx.pop(4);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![
+                    base,
+                    val,
+                    VarNode::constant(off, 8),
+                    VarNode::constant(u64::from(mem), 4),
+                ],
+                note: Some(note),
+            });
+        }
+        "v128.store8_lane" | "v128.store16_lane" | "v128.store32_lane" | "v128.store64_lane" => {
+            let (off, mem, lane) = parse_memarg_full(ops);
+            let val = ctx.pop(16);
+            let base = ctx.pop(4);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs: vec![
+                    base,
+                    val,
+                    VarNode::constant(off, 8),
+                    VarNode::constant(u64::from(lane), 4),
+                    VarNode::constant(u64::from(mem), 4),
+                ],
+                note: Some(note),
+            });
+        }
+        "i8x16.splat" | "i16x8.splat" | "i32x4.splat" | "f32x4.splat" => {
+            let val = ctx.pop(4);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![val],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        "i64x2.splat" | "f64x2.splat" => {
+            let val = ctx.pop(8);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![val],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        m_ext if m_ext.contains(".extract_lane") => {
+            let lane = ops.trim().parse::<u64>().unwrap_or(0);
+            let out_sz = if m_ext.starts_with("i64x2") || m_ext.starts_with("f64x2") {
+                8
+            } else {
+                4
+            };
+            let vec_in = ctx.pop(16);
+            let out = ctx.alloc_temp(out_sz);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![vec_in, VarNode::constant(lane, 4)],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        m_rep if m_rep.contains(".replace_lane") => {
+            let lane = ops.trim().parse::<u64>().unwrap_or(0);
+            let val_sz = if m_rep.starts_with("i64x2") || m_rep.starts_with("f64x2") {
+                8
+            } else {
+                4
+            };
+            let val = ctx.pop(val_sz);
+            let vec_in = ctx.pop(16);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![vec_in, val, VarNode::constant(lane, 4)],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        "v128.bitselect" => {
+            let c = ctx.pop(16);
+            let v2 = ctx.pop(16);
+            let v1 = ctx.pop(16);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![v1, v2, c],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        m_bool
+            if m_bool.ends_with(".all_true")
+                || m_bool == "v128.any_true"
+                || m_bool.ends_with(".bitmask") =>
+        {
+            let v = ctx.pop(16);
+            let out = ctx.alloc_temp(4);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![v],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        m_sh if m_sh.ends_with(".shl") || m_sh.ends_with(".shr_s") || m_sh.ends_with(".shr_u") => {
+            let shift = ctx.pop(4);
+            let v = ctx.pop(16);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![v, shift],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        "v128.not"
+        | "i8x16.abs"
+        | "i8x16.neg"
+        | "i8x16.popcnt"
+        | "i16x8.abs"
+        | "i16x8.neg"
+        | "i32x4.abs"
+        | "i32x4.neg"
+        | "i64x2.abs"
+        | "i64x2.neg"
+        | "f32x4.abs"
+        | "f32x4.neg"
+        | "f32x4.sqrt"
+        | "f32x4.ceil"
+        | "f32x4.floor"
+        | "f32x4.trunc"
+        | "f32x4.nearest"
+        | "f64x2.abs"
+        | "f64x2.neg"
+        | "f64x2.sqrt"
+        | "f64x2.ceil"
+        | "f64x2.floor"
+        | "f64x2.trunc"
+        | "f64x2.nearest"
+        | "f32x4.demote_f64x2_zero"
+        | "f64x2.promote_low_f32x4"
+        | "i16x8.extend_low_i8x16_s"
+        | "i16x8.extend_high_i8x16_s"
+        | "i16x8.extend_low_i8x16_u"
+        | "i16x8.extend_high_i8x16_u"
+        | "i32x4.extend_low_i16x8_s"
+        | "i32x4.extend_high_i16x8_s"
+        | "i32x4.extend_low_i16x8_u"
+        | "i32x4.extend_high_i16x8_u"
+        | "i64x2.extend_low_i32x4_s"
+        | "i64x2.extend_high_i32x4_s"
+        | "i64x2.extend_low_i32x4_u"
+        | "i64x2.extend_high_i32x4_u"
+        | "i16x8.extadd_pairwise_i8x16_s"
+        | "i16x8.extadd_pairwise_i8x16_u"
+        | "i32x4.extadd_pairwise_i16x8_s"
+        | "i32x4.extadd_pairwise_i16x8_u"
+        | "i32x4.trunc_sat_f32x4_s"
+        | "i32x4.trunc_sat_f32x4_u"
+        | "f32x4.convert_i32x4_s"
+        | "f32x4.convert_i32x4_u"
+        | "i32x4.trunc_sat_f64x2_s_zero"
+        | "i32x4.trunc_sat_f64x2_u_zero"
+        | "f64x2.convert_low_i32x4_s"
+        | "f64x2.convert_low_i32x4_u" => {
+            let v = ctx.pop(16);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![v],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+        _ => {
+            let rhs = ctx.pop(16);
+            let lhs = ctx.pop(16);
+            let out = ctx.alloc_temp(16);
+            ctx.emit(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(out.clone()),
+                inputs: vec![lhs, rhs],
+                note: Some(note),
+            });
+            ctx.stack.push(out);
+        }
+    }
+    true
 }

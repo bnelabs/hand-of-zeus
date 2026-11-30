@@ -663,9 +663,9 @@ impl<'a> Lexer<'a> {
         }
 
         // Three-char / two-char operators
-        const MULTI: [&str; 22] = [
-            "s>>", "s<<", "s<=", "s>=", "f==", "f!=", "f<=", "f>=", "==", "!=", "<=", ">=", "<<",
-            ">>", "&&", "||", "^^", "s/", "s%", "s<", "s>", "f+",
+        const MULTI: [&str; 23] = [
+            "...", "s>>", "s<<", "s<=", "s>=", "f==", "f!=", "f<=", "f>=", "==", "!=", "<=", ">=",
+            "<<", ">>", "&&", "||", "^^", "s/", "s%", "s<", "s>", "f+",
         ];
         for op in MULTI {
             if rest.starts_with(op) {
@@ -1267,7 +1267,11 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect_sym(":")?;
-        let mut pattern = self.parse_pattern_expr(spec)?;
+        let mut pattern = if self.peek_sym("[") || self.peek_sym("{") {
+            PatternExpr::Any
+        } else {
+            self.parse_pattern_expr(spec)?
+        };
         let mut ctx_actions = if self.peek_sym("[") {
             self.parse_context_block()?
         } else {
@@ -1393,73 +1397,80 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pattern_atom(&mut self, spec: &SleighSpec) -> Result<PatternExpr, String> {
-        if self.eat_sym("(") {
+        let leading_ellipsis = self.eat_sym("...");
+        let mut expr = if self.eat_sym("(") {
             let inner = self.parse_pattern_expr(spec)?;
             self.expect_sym(")")?;
-            return Ok(inner);
-        }
-        let name = self.expect_ident()?;
-        if name == "epsilon" {
-            return Ok(PatternExpr::Any);
-        }
-        // Check `binding:subtable`
-        if self.eat_sym(":") {
-            let table_name = self.expect_ident()?;
-            return Ok(PatternExpr::SubtableRef {
-                binding_name: name,
-                table_name,
-            });
-        }
-        let op = match self.peek() {
-            Some(Tok::Sym("=")) => Some(CmpOp::Eq),
-            Some(Tok::Sym("!=")) => Some(CmpOp::Ne),
-            Some(Tok::Sym("<")) => Some(CmpOp::Lt),
-            Some(Tok::Sym(">")) => Some(CmpOp::Gt),
-            Some(Tok::Sym("<=")) => Some(CmpOp::Le),
-            Some(Tok::Sym(">=")) => Some(CmpOp::Ge),
-            _ => None,
-        };
-        if let Some(op) = op {
-            self.next();
-            let value = self.expect_signed_num()?;
-            if spec.context_fields.contains_key(&name) {
-                return Ok(PatternExpr::ContextConstraint {
-                    field: name,
-                    op,
-                    value,
-                });
-            }
-            let token = spec
-                .field_tokens
-                .get(&name)
-                .cloned()
-                .ok_or_else(|| format!("Unknown token field '{name}' in pattern"))?;
-            return Ok(PatternExpr::BitConstraint {
-                token,
-                field: name,
-                op,
-                value,
-            });
-        }
-        if let Some(token) = spec.field_tokens.get(&name).cloned() {
-            Ok(PatternExpr::BitConstraint {
-                token,
-                field: name,
-                op: CmpOp::Any,
-                value: 0,
-            })
-        } else if spec.context_fields.contains_key(&name) {
-            Ok(PatternExpr::ContextConstraint {
-                field: name,
-                op: CmpOp::Any,
-                value: 0,
-            })
+            inner
         } else {
-            Ok(PatternExpr::SubtableRef {
-                binding_name: name.clone(),
-                table_name: name,
-            })
+            let name = self.expect_ident()?;
+            if name == "epsilon" {
+                PatternExpr::Any
+            } else if self.eat_sym(":") {
+                let table_name = self.expect_ident()?;
+                PatternExpr::SubtableRef {
+                    binding_name: name,
+                    table_name,
+                }
+            } else {
+                let op = match self.peek() {
+                    Some(Tok::Sym("=")) => Some(CmpOp::Eq),
+                    Some(Tok::Sym("!=")) => Some(CmpOp::Ne),
+                    Some(Tok::Sym("<")) => Some(CmpOp::Lt),
+                    Some(Tok::Sym(">")) => Some(CmpOp::Gt),
+                    Some(Tok::Sym("<=")) => Some(CmpOp::Le),
+                    Some(Tok::Sym(">=")) => Some(CmpOp::Ge),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    self.next();
+                    let value = self.expect_signed_num()?;
+                    if spec.context_fields.contains_key(&name) {
+                        PatternExpr::ContextConstraint {
+                            field: name,
+                            op,
+                            value,
+                        }
+                    } else {
+                        let token =
+                            spec.field_tokens.get(&name).cloned().ok_or_else(|| {
+                                format!("Unknown token field '{name}' in pattern")
+                            })?;
+                        PatternExpr::BitConstraint {
+                            token,
+                            field: name,
+                            op,
+                            value,
+                        }
+                    }
+                } else if let Some(token) = spec.field_tokens.get(&name).cloned() {
+                    PatternExpr::BitConstraint {
+                        token,
+                        field: name,
+                        op: CmpOp::Any,
+                        value: 0,
+                    }
+                } else if spec.context_fields.contains_key(&name) {
+                    PatternExpr::ContextConstraint {
+                        field: name,
+                        op: CmpOp::Any,
+                        value: 0,
+                    }
+                } else {
+                    PatternExpr::SubtableRef {
+                        binding_name: name.clone(),
+                        table_name: name,
+                    }
+                }
+            }
+        };
+        if leading_ellipsis {
+            expr = PatternExpr::EllipsisLeft(Box::new(expr));
         }
+        if self.eat_sym("...") {
+            expr = PatternExpr::EllipsisRight(Box::new(expr));
+        }
+        Ok(expr)
     }
 
     fn parse_context_block(&mut self) -> Result<Vec<ContextAction>, String> {
@@ -2050,10 +2061,29 @@ impl<'a> Parser<'a> {
                     bit_offset,
                     bit_len,
                 };
+            } else if self.eat_sym("(") {
+                let byte_offset = self.expect_num()? as u16;
+                self.expect_sym(")")?;
+                expr = PcodeExpr::Subpiece {
+                    expr: Box::new(expr),
+                    byte_offset,
+                    size: None,
+                };
             } else if self.eat_sym(":") {
                 let bytes = self.expect_num()? as u16;
                 if let PcodeExpr::Const(v, None) = expr {
                     expr = PcodeExpr::Const(v, Some(bytes));
+                } else if let PcodeExpr::Subpiece {
+                    expr: inner,
+                    byte_offset,
+                    size: None,
+                } = expr
+                {
+                    expr = PcodeExpr::Subpiece {
+                        expr: inner,
+                        byte_offset,
+                        size: Some(bytes),
+                    };
                 } else {
                     expr = PcodeExpr::Trunc {
                         expr: Box::new(expr),
@@ -2078,7 +2108,39 @@ impl<'a> Parser<'a> {
             Some(Tok::Ident(name)) => {
                 if self.eat_sym("(") {
                     let args = self.parse_arg_list(spec)?;
-                    Ok(PcodeExpr::CallIntrinsic { name, args })
+                    let is_intrinsic = matches!(
+                        name.as_str(),
+                        "zext"
+                            | "sext"
+                            | "carry"
+                            | "scarry"
+                            | "sborrow"
+                            | "int2float"
+                            | "trunc"
+                            | "lzcount"
+                            | "popcount"
+                            | "abs"
+                            | "sqrt"
+                            | "ceil"
+                            | "floor"
+                            | "round"
+                            | "nan"
+                            | "float2float"
+                            | "cpool"
+                            | "newobject"
+                    ) || spec.pcode_ops.iter().any(|op| op == &name);
+                    if !is_intrinsic
+                        && args.len() == 1
+                        && let PcodeExpr::Const(byte_offset, None) = args[0]
+                    {
+                        Ok(PcodeExpr::Subpiece {
+                            expr: Box::new(PcodeExpr::Sym(name)),
+                            byte_offset: byte_offset as u16,
+                            size: None,
+                        })
+                    } else {
+                        Ok(PcodeExpr::CallIntrinsic { name, args })
+                    }
                 } else {
                     Ok(PcodeExpr::Sym(name))
                 }
@@ -2120,6 +2182,9 @@ fn pattern_specificity(pat: &PatternExpr, spec: &SleighSpec) -> u32 {
             pattern_specificity(a, spec).saturating_add(pattern_specificity(b, spec))
         }
         PatternExpr::Or(a, b) => pattern_specificity(a, spec).min(pattern_specificity(b, spec)),
+        PatternExpr::EllipsisLeft(p) | PatternExpr::EllipsisRight(p) => {
+            pattern_specificity(p, spec)
+        }
     }
 }
 
@@ -2329,6 +2394,15 @@ fn subst_expr(
         PcodeExpr::Trunc { expr, bytes } => PcodeExpr::Trunc {
             expr: Box::new(subst_expr(expr, map, locals)),
             bytes: *bytes,
+        },
+        PcodeExpr::Subpiece {
+            expr,
+            byte_offset,
+            size,
+        } => PcodeExpr::Subpiece {
+            expr: Box::new(subst_expr(expr, map, locals)),
+            byte_offset: *byte_offset,
+            size: *size,
         },
         PcodeExpr::Load { space, size, addr } => PcodeExpr::Load {
             space: space.clone(),

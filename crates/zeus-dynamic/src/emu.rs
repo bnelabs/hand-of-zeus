@@ -175,12 +175,9 @@ fn lift_analysis_fn_code(
             wasm,
         ));
     }
+    let arch_at = analysis.layout.architecture_at(address);
     let blocks = body.graph.native_blocks(&body.instructions);
-    Ok(lift_blocks(
-        &function.name,
-        analysis.layout.architecture,
-        &blocks,
-    ))
+    Ok(lift_blocks(&function.name, arch_at, &blocks))
 }
 
 /// Lift any recognized function inside an `Analysis` into a `ZirFunction` CFG.
@@ -287,7 +284,7 @@ impl LoadedFunction {
             }
         } else {
             let blocks = body.graph.native_blocks(&body.instructions);
-            lift_blocks(name, analysis.layout.architecture, &blocks)
+            lift_blocks(name, analysis.layout.architecture_at(address), &blocks)
         };
         let blocks = code
             .blocks
@@ -396,6 +393,7 @@ struct CallFrame {
     windows: Option<windows_seh::Registers>,
     posix_saved: Option<posix_runtime::SavedRegs>,
     saved_wasm_locals: BTreeMap<String, u64>,
+    saved_wasm_local_high_halves: BTreeMap<String, u64>,
 }
 
 enum ReturnDestination {
@@ -420,8 +418,11 @@ impl CallFrame {
         emu.temp_high_halves = std::mem::take(&mut self.saved_temp_high_halves);
         emu.temp_upper_lanes = std::mem::take(&mut self.saved_temp_upper_lanes);
         emu.entry_sp = self.entry_sp;
-        if !self.saved_wasm_locals.is_empty() {
-            emu.restore_wasm_locals(std::mem::take(&mut self.saved_wasm_locals));
+        if !self.saved_wasm_locals.is_empty() || !self.saved_wasm_local_high_halves.is_empty() {
+            emu.restore_wasm_locals(
+                std::mem::take(&mut self.saved_wasm_locals),
+                std::mem::take(&mut self.saved_wasm_local_high_halves),
+            );
         }
     }
 
@@ -452,6 +453,7 @@ pub struct ZirEmulator {
     temp_upper_lanes: BTreeMap<u64, [u64; 6]>,
     pub sve_vl_bytes: u16,
     rv_vl: Option<u64>,
+    rv_vtype: u64,
     rv_sew_bytes: u16,
     rv_lmul_x8: u16,
     rv_reservation: Option<u64>,
@@ -463,6 +465,7 @@ pub struct ZirEmulator {
     wasm_globals: Vec<u64>,
     wasm_memory_pages: u32,
     wasm_memory_max_pages: Option<u32>,
+    wasm_extra_memories: BTreeMap<u32, Vec<u8>>,
     wasi_stdout: Vec<u8>,
     wasi_args: Vec<String>,
     wasi_exit_code: Option<u32>,
@@ -567,6 +570,7 @@ impl ZirEmulator {
             temp_upper_lanes: BTreeMap::new(),
             sve_vl_bytes: 32,
             rv_vl: None,
+            rv_vtype: 0,
             rv_sew_bytes: 4,
             rv_lmul_x8: 8,
             rv_reservation: None,
@@ -578,6 +582,7 @@ impl ZirEmulator {
             wasm_globals: Vec::new(),
             wasm_memory_pages: 1,
             wasm_memory_max_pages: None,
+            wasm_extra_memories: BTreeMap::new(),
             wasi_stdout: Vec::new(),
             wasi_args: vec!["program.wasm".to_owned()],
             wasi_exit_code: None,
@@ -626,15 +631,17 @@ impl ZirEmulator {
         self.entry_sp = None;
     }
 
-    fn take_wasm_locals(&mut self) -> BTreeMap<String, u64> {
+    fn take_wasm_locals(&mut self) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
         if self.architecture != Architecture::Wasm {
-            return BTreeMap::new();
+            return (BTreeMap::new(), BTreeMap::new());
         }
+        let is_wasm_local =
+            |k: &str| k.starts_with('l') && k[1..].chars().all(|c| c.is_ascii_digit());
         let keys: Vec<String> = self
             .cpu
             .registers
             .keys()
-            .filter(|k| k.starts_with('l') && k[1..].chars().all(|c| c.is_ascii_digit()))
+            .filter(|k| is_wasm_local(k))
             .cloned()
             .collect();
         let mut saved = BTreeMap::new();
@@ -643,21 +650,49 @@ impl ZirEmulator {
                 saved.insert(k, v);
             }
         }
-        saved
+        let hi_keys: Vec<String> = self
+            .register_high_halves
+            .keys()
+            .filter(|k| is_wasm_local(k))
+            .cloned()
+            .collect();
+        let mut saved_hi = BTreeMap::new();
+        for k in hi_keys {
+            if let Some(v) = self.register_high_halves.remove(&k) {
+                saved_hi.insert(k, v);
+            }
+        }
+        (saved, saved_hi)
     }
 
-    fn restore_wasm_locals(&mut self, saved: BTreeMap<String, u64>) {
+    fn restore_wasm_locals(
+        &mut self,
+        saved: BTreeMap<String, u64>,
+        saved_hi: BTreeMap<String, u64>,
+    ) {
+        let is_wasm_local =
+            |k: &str| k.starts_with('l') && k[1..].chars().all(|c| c.is_ascii_digit());
         let keys: Vec<String> = self
             .cpu
             .registers
             .keys()
-            .filter(|k| k.starts_with('l') && k[1..].chars().all(|c| c.is_ascii_digit()))
+            .filter(|k| is_wasm_local(k))
             .cloned()
             .collect();
         for k in keys {
             self.cpu.registers.remove(&k);
         }
+        let hi_keys: Vec<String> = self
+            .register_high_halves
+            .keys()
+            .filter(|k| is_wasm_local(k))
+            .cloned()
+            .collect();
+        for k in hi_keys {
+            self.register_high_halves.remove(&k);
+        }
         self.cpu.registers.extend(saved);
+        self.register_high_halves.extend(saved_hi);
     }
 
     fn wasm_check_bounds(&self, addr: u64, size: usize) -> Result<(), EmuStopReason> {
@@ -2177,40 +2212,80 @@ impl ZirEmulator {
     fn rv_active_elems(&self, sew_bytes: usize) -> usize {
         let sew = sew_bytes.max(1);
         let vlen = self.rv_vlen_bytes();
-        let vlmax = ((vlen * usize::from(self.rv_lmul_x8)) / (sew * 8)).clamp(1, 64 / sew);
+        let vlmax = ((vlen * usize::from(self.rv_lmul_x8)) / (sew * 8)).max(1);
         self.rv_vl
             .map_or(vlmax, |v| usize::try_from(v).unwrap_or(vlmax))
             .min(vlmax)
     }
 
-    fn rv_get_lane(words: &[u64; 8], idx: usize, sew_bytes: usize) -> u64 {
-        let bit_off = idx * sew_bytes * 8;
-        let word = bit_off / 64;
-        if word >= 8 {
-            return 0;
+    fn rv_reg_index(node: &VarNode) -> Option<usize> {
+        let name = node.name.as_deref()?;
+        if node.space != Space::Register || !name.starts_with('v') {
+            return None;
         }
-        let shift = bit_off % 64;
-        let mask = if sew_bytes >= 8 {
-            u64::MAX
-        } else {
-            (1u64 << (sew_bytes * 8)) - 1
-        };
-        (words[word] >> shift) & mask
+        name[1..].parse::<usize>().ok().filter(|&n| n < 32)
     }
 
-    fn rv_set_lane(words: &mut [u64; 8], idx: usize, sew_bytes: usize, val: u64) {
-        let bit_off = idx * sew_bytes * 8;
-        let word = bit_off / 64;
-        if word >= 8 {
-            return;
+    fn rv_read_group(
+        &mut self,
+        node: &VarNode,
+        total_bytes: usize,
+    ) -> Result<Vec<u8>, EmuStopReason> {
+        let vlen = self.rv_vlen_bytes();
+        let bytes_needed = total_bytes.max(vlen);
+        if let Some(base) = Self::rv_reg_index(node) {
+            let nregs = bytes_needed.div_ceil(vlen).min(8);
+            let mut out = Vec::with_capacity(nregs * vlen);
+            for k in 0..nregs {
+                let r = VarNode::reg(format!("v{}", (base + k) % 32), 64);
+                let words = self.try_read_vec512(&r)?;
+                for w in words {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+                // trim from 64 down to vlen per architectural register
+                let keep = out.len() - (64 - vlen);
+                out.truncate(keep);
+            }
+            return Ok(out);
         }
-        let shift = bit_off % 64;
-        let mask = if sew_bytes >= 8 {
-            u64::MAX
-        } else {
-            (1u64 << (sew_bytes * 8)) - 1
-        };
-        words[word] = (words[word] & !(mask << shift)) | ((val & mask) << shift);
+        let words = self.try_read_vec512(&Self::rvv_vec_node(node))?;
+        let mut out = Vec::with_capacity(64);
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    fn rv_write_group(&mut self, node: &VarNode, data: &[u8]) -> Result<(), EmuStopReason> {
+        let vlen = self.rv_vlen_bytes();
+        if let Some(base) = Self::rv_reg_index(node) {
+            let nregs = data.len().max(1).div_ceil(vlen).min(8);
+            for k in 0..nregs {
+                let r = VarNode::reg(format!("v{}", (base + k) % 32), 64);
+                let mut words = self.try_read_vec512(&r).unwrap_or([0u64; 8]);
+                let start = k * vlen;
+                let end = (start + vlen).min(data.len());
+                let slice = if start < data.len() {
+                    &data[start..end]
+                } else {
+                    &[]
+                };
+                for (i, &b) in slice.iter().enumerate() {
+                    let wi = i / 8;
+                    let shift = (i % 8) * 8;
+                    words[wi] = (words[wi] & !(0xFFu64 << shift)) | (u64::from(b) << shift);
+                }
+                self.try_write_vec512(&r, words)?;
+            }
+            return Ok(());
+        }
+        let mut words = [0u64; 8];
+        for (i, &b) in data.iter().take(64).enumerate() {
+            let wi = i / 8;
+            let shift = (i % 8) * 8;
+            words[wi] |= u64::from(b) << shift;
+        }
+        self.try_write_vec512(&Self::rvv_vec_node(node), words)
     }
 
     fn rv_csr_name(csr: u64) -> String {
@@ -2231,6 +2306,2495 @@ impl ZirEmulator {
             0xC22 => "vlenb".to_owned(),
             _ => format!("csr_{csr}"),
         }
+    }
+
+    fn wasm_mem_ensure(&mut self, mem_idx: u32) -> &mut Vec<u8> {
+        let min_bytes = self
+            .wasm_module
+            .as_ref()
+            .and_then(|m| m.memories.get(mem_idx as usize))
+            .map_or(65_536usize, |mem| {
+                usize::try_from(mem.min_pages)
+                    .unwrap_or(1)
+                    .saturating_mul(65_536)
+            })
+            .clamp(65_536, 16 * 1024 * 1024);
+        self.wasm_extra_memories
+            .entry(mem_idx)
+            .or_insert_with(|| vec![0u8; min_bytes])
+    }
+
+    fn wasm_read_bytes(
+        &mut self,
+        mem_idx: u32,
+        addr: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, EmuStopReason> {
+        if mem_idx == 0 {
+            self.wasm_check_bounds(addr, len)?;
+            Ok(self.read_memory(addr, len))
+        } else {
+            let mem = self.wasm_mem_ensure(mem_idx);
+            let start = usize::try_from(addr).ok();
+            let end = start.and_then(|s| s.checked_add(len));
+            if let (Some(s), Some(e)) = (start, end)
+                && e <= mem.len()
+            {
+                Ok(mem[s..e].to_vec())
+            } else {
+                Err(EmuStopReason::Halted(format!(
+                    "wasm trap: out of bounds memory {mem_idx} access at 0x{addr:X}"
+                )))
+            }
+        }
+    }
+
+    fn wasm_write_bytes(
+        &mut self,
+        mem_idx: u32,
+        addr: u64,
+        bytes: &[u8],
+    ) -> Result<(), EmuStopReason> {
+        if mem_idx == 0 {
+            self.wasm_check_bounds(addr, bytes.len())?;
+            self.write_memory(addr, bytes);
+            Ok(())
+        } else {
+            let mem = self.wasm_mem_ensure(mem_idx);
+            let start = usize::try_from(addr).ok();
+            let end = start.and_then(|s| s.checked_add(bytes.len()));
+            if let (Some(s), Some(e)) = (start, end)
+                && e <= mem.len()
+            {
+                mem[s..e].copy_from_slice(bytes);
+                Ok(())
+            } else {
+                Err(EmuStopReason::Halted(format!(
+                    "wasm trap: out of bounds memory {mem_idx} write at 0x{addr:X}"
+                )))
+            }
+        }
+    }
+
+    fn wasm_read_v128(&mut self, node: &VarNode) -> Result<[u8; 16], EmuStopReason> {
+        let mut wide = node.clone();
+        if wide.space != Space::Constant {
+            wide.size = 16;
+        }
+        let words = self.try_read_vec512(&wide)?;
+        Ok(Self::vec128_to_bytes(Endian::Little, words))
+    }
+
+    fn wasm_write_v128(&mut self, node: &VarNode, bytes: [u8; 16]) -> Result<(), EmuStopReason> {
+        let words = Self::bytes_to_vec128(Endian::Little, bytes);
+        self.try_write_vec512(node, words)
+    }
+
+    fn exec_wasm_simd_callother(&mut self, insn: &ZirInsn, op_name: &str) -> StepControl {
+        let read_s = |emu: &mut Self, idx: usize| -> Result<u64, EmuStopReason> {
+            match insn.inputs.get(idx) {
+                Some(v) => emu.try_read_var(v),
+                None => Ok(0),
+            }
+        };
+        let read_v = |emu: &mut Self, idx: usize| -> Result<[u8; 16], EmuStopReason> {
+            match insn.inputs.get(idx) {
+                Some(v) => emu.wasm_read_v128(v),
+                None => Ok([0u8; 16]),
+            }
+        };
+        let write_s = |emu: &mut Self, val: u64| -> StepControl {
+            if let Some(out) = &insn.output
+                && let Err(stop) = emu.try_write_var(out, val)
+            {
+                return StepControl::Stop(stop);
+            }
+            StepControl::Next
+        };
+        let write_v = |emu: &mut Self, bytes: [u8; 16]| -> StepControl {
+            if let Some(out) = &insn.output
+                && let Err(stop) = emu.wasm_write_v128(out, bytes)
+            {
+                return StepControl::Stop(stop);
+            }
+            StepControl::Next
+        };
+        let u16_at = |b: &[u8; 16], i: usize| u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+        let put_u16 = |b: &mut [u8; 16], i: usize, v: u16| {
+            b[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes())
+        };
+        let u32_at =
+            |b: &[u8; 16], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().expect("4"));
+        let put_u32 = |b: &mut [u8; 16], i: usize, v: u32| {
+            b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes())
+        };
+        let u64_at =
+            |b: &[u8; 16], i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8"));
+        let put_u64 = |b: &mut [u8; 16], i: usize, v: u64| {
+            b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes())
+        };
+        let f32_min = |a: f32, b: f32| -> f32 {
+            if a.is_nan() || b.is_nan() {
+                f32::NAN
+            } else if a == 0.0 && b == 0.0 && (a.is_sign_negative() || b.is_sign_negative()) {
+                -0.0
+            } else {
+                a.min(b)
+            }
+        };
+        let f32_max = |a: f32, b: f32| -> f32 {
+            if a.is_nan() || b.is_nan() {
+                f32::NAN
+            } else if a == 0.0 && b == 0.0 && (!a.is_sign_negative() || !b.is_sign_negative()) {
+                0.0
+            } else {
+                a.max(b)
+            }
+        };
+        let f64_min = |a: f64, b: f64| -> f64 {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if a == 0.0 && b == 0.0 && (a.is_sign_negative() || b.is_sign_negative()) {
+                -0.0
+            } else {
+                a.min(b)
+            }
+        };
+        let f64_max = |a: f64, b: f64| -> f64 {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if a == 0.0 && b == 0.0 && (!a.is_sign_negative() || !b.is_sign_negative()) {
+                0.0
+            } else {
+                a.max(b)
+            }
+        };
+
+        macro_rules! tri {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(stop) => return StepControl::Stop(stop),
+                }
+            };
+        }
+
+        match op_name {
+            "wasm_v128_const" => {
+                let lo = tri!(read_s(self, 0));
+                let hi = tri!(read_s(self, 1));
+                let mut out = [0u8; 16];
+                out[0..8].copy_from_slice(&lo.to_le_bytes());
+                out[8..16].copy_from_slice(&hi.to_le_bytes());
+                write_v(self, out)
+            }
+            "wasm_v128_select" => {
+                let c = tri!(read_s(self, 0)) != 0;
+                let v1 = tri!(read_v(self, 1));
+                let v2 = tri!(read_v(self, 2));
+                write_v(self, if c { v1 } else { v2 })
+            }
+            "wasm_v128_load" => {
+                let base = tri!(read_s(self, 0)) as u32 as u64;
+                let off = tri!(read_s(self, 1));
+                let mem = tri!(read_s(self, 2)) as u32;
+                let raw = tri!(self.wasm_read_bytes(mem, base.wrapping_add(off), 16));
+                write_v(self, raw.try_into().expect("16"))
+            }
+            "wasm_v128_store" => {
+                let base = tri!(read_s(self, 0)) as u32 as u64;
+                let val = tri!(read_v(self, 1));
+                let off = tri!(read_s(self, 2));
+                let mem = tri!(read_s(self, 3)) as u32;
+                tri!(self.wasm_write_bytes(mem, base.wrapping_add(off), &val));
+                StepControl::Next
+            }
+            "wasm_v128_load8x8_s"
+            | "wasm_v128_load8x8_u"
+            | "wasm_v128_load16x4_s"
+            | "wasm_v128_load16x4_u"
+            | "wasm_v128_load32x2_s"
+            | "wasm_v128_load32x2_u"
+            | "wasm_v128_load8_splat"
+            | "wasm_v128_load16_splat"
+            | "wasm_v128_load32_splat"
+            | "wasm_v128_load64_splat"
+            | "wasm_v128_load32_zero"
+            | "wasm_v128_load64_zero" => {
+                let base = tri!(read_s(self, 0)) as u32 as u64;
+                let off = tri!(read_s(self, 1));
+                let mem = tri!(read_s(self, 2)) as u32;
+                let nbytes = match op_name {
+                    "wasm_v128_load8_splat" => 1,
+                    "wasm_v128_load16_splat" => 2,
+                    "wasm_v128_load32_splat" | "wasm_v128_load32_zero" => 4,
+                    _ => 8,
+                };
+                let raw = tri!(self.wasm_read_bytes(mem, base.wrapping_add(off), nbytes));
+                let mut out = [0u8; 16];
+                match op_name {
+                    "wasm_v128_load8x8_s" => {
+                        (0..8).for_each(|i| put_u16(&mut out, i, raw[i] as i8 as i16 as u16))
+                    }
+                    "wasm_v128_load8x8_u" => {
+                        (0..8).for_each(|i| put_u16(&mut out, i, u16::from(raw[i])))
+                    }
+                    "wasm_v128_load16x4_s" => (0..4).for_each(|i| {
+                        put_u32(
+                            &mut out,
+                            i,
+                            u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]) as i16 as i32 as u32,
+                        )
+                    }),
+                    "wasm_v128_load16x4_u" => (0..4).for_each(|i| {
+                        put_u32(
+                            &mut out,
+                            i,
+                            u32::from(u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])),
+                        )
+                    }),
+                    "wasm_v128_load32x2_s" => (0..2).for_each(|i| {
+                        put_u64(
+                            &mut out,
+                            i,
+                            u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().expect("4")) as i32
+                                as i64 as u64,
+                        )
+                    }),
+                    "wasm_v128_load32x2_u" => (0..2).for_each(|i| {
+                        put_u64(
+                            &mut out,
+                            i,
+                            u64::from(u32::from_le_bytes(
+                                raw[i * 4..i * 4 + 4].try_into().expect("4"),
+                            )),
+                        )
+                    }),
+                    "wasm_v128_load8_splat" => out.fill(raw[0]),
+                    "wasm_v128_load16_splat" => out
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .for_each(|c| c.copy_from_slice(&raw)),
+                    "wasm_v128_load32_splat" => out
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .for_each(|c| c.copy_from_slice(&raw)),
+                    "wasm_v128_load64_splat" => out
+                        .as_chunks_mut::<8>()
+                        .0
+                        .iter_mut()
+                        .for_each(|c| c.copy_from_slice(&raw)),
+                    _ => out[..nbytes].copy_from_slice(&raw),
+                }
+                write_v(self, out)
+            }
+            "wasm_v128_load8_lane"
+            | "wasm_v128_load16_lane"
+            | "wasm_v128_load32_lane"
+            | "wasm_v128_load64_lane" => {
+                let base = tri!(read_s(self, 0)) as u32 as u64;
+                let mut out = tri!(read_v(self, 1));
+                let off = tri!(read_s(self, 2));
+                let lane = tri!(read_s(self, 3)) as usize;
+                let mem = tri!(read_s(self, 4)) as u32;
+                let w = match op_name {
+                    "wasm_v128_load8_lane" => 1,
+                    "wasm_v128_load16_lane" => 2,
+                    "wasm_v128_load32_lane" => 4,
+                    _ => 8,
+                };
+                let raw = tri!(self.wasm_read_bytes(mem, base.wrapping_add(off), w));
+                let dst = (lane % (16 / w)) * w;
+                out[dst..dst + w].copy_from_slice(&raw);
+                write_v(self, out)
+            }
+            "wasm_v128_store8_lane"
+            | "wasm_v128_store16_lane"
+            | "wasm_v128_store32_lane"
+            | "wasm_v128_store64_lane" => {
+                let base = tri!(read_s(self, 0)) as u32 as u64;
+                let vec_in = tri!(read_v(self, 1));
+                let off = tri!(read_s(self, 2));
+                let lane = tri!(read_s(self, 3)) as usize;
+                let mem = tri!(read_s(self, 4)) as u32;
+                let w = match op_name {
+                    "wasm_v128_store8_lane" => 1,
+                    "wasm_v128_store16_lane" => 2,
+                    "wasm_v128_store32_lane" => 4,
+                    _ => 8,
+                };
+                let src = (lane % (16 / w)) * w;
+                tri!(self.wasm_write_bytes(mem, base.wrapping_add(off), &vec_in[src..src + w]));
+                StepControl::Next
+            }
+            "wasm_i8x16_shuffle" => {
+                let a = tri!(read_v(self, 0));
+                let b = tri!(read_v(self, 1));
+                let lo = tri!(read_s(self, 2)).to_le_bytes();
+                let hi = tri!(read_s(self, 3)).to_le_bytes();
+                let mut cat = [0u8; 32];
+                cat[0..16].copy_from_slice(&a);
+                cat[16..32].copy_from_slice(&b);
+                let mut out = [0u8; 16];
+                for i in 0..8 {
+                    out[i] = cat[(lo[i] & 0x1F) as usize];
+                    out[8 + i] = cat[(hi[i] & 0x1F) as usize];
+                }
+                write_v(self, out)
+            }
+            "wasm_i8x16_swizzle" => {
+                let a = tri!(read_v(self, 0));
+                let b = tri!(read_v(self, 1));
+                let mut out = [0u8; 16];
+                for i in 0..16 {
+                    out[i] = a.get(usize::from(b[i])).copied().unwrap_or(0);
+                }
+                write_v(self, out)
+            }
+            "wasm_i8x16_splat" | "wasm_i16x8_splat" | "wasm_i32x4_splat" | "wasm_f32x4_splat"
+            | "wasm_i64x2_splat" | "wasm_f64x2_splat" => {
+                let v = tri!(read_s(self, 0));
+                let mut out = [0u8; 16];
+                match op_name {
+                    "wasm_i8x16_splat" => out.fill(v as u8),
+                    "wasm_i16x8_splat" => (0..8).for_each(|i| put_u16(&mut out, i, v as u16)),
+                    "wasm_i32x4_splat" | "wasm_f32x4_splat" => {
+                        (0..4).for_each(|i| put_u32(&mut out, i, v as u32))
+                    }
+                    _ => (0..2).for_each(|i| put_u64(&mut out, i, v)),
+                }
+                write_v(self, out)
+            }
+            "wasm_i8x16_extract_lane_s"
+            | "wasm_i8x16_extract_lane_u"
+            | "wasm_i16x8_extract_lane_s"
+            | "wasm_i16x8_extract_lane_u"
+            | "wasm_i32x4_extract_lane"
+            | "wasm_f32x4_extract_lane"
+            | "wasm_i64x2_extract_lane"
+            | "wasm_f64x2_extract_lane" => {
+                let a = tri!(read_v(self, 0));
+                let lane = tri!(read_s(self, 1)) as usize;
+                let res = match op_name {
+                    "wasm_i8x16_extract_lane_s" => u64::from((a[lane & 15] as i8 as i32) as u32),
+                    "wasm_i8x16_extract_lane_u" => u64::from(a[lane & 15]),
+                    "wasm_i16x8_extract_lane_s" => {
+                        u64::from((u16_at(&a, lane & 7) as i16 as i32) as u32)
+                    }
+                    "wasm_i16x8_extract_lane_u" => u64::from(u16_at(&a, lane & 7)),
+                    "wasm_i32x4_extract_lane" | "wasm_f32x4_extract_lane" => {
+                        u64::from(u32_at(&a, lane & 3))
+                    }
+                    _ => u64_at(&a, lane & 1),
+                };
+                write_s(self, res)
+            }
+            "wasm_i8x16_replace_lane"
+            | "wasm_i16x8_replace_lane"
+            | "wasm_i32x4_replace_lane"
+            | "wasm_f32x4_replace_lane"
+            | "wasm_i64x2_replace_lane"
+            | "wasm_f64x2_replace_lane" => {
+                let mut a = tri!(read_v(self, 0));
+                let v = tri!(read_s(self, 1));
+                let lane = tri!(read_s(self, 2)) as usize;
+                match op_name {
+                    "wasm_i8x16_replace_lane" => a[lane & 15] = v as u8,
+                    "wasm_i16x8_replace_lane" => put_u16(&mut a, lane & 7, v as u16),
+                    "wasm_i32x4_replace_lane" | "wasm_f32x4_replace_lane" => {
+                        put_u32(&mut a, lane & 3, v as u32)
+                    }
+                    _ => put_u64(&mut a, lane & 1, v),
+                }
+                write_v(self, a)
+            }
+            "wasm_v128_not" => {
+                let mut a = tri!(read_v(self, 0));
+                a.iter_mut().for_each(|x| *x = !*x);
+                write_v(self, a)
+            }
+            "wasm_v128_and" | "wasm_v128_andnot" | "wasm_v128_or" | "wasm_v128_xor" => {
+                let a = tri!(read_v(self, 0));
+                let b = tri!(read_v(self, 1));
+                let mut out = [0u8; 16];
+                for i in 0..16 {
+                    out[i] = match op_name {
+                        "wasm_v128_and" => a[i] & b[i],
+                        "wasm_v128_andnot" => a[i] & !b[i],
+                        "wasm_v128_or" => a[i] | b[i],
+                        _ => a[i] ^ b[i],
+                    };
+                }
+                write_v(self, out)
+            }
+            "wasm_v128_bitselect" => {
+                let a = tri!(read_v(self, 0));
+                let b = tri!(read_v(self, 1));
+                let c = tri!(read_v(self, 2));
+                let mut out = [0u8; 16];
+                for i in 0..16 {
+                    out[i] = (a[i] & c[i]) | (b[i] & !c[i]);
+                }
+                write_v(self, out)
+            }
+            "wasm_v128_any_true"
+            | "wasm_i8x16_all_true"
+            | "wasm_i16x8_all_true"
+            | "wasm_i32x4_all_true"
+            | "wasm_i64x2_all_true"
+            | "wasm_i8x16_bitmask"
+            | "wasm_i16x8_bitmask"
+            | "wasm_i32x4_bitmask"
+            | "wasm_i64x2_bitmask" => {
+                let a = tri!(read_v(self, 0));
+                let r: u32 = match op_name {
+                    "wasm_v128_any_true" => u32::from(a.iter().any(|&b| b != 0)),
+                    "wasm_i8x16_all_true" => u32::from(a.iter().all(|&b| b != 0)),
+                    "wasm_i16x8_all_true" => u32::from((0..8).all(|i| u16_at(&a, i) != 0)),
+                    "wasm_i32x4_all_true" => u32::from((0..4).all(|i| u32_at(&a, i) != 0)),
+                    "wasm_i64x2_all_true" => u32::from((0..2).all(|i| u64_at(&a, i) != 0)),
+                    "wasm_i8x16_bitmask" => {
+                        (0..16).fold(0u32, |m, i| m | (u32::from((a[i] >> 7) & 1) << i))
+                    }
+                    "wasm_i16x8_bitmask" => {
+                        (0..8).fold(0u32, |m, i| m | (u32::from((u16_at(&a, i) >> 15) & 1) << i))
+                    }
+                    "wasm_i32x4_bitmask" => {
+                        (0..4).fold(0u32, |m, i| m | (((u32_at(&a, i) >> 31) & 1) << i))
+                    }
+                    _ => (0..2).fold(0u32, |m, i| m | ((((u64_at(&a, i) >> 63) & 1) as u32) << i)),
+                };
+                write_s(self, u64::from(r))
+            }
+            "wasm_i8x16_shl" | "wasm_i8x16_shr_s" | "wasm_i8x16_shr_u" | "wasm_i16x8_shl"
+            | "wasm_i16x8_shr_s" | "wasm_i16x8_shr_u" | "wasm_i32x4_shl" | "wasm_i32x4_shr_s"
+            | "wasm_i32x4_shr_u" | "wasm_i64x2_shl" | "wasm_i64x2_shr_s" | "wasm_i64x2_shr_u" => {
+                let a = tri!(read_v(self, 0));
+                let sh = tri!(read_s(self, 1)) as u32;
+                let mut out = [0u8; 16];
+                if op_name.starts_with("wasm_i8x16") {
+                    let s = sh & 7;
+                    for i in 0..16 {
+                        out[i] = match op_name {
+                            "wasm_i8x16_shl" => a[i].wrapping_shl(s),
+                            "wasm_i8x16_shr_s" => (a[i] as i8).wrapping_shr(s) as u8,
+                            _ => a[i].wrapping_shr(s),
+                        };
+                    }
+                } else if op_name.starts_with("wasm_i16x8") {
+                    let s = sh & 15;
+                    for i in 0..8 {
+                        let v = u16_at(&a, i);
+                        let r = match op_name {
+                            "wasm_i16x8_shl" => v.wrapping_shl(s),
+                            "wasm_i16x8_shr_s" => (v as i16).wrapping_shr(s) as u16,
+                            _ => v.wrapping_shr(s),
+                        };
+                        put_u16(&mut out, i, r);
+                    }
+                } else if op_name.starts_with("wasm_i32x4") {
+                    let s = sh & 31;
+                    for i in 0..4 {
+                        let v = u32_at(&a, i);
+                        let r = match op_name {
+                            "wasm_i32x4_shl" => v.wrapping_shl(s),
+                            "wasm_i32x4_shr_s" => (v as i32).wrapping_shr(s) as u32,
+                            _ => v.wrapping_shr(s),
+                        };
+                        put_u32(&mut out, i, r);
+                    }
+                } else {
+                    let s = sh & 63;
+                    for i in 0..2 {
+                        let v = u64_at(&a, i);
+                        let r = match op_name {
+                            "wasm_i64x2_shl" => v.wrapping_shl(s),
+                            "wasm_i64x2_shr_s" => (v as i64).wrapping_shr(s) as u64,
+                            _ => v.wrapping_shr(s),
+                        };
+                        put_u64(&mut out, i, r);
+                    }
+                }
+                write_v(self, out)
+            }
+            op if op.starts_with("wasm_i8x16_") => {
+                let a = tri!(read_v(self, 0));
+                let b = if insn.inputs.len() > 1 {
+                    tri!(read_v(self, 1))
+                } else {
+                    [0u8; 16]
+                };
+                let mut out = [0u8; 16];
+                match op {
+                    "wasm_i8x16_abs" => {
+                        (0..16).for_each(|i| out[i] = (a[i] as i8).wrapping_abs() as u8)
+                    }
+                    "wasm_i8x16_neg" => {
+                        (0..16).for_each(|i| out[i] = (a[i] as i8).wrapping_neg() as u8)
+                    }
+                    "wasm_i8x16_popcnt" => (0..16).for_each(|i| out[i] = a[i].count_ones() as u8),
+                    "wasm_i8x16_add" => (0..16).for_each(|i| out[i] = a[i].wrapping_add(b[i])),
+                    "wasm_i8x16_add_sat_s" => {
+                        (0..16).for_each(|i| out[i] = (a[i] as i8).saturating_add(b[i] as i8) as u8)
+                    }
+                    "wasm_i8x16_add_sat_u" => {
+                        (0..16).for_each(|i| out[i] = a[i].saturating_add(b[i]))
+                    }
+                    "wasm_i8x16_sub" => (0..16).for_each(|i| out[i] = a[i].wrapping_sub(b[i])),
+                    "wasm_i8x16_sub_sat_s" => {
+                        (0..16).for_each(|i| out[i] = (a[i] as i8).saturating_sub(b[i] as i8) as u8)
+                    }
+                    "wasm_i8x16_sub_sat_u" => {
+                        (0..16).for_each(|i| out[i] = a[i].saturating_sub(b[i]))
+                    }
+                    "wasm_i8x16_min_s" => {
+                        (0..16).for_each(|i| out[i] = (a[i] as i8).min(b[i] as i8) as u8)
+                    }
+                    "wasm_i8x16_min_u" => (0..16).for_each(|i| out[i] = a[i].min(b[i])),
+                    "wasm_i8x16_max_s" => {
+                        (0..16).for_each(|i| out[i] = (a[i] as i8).max(b[i] as i8) as u8)
+                    }
+                    "wasm_i8x16_max_u" => (0..16).for_each(|i| out[i] = a[i].max(b[i])),
+                    "wasm_i8x16_avgr_u" => (0..16).for_each(|i| {
+                        out[i] = ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8
+                    }),
+                    "wasm_i8x16_narrow_i16x8_s" => {
+                        (0..8).for_each(|i| {
+                            out[i] = (u16_at(&a, i) as i16).clamp(-128, 127) as i8 as u8;
+                            out[8 + i] = (u16_at(&b, i) as i16).clamp(-128, 127) as i8 as u8;
+                        });
+                    }
+                    "wasm_i8x16_narrow_i16x8_u" => {
+                        (0..8).for_each(|i| {
+                            out[i] = (u16_at(&a, i) as i16).clamp(0, 255) as u8;
+                            out[8 + i] = (u16_at(&b, i) as i16).clamp(0, 255) as u8;
+                        });
+                    }
+                    _ => {
+                        for i in 0..16 {
+                            let cond = match op {
+                                "wasm_i8x16_eq" => a[i] == b[i],
+                                "wasm_i8x16_ne" => a[i] != b[i],
+                                "wasm_i8x16_lt_s" => (a[i] as i8) < (b[i] as i8),
+                                "wasm_i8x16_lt_u" => a[i] < b[i],
+                                "wasm_i8x16_gt_s" => (a[i] as i8) > (b[i] as i8),
+                                "wasm_i8x16_gt_u" => a[i] > b[i],
+                                "wasm_i8x16_le_s" => (a[i] as i8) <= (b[i] as i8),
+                                "wasm_i8x16_le_u" => a[i] <= b[i],
+                                "wasm_i8x16_ge_s" => (a[i] as i8) >= (b[i] as i8),
+                                "wasm_i8x16_ge_u" => a[i] >= b[i],
+                                _ => false,
+                            };
+                            out[i] = if cond { 0xFF } else { 0 };
+                        }
+                    }
+                }
+                write_v(self, out)
+            }
+            op if op.starts_with("wasm_i16x8_") => {
+                let a = tri!(read_v(self, 0));
+                let b = if insn.inputs.len() > 1 {
+                    tri!(read_v(self, 1))
+                } else {
+                    [0u8; 16]
+                };
+                let mut out = [0u8; 16];
+                match op {
+                    "wasm_i16x8_abs" => (0..8).for_each(|i| {
+                        put_u16(&mut out, i, (u16_at(&a, i) as i16).wrapping_abs() as u16)
+                    }),
+                    "wasm_i16x8_neg" => (0..8).for_each(|i| {
+                        put_u16(&mut out, i, (u16_at(&a, i) as i16).wrapping_neg() as u16)
+                    }),
+                    "wasm_i16x8_q15mulr_sat_s" => (0..8).for_each(|i| {
+                        let p = (i32::from(u16_at(&a, i) as i16) * i32::from(u16_at(&b, i) as i16)
+                            + 0x4000)
+                            >> 15;
+                        put_u16(
+                            &mut out,
+                            i,
+                            p.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16,
+                        );
+                    }),
+                    "wasm_i16x8_extadd_pairwise_i8x16_s" => (0..8).for_each(|i| {
+                        put_u16(
+                            &mut out,
+                            i,
+                            (i16::from(a[i * 2] as i8) + i16::from(a[i * 2 + 1] as i8)) as u16,
+                        );
+                    }),
+                    "wasm_i16x8_extadd_pairwise_i8x16_u" => (0..8).for_each(|i| {
+                        put_u16(&mut out, i, u16::from(a[i * 2]) + u16::from(a[i * 2 + 1]));
+                    }),
+                    "wasm_i16x8_extend_low_i8x16_s" => {
+                        (0..8).for_each(|i| put_u16(&mut out, i, a[i] as i8 as i16 as u16))
+                    }
+                    "wasm_i16x8_extend_high_i8x16_s" => {
+                        (0..8).for_each(|i| put_u16(&mut out, i, a[8 + i] as i8 as i16 as u16))
+                    }
+                    "wasm_i16x8_extend_low_i8x16_u" => {
+                        (0..8).for_each(|i| put_u16(&mut out, i, u16::from(a[i])))
+                    }
+                    "wasm_i16x8_extend_high_i8x16_u" => {
+                        (0..8).for_each(|i| put_u16(&mut out, i, u16::from(a[8 + i])))
+                    }
+                    "wasm_i16x8_narrow_i32x4_s" => (0..4).for_each(|i| {
+                        put_u16(
+                            &mut out,
+                            i,
+                            (u32_at(&a, i) as i32).clamp(-32768, 32767) as i16 as u16,
+                        );
+                        put_u16(
+                            &mut out,
+                            4 + i,
+                            (u32_at(&b, i) as i32).clamp(-32768, 32767) as i16 as u16,
+                        );
+                    }),
+                    "wasm_i16x8_narrow_i32x4_u" => (0..4).for_each(|i| {
+                        put_u16(&mut out, i, (u32_at(&a, i) as i32).clamp(0, 65535) as u16);
+                        put_u16(
+                            &mut out,
+                            4 + i,
+                            (u32_at(&b, i) as i32).clamp(0, 65535) as u16,
+                        );
+                    }),
+                    "wasm_i16x8_extmul_low_i8x16_s" => (0..8).for_each(|i| {
+                        put_u16(
+                            &mut out,
+                            i,
+                            (i16::from(a[i] as i8) * i16::from(b[i] as i8)) as u16,
+                        )
+                    }),
+                    "wasm_i16x8_extmul_high_i8x16_s" => (0..8).for_each(|i| {
+                        put_u16(
+                            &mut out,
+                            i,
+                            (i16::from(a[8 + i] as i8) * i16::from(b[8 + i] as i8)) as u16,
+                        )
+                    }),
+                    "wasm_i16x8_extmul_low_i8x16_u" => {
+                        (0..8).for_each(|i| put_u16(&mut out, i, u16::from(a[i]) * u16::from(b[i])))
+                    }
+                    "wasm_i16x8_extmul_high_i8x16_u" => (0..8).for_each(|i| {
+                        put_u16(&mut out, i, u16::from(a[8 + i]) * u16::from(b[8 + i]))
+                    }),
+                    _ => {
+                        for i in 0..8 {
+                            let x = u16_at(&a, i);
+                            let y = u16_at(&b, i);
+                            let r = match op {
+                                "wasm_i16x8_add" => x.wrapping_add(y),
+                                "wasm_i16x8_add_sat_s" => {
+                                    (x as i16).saturating_add(y as i16) as u16
+                                }
+                                "wasm_i16x8_add_sat_u" => x.saturating_add(y),
+                                "wasm_i16x8_sub" => x.wrapping_sub(y),
+                                "wasm_i16x8_sub_sat_s" => {
+                                    (x as i16).saturating_sub(y as i16) as u16
+                                }
+                                "wasm_i16x8_sub_sat_u" => x.saturating_sub(y),
+                                "wasm_i16x8_mul" => x.wrapping_mul(y),
+                                "wasm_i16x8_min_s" => (x as i16).min(y as i16) as u16,
+                                "wasm_i16x8_min_u" => x.min(y),
+                                "wasm_i16x8_max_s" => (x as i16).max(y as i16) as u16,
+                                "wasm_i16x8_max_u" => x.max(y),
+                                "wasm_i16x8_avgr_u" => {
+                                    ((u32::from(x) + u32::from(y) + 1) >> 1) as u16
+                                }
+                                "wasm_i16x8_eq" => {
+                                    if x == y {
+                                        0xFFFF
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i16x8_ne" => {
+                                    if x != y {
+                                        0xFFFF
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i16x8_lt_s" => {
+                                    if (x as i16) < (y as i16) {
+                                        0xFFFF
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i16x8_lt_u" => {
+                                    if x < y {
+                                        0xFFFF
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i16x8_gt_s" => {
+                                    if (x as i16) > (y as i16) {
+                                        0xFFFF
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i16x8_gt_u" => {
+                                    if x > y {
+                                        0xFFFF
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i16x8_le_s" => {
+                                    if (x as i16) <= (y as i16) {
+                                        0xFFFF
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i16x8_le_u" => {
+                                    if x <= y {
+                                        0xFFFF
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i16x8_ge_s" => {
+                                    if (x as i16) >= (y as i16) {
+                                        0xFFFF
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i16x8_ge_u" if x >= y => 0xFFFF,
+                                _ => 0,
+                            };
+                            put_u16(&mut out, i, r);
+                        }
+                    }
+                }
+                write_v(self, out)
+            }
+            op if op.starts_with("wasm_i32x4_") => {
+                let a = tri!(read_v(self, 0));
+                let b = if insn.inputs.len() > 1 {
+                    tri!(read_v(self, 1))
+                } else {
+                    [0u8; 16]
+                };
+                let mut out = [0u8; 16];
+                match op {
+                    "wasm_i32x4_abs" => (0..4).for_each(|i| {
+                        put_u32(&mut out, i, (u32_at(&a, i) as i32).wrapping_abs() as u32)
+                    }),
+                    "wasm_i32x4_neg" => (0..4).for_each(|i| {
+                        put_u32(&mut out, i, (u32_at(&a, i) as i32).wrapping_neg() as u32)
+                    }),
+                    "wasm_i32x4_extadd_pairwise_i16x8_s" => (0..4).for_each(|i| {
+                        put_u32(
+                            &mut out,
+                            i,
+                            (i32::from(u16_at(&a, i * 2) as i16)
+                                + i32::from(u16_at(&a, i * 2 + 1) as i16))
+                                as u32,
+                        );
+                    }),
+                    "wasm_i32x4_extadd_pairwise_i16x8_u" => (0..4).for_each(|i| {
+                        put_u32(
+                            &mut out,
+                            i,
+                            u32::from(u16_at(&a, i * 2)) + u32::from(u16_at(&a, i * 2 + 1)),
+                        );
+                    }),
+                    "wasm_i32x4_extend_low_i16x8_s" => (0..4)
+                        .for_each(|i| put_u32(&mut out, i, u16_at(&a, i) as i16 as i32 as u32)),
+                    "wasm_i32x4_extend_high_i16x8_s" => (0..4)
+                        .for_each(|i| put_u32(&mut out, i, u16_at(&a, 4 + i) as i16 as i32 as u32)),
+                    "wasm_i32x4_extend_low_i16x8_u" => {
+                        (0..4).for_each(|i| put_u32(&mut out, i, u32::from(u16_at(&a, i))))
+                    }
+                    "wasm_i32x4_extend_high_i16x8_u" => {
+                        (0..4).for_each(|i| put_u32(&mut out, i, u32::from(u16_at(&a, 4 + i))))
+                    }
+                    "wasm_i32x4_dot_i16x8_s" => (0..4).for_each(|i| {
+                        let p0 = i32::from(u16_at(&a, i * 2) as i16)
+                            * i32::from(u16_at(&b, i * 2) as i16);
+                        let p1 = i32::from(u16_at(&a, i * 2 + 1) as i16)
+                            * i32::from(u16_at(&b, i * 2 + 1) as i16);
+                        put_u32(&mut out, i, p0.wrapping_add(p1) as u32);
+                    }),
+                    "wasm_i32x4_extmul_low_i16x8_s" => (0..4).for_each(|i| {
+                        put_u32(
+                            &mut out,
+                            i,
+                            (i32::from(u16_at(&a, i) as i16) * i32::from(u16_at(&b, i) as i16))
+                                as u32,
+                        )
+                    }),
+                    "wasm_i32x4_extmul_high_i16x8_s" => (0..4).for_each(|i| {
+                        put_u32(
+                            &mut out,
+                            i,
+                            (i32::from(u16_at(&a, 4 + i) as i16)
+                                * i32::from(u16_at(&b, 4 + i) as i16))
+                                as u32,
+                        )
+                    }),
+                    "wasm_i32x4_extmul_low_i16x8_u" => (0..4).for_each(|i| {
+                        put_u32(
+                            &mut out,
+                            i,
+                            u32::from(u16_at(&a, i)) * u32::from(u16_at(&b, i)),
+                        )
+                    }),
+                    "wasm_i32x4_extmul_high_i16x8_u" => (0..4).for_each(|i| {
+                        put_u32(
+                            &mut out,
+                            i,
+                            u32::from(u16_at(&a, 4 + i)) * u32::from(u16_at(&b, 4 + i)),
+                        )
+                    }),
+                    "wasm_i32x4_trunc_sat_f32x4_s" => (0..4).for_each(|i| {
+                        let f = f32::from_bits(u32_at(&a, i));
+                        let v = if f.is_nan() { 0 } else { (f as i32) as u32 };
+                        put_u32(&mut out, i, v);
+                    }),
+                    "wasm_i32x4_trunc_sat_f32x4_u" => (0..4).for_each(|i| {
+                        let f = f32::from_bits(u32_at(&a, i));
+                        let v = if f.is_nan() || f < 0.0 { 0 } else { f as u32 };
+                        put_u32(&mut out, i, v);
+                    }),
+                    "wasm_i32x4_trunc_sat_f64x2_s_zero" => (0..2).for_each(|i| {
+                        let d = f64::from_bits(u64_at(&a, i));
+                        let v = if d.is_nan() { 0 } else { (d as i32) as u32 };
+                        put_u32(&mut out, i, v);
+                    }),
+                    "wasm_i32x4_trunc_sat_f64x2_u_zero" => (0..2).for_each(|i| {
+                        let d = f64::from_bits(u64_at(&a, i));
+                        let v = if d.is_nan() || d < 0.0 { 0 } else { d as u32 };
+                        put_u32(&mut out, i, v);
+                    }),
+                    _ => {
+                        for i in 0..4 {
+                            let x = u32_at(&a, i);
+                            let y = u32_at(&b, i);
+                            let r = match op {
+                                "wasm_i32x4_add" => x.wrapping_add(y),
+                                "wasm_i32x4_sub" => x.wrapping_sub(y),
+                                "wasm_i32x4_mul" => x.wrapping_mul(y),
+                                "wasm_i32x4_min_s" => (x as i32).min(y as i32) as u32,
+                                "wasm_i32x4_min_u" => x.min(y),
+                                "wasm_i32x4_max_s" => (x as i32).max(y as i32) as u32,
+                                "wasm_i32x4_max_u" => x.max(y),
+                                "wasm_i32x4_eq" => {
+                                    if x == y {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i32x4_ne" => {
+                                    if x != y {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i32x4_lt_s" => {
+                                    if (x as i32) < (y as i32) {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i32x4_lt_u" => {
+                                    if x < y {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i32x4_gt_s" => {
+                                    if (x as i32) > (y as i32) {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i32x4_gt_u" => {
+                                    if x > y {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i32x4_le_s" => {
+                                    if (x as i32) <= (y as i32) {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i32x4_le_u" => {
+                                    if x <= y {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i32x4_ge_s" => {
+                                    if (x as i32) >= (y as i32) {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i32x4_ge_u" if x >= y => u32::MAX,
+                                _ => 0,
+                            };
+                            put_u32(&mut out, i, r);
+                        }
+                    }
+                }
+                write_v(self, out)
+            }
+            op if op.starts_with("wasm_i64x2_") => {
+                let a = tri!(read_v(self, 0));
+                let b = if insn.inputs.len() > 1 {
+                    tri!(read_v(self, 1))
+                } else {
+                    [0u8; 16]
+                };
+                let mut out = [0u8; 16];
+                match op {
+                    "wasm_i64x2_abs" => (0..2).for_each(|i| {
+                        put_u64(&mut out, i, (u64_at(&a, i) as i64).wrapping_abs() as u64)
+                    }),
+                    "wasm_i64x2_neg" => (0..2).for_each(|i| {
+                        put_u64(&mut out, i, (u64_at(&a, i) as i64).wrapping_neg() as u64)
+                    }),
+                    "wasm_i64x2_extend_low_i32x4_s" => (0..2)
+                        .for_each(|i| put_u64(&mut out, i, u32_at(&a, i) as i32 as i64 as u64)),
+                    "wasm_i64x2_extend_high_i32x4_s" => (0..2)
+                        .for_each(|i| put_u64(&mut out, i, u32_at(&a, 2 + i) as i32 as i64 as u64)),
+                    "wasm_i64x2_extend_low_i32x4_u" => {
+                        (0..2).for_each(|i| put_u64(&mut out, i, u64::from(u32_at(&a, i))))
+                    }
+                    "wasm_i64x2_extend_high_i32x4_u" => {
+                        (0..2).for_each(|i| put_u64(&mut out, i, u64::from(u32_at(&a, 2 + i))))
+                    }
+                    "wasm_i64x2_extmul_low_i32x4_s" => (0..2).for_each(|i| {
+                        put_u64(
+                            &mut out,
+                            i,
+                            (i64::from(u32_at(&a, i) as i32) * i64::from(u32_at(&b, i) as i32))
+                                as u64,
+                        )
+                    }),
+                    "wasm_i64x2_extmul_high_i32x4_s" => (0..2).for_each(|i| {
+                        put_u64(
+                            &mut out,
+                            i,
+                            (i64::from(u32_at(&a, 2 + i) as i32)
+                                * i64::from(u32_at(&b, 2 + i) as i32))
+                                as u64,
+                        )
+                    }),
+                    "wasm_i64x2_extmul_low_i32x4_u" => (0..2).for_each(|i| {
+                        put_u64(
+                            &mut out,
+                            i,
+                            u64::from(u32_at(&a, i)) * u64::from(u32_at(&b, i)),
+                        )
+                    }),
+                    "wasm_i64x2_extmul_high_i32x4_u" => (0..2).for_each(|i| {
+                        put_u64(
+                            &mut out,
+                            i,
+                            u64::from(u32_at(&a, 2 + i)) * u64::from(u32_at(&b, 2 + i)),
+                        )
+                    }),
+                    _ => {
+                        for i in 0..2 {
+                            let x = u64_at(&a, i);
+                            let y = u64_at(&b, i);
+                            let r = match op {
+                                "wasm_i64x2_add" => x.wrapping_add(y),
+                                "wasm_i64x2_sub" => x.wrapping_sub(y),
+                                "wasm_i64x2_mul" => x.wrapping_mul(y),
+                                "wasm_i64x2_eq" => {
+                                    if x == y {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i64x2_ne" => {
+                                    if x != y {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i64x2_lt_s" => {
+                                    if (x as i64) < (y as i64) {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i64x2_gt_s" => {
+                                    if (x as i64) > (y as i64) {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i64x2_le_s" => {
+                                    if (x as i64) <= (y as i64) {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_i64x2_ge_s" if (x as i64) >= (y as i64) => u64::MAX,
+                                _ => 0,
+                            };
+                            put_u64(&mut out, i, r);
+                        }
+                    }
+                }
+                write_v(self, out)
+            }
+            op if op.starts_with("wasm_f32x4_") => {
+                let a = tri!(read_v(self, 0));
+                let b = if insn.inputs.len() > 1 {
+                    tri!(read_v(self, 1))
+                } else {
+                    [0u8; 16]
+                };
+                let mut out = [0u8; 16];
+                match op {
+                    "wasm_f32x4_demote_f64x2_zero" => (0..2).for_each(|i| {
+                        put_u32(
+                            &mut out,
+                            i,
+                            (f64::from_bits(u64_at(&a, i)) as f32).to_bits(),
+                        );
+                    }),
+                    "wasm_f32x4_convert_i32x4_s" => (0..4).for_each(|i| {
+                        put_u32(&mut out, i, ((u32_at(&a, i) as i32) as f32).to_bits());
+                    }),
+                    "wasm_f32x4_convert_i32x4_u" => (0..4).for_each(|i| {
+                        put_u32(&mut out, i, (u32_at(&a, i) as f32).to_bits());
+                    }),
+                    _ => {
+                        for i in 0..4 {
+                            let fa = f32::from_bits(u32_at(&a, i));
+                            let fb = f32::from_bits(u32_at(&b, i));
+                            let r = match op {
+                                "wasm_f32x4_abs" => fa.abs().to_bits(),
+                                "wasm_f32x4_neg" => (-fa).to_bits(),
+                                "wasm_f32x4_sqrt" => fa.sqrt().to_bits(),
+                                "wasm_f32x4_ceil" => fa.ceil().to_bits(),
+                                "wasm_f32x4_floor" => fa.floor().to_bits(),
+                                "wasm_f32x4_trunc" => fa.trunc().to_bits(),
+                                "wasm_f32x4_nearest" => fa.round_ties_even().to_bits(),
+                                "wasm_f32x4_add" => (fa + fb).to_bits(),
+                                "wasm_f32x4_sub" => (fa - fb).to_bits(),
+                                "wasm_f32x4_mul" => (fa * fb).to_bits(),
+                                "wasm_f32x4_div" => (fa / fb).to_bits(),
+                                "wasm_f32x4_min" => f32_min(fa, fb).to_bits(),
+                                "wasm_f32x4_max" => f32_max(fa, fb).to_bits(),
+                                "wasm_f32x4_pmin" => (if fb < fa { fb } else { fa }).to_bits(),
+                                "wasm_f32x4_pmax" => (if fa < fb { fb } else { fa }).to_bits(),
+                                "wasm_f32x4_eq" => {
+                                    if fa == fb {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f32x4_ne" => {
+                                    if fa != fb {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f32x4_lt" => {
+                                    if fa < fb {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f32x4_gt" => {
+                                    if fa > fb {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f32x4_le" => {
+                                    if fa <= fb {
+                                        u32::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f32x4_ge" if fa >= fb => u32::MAX,
+                                _ => 0,
+                            };
+                            put_u32(&mut out, i, r);
+                        }
+                    }
+                }
+                write_v(self, out)
+            }
+            op if op.starts_with("wasm_f64x2_") => {
+                let a = tri!(read_v(self, 0));
+                let b = if insn.inputs.len() > 1 {
+                    tri!(read_v(self, 1))
+                } else {
+                    [0u8; 16]
+                };
+                let mut out = [0u8; 16];
+                match op {
+                    "wasm_f64x2_promote_low_f32x4" => (0..2).for_each(|i| {
+                        put_u64(
+                            &mut out,
+                            i,
+                            f64::from(f32::from_bits(u32_at(&a, i))).to_bits(),
+                        );
+                    }),
+                    "wasm_f64x2_convert_low_i32x4_s" => (0..2).for_each(|i| {
+                        put_u64(&mut out, i, f64::from(u32_at(&a, i) as i32).to_bits());
+                    }),
+                    "wasm_f64x2_convert_low_i32x4_u" => (0..2).for_each(|i| {
+                        put_u64(&mut out, i, f64::from(u32_at(&a, i)).to_bits());
+                    }),
+                    _ => {
+                        for i in 0..2 {
+                            let fa = f64::from_bits(u64_at(&a, i));
+                            let fb = f64::from_bits(u64_at(&b, i));
+                            let r = match op {
+                                "wasm_f64x2_abs" => fa.abs().to_bits(),
+                                "wasm_f64x2_neg" => (-fa).to_bits(),
+                                "wasm_f64x2_sqrt" => fa.sqrt().to_bits(),
+                                "wasm_f64x2_ceil" => fa.ceil().to_bits(),
+                                "wasm_f64x2_floor" => fa.floor().to_bits(),
+                                "wasm_f64x2_trunc" => fa.trunc().to_bits(),
+                                "wasm_f64x2_nearest" => fa.round_ties_even().to_bits(),
+                                "wasm_f64x2_add" => (fa + fb).to_bits(),
+                                "wasm_f64x2_sub" => (fa - fb).to_bits(),
+                                "wasm_f64x2_mul" => (fa * fb).to_bits(),
+                                "wasm_f64x2_div" => (fa / fb).to_bits(),
+                                "wasm_f64x2_min" => f64_min(fa, fb).to_bits(),
+                                "wasm_f64x2_max" => f64_max(fa, fb).to_bits(),
+                                "wasm_f64x2_pmin" => (if fb < fa { fb } else { fa }).to_bits(),
+                                "wasm_f64x2_pmax" => (if fa < fb { fb } else { fa }).to_bits(),
+                                "wasm_f64x2_eq" => {
+                                    if fa == fb {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f64x2_ne" => {
+                                    if fa != fb {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f64x2_lt" => {
+                                    if fa < fb {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f64x2_gt" => {
+                                    if fa > fb {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f64x2_le" => {
+                                    if fa <= fb {
+                                        u64::MAX
+                                    } else {
+                                        0
+                                    }
+                                }
+                                "wasm_f64x2_ge" if fa >= fb => u64::MAX,
+                                _ => 0,
+                            };
+                            put_u64(&mut out, i, r);
+                        }
+                    }
+                }
+                write_v(self, out)
+            }
+            _ => StepControl::Next,
+        }
+    }
+
+    fn exec_ppc_vec_callother(&mut self, insn: &ZirInsn, op_name: &str) -> StepControl {
+        let lane_u16 = |b: &[u8], i: usize, e: Endian| -> u16 {
+            let a = [b[i], b[i + 1]];
+            match e {
+                Endian::Big => u16::from_be_bytes(a),
+                Endian::Little => u16::from_le_bytes(a),
+            }
+        };
+        let put_u16 = |b: &mut [u8], i: usize, v: u16, e: Endian| {
+            let bytes = match e {
+                Endian::Big => v.to_be_bytes(),
+                Endian::Little => v.to_le_bytes(),
+            };
+            b[i..i + 2].copy_from_slice(&bytes);
+        };
+        let lane_u32 = |b: &[u8], i: usize, e: Endian| -> u32 {
+            let a: [u8; 4] = b[i..i + 4].try_into().expect("4 bytes");
+            match e {
+                Endian::Big => u32::from_be_bytes(a),
+                Endian::Little => u32::from_le_bytes(a),
+            }
+        };
+        let put_u32 = |b: &mut [u8], i: usize, v: u32, e: Endian| {
+            let bytes = match e {
+                Endian::Big => v.to_be_bytes(),
+                Endian::Little => v.to_le_bytes(),
+            };
+            b[i..i + 4].copy_from_slice(&bytes);
+        };
+        match op_name {
+            "vmx_lvx" | "vsx_lxvw4x" | "vsx_lxvd2x" => {
+                let raw_ea = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => return StepControl::Next,
+                };
+                let ea = if op_name == "vmx_lvx" {
+                    raw_ea & !0xFu64
+                } else {
+                    raw_ea
+                };
+                if let Err(stop) = self.check_win_access(ea, 16, windows_seh::WinAccess::Read) {
+                    return StepControl::Stop(stop);
+                }
+                let words = self.read_words_vec(ea, 16);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_vec512(out, words)
+                {
+                    return StepControl::Stop(stop);
+                }
+                StepControl::Next
+            }
+            "vmx_stvx" | "vsx_stxvw4x" | "vsx_stxvd2x" => {
+                let Some(vs_node) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let words = match self.try_read_vec512(vs_node) {
+                    Ok(w) => w,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let raw_ea = match insn.inputs.get(1) {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => return StepControl::Next,
+                };
+                let ea = if op_name == "vmx_stvx" {
+                    raw_ea & !0xFu64
+                } else {
+                    raw_ea
+                };
+                if let Err(stop) = self.check_win_access(ea, 16, windows_seh::WinAccess::Write) {
+                    return StepControl::Stop(stop);
+                }
+                self.write_words_vec(ea, 16, &words);
+                StepControl::Next
+            }
+            "vmx_lvsl" | "vmx_lvsr" => {
+                let ea = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let sh = (ea & 0xF) as u8;
+                let mut out_bytes = [0u8; 16];
+                for (i, slot) in out_bytes.iter_mut().enumerate() {
+                    let base = if op_name == "vmx_lvsl" {
+                        sh
+                    } else {
+                        16u8.wrapping_sub(sh)
+                    };
+                    *slot = (base.wrapping_add(i as u8)) & 0x1F;
+                }
+                let words = Self::bytes_to_vec128(self.endian, out_bytes);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_vec512(out, words)
+                {
+                    return StepControl::Stop(stop);
+                }
+                StepControl::Next
+            }
+            "vmx_vspltisb" | "vmx_vspltish" | "vmx_vspltisw" => {
+                let simm = match insn.inputs.first() {
+                    Some(v) => match self.try_read_var(v) {
+                        Ok(val) => val as i64,
+                        Err(stop) => return StepControl::Stop(stop),
+                    },
+                    None => 0,
+                };
+                let mut out_bytes = [0u8; 16];
+                match op_name {
+                    "vmx_vspltisb" => out_bytes.fill(simm as u8),
+                    "vmx_vspltish" => {
+                        for i in (0..16).step_by(2) {
+                            put_u16(&mut out_bytes, i, simm as u16, self.endian);
+                        }
+                    }
+                    _ => {
+                        for i in (0..16).step_by(4) {
+                            put_u32(&mut out_bytes, i, simm as i32 as u32, self.endian);
+                        }
+                    }
+                }
+                let words = Self::bytes_to_vec128(self.endian, out_bytes);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_vec512(out, words)
+                {
+                    return StepControl::Stop(stop);
+                }
+                StepControl::Next
+            }
+            "vmx_vspltb" | "vmx_vsplth" | "vmx_vspltw" | "vsx_xxspltw" => {
+                let Some(in0) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let vb = match self.try_read_vec512(in0) {
+                    Ok(w) => Self::vec128_to_bytes(self.endian, w),
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let idx = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as usize;
+                let mut out_bytes = [0u8; 16];
+                match op_name {
+                    "vmx_vspltb" => out_bytes.fill(vb[idx & 15]),
+                    "vmx_vsplth" => {
+                        let off = (idx & 7) * 2;
+                        let sl = &vb[off..off + 2];
+                        for chunk in out_bytes.as_chunks_mut::<2>().0 {
+                            chunk.copy_from_slice(sl);
+                        }
+                    }
+                    _ => {
+                        let off = (idx & 3) * 4;
+                        let sl = &vb[off..off + 4];
+                        for chunk in out_bytes.as_chunks_mut::<4>().0 {
+                            chunk.copy_from_slice(sl);
+                        }
+                    }
+                }
+                let words = Self::bytes_to_vec128(self.endian, out_bytes);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_vec512(out, words)
+                {
+                    return StepControl::Stop(stop);
+                }
+                StepControl::Next
+            }
+            _ => {
+                let Some(in0) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let Some(in1) = insn.inputs.get(1) else {
+                    return StepControl::Next;
+                };
+                let va = match self.try_read_vec512(in0) {
+                    Ok(w) => Self::vec128_to_bytes(self.endian, w),
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let vb = match self.try_read_vec512(in1) {
+                    Ok(w) => Self::vec128_to_bytes(self.endian, w),
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let mut out_bytes = [0u8; 16];
+                let e = self.endian;
+                match op_name {
+                    "vmx_vaddubm" => (0..16).for_each(|i| out_bytes[i] = va[i].wrapping_add(vb[i])),
+                    "vmx_vsububm" => (0..16).for_each(|i| out_bytes[i] = va[i].wrapping_sub(vb[i])),
+                    "vmx_vadduhm" => (0..16).step_by(2).for_each(|i| {
+                        put_u16(
+                            &mut out_bytes,
+                            i,
+                            lane_u16(&va, i, e).wrapping_add(lane_u16(&vb, i, e)),
+                            e,
+                        )
+                    }),
+                    "vmx_vsubuhm" => (0..16).step_by(2).for_each(|i| {
+                        put_u16(
+                            &mut out_bytes,
+                            i,
+                            lane_u16(&va, i, e).wrapping_sub(lane_u16(&vb, i, e)),
+                            e,
+                        )
+                    }),
+                    "vmx_vadduwm" => (0..16).step_by(4).for_each(|i| {
+                        put_u32(
+                            &mut out_bytes,
+                            i,
+                            lane_u32(&va, i, e).wrapping_add(lane_u32(&vb, i, e)),
+                            e,
+                        )
+                    }),
+                    "vmx_vsubuwm" => (0..16).step_by(4).for_each(|i| {
+                        put_u32(
+                            &mut out_bytes,
+                            i,
+                            lane_u32(&va, i, e).wrapping_sub(lane_u32(&vb, i, e)),
+                            e,
+                        )
+                    }),
+                    "vmx_vand" => (0..16).for_each(|i| out_bytes[i] = va[i] & vb[i]),
+                    "vmx_vor" => (0..16).for_each(|i| out_bytes[i] = va[i] | vb[i]),
+                    "vmx_vxor" => (0..16).for_each(|i| out_bytes[i] = va[i] ^ vb[i]),
+                    "vmx_vmaxub" => (0..16).for_each(|i| out_bytes[i] = va[i].max(vb[i])),
+                    "vmx_vminub" => (0..16).for_each(|i| out_bytes[i] = va[i].min(vb[i])),
+                    "vmx_vmaxsb" => {
+                        (0..16).for_each(|i| out_bytes[i] = (va[i] as i8).max(vb[i] as i8) as u8)
+                    }
+                    "vmx_vminsb" => {
+                        (0..16).for_each(|i| out_bytes[i] = (va[i] as i8).min(vb[i] as i8) as u8)
+                    }
+                    "vmx_vmaxuh" => (0..16).step_by(2).for_each(|i| {
+                        put_u16(
+                            &mut out_bytes,
+                            i,
+                            lane_u16(&va, i, e).max(lane_u16(&vb, i, e)),
+                            e,
+                        )
+                    }),
+                    "vmx_vminuh" => (0..16).step_by(2).for_each(|i| {
+                        put_u16(
+                            &mut out_bytes,
+                            i,
+                            lane_u16(&va, i, e).min(lane_u16(&vb, i, e)),
+                            e,
+                        )
+                    }),
+                    "vmx_vmaxsh" => (0..16).step_by(2).for_each(|i| {
+                        put_u16(
+                            &mut out_bytes,
+                            i,
+                            (lane_u16(&va, i, e) as i16).max(lane_u16(&vb, i, e) as i16) as u16,
+                            e,
+                        )
+                    }),
+                    "vmx_vminsh" => (0..16).step_by(2).for_each(|i| {
+                        put_u16(
+                            &mut out_bytes,
+                            i,
+                            (lane_u16(&va, i, e) as i16).min(lane_u16(&vb, i, e) as i16) as u16,
+                            e,
+                        )
+                    }),
+                    "vmx_vmaxuw" => (0..16).step_by(4).for_each(|i| {
+                        put_u32(
+                            &mut out_bytes,
+                            i,
+                            lane_u32(&va, i, e).max(lane_u32(&vb, i, e)),
+                            e,
+                        )
+                    }),
+                    "vmx_vminuw" => (0..16).step_by(4).for_each(|i| {
+                        put_u32(
+                            &mut out_bytes,
+                            i,
+                            lane_u32(&va, i, e).min(lane_u32(&vb, i, e)),
+                            e,
+                        )
+                    }),
+                    "vmx_vmaxsw" => (0..16).step_by(4).for_each(|i| {
+                        put_u32(
+                            &mut out_bytes,
+                            i,
+                            (lane_u32(&va, i, e) as i32).max(lane_u32(&vb, i, e) as i32) as u32,
+                            e,
+                        )
+                    }),
+                    "vmx_vminsw" => (0..16).step_by(4).for_each(|i| {
+                        put_u32(
+                            &mut out_bytes,
+                            i,
+                            (lane_u32(&va, i, e) as i32).min(lane_u32(&vb, i, e) as i32) as u32,
+                            e,
+                        )
+                    }),
+                    "vmx_vcmpequb" | "vmx_vcmpgtub" | "vmx_vcmpgtsb" | "vmx_vcmpequh"
+                    | "vmx_vcmpgtuh" | "vmx_vcmpgtsh" | "vmx_vcmpequw" | "vmx_vcmpgtuw"
+                    | "vmx_vcmpgtsw" => {
+                        let rc = insn
+                            .inputs
+                            .get(2)
+                            .and_then(|v| self.try_read_var(v).ok())
+                            .unwrap_or(0);
+                        let mut all_true = true;
+                        let mut all_false = true;
+                        match &op_name[op_name.len() - 2..] {
+                            "ub" | "sb" => {
+                                for i in 0..16 {
+                                    let t = if op_name.contains("eq") {
+                                        va[i] == vb[i]
+                                    } else if op_name.ends_with("sb") {
+                                        (va[i] as i8) > (vb[i] as i8)
+                                    } else {
+                                        va[i] > vb[i]
+                                    };
+                                    out_bytes[i] = if t { 0xFF } else { 0 };
+                                    all_true &= t;
+                                    all_false &= !t;
+                                }
+                            }
+                            "uh" | "sh" => {
+                                for i in (0..16).step_by(2) {
+                                    let a = lane_u16(&va, i, e);
+                                    let b = lane_u16(&vb, i, e);
+                                    let t = if op_name.contains("eq") {
+                                        a == b
+                                    } else if op_name.ends_with("sh") {
+                                        (a as i16) > (b as i16)
+                                    } else {
+                                        a > b
+                                    };
+                                    put_u16(&mut out_bytes, i, if t { 0xFFFF } else { 0 }, e);
+                                    all_true &= t;
+                                    all_false &= !t;
+                                }
+                            }
+                            _ => {
+                                for i in (0..16).step_by(4) {
+                                    let a = lane_u32(&va, i, e);
+                                    let b = lane_u32(&vb, i, e);
+                                    let t = if op_name.contains("eq") {
+                                        a == b
+                                    } else if op_name.ends_with("sw") {
+                                        (a as i32) > (b as i32)
+                                    } else {
+                                        a > b
+                                    };
+                                    put_u32(&mut out_bytes, i, if t { 0xFFFF_FFFF } else { 0 }, e);
+                                    all_true &= t;
+                                    all_false &= !t;
+                                }
+                            }
+                        }
+                        if rc != 0 {
+                            let cr = self.get_reg("cr");
+                            let cr6 = (if all_true { 0x8u64 } else { 0 })
+                                | (if all_false { 0x2u64 } else { 0 });
+                            self.set_reg("cr", (cr & !0xF0u64) | (cr6 << 4));
+                        }
+                    }
+                    "vmx_vsumsws" => {
+                        let mut acc = 0i64;
+                        for i in (0..16).step_by(4) {
+                            acc += i64::from(lane_u32(&va, i, e) as i32);
+                        }
+                        let tail = if e == Endian::Big {
+                            lane_u32(&vb, 12, e) as i32
+                        } else {
+                            lane_u32(&vb, 0, e) as i32
+                        };
+                        let sum = (acc + i64::from(tail))
+                            .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                            as i32 as u32;
+                        let target_off = if e == Endian::Big { 12 } else { 0 };
+                        put_u32(&mut out_bytes, target_off, sum, e);
+                    }
+                    "vmx_vmrghh" | "vmx_vmrglh" => {
+                        let base = if op_name.contains("mrgh") { 0 } else { 8 };
+                        for k in 0..4 {
+                            let src = base + k * 2;
+                            out_bytes[k * 4..k * 4 + 2].copy_from_slice(&va[src..src + 2]);
+                            out_bytes[k * 4 + 2..k * 4 + 4].copy_from_slice(&vb[src..src + 2]);
+                        }
+                    }
+                    "vmx_vmrghw" | "vmx_vmrglw" => {
+                        let base = if op_name.contains("mrgh") { 0 } else { 8 };
+                        for k in 0..2 {
+                            let src = base + k * 4;
+                            out_bytes[k * 8..k * 8 + 4].copy_from_slice(&va[src..src + 4]);
+                            out_bytes[k * 8 + 4..k * 8 + 8].copy_from_slice(&vb[src..src + 4]);
+                        }
+                    }
+                    "vmx_vpkuhum" => {
+                        for k in 0..8 {
+                            out_bytes[k] = lane_u16(&va, k * 2, e) as u8;
+                            out_bytes[8 + k] = lane_u16(&vb, k * 2, e) as u8;
+                        }
+                    }
+                    "vmx_vpkuwum" => {
+                        for k in 0..4 {
+                            put_u16(&mut out_bytes, k * 2, lane_u32(&va, k * 4, e) as u16, e);
+                            put_u16(&mut out_bytes, 8 + k * 2, lane_u32(&vb, k * 4, e) as u16, e);
+                        }
+                    }
+                    "vmx_vsel" => {
+                        let Some(in2) = insn.inputs.get(2) else {
+                            return StepControl::Next;
+                        };
+                        let vc = match self.try_read_vec512(in2) {
+                            Ok(w) => Self::vec128_to_bytes(e, w),
+                            Err(stop) => return StepControl::Stop(stop),
+                        };
+                        for i in 0..16 {
+                            out_bytes[i] = (va[i] & !vc[i]) | (vb[i] & vc[i]);
+                        }
+                    }
+                    "vmx_vperm" => {
+                        let Some(in2) = insn.inputs.get(2) else {
+                            return StepControl::Next;
+                        };
+                        let vc = match self.try_read_vec512(in2) {
+                            Ok(w) => Self::vec128_to_bytes(e, w),
+                            Err(stop) => return StepControl::Stop(stop),
+                        };
+                        let mut cat = [0u8; 32];
+                        cat[0..16].copy_from_slice(&va);
+                        cat[16..32].copy_from_slice(&vb);
+                        for i in 0..16 {
+                            out_bytes[i] = cat[(vc[i] & 0x1F) as usize];
+                        }
+                    }
+                    "vmx_vsldoi" => {
+                        let shb = insn
+                            .inputs
+                            .get(2)
+                            .and_then(|v| self.try_read_var(v).ok())
+                            .unwrap_or(0) as usize
+                            & 0xF;
+                        let mut cat = [0u8; 32];
+                        cat[0..16].copy_from_slice(&va);
+                        cat[16..32].copy_from_slice(&vb);
+                        out_bytes.copy_from_slice(&cat[shb..shb + 16]);
+                    }
+                    "vsx_xxpermdi" => {
+                        let dm = insn
+                            .inputs
+                            .get(2)
+                            .and_then(|v| self.try_read_var(v).ok())
+                            .unwrap_or(0) as usize;
+                        let a_hi = ((dm >> 1) & 1) * 8;
+                        let b_hi = (dm & 1) * 8;
+                        out_bytes[0..8].copy_from_slice(&va[a_hi..a_hi + 8]);
+                        out_bytes[8..16].copy_from_slice(&vb[b_hi..b_hi + 8]);
+                    }
+                    _ => {}
+                }
+                let words = Self::bytes_to_vec128(self.endian, out_bytes);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_vec512(out, words)
+                {
+                    return StepControl::Stop(stop);
+                }
+                StepControl::Next
+            }
+        }
+    }
+
+    fn exec_rvv_callother(&mut self, insn: &ZirInsn, op_name: &str) -> StepControl {
+        let masked = op_name.ends_with("_m");
+        let base_op = op_name.strip_suffix("_m").unwrap_or(op_name);
+        let read_lane_le = |buf: &[u8], idx: usize, sew: usize| -> u64 {
+            let off = idx * sew;
+            if off >= buf.len() {
+                return 0;
+            }
+            let mut val = 0u64;
+            for j in 0..sew.min(8).min(buf.len() - off) {
+                val |= u64::from(buf[off + j]) << (j * 8);
+            }
+            val
+        };
+        let write_lane_le = |buf: &mut [u8], idx: usize, sew: usize, val: u64| {
+            let off = idx * sew;
+            if off + sew > buf.len() {
+                return;
+            }
+            for j in 0..sew.min(8) {
+                buf[off + j] = ((val >> (j * 8)) & 0xFF) as u8;
+            }
+        };
+        let sew_mask = |sew: usize| -> u64 {
+            if sew >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (sew * 8)) - 1
+            }
+        };
+        let sext_lane = |v: u64, sew: usize| -> i64 {
+            match sew {
+                1 => v as i8 as i64,
+                2 => v as i16 as i64,
+                4 => v as i32 as i64,
+                _ => v as i64,
+            }
+        };
+        let mask_buf = if masked {
+            insn.inputs
+                .last()
+                .and_then(|v| self.rv_read_group(v, self.rv_vlen_bytes()).ok())
+        } else {
+            None
+        };
+        let mask_active = |idx: usize| -> bool {
+            let Some(ref mb) = mask_buf else {
+                return true;
+            };
+            ((mb.get(idx / 8).copied().unwrap_or(0) >> (idx % 8)) & 1) != 0
+        };
+
+        if let Some(elem_s) = base_op.strip_prefix("rvv_vle")
+            && let Ok(bits) = elem_s.parse::<usize>()
+        {
+            let eb = (bits / 8).clamp(1, 8);
+            let ptr = match insn.inputs.first() {
+                Some(v) => match self.try_read_var(v) {
+                    Ok(val) => val,
+                    Err(stop) => return StepControl::Stop(stop),
+                },
+                None => return StepControl::Next,
+            };
+            let elems = self.rv_active_elems(eb);
+            let total_bytes = elems * eb;
+            let mut buf = if masked && let Some(old_vd) = insn.inputs.get(1) {
+                match self.rv_read_group(old_vd, total_bytes) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                }
+            } else {
+                vec![0u8; total_bytes]
+            };
+            if total_bytes > 0 {
+                if let Err(stop) =
+                    self.check_win_access(ptr, total_bytes, windows_seh::WinAccess::Read)
+                {
+                    return StepControl::Stop(stop);
+                }
+                for i in 0..elems {
+                    if mask_active(i) {
+                        let val = self.read_int(ptr + (i * eb) as u64, eb as u16);
+                        write_lane_le(&mut buf, i, eb, val);
+                    }
+                }
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.rv_write_group(out, &buf)
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+            return StepControl::Next;
+        }
+        if let Some(elem_s) = base_op.strip_prefix("rvv_vse")
+            && let Ok(bits) = elem_s.parse::<usize>()
+        {
+            let eb = (bits / 8).clamp(1, 8);
+            let Some(vs_node) = insn.inputs.first() else {
+                return StepControl::Next;
+            };
+            let ptr = match insn.inputs.get(1) {
+                Some(v) => match self.try_read_var(v) {
+                    Ok(val) => val,
+                    Err(stop) => return StepControl::Stop(stop),
+                },
+                None => return StepControl::Next,
+            };
+            let elems = self.rv_active_elems(eb);
+            let total_bytes = elems * eb;
+            let buf = match self.rv_read_group(vs_node, total_bytes) {
+                Ok(b) => b,
+                Err(stop) => return StepControl::Stop(stop),
+            };
+            if total_bytes > 0 {
+                if let Err(stop) =
+                    self.check_win_access(ptr, total_bytes, windows_seh::WinAccess::Write)
+                {
+                    return StepControl::Stop(stop);
+                }
+                for i in 0..elems {
+                    if mask_active(i) {
+                        let val = read_lane_le(&buf, i, eb);
+                        self.write_int(ptr + (i * eb) as u64, val, eb as u16);
+                    }
+                }
+            }
+            return StepControl::Next;
+        }
+        if base_op == "rvv_vlm" || base_op == "rvv_vsm" {
+            let byte_cnt = self.rv_active_elems(1).div_ceil(8).max(1);
+            if base_op == "rvv_vlm" {
+                let ptr = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                if let Err(stop) =
+                    self.check_win_access(ptr, byte_cnt, windows_seh::WinAccess::Read)
+                {
+                    return StepControl::Stop(stop);
+                }
+                let raw = self.read_memory(ptr, byte_cnt);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.rv_write_group(out, &raw)
+                {
+                    return StepControl::Stop(stop);
+                }
+            } else if let (Some(vs_node), Some(ptr_node)) =
+                (insn.inputs.first(), insn.inputs.get(1))
+            {
+                let ptr = match self.try_read_var(ptr_node) {
+                    Ok(v) => v,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                if let Err(stop) =
+                    self.check_win_access(ptr, byte_cnt, windows_seh::WinAccess::Write)
+                {
+                    return StepControl::Stop(stop);
+                }
+                let buf = match self.rv_read_group(vs_node, byte_cnt) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                self.write_memory(ptr, &buf[..byte_cnt]);
+            }
+            return StepControl::Next;
+        }
+        if base_op.starts_with("rvv_vl") && base_op.contains("re") {
+            let nregs = base_op
+                .strip_prefix("rvv_vl")
+                .and_then(|s| s.split("re").next())
+                .and_then(|d| d.parse::<usize>().ok())
+                .unwrap_or(1);
+            let total_bytes = nregs * self.rv_vlen_bytes();
+            let ptr = insn
+                .inputs
+                .first()
+                .and_then(|v| self.try_read_var(v).ok())
+                .unwrap_or(0);
+            if let Err(stop) = self.check_win_access(ptr, total_bytes, windows_seh::WinAccess::Read)
+            {
+                return StepControl::Stop(stop);
+            }
+            let raw = self.read_memory(ptr, total_bytes);
+            if let Some(out) = &insn.output
+                && let Err(stop) = self.rv_write_group(out, &raw)
+            {
+                return StepControl::Stop(stop);
+            }
+            return StepControl::Next;
+        }
+        if base_op.starts_with("rvv_vs") && base_op.ends_with('r') {
+            let nregs = base_op
+                .strip_prefix("rvv_vs")
+                .and_then(|s| s.strip_suffix('r'))
+                .and_then(|d| d.parse::<usize>().ok())
+                .unwrap_or(1);
+            let total_bytes = nregs * self.rv_vlen_bytes();
+            if let (Some(vs_node), Some(ptr_node)) = (insn.inputs.first(), insn.inputs.get(1)) {
+                let ptr = match self.try_read_var(ptr_node) {
+                    Ok(v) => v,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                if let Err(stop) =
+                    self.check_win_access(ptr, total_bytes, windows_seh::WinAccess::Write)
+                {
+                    return StepControl::Stop(stop);
+                }
+                let buf = match self.rv_read_group(vs_node, total_bytes) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                self.write_memory(ptr, &buf[..total_bytes]);
+            }
+            return StepControl::Next;
+        }
+        if let Some(elem_s) = base_op.strip_prefix("rvv_vlse")
+            && let Ok(bits) = elem_s.parse::<usize>()
+        {
+            let eb = (bits / 8).clamp(1, 8);
+            let ptr = insn
+                .inputs
+                .first()
+                .and_then(|v| self.try_read_var(v).ok())
+                .unwrap_or(0);
+            let stride = insn
+                .inputs
+                .get(1)
+                .and_then(|v| self.try_read_var(v).ok())
+                .unwrap_or(0) as i64;
+            let elems = self.rv_active_elems(eb);
+            let total_bytes = elems * eb;
+            let mut buf = vec![0u8; total_bytes];
+            for i in 0..elems {
+                if mask_active(i) {
+                    let ea = ptr.wrapping_add_signed(stride.wrapping_mul(i as i64));
+                    let val = self.read_int(ea, eb as u16);
+                    write_lane_le(&mut buf, i, eb, val);
+                }
+            }
+            if let Some(out) = &insn.output
+                && let Err(stop) = self.rv_write_group(out, &buf)
+            {
+                return StepControl::Stop(stop);
+            }
+            return StepControl::Next;
+        }
+        if let Some(elem_s) = base_op.strip_prefix("rvv_vsse")
+            && let Ok(bits) = elem_s.parse::<usize>()
+        {
+            let eb = (bits / 8).clamp(1, 8);
+            let Some(vs_node) = insn.inputs.first() else {
+                return StepControl::Next;
+            };
+            let ptr = insn
+                .inputs
+                .get(1)
+                .and_then(|v| self.try_read_var(v).ok())
+                .unwrap_or(0);
+            let stride = insn
+                .inputs
+                .get(2)
+                .and_then(|v| self.try_read_var(v).ok())
+                .unwrap_or(0) as i64;
+            let elems = self.rv_active_elems(eb);
+            let buf = match self.rv_read_group(vs_node, elems * eb) {
+                Ok(b) => b,
+                Err(stop) => return StepControl::Stop(stop),
+            };
+            for i in 0..elems {
+                if mask_active(i) {
+                    let ea = ptr.wrapping_add_signed(stride.wrapping_mul(i as i64));
+                    self.write_int(ea, read_lane_le(&buf, i, eb), eb as u16);
+                }
+            }
+            return StepControl::Next;
+        }
+
+        let sew = usize::from(self.rv_sew_bytes).clamp(1, 8);
+        let elems = self.rv_active_elems(sew);
+        let total_bytes = elems * sew;
+        let mask = sew_mask(sew);
+        let vlen = self.rv_vlen_bytes();
+
+        match base_op {
+            "rvv_vmv_v_v" => {
+                let Some(in0) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let words = match self.rv_read_group(in0, total_bytes.max(vlen)) {
+                    Ok(w) => w,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                if let Some(out) = &insn.output
+                    && let Err(stop) =
+                        self.rv_write_group(out, &words[..total_bytes.min(words.len())])
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+            "rvv_vmv_v_x" | "rvv_vmv_v_i" | "rvv_vfmv_v_f" => {
+                let val = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let mut out_buf = vec![0u8; total_bytes];
+                for i in 0..elems {
+                    write_lane_le(&mut out_buf, i, sew, val & mask);
+                }
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.rv_write_group(out, &out_buf)
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+            "rvv_vmv_x_s" | "rvv_vfmv_f_s" => {
+                let Some(in0) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let buf = match self.rv_read_group(in0, sew) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let raw = read_lane_le(&buf, 0, sew);
+                let val = if base_op == "rvv_vmv_x_s" {
+                    sext_lane(raw, sew) as u64
+                } else if sew == 4 {
+                    raw | 0xFFFF_FFFF_0000_0000
+                } else {
+                    raw
+                };
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_var(out, val)
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+            "rvv_vmv_s_x" | "rvv_vfmv_s_f" => {
+                let val = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let mut buf = insn
+                    .output
+                    .as_ref()
+                    .and_then(|o| self.rv_read_group(o, vlen).ok())
+                    .unwrap_or_else(|| vec![0u8; vlen]);
+                write_lane_le(&mut buf, 0, sew, val & mask);
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.rv_write_group(out, &buf)
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+            "rvv_vid_v" => {
+                let mut out_buf = if masked && let Some(old_vd) = insn.inputs.first() {
+                    self.rv_read_group(old_vd, total_bytes)
+                        .unwrap_or_else(|_| vec![0u8; total_bytes])
+                } else {
+                    vec![0u8; total_bytes]
+                };
+                for i in 0..elems {
+                    if mask_active(i) {
+                        write_lane_le(&mut out_buf, i, sew, (i as u64) & mask);
+                    }
+                }
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.rv_write_group(out, &out_buf)
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+            "rvv_vcpop_m" | "rvv_vfirst_m" => {
+                let Some(in0) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let mb = match self.rv_read_group(in0, vlen) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let mut count = 0u64;
+                let mut first = -1i64;
+                for i in 0..elems {
+                    if mask_active(i) && ((mb.get(i / 8).copied().unwrap_or(0) >> (i % 8)) & 1) != 0
+                    {
+                        count += 1;
+                        if first < 0 {
+                            first = i as i64;
+                        }
+                    }
+                }
+                let res = if base_op == "rvv_vcpop_m" {
+                    count
+                } else {
+                    first as u64
+                };
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.try_write_var(out, res)
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+            "rvv_vmerge_vvm" | "rvv_vmerge_vxm" | "rvv_vmerge_vim" => {
+                let (Some(in0), Some(in1), Some(in2)) =
+                    (insn.inputs.first(), insn.inputs.get(1), insn.inputs.get(2))
+                else {
+                    return StepControl::Next;
+                };
+                let vs2 = match self.rv_read_group(in0, total_bytes) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let v0 = match self.rv_read_group(in2, vlen) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let is_vv = base_op.ends_with("_vvm");
+                let (vs1, scalar) = if is_vv {
+                    (
+                        match self.rv_read_group(in1, total_bytes) {
+                            Ok(b) => b,
+                            Err(stop) => return StepControl::Stop(stop),
+                        },
+                        0,
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        match self.try_read_var(in1) {
+                            Ok(v) => v,
+                            Err(stop) => return StepControl::Stop(stop),
+                        },
+                    )
+                };
+                let mut out_buf = vec![0u8; total_bytes];
+                for i in 0..elems {
+                    let bit = ((v0.get(i / 8).copied().unwrap_or(0) >> (i % 8)) & 1) != 0;
+                    let v = if bit {
+                        if is_vv {
+                            read_lane_le(&vs1, i, sew)
+                        } else {
+                            scalar & mask
+                        }
+                    } else {
+                        read_lane_le(&vs2, i, sew)
+                    };
+                    write_lane_le(&mut out_buf, i, sew, v);
+                }
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.rv_write_group(out, &out_buf)
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+            "rvv_vmacc_vv" | "rvv_vmacc_vx" | "rvv_vnmsac_vv" | "rvv_vnmsac_vx"
+            | "rvv_vmadd_vv" | "rvv_vmadd_vx" | "rvv_vnmsub_vv" | "rvv_vnmsub_vx" => {
+                let (Some(in_vd), Some(in1), Some(in2)) =
+                    (insn.inputs.first(), insn.inputs.get(1), insn.inputs.get(2))
+                else {
+                    return StepControl::Next;
+                };
+                let vd_buf = match self.rv_read_group(in_vd, total_bytes) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let vs2 = match self.rv_read_group(in2, total_bytes) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let is_vv = base_op.ends_with("_vv");
+                let (vs1, scalar) = if is_vv {
+                    (
+                        match self.rv_read_group(in1, total_bytes) {
+                            Ok(b) => b,
+                            Err(stop) => return StepControl::Stop(stop),
+                        },
+                        0,
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        match self.try_read_var(in1) {
+                            Ok(v) => v,
+                            Err(stop) => return StepControl::Stop(stop),
+                        },
+                    )
+                };
+                let mut out_buf = vd_buf.clone();
+                for i in 0..elems {
+                    if !mask_active(i) {
+                        continue;
+                    }
+                    let acc = read_lane_le(&vd_buf, i, sew);
+                    let a = if is_vv {
+                        read_lane_le(&vs1, i, sew)
+                    } else {
+                        scalar & mask
+                    };
+                    let b = read_lane_le(&vs2, i, sew);
+                    let res = match base_op {
+                        "rvv_vmacc_vv" | "rvv_vmacc_vx" => a.wrapping_mul(b).wrapping_add(acc),
+                        "rvv_vnmsac_vv" | "rvv_vnmsac_vx" => acc.wrapping_sub(a.wrapping_mul(b)),
+                        "rvv_vmadd_vv" | "rvv_vmadd_vx" => a.wrapping_mul(acc).wrapping_add(b),
+                        _ => b.wrapping_sub(a.wrapping_mul(acc)),
+                    };
+                    write_lane_le(&mut out_buf, i, sew, res & mask);
+                }
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.rv_write_group(out, &out_buf)
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+            _ => {
+                let Some(in0) = insn.inputs.first() else {
+                    return StepControl::Next;
+                };
+                let Some(in1) = insn.inputs.get(1) else {
+                    return StepControl::Next;
+                };
+                let vs2 = match self.rv_read_group(in0, total_bytes.max(vlen)) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let is_vec2 = base_op.ends_with("_vv")
+                    || base_op.ends_with("_vs")
+                    || base_op.ends_with("_wv")
+                    || base_op.ends_with("_mm");
+                let (vs1, scalar) = if is_vec2 {
+                    (
+                        match self.rv_read_group(in1, total_bytes.max(vlen)) {
+                            Ok(b) => b,
+                            Err(stop) => return StepControl::Stop(stop),
+                        },
+                        0,
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        match self.try_read_var(in1) {
+                            Ok(v) => v,
+                            Err(stop) => return StepControl::Stop(stop),
+                        },
+                    )
+                };
+                let mut out_buf = if masked && let Some(old_vd) = insn.inputs.get(2) {
+                    self.rv_read_group(old_vd, total_bytes.max(vlen))
+                        .unwrap_or_else(|_| vec![0u8; total_bytes.max(vlen)])
+                } else {
+                    vec![0u8; total_bytes.max(vlen)]
+                };
+                if base_op.starts_with("rvv_vred") {
+                    let mut acc = read_lane_le(&vs1, 0, sew);
+                    for i in 0..elems {
+                        if !mask_active(i) {
+                            continue;
+                        }
+                        let v = read_lane_le(&vs2, i, sew);
+                        acc = match base_op {
+                            "rvv_vredsum_vs" => acc.wrapping_add(v),
+                            "rvv_vredand_vs" => acc & v,
+                            "rvv_vredor_vs" => acc | v,
+                            "rvv_vredxor_vs" => acc ^ v,
+                            "rvv_vredminu_vs" => acc.min(v),
+                            "rvv_vredmaxu_vs" => acc.max(v),
+                            "rvv_vredmin_vs" => (sext_lane(acc, sew).min(sext_lane(v, sew))) as u64,
+                            _ => (sext_lane(acc, sew).max(sext_lane(v, sew))) as u64,
+                        } & mask;
+                    }
+                    write_lane_le(&mut out_buf, 0, sew, acc);
+                } else if base_op.starts_with("rvv_vms") {
+                    for i in 0..elems {
+                        if !mask_active(i) {
+                            continue;
+                        }
+                        let a = read_lane_le(&vs2, i, sew);
+                        let b = if is_vec2 {
+                            read_lane_le(&vs1, i, sew)
+                        } else {
+                            scalar & mask
+                        };
+                        let sa = sext_lane(a, sew);
+                        let sb = sext_lane(b, sew);
+                        let cond = if base_op.starts_with("rvv_vmseq") {
+                            a == b
+                        } else if base_op.starts_with("rvv_vmsne") {
+                            a != b
+                        } else if base_op.starts_with("rvv_vmsltu") {
+                            a < b
+                        } else if base_op.starts_with("rvv_vmslt") {
+                            sa < sb
+                        } else if base_op.starts_with("rvv_vmsleu") {
+                            a <= b
+                        } else if base_op.starts_with("rvv_vmsle") {
+                            sa <= sb
+                        } else if base_op.starts_with("rvv_vmsgtu") {
+                            a > b
+                        } else {
+                            sa > sb
+                        };
+                        let byte_i = i / 8;
+                        if byte_i < out_buf.len() {
+                            if cond {
+                                out_buf[byte_i] |= 1 << (i % 8);
+                            } else {
+                                out_buf[byte_i] &= !(1 << (i % 8));
+                            }
+                        }
+                    }
+                } else if base_op.starts_with("rvv_vf") {
+                    for i in 0..elems {
+                        if !mask_active(i) {
+                            continue;
+                        }
+                        let a = read_lane_le(&vs2, i, sew);
+                        let b = if is_vec2 {
+                            read_lane_le(&vs1, i, sew)
+                        } else {
+                            scalar
+                        };
+                        let r = if sew == 4 {
+                            let fa = f32::from_bits(a as u32);
+                            let fb = f32::from_bits(b as u32);
+                            let res = if base_op.starts_with("rvv_vfadd") {
+                                fa + fb
+                            } else if base_op.starts_with("rvv_vfsub") {
+                                fa - fb
+                            } else if base_op.starts_with("rvv_vfmul") {
+                                fa * fb
+                            } else if base_op.starts_with("rvv_vfdiv") {
+                                fa / fb
+                            } else if base_op.starts_with("rvv_vfmin") {
+                                fa.min(fb)
+                            } else {
+                                fa.max(fb)
+                            };
+                            u64::from(res.to_bits())
+                        } else {
+                            let fa = f64::from_bits(a);
+                            let fb = f64::from_bits(b);
+                            let res = if base_op.starts_with("rvv_vfadd") {
+                                fa + fb
+                            } else if base_op.starts_with("rvv_vfsub") {
+                                fa - fb
+                            } else if base_op.starts_with("rvv_vfmul") {
+                                fa * fb
+                            } else if base_op.starts_with("rvv_vfdiv") {
+                                fa / fb
+                            } else if base_op.starts_with("rvv_vfmin") {
+                                fa.min(fb)
+                            } else {
+                                fa.max(fb)
+                            };
+                            res.to_bits()
+                        };
+                        write_lane_le(&mut out_buf, i, sew, r);
+                    }
+                } else if base_op.starts_with("rvv_vslide") {
+                    let offset = usize::try_from(scalar).unwrap_or(elems);
+                    for i in 0..elems {
+                        if !mask_active(i) {
+                            continue;
+                        }
+                        let v = if base_op.starts_with("rvv_vslideup") {
+                            if i >= offset {
+                                read_lane_le(&vs2, i - offset, sew)
+                            } else {
+                                read_lane_le(&out_buf, i, sew)
+                            }
+                        } else if base_op.starts_with("rvv_vslidedown") {
+                            if i + offset < elems {
+                                read_lane_le(&vs2, i + offset, sew)
+                            } else {
+                                0
+                            }
+                        } else if base_op == "rvv_vslide1up_vx" {
+                            if i == 0 {
+                                scalar & mask
+                            } else {
+                                read_lane_le(&vs2, i - 1, sew)
+                            }
+                        } else if i + 1 < elems {
+                            read_lane_le(&vs2, i + 1, sew)
+                        } else {
+                            scalar & mask
+                        };
+                        write_lane_le(&mut out_buf, i, sew, v & mask);
+                    }
+                } else if base_op.starts_with("rvv_vrgather") {
+                    for i in 0..elems {
+                        if !mask_active(i) {
+                            continue;
+                        }
+                        let idx = if is_vec2 {
+                            read_lane_le(&vs1, i, sew) as usize
+                        } else {
+                            scalar as usize
+                        };
+                        let v = if idx < elems {
+                            read_lane_le(&vs2, idx, sew)
+                        } else {
+                            0
+                        };
+                        write_lane_le(&mut out_buf, i, sew, v);
+                    }
+                } else {
+                    let sh_mask = ((sew * 8) - 1) as u32;
+                    for i in 0..elems {
+                        if !mask_active(i) {
+                            continue;
+                        }
+                        let a = read_lane_le(&vs2, i, sew);
+                        let b = if is_vec2 {
+                            read_lane_le(&vs1, i, sew)
+                        } else {
+                            scalar & mask
+                        };
+                        let sa = sext_lane(a, sew);
+                        let sb = sext_lane(b, sew);
+                        let r = if base_op.starts_with("rvv_vadd_") {
+                            a.wrapping_add(b)
+                        } else if base_op.starts_with("rvv_vsub_") {
+                            a.wrapping_sub(b)
+                        } else if base_op.starts_with("rvv_vrsub_") {
+                            b.wrapping_sub(a)
+                        } else if base_op.starts_with("rvv_vmul_") {
+                            a.wrapping_mul(b)
+                        } else if base_op.starts_with("rvv_vmulh_") {
+                            ((i128::from(sa) * i128::from(sb)) >> (sew * 8)) as u64
+                        } else if base_op.starts_with("rvv_vmulhu_") {
+                            ((u128::from(a) * u128::from(b)) >> (sew * 8)) as u64
+                        } else if base_op.starts_with("rvv_vdivu_") {
+                            a.checked_div(b).unwrap_or(u64::MAX)
+                        } else if base_op.starts_with("rvv_vdiv_") {
+                            if sb == 0 {
+                                u64::MAX
+                            } else {
+                                sa.wrapping_div(sb) as u64
+                            }
+                        } else if base_op.starts_with("rvv_vremu_") {
+                            a.checked_rem(b).unwrap_or(a)
+                        } else if base_op.starts_with("rvv_vrem_") {
+                            if sb == 0 {
+                                a
+                            } else {
+                                sa.wrapping_rem(sb) as u64
+                            }
+                        } else if base_op.starts_with("rvv_vminu_") {
+                            a.min(b)
+                        } else if base_op.starts_with("rvv_vmin_") {
+                            sa.min(sb) as u64
+                        } else if base_op.starts_with("rvv_vmaxu_") {
+                            a.max(b)
+                        } else if base_op.starts_with("rvv_vmax_") {
+                            sa.max(sb) as u64
+                        } else if base_op.starts_with("rvv_vsll_") {
+                            a.wrapping_shl((b as u32) & sh_mask)
+                        } else if base_op.starts_with("rvv_vsrl_") {
+                            a.wrapping_shr((b as u32) & sh_mask)
+                        } else if base_op.starts_with("rvv_vsra_") {
+                            sa.wrapping_shr((b as u32) & sh_mask) as u64
+                        } else if base_op.starts_with("rvv_vxor_") {
+                            a ^ b
+                        } else if base_op.starts_with("rvv_vand_") {
+                            a & b
+                        } else {
+                            a | b
+                        };
+                        write_lane_le(&mut out_buf, i, sew, r & mask);
+                    }
+                }
+                if let Some(out) = &insn.output
+                    && let Err(stop) = self.rv_write_group(out, &out_buf)
+                {
+                    return StepControl::Stop(stop);
+                }
+            }
+        }
+        StepControl::Next
     }
 
     fn exec_callother(&mut self, insn: &ZirInsn) -> StepControl {
@@ -2286,158 +4850,98 @@ impl ZirEmulator {
             | "mips_break" | "mips_tlbr" | "mips_tlbwi" | "mips_tlbwr" | "mips_tlbp" => {
                 return StepControl::Next;
             }
-            "vmx_lvx" => {
-                let ea = match insn.inputs.first() {
-                    Some(v) => match self.try_read_var(v) {
-                        Ok(val) => val & !0xFu64,
-                        Err(stop) => return StepControl::Stop(stop),
-                    },
-                    None => return StepControl::Next,
+            "arm_rbit" | "arm_rev" | "arm_rev16" => {
+                let raw = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let res = match op_name {
+                    "arm_rbit" => u64::from(raw.reverse_bits()),
+                    "arm_rev" => u64::from(raw.swap_bytes()),
+                    _ => u64::from(((raw & 0x00FF_00FF) << 8) | ((raw & 0xFF00_FF00) >> 8)),
                 };
-                if let Err(stop) = self.check_win_access(ea, 16, windows_seh::WinAccess::Read) {
-                    return StepControl::Stop(stop);
-                }
-                let words = self.read_words_vec(ea, 16);
-                if let Some(out) = &insn.output
-                    && let Err(stop) = self.try_write_vec512(out, words)
-                {
-                    return StepControl::Stop(stop);
-                }
-                return StepControl::Next;
+                return write_out(self, res);
             }
-            "vmx_stvx" => {
-                let vs_node = match insn.inputs.first() {
-                    Some(n) => n,
-                    None => return StepControl::Next,
+            "lzcount" => {
+                let val = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let sz = insn.inputs.first().map_or(8, |v| v.size).clamp(1, 8);
+                let bits = u32::from(sz) * 8;
+                let mask = if bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << bits) - 1
                 };
-                let words = match self.try_read_vec512(vs_node) {
-                    Ok(w) => w,
-                    Err(stop) => return StepControl::Stop(stop),
-                };
-                let ea = match insn.inputs.get(1) {
-                    Some(v) => match self.try_read_var(v) {
-                        Ok(val) => val & !0xFu64,
-                        Err(stop) => return StepControl::Stop(stop),
-                    },
-                    None => return StepControl::Next,
-                };
-                if let Err(stop) = self.check_win_access(ea, 16, windows_seh::WinAccess::Write) {
-                    return StepControl::Stop(stop);
-                }
-                self.write_words_vec(ea, 16, &words);
-                return StepControl::Next;
+                let res =
+                    u64::from(((val & mask) << (64 - bits)).leading_zeros()).min(u64::from(bits));
+                return write_out(self, res);
             }
-            "vmx_vspltisw" => {
-                let simm = match insn.inputs.first() {
-                    Some(v) => match self.try_read_var(v) {
-                        Ok(val) => val as i64 as i32 as u32,
-                        Err(stop) => return StepControl::Stop(stop),
-                    },
-                    None => 0,
+            "popcount" => {
+                let val = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let sz = insn.inputs.first().map_or(8, |v| v.size).clamp(1, 8);
+                let bits = u32::from(sz) * 8;
+                let mask = if bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << bits) - 1
                 };
-                let mut out_bytes = [0u8; 16];
-                let lane_bytes = match self.endian {
-                    Endian::Big => simm.to_be_bytes(),
-                    Endian::Little => simm.to_le_bytes(),
-                };
-                for chunk in out_bytes.as_chunks_mut::<4>().0 {
-                    chunk.copy_from_slice(&lane_bytes);
-                }
-                let words = Self::bytes_to_vec128(self.endian, out_bytes);
-                if let Some(out) = &insn.output
-                    && let Err(stop) = self.try_write_vec512(out, words)
-                {
-                    return StepControl::Stop(stop);
-                }
-                return StepControl::Next;
+                return write_out(self, u64::from((val & mask).count_ones()));
             }
-            "vmx_vaddubm" | "vmx_vadduwm" | "vmx_vsubuwm" | "vmx_vand" | "vmx_vor" | "vmx_vxor"
-            | "vmx_vperm" => {
-                let Some(in0) = insn.inputs.first() else {
-                    return StepControl::Next;
-                };
-                let Some(in1) = insn.inputs.get(1) else {
-                    return StepControl::Next;
-                };
-                let va = match self.try_read_vec512(in0) {
-                    Ok(w) => Self::vec128_to_bytes(self.endian, w),
-                    Err(stop) => return StepControl::Stop(stop),
-                };
-                let vb = match self.try_read_vec512(in1) {
-                    Ok(w) => Self::vec128_to_bytes(self.endian, w),
-                    Err(stop) => return StepControl::Stop(stop),
-                };
-                let mut out_bytes = [0u8; 16];
-                match op_name {
-                    "vmx_vaddubm" => {
-                        for i in 0..16 {
-                            out_bytes[i] = va[i].wrapping_add(vb[i]);
-                        }
-                    }
-                    "vmx_vadduwm" | "vmx_vsubuwm" => {
-                        let is_sub = op_name == "vmx_vsubuwm";
-                        for i in (0..16).step_by(4) {
-                            let a_arr: [u8; 4] = va[i..i + 4].try_into().expect("4 bytes");
-                            let b_arr: [u8; 4] = vb[i..i + 4].try_into().expect("4 bytes");
-                            let (a, b) = match self.endian {
-                                Endian::Big => {
-                                    (u32::from_be_bytes(a_arr), u32::from_be_bytes(b_arr))
-                                }
-                                Endian::Little => {
-                                    (u32::from_le_bytes(a_arr), u32::from_le_bytes(b_arr))
-                                }
-                            };
-                            let res = if is_sub {
-                                a.wrapping_sub(b)
+            "abs" | "sqrt" | "ceil" | "floor" | "round" | "nan" | "float2float" => {
+                let sz = insn.inputs.first().map_or(8, |v| v.size);
+                let out_sz = insn.output.as_ref().map_or(sz, |o| o.size);
+                let raw = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let res = if sz == 4 {
+                    let f = f32::from_bits(raw as u32);
+                    match op_name {
+                        "nan" => u64::from(f.is_nan()),
+                        "float2float" => {
+                            if out_sz >= 8 {
+                                f64::from(f).to_bits()
                             } else {
-                                a.wrapping_add(b)
-                            };
-                            let res_bytes = match self.endian {
-                                Endian::Big => res.to_be_bytes(),
-                                Endian::Little => res.to_le_bytes(),
-                            };
-                            out_bytes[i..i + 4].copy_from_slice(&res_bytes);
+                                u64::from(f.to_bits())
+                            }
                         }
+                        "abs" => u64::from(f.abs().to_bits()),
+                        "sqrt" => u64::from(f.sqrt().to_bits()),
+                        "ceil" => u64::from(f.ceil().to_bits()),
+                        "floor" => u64::from(f.floor().to_bits()),
+                        _ => u64::from(f.round_ties_even().to_bits()),
                     }
-                    "vmx_vand" => {
-                        for i in 0..16 {
-                            out_bytes[i] = va[i] & vb[i];
+                } else {
+                    let f = f64::from_bits(raw);
+                    match op_name {
+                        "nan" => u64::from(f.is_nan()),
+                        "float2float" => {
+                            if out_sz <= 4 {
+                                u64::from((f as f32).to_bits())
+                            } else {
+                                f.to_bits()
+                            }
                         }
+                        "abs" => f.abs().to_bits(),
+                        "sqrt" => f.sqrt().to_bits(),
+                        "ceil" => f.ceil().to_bits(),
+                        "floor" => f.floor().to_bits(),
+                        _ => f.round_ties_even().to_bits(),
                     }
-                    "vmx_vor" => {
-                        for i in 0..16 {
-                            out_bytes[i] = va[i] | vb[i];
-                        }
-                    }
-                    "vmx_vxor" => {
-                        for i in 0..16 {
-                            out_bytes[i] = va[i] ^ vb[i];
-                        }
-                    }
-                    "vmx_vperm" => {
-                        let Some(in2) = insn.inputs.get(2) else {
-                            return StepControl::Next;
-                        };
-                        let vc = match self.try_read_vec512(in2) {
-                            Ok(w) => Self::vec128_to_bytes(self.endian, w),
-                            Err(stop) => return StepControl::Stop(stop),
-                        };
-                        let mut cat = [0u8; 32];
-                        cat[0..16].copy_from_slice(&va);
-                        cat[16..32].copy_from_slice(&vb);
-                        for i in 0..16 {
-                            out_bytes[i] = cat[(vc[i] & 0x1F) as usize];
-                        }
-                    }
-                    _ => {}
-                }
-                let words = Self::bytes_to_vec128(self.endian, out_bytes);
-                if let Some(out) = &insn.output
-                    && let Err(stop) = self.try_write_vec512(out, words)
-                {
-                    return StepControl::Stop(stop);
-                }
-                return StepControl::Next;
+                };
+                return write_out(self, res);
+            }
+            s if s.starts_with("vmx_") || s.starts_with("vsx_") => {
+                return self.exec_ppc_vec_callother(insn, s);
             }
             "mips_clz" | "mips_clo" => {
                 let x = match insn.inputs.first() {
@@ -2637,7 +5141,8 @@ impl ZirEmulator {
                 let name = Self::rv_csr_name(csr_id);
                 let old = match csr_id {
                     0xC20 => self.rv_vl.unwrap_or(0),
-                    0xC22 => (self.rv_vlen_bytes() / 8) as u64,
+                    0xC21 => self.rv_vtype,
+                    0xC22 => self.rv_vlen_bytes() as u64,
                     _ => self.get_reg(&name),
                 };
                 let next = if op_name.starts_with("rv_csrrw") {
@@ -2660,7 +5165,7 @@ impl ZirEmulator {
                     },
                     None => 0,
                 };
-                let (sew, lmul_x8) = if op_name == "rvv_vsetvl" {
+                let (sew, lmul_x8, vtype_val) = if op_name == "rvv_vsetvl" {
                     let vtype = match insn.inputs.get(1) {
                         Some(v) => match self.try_read_var(v) {
                             Ok(val) => val,
@@ -2686,7 +5191,7 @@ impl ZirEmulator {
                         7 => 4,
                         _ => 8,
                     };
-                    (sew_b, lmul)
+                    (sew_b, lmul, vtype)
                 } else {
                     let sew = insn
                         .inputs
@@ -2700,15 +5205,32 @@ impl ZirEmulator {
                         .and_then(|v| self.try_read_var(v).ok())
                         .unwrap_or(8)
                         .clamp(1, 64) as u16;
-                    (sew, lmul)
+                    let vsew = match sew {
+                        1 => 0u64,
+                        2 => 1,
+                        4 => 2,
+                        _ => 3,
+                    };
+                    let vlmul = match lmul {
+                        1 => 5u64,
+                        2 => 6,
+                        4 => 7,
+                        8 => 0,
+                        16 => 1,
+                        32 => 2,
+                        _ => 3,
+                    };
+                    (sew, lmul, (vsew << 3) | vlmul)
                 };
                 self.rv_sew_bytes = sew;
                 self.rv_lmul_x8 = lmul_x8;
+                self.rv_vtype = vtype_val;
                 let vlen = self.rv_vlen_bytes();
                 let vlmax = ((vlen * usize::from(lmul_x8)) / (usize::from(sew) * 8)).max(1) as u64;
                 let vl = avl.min(vlmax);
                 self.rv_vl = Some(vl);
                 self.set_reg("vl", vl);
+                self.set_reg("vtype", vtype_val);
                 if let Some(out) = &insn.output {
                     let is_zero = out
                         .name
@@ -2720,211 +5242,8 @@ impl ZirEmulator {
                 }
                 return StepControl::Next;
             }
-            "rvv_vle8" | "rvv_vle16" | "rvv_vle32" | "rvv_vle64" => {
-                let elem_bytes = match op_name {
-                    "rvv_vle8" => 1usize,
-                    "rvv_vle16" => 2,
-                    "rvv_vle32" => 4,
-                    _ => 8,
-                };
-                let ptr = match insn.inputs.first() {
-                    Some(v) => match self.try_read_var(v) {
-                        Ok(val) => val,
-                        Err(stop) => return StepControl::Stop(stop),
-                    },
-                    None => return StepControl::Next,
-                };
-                let elems = self.rv_active_elems(elem_bytes);
-                let total_bytes = (elems * elem_bytes).min(64);
-                if total_bytes > 0 {
-                    if let Err(stop) =
-                        self.check_win_access(ptr, total_bytes, windows_seh::WinAccess::Read)
-                    {
-                        return StepControl::Stop(stop);
-                    }
-                    let words = self.read_words_vec(ptr, total_bytes);
-                    if let Some(out) = &insn.output {
-                        let wide = Self::rvv_vec_node(out);
-                        if let Err(stop) = self.try_write_vec512(&wide, words) {
-                            return StepControl::Stop(stop);
-                        }
-                    }
-                }
-                return StepControl::Next;
-            }
-            "rvv_vse8" | "rvv_vse16" | "rvv_vse32" | "rvv_vse64" => {
-                let elem_bytes = match op_name {
-                    "rvv_vse8" => 1usize,
-                    "rvv_vse16" => 2,
-                    "rvv_vse32" => 4,
-                    _ => 8,
-                };
-                let Some(vs_node) = insn.inputs.first() else {
-                    return StepControl::Next;
-                };
-                let wide = Self::rvv_vec_node(vs_node);
-                let words = match self.try_read_vec512(&wide) {
-                    Ok(w) => w,
-                    Err(stop) => return StepControl::Stop(stop),
-                };
-                let ptr = match insn.inputs.get(1) {
-                    Some(v) => match self.try_read_var(v) {
-                        Ok(val) => val,
-                        Err(stop) => return StepControl::Stop(stop),
-                    },
-                    None => return StepControl::Next,
-                };
-                let elems = self.rv_active_elems(elem_bytes);
-                let total_bytes = (elems * elem_bytes).min(64);
-                if total_bytes > 0 {
-                    if let Err(stop) =
-                        self.check_win_access(ptr, total_bytes, windows_seh::WinAccess::Write)
-                    {
-                        return StepControl::Stop(stop);
-                    }
-                    self.write_words_vec(ptr, total_bytes, &words);
-                }
-                return StepControl::Next;
-            }
-            "rvv_vadd_vv" | "rvv_vadd_vx" | "rvv_vadd_vi" | "rvv_vsub_vv" | "rvv_vsub_vx"
-            | "rvv_vmul_vv" | "rvv_vmul_vx" | "rvv_vxor_vv" | "rvv_vxor_vx" | "rvv_vxor_vi"
-            | "rvv_vand_vv" | "rvv_vand_vx" | "rvv_vand_vi" | "rvv_vor_vv" | "rvv_vor_vx"
-            | "rvv_vor_vi" | "rvv_vredsum_vs" => {
-                let sew = usize::from(self.rv_sew_bytes).clamp(1, 8);
-                let elems = self.rv_active_elems(sew);
-                let Some(in0) = insn.inputs.first() else {
-                    return StepControl::Next;
-                };
-                let Some(in1) = insn.inputs.get(1) else {
-                    return StepControl::Next;
-                };
-                let vs2 = match self.try_read_vec512(&Self::rvv_vec_node(in0)) {
-                    Ok(w) => w,
-                    Err(stop) => return StepControl::Stop(stop),
-                };
-                let is_vv = op_name.ends_with("_vv") || op_name == "rvv_vredsum_vs";
-                let (vs1_vec, scalar) = if is_vv {
-                    let w = match self.try_read_vec512(&Self::rvv_vec_node(in1)) {
-                        Ok(w) => w,
-                        Err(stop) => return StepControl::Stop(stop),
-                    };
-                    (w, 0)
-                } else {
-                    let s = match self.try_read_var(in1) {
-                        Ok(val) => val,
-                        Err(stop) => return StepControl::Stop(stop),
-                    };
-                    ([0u64; 8], s)
-                };
-                let mask = if sew >= 8 {
-                    u64::MAX
-                } else {
-                    (1u64 << (sew * 8)) - 1
-                };
-                let mut out_words = [0u64; 8];
-                if op_name == "rvv_vredsum_vs" {
-                    let mut acc = Self::rv_get_lane(&vs1_vec, 0, sew);
-                    for i in 0..elems {
-                        acc = acc.wrapping_add(Self::rv_get_lane(&vs2, i, sew)) & mask;
-                    }
-                    Self::rv_set_lane(&mut out_words, 0, sew, acc);
-                } else {
-                    for i in 0..elems {
-                        let a = Self::rv_get_lane(&vs2, i, sew);
-                        let b = if is_vv {
-                            Self::rv_get_lane(&vs1_vec, i, sew)
-                        } else {
-                            scalar & mask
-                        };
-                        let r = if op_name.starts_with("rvv_vadd_") {
-                            a.wrapping_add(b)
-                        } else if op_name.starts_with("rvv_vsub_") {
-                            a.wrapping_sub(b)
-                        } else if op_name.starts_with("rvv_vmul_") {
-                            a.wrapping_mul(b)
-                        } else if op_name.starts_with("rvv_vxor_") {
-                            a ^ b
-                        } else if op_name.starts_with("rvv_vand_") {
-                            a & b
-                        } else {
-                            a | b
-                        };
-                        Self::rv_set_lane(&mut out_words, i, sew, r & mask);
-                    }
-                }
-                if let Some(out) = &insn.output
-                    && let Err(stop) = self.try_write_vec512(&Self::rvv_vec_node(out), out_words)
-                {
-                    return StepControl::Stop(stop);
-                }
-                return StepControl::Next;
-            }
-            "rvv_vmv_v_v" | "rvv_vmv_v_x" | "rvv_vmv_v_i" | "rvv_vmv_x_s" | "rvv_vmv_s_x" => {
-                let sew = usize::from(self.rv_sew_bytes).clamp(1, 8);
-                let elems = self.rv_active_elems(sew);
-                let Some(in0) = insn.inputs.first() else {
-                    return StepControl::Next;
-                };
-                match op_name {
-                    "rvv_vmv_v_v" => {
-                        let words = match self.try_read_vec512(&Self::rvv_vec_node(in0)) {
-                            Ok(w) => w,
-                            Err(stop) => return StepControl::Stop(stop),
-                        };
-                        if let Some(out) = &insn.output
-                            && let Err(stop) =
-                                self.try_write_vec512(&Self::rvv_vec_node(out), words)
-                        {
-                            return StepControl::Stop(stop);
-                        }
-                    }
-                    "rvv_vmv_v_x" | "rvv_vmv_v_i" => {
-                        let val = match self.try_read_var(in0) {
-                            Ok(v) => v,
-                            Err(stop) => return StepControl::Stop(stop),
-                        };
-                        let mut out_words = [0u64; 8];
-                        for i in 0..elems {
-                            Self::rv_set_lane(&mut out_words, i, sew, val);
-                        }
-                        if let Some(out) = &insn.output
-                            && let Err(stop) =
-                                self.try_write_vec512(&Self::rvv_vec_node(out), out_words)
-                        {
-                            return StepControl::Stop(stop);
-                        }
-                    }
-                    "rvv_vmv_x_s" => {
-                        let words = match self.try_read_vec512(&Self::rvv_vec_node(in0)) {
-                            Ok(w) => w,
-                            Err(stop) => return StepControl::Stop(stop),
-                        };
-                        let raw = Self::rv_get_lane(&words, 0, sew);
-                        let sext = match sew {
-                            1 => raw as i8 as i64 as u64,
-                            2 => raw as i16 as i64 as u64,
-                            4 => raw as i32 as i64 as u64,
-                            _ => raw,
-                        };
-                        return write_out(self, sext);
-                    }
-                    "rvv_vmv_s_x" => {
-                        let val = match self.try_read_var(in0) {
-                            Ok(v) => v,
-                            Err(stop) => return StepControl::Stop(stop),
-                        };
-                        let mut out_words = [0u64; 8];
-                        Self::rv_set_lane(&mut out_words, 0, sew, val);
-                        if let Some(out) = &insn.output
-                            && let Err(stop) =
-                                self.try_write_vec512(&Self::rvv_vec_node(out), out_words)
-                        {
-                            return StepControl::Stop(stop);
-                        }
-                    }
-                    _ => {}
-                }
-                return StepControl::Next;
+            s if s.starts_with("rvv_") => {
+                return self.exec_rvv_callother(insn, s);
             }
             "xtensa_call_win" => {
                 let inc = insn
@@ -3303,6 +5622,74 @@ impl ZirEmulator {
                     _ => a >= b,
                 };
                 return write_out(self, u64::from(c));
+            }
+            "wasm_throw" | "wasm_throw_ref" => {
+                return StepControl::Stop(EmuStopReason::Halted(
+                    "wasm trap: uncaught throw".into(),
+                ));
+            }
+            "wasm_mem_load" => {
+                let ea = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let sz = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(4) as usize;
+                let mem = insn
+                    .inputs
+                    .get(2)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let bytes = match self.wasm_read_bytes(mem, ea, sz.min(8)) {
+                    Ok(b) => b,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                let mut val = 0u64;
+                for (i, &b) in bytes.iter().enumerate() {
+                    val |= u64::from(b) << (i * 8);
+                }
+                return write_out(self, val);
+            }
+            "wasm_mem_store" => {
+                let ea = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let val = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let sz = insn
+                    .inputs
+                    .get(2)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(4) as usize;
+                let mem = insn
+                    .inputs
+                    .get(3)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let raw = val.to_le_bytes();
+                if let Err(stop) = self.wasm_write_bytes(mem, ea, &raw[..sz.min(8)]) {
+                    return StepControl::Stop(stop);
+                }
+                return StepControl::Next;
+            }
+            s if s.starts_with("wasm_v128_")
+                || s.starts_with("wasm_i8x16_")
+                || s.starts_with("wasm_i16x8_")
+                || s.starts_with("wasm_i32x4_")
+                || s.starts_with("wasm_i64x2_")
+                || s.starts_with("wasm_f32x4_")
+                || s.starts_with("wasm_f64x2_") =>
+            {
+                return self.exec_wasm_simd_callother(insn, s);
             }
             _ => {}
         }
@@ -3720,7 +6107,10 @@ impl ZirEmulator {
                 self.write_arith(insn, if cond { t } else { f })
             }
             Op::Branch => {
-                let target = in0();
+                let mut target = in0();
+                if matches!(self.architecture, Architecture::Arm | Architecture::Thumb) {
+                    target &= !1;
+                }
                 if let Some(&dst) = addr_to_block.get(&target) {
                     StepControl::JumpBlock(dst)
                 } else {
@@ -3754,7 +6144,13 @@ impl ZirEmulator {
                 }
             }
             Op::BranchInd => {
-                let target = in0();
+                let raw_target = in0();
+                let target = if matches!(self.architecture, Architecture::Arm | Architecture::Thumb)
+                {
+                    raw_target & !1
+                } else {
+                    raw_target
+                };
                 self.indirect_observations.push((insn.address, target));
                 if let Some(&dst) = addr_to_block.get(&target) {
                     StepControl::JumpBlock(dst)
@@ -4605,7 +7001,13 @@ impl ZirEmulator {
                         emu.set_reg("rsp", sp);
                     }
                     if let Some(out) = &output {
-                        emu.write_var(out, value);
+                        if emu.architecture == Architecture::Wasm && out.size > 8 {
+                            if let Ok(words) = emu.try_read_vec512(&VarNode::reg("r0", out.size)) {
+                                let _ = emu.try_write_vec512(out, words);
+                            }
+                        } else {
+                            emu.write_var(out, value);
+                        }
                     } else {
                         emu.set_reg(emu.return_register_name(), value);
                     }
@@ -4745,6 +7147,7 @@ impl ZirEmulator {
                         entry_sp: emu.entry_sp,
                         return_to: ReturnDestination::CppCatch(catch),
                         saved_wasm_locals: BTreeMap::new(),
+                        saved_wasm_local_high_halves: BTreeMap::new(),
                     });
                     emu.entry_sp = Some(sp);
                     return Ok((address, funcs[&address].code.entry, 0));
@@ -5253,14 +7656,17 @@ impl ZirEmulator {
                         continue;
                     }
                     let mut target = resolved_target;
+                    if matches!(self.architecture, Architecture::Arm | Architecture::Thumb) {
+                        target &= !1;
+                    }
                     if self.architecture == Architecture::Wasm
                         && let Some(wasm) = self.wasm_module.clone()
                     {
                         if insn.op == Op::CallInd
-                            && let Some(rest) = insn
-                                .note
-                                .as_deref()
-                                .and_then(|n| n.strip_prefix("wasm_call_indirect:"))
+                            && let Some(rest) = insn.note.as_deref().and_then(|n| {
+                                n.strip_prefix("wasm_call_indirect:")
+                                    .or_else(|| n.strip_prefix("wasm_return_call_indirect:"))
+                            })
                         {
                             let mut parts = rest.split(':');
                             let tbl_idx = parts
@@ -6062,6 +8468,24 @@ impl ZirEmulator {
                             self.set_reg("rsp", sp);
                             self.seed_memory(sp, &pc.to_le_bytes());
                         }
+                        if self.architecture == Architecture::Wasm
+                            && insn
+                                .note
+                                .as_deref()
+                                .is_some_and(|n| n.starts_with("wasm_return_call"))
+                        {
+                            self.temps.clear();
+                            self.temp_high_halves.clear();
+                            self.temp_upper_lanes.clear();
+                            let _ = self.take_wasm_locals();
+                            cur_func_addr = target;
+                            block_id = funcs[&target].code.entry;
+                            insn_idx = 0;
+                            last_insn_addr = None;
+                            continue;
+                        }
+                        let (saved_wasm_locals, saved_wasm_local_high_halves) =
+                            self.take_wasm_locals();
                         call_stack.push(CallFrame {
                             func_addr: cur_func_addr,
                             return_to: ReturnDestination::Native {
@@ -6077,7 +8501,8 @@ impl ZirEmulator {
                             caller_sp,
                             windows: before,
                             posix_saved,
-                            saved_wasm_locals: self.take_wasm_locals(),
+                            saved_wasm_locals,
+                            saved_wasm_local_high_halves,
                         });
                         self.entry_sp = Some(self.get_reg(stack_register(self.architecture)));
                         cur_func_addr = target;
@@ -6181,6 +8606,7 @@ impl ZirEmulator {
                                 windows: None,
                                 posix_saved,
                                 saved_wasm_locals: BTreeMap::new(),
+                                saved_wasm_local_high_halves: BTreeMap::new(),
                             });
                             self.entry_sp = Some(self.get_reg(stack_register(self.architecture)));
                             trap_armed = false;
@@ -6295,6 +8721,7 @@ impl ZirEmulator {
                                 windows: Some(before),
                                 posix_saved: None,
                                 saved_wasm_locals: BTreeMap::new(),
+                                saved_wasm_local_high_halves: BTreeMap::new(),
                             });
                             self.entry_sp = Some(sp);
                             cur_func_addr = target;
@@ -6321,6 +8748,7 @@ impl ZirEmulator {
                             windows: Some(before),
                             posix_saved: None,
                             saved_wasm_locals: BTreeMap::new(),
+                            saved_wasm_local_high_halves: BTreeMap::new(),
                         });
                         self.entry_sp = Some(sp);
                         trap_armed = false;
@@ -9930,5 +12358,336 @@ mod tests {
         let argc = u32::from_le_bytes(emu_wasi.read_memory(524, 4).try_into().unwrap());
         assert_eq!(nwritten, 4);
         assert_eq!(argc, 1);
+    }
+
+    #[test]
+    fn n2_5_pillar2_arm_thumb_interworking_rvv_lmul_and_ppc64_vsx() {
+        // 1. ARMv7/Thumb-2: 4-op UMULL, RBIT/REV/REV16, CLZ, BXEQ LR, IT block
+        let arm_words: [u32; 8] = [
+            0xe350_0000, // cmp r0, #0
+            0x012f_ff1e, // bxeq lr
+            0xe6ff_2f30, // rbit r2, r0
+            0xe6bf_3f32, // rev r3, r2
+            0xe16f_2f13, // clz r2, r3
+            0xe081_0392, // umull r0, r1, r2, r3
+            0xe080_0001, // add r0, r0, r1
+            0xe12f_ff1e, // bx lr
+        ];
+        let mut arm_bytes = Vec::new();
+        for w in &arm_words {
+            arm_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut arm_layout =
+            zeus_core::arch::Layout::new("ELF", Architecture::Arm, Endian::Little, 32);
+        arm_layout.slice = 0..arm_bytes.len();
+        arm_layout.entry = Some(0x1000);
+        arm_layout.function_starts.push(0x1000);
+        arm_layout.symbols.push(zeus_core::arch::Symbol {
+            name: "arm_test".into(),
+            address: Some(0x1000),
+            size: arm_bytes.len() as u64,
+            kind: zeus_core::arch::SymbolKind::Function,
+        });
+        arm_layout.sections.push(zeus_core::arch::Section {
+            group: "Code".into(),
+            name: ".text".into(),
+            address: 0x1000,
+            size: arm_bytes.len() as u64,
+            offset: 0,
+            file_size: arm_bytes.len(),
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        let arm_analysis = zeus_analysis::analysis::Analysis::with_layout(
+            arm_bytes.into(),
+            arm_layout,
+            &mut |_| {},
+        );
+        assert!(
+            arm_analysis.function(0x1000).is_some(),
+            "missing arm fn; insns={:?}",
+            arm_analysis.instructions
+        );
+        let mut arm_emu0 = ZirEmulator::new(Architecture::Arm, Endian::Little);
+        arm_emu0.set_reg("r0", 0);
+        let r0_zero = arm_emu0
+            .run_with_images(&arm_analysis, &[], 0x1000, 32, false)
+            .expect("arm bxeq");
+        assert_eq!(r0_zero.unlifted_steps, 0);
+        assert_eq!(r0_zero.return_value, 0);
+
+        let mut arm_emu1 = ZirEmulator::new(Architecture::Arm, Endian::Little);
+        arm_emu1.set_reg("r0", 0x1234_5678);
+        let r0_val = arm_emu1
+            .run_with_images(&arm_analysis, &[], 0x1000, 32, false)
+            .expect("arm umull/rbit/clz");
+        assert_eq!(
+            r0_val.unlifted_steps, 0,
+            "res={r0_val:?}; insns={:?}",
+            arm_analysis.instructions
+        );
+        let r2 = 0x1234_5678u32.reverse_bits();
+        let r3 = r2.swap_bytes();
+        let clz = r3.leading_zeros();
+        let prod = u64::from(clz) * u64::from(r3);
+        let expected = ((prod as u32).wrapping_add((prod >> 32) as u32)) as u64;
+        assert_eq!(r0_val.return_value, expected);
+
+        // 2. RISC-V RV64GCV: csrr a4, vlenb (0xC22), vsetvli LMUL=m2, vmacc.vv, vmax.vv, v0.t mask
+        let rv_words: [u32; 9] = [
+            0xc220_2773,                                                        // csrr a4, vlenb
+            0x0d15_7357, // vsetvli t1, a0, e32, m2, ta, ma
+            0x0205_e107, // vle32.v v2, (a1)
+            0x0206_6207, // vle32.v v4, (a2)
+            (0x17 << 26) | (1 << 25) | (2 << 15) | (3 << 12) | (6 << 7) | 0x57, // vmv.v.i v6, 2
+            (0x2D << 26) | (1 << 25) | (4 << 20) | (6 << 15) | (2 << 12) | (2 << 7) | 0x57, // vmacc.vv v2, v6, v4
+            (0x07 << 26) | (1 << 25) | (4 << 20) | (2 << 15) | (2 << 7) | 0x57, // vmax.vv v2, v2, v4
+            0x0206_e127,                                                        // vse32.v v2, (a3)
+            0x0000_8067,                                                        // ret
+        ];
+        let mut rv_bytes = Vec::new();
+        for w in &rv_words {
+            rv_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        rv_bytes.resize(0x300, 0);
+        let mut rv_layout =
+            zeus_core::arch::Layout::new("ELF", Architecture::RiscV64, Endian::Little, 64);
+        rv_layout.slice = 0..rv_bytes.len();
+        rv_layout.entry = Some(0x1000);
+        rv_layout.function_starts.push(0x1000);
+        rv_layout.sections.push(zeus_core::arch::Section {
+            group: "Code".into(),
+            name: ".text".into(),
+            address: 0x1000,
+            size: 0x24,
+            offset: 0,
+            file_size: 0x24,
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        rv_layout.sections.push(zeus_core::arch::Section {
+            group: "Data".into(),
+            name: ".data".into(),
+            address: 0x2000,
+            size: 0x100,
+            offset: 0x24,
+            file_size: 0x100,
+            executable: false,
+            writable: true,
+            data: None,
+        });
+        let rv_analysis =
+            zeus_analysis::analysis::Analysis::with_layout(rv_bytes.into(), rv_layout, &mut |_| {});
+        let mut rv_emu =
+            ZirEmulator::new(Architecture::RiscV64, Endian::Little).with_sve_vl_bytes(16);
+        rv_emu.set_reg("a0", 8); // 8 elems * 4B = 32B -> spans 2 16B registers (v2 + v3) for LMUL=m2
+        rv_emu.set_reg("a1", 0x2000);
+        rv_emu.set_reg("a2", 0x2040);
+        rv_emu.set_reg("a3", 0x2080);
+        for i in 0..8u32 {
+            rv_emu.write_memory(0x2000 + u64::from(i) * 4, &(i + 1).to_le_bytes());
+            rv_emu.write_memory(0x2040 + u64::from(i) * 4, &(i + 10).to_le_bytes());
+        }
+        let rv_res = rv_emu
+            .run_with_images(&rv_analysis, &[], 0x1000, 64, false)
+            .expect("rvv lmul m2");
+        assert_eq!(rv_res.unlifted_steps, 0);
+        assert_eq!(rv_emu.get_reg("a4"), 16); // csrr vlenb == 16
+        for i in 0..8u32 {
+            let got = u32::from_le_bytes(
+                rv_emu
+                    .read_memory(0x2080 + u64::from(i) * 4, 4)
+                    .try_into()
+                    .unwrap(),
+            );
+            let exp = (i + 1) + 2 * (i + 10);
+            assert_eq!(got, exp, "rvv m2 lane {i}");
+        }
+
+        // 3. PPC64 VSX (lxvw4x/stxvw4x unaligned, xxspltw, xxlxor) + iselgt + cntlzd
+        let ppc_words: [u32; 9] = [
+            0x7c43_2619, // lxvw4x 34 (v2), r3, r4
+            0xf042_1293, // xxspltw 34 (v2), 34 (v2), 2
+            0xf062_14d7, // xxlxor 35 (v3), 34 (v2), 34 (v2)
+            0x7c45_3719, // stxvw4x 34 (v2), r5, r6
+            0x7c87_0074, // cntlzd r7, r4
+            0x7c28_3800, // cmpd cr0, r8, r7
+            0x7c68_385e, // iselgt r3, r8, r7
+            0x7c63_2214, // add r3, r3, r4
+            0x4e80_0020, // blr
+        ];
+        let mut ppc_bytes = Vec::new();
+        for w in &ppc_words {
+            ppc_bytes.extend_from_slice(&w.to_be_bytes());
+        }
+        ppc_bytes.resize(0x200, 0);
+        let mut ppc_layout =
+            zeus_core::arch::Layout::new("ELF", Architecture::PowerPc64, Endian::Big, 64);
+        ppc_layout.slice = 0..ppc_bytes.len();
+        ppc_layout.entry = Some(0x1000);
+        ppc_layout.function_starts.push(0x1000);
+        ppc_layout.sections.push(zeus_core::arch::Section {
+            group: "Code".into(),
+            name: ".text".into(),
+            address: 0x1000,
+            size: 0x24,
+            offset: 0,
+            file_size: 0x24,
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        ppc_layout.sections.push(zeus_core::arch::Section {
+            group: "Data".into(),
+            name: ".data".into(),
+            address: 0x2000,
+            size: 0x100,
+            offset: 0x24,
+            file_size: 0x100,
+            executable: false,
+            writable: true,
+            data: None,
+        });
+        let ppc_analysis = zeus_analysis::analysis::Analysis::with_layout(
+            ppc_bytes.into(),
+            ppc_layout,
+            &mut |_| {},
+        );
+        let mut ppc_emu = ZirEmulator::new(Architecture::PowerPc64, Endian::Big);
+        ppc_emu.set_reg("r3", 0x2004); // unaligned +4
+        ppc_emu.set_reg("r4", 0);
+        ppc_emu.set_reg("r5", 0x2044); // unaligned +4
+        ppc_emu.set_reg("r6", 0);
+        ppc_emu.set_reg("r8", 100);
+        ppc_emu.write_memory(0x2004 + 8, &0xCAFE_BABEu32.to_be_bytes());
+        let ppc_res = ppc_emu
+            .run_with_images(&ppc_analysis, &[], 0x1000, 64, false)
+            .expect("ppc64 vsx/isel/cntlzd");
+        assert_eq!(ppc_res.unlifted_steps, 0);
+        assert_eq!(ppc_res.return_value, 100); // cntlzd(0)=64, cmpd(100,64)->GT -> r8(100)
+        for k in 0..4 {
+            let word =
+                u32::from_be_bytes(ppc_emu.read_memory(0x2044 + k * 4, 4).try_into().unwrap());
+            assert_eq!(word, 0xCAFE_BABE);
+        }
+    }
+
+    #[test]
+    fn n2_5_pillar3_wasm_simd128_linking_tailcall_and_v128_locals() {
+        fn enc_sec(id: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![id];
+            let mut n = payload.len() as u32;
+            loop {
+                let b = (n & 0x7F) as u8;
+                n >>= 7;
+                out.push(if n == 0 { b } else { b | 0x80 });
+                if n == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(payload);
+            out
+        }
+        fn enc_str(s: &str) -> Vec<u8> {
+            let mut out = vec![s.len() as u8];
+            out.extend_from_slice(s.as_bytes());
+            out
+        }
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        // Type section: type 0: (i32) -> i32, type 1: (v128, v128) -> v128
+        wasm.extend(enc_sec(
+            1,
+            &[
+                2, // count
+                0x60, 1, 0x7F, 1, 0x7F, // (i32) -> i32
+                0x60, 2, 0x7B, 0x7B, 1, 0x7B, // (v128, v128) -> v128
+            ],
+        ));
+        // Function section: func 0 -> type 1 (simd_helper), func 1 -> type 0 (simd_entry), func 2 -> type 0 (tail_leaf)
+        wasm.extend(enc_sec(3, &[3, 1, 0, 0]));
+        // Memory section: 1 memory (min=1)
+        wasm.extend(enc_sec(5, &[1, 0, 1]));
+        // Export section: simd_entry=1
+        let mut exp = vec![1];
+        exp.extend(enc_str("simd_entry"));
+        exp.push(0);
+        exp.push(1);
+        wasm.extend(enc_sec(7, &exp));
+        // Code section:
+        // func 0: 1 local v128 (`local.get 0`, `local.set 2`, `local.get 2`, `local.get 1`, `i32x4.add` (0xFD 0xAE 0x01))
+        let f0: Vec<u8> = vec![
+            1, 1, 0x7B, // 1 v128 local (index 2)
+            0x20, 0, // local.get 0
+            0x21, 2, // local.set 2
+            0x20, 2, // local.get 2
+            0x20, 1, // local.get 1
+            0xFD, 0xAE, 0x01, // i32x4.add
+            0x0B, // end
+        ];
+        // func 1: 1 local v128 (index 1):
+        //   v128.const 1,2,3,4 -> local.set 1
+        //   local.get 1; v128.const 10,20,30,40; call 0 (simd_helper); i32x4.extract_lane 2;
+        //   if input r0 != 0, pass + return_call 2 (tail_leaf); else return value directly!
+        let mut f1: Vec<u8> = vec![1, 1, 0x7B];
+        f1.extend([0xFD, 0x0C]); // v128.const A = [1, 2, 3, 4]
+        for w in [1u32, 2, 3, 4] {
+            f1.extend(w.to_le_bytes());
+        }
+        f1.extend([0x21, 1]); // local.set 1
+        f1.extend([0x20, 1]); // local.get 1
+        f1.extend([0xFD, 0x0C]); // v128.const B = [10, 20, 30, 40]
+        for w in [10u32, 20, 30, 40] {
+            f1.extend(w.to_le_bytes());
+        }
+        f1.extend([0x10, 0]); // call 0 -> returns [11, 22, 33, 44]
+        f1.extend([0xFD, 0x1B, 2]); // i32x4.extract_lane 2 -> 33
+        f1.extend([0x20, 0, 0x6A]); // local.get 0; i32.add -> 33 + r0
+        f1.extend([0x12, 2]); // return_call 2 (tail_leaf)
+        f1.push(0x0B);
+        // func 2 (tail_leaf): local.get 0; i32.const 100; i32.add; end
+        let f2: Vec<u8> = vec![0, 0x20, 0, 0x41, 0xE4, 0x00, 0x6A, 0x0B];
+
+        let mut code_sec = vec![3];
+        for f in [&f0, &f1, &f2] {
+            code_sec.push(f.len() as u8);
+            code_sec.extend_from_slice(f);
+        }
+        wasm.extend(enc_sec(10, &code_sec));
+
+        // LLVM "linking" custom section (version 2, WASM_SYMBOL_TABLE sub_id=8) recovering all 3 C names
+        let mut symtab = vec![3]; // 3 symbols
+        for (idx, sym) in ["simd_helper", "simd_entry", "tail_leaf"]
+            .into_iter()
+            .enumerate()
+        {
+            symtab.push(0); // SYMTAB_FUNCTION
+            symtab.push(0); // flags=0
+            symtab.push(idx as u8);
+            symtab.extend(enc_str(sym));
+        }
+        let mut linking = enc_str("linking");
+        linking.push(2); // linking version 2
+        linking.push(8); // WASM_SYMBOL_TABLE
+        linking.push(symtab.len() as u8);
+        linking.extend_from_slice(&symtab);
+        wasm.extend(enc_sec(0, &linking));
+
+        let analysis = zeus_analysis::analysis::Analysis::analyze(wasm.into(), None, None)
+            .expect("wasm simd+linking analyze");
+        let wasm_info = analysis.layout.wasm.as_deref().expect("wasm_info");
+        assert_eq!(wasm_info.functions[0].name, "simd_helper");
+        assert_eq!(wasm_info.functions[1].name, "simd_entry");
+        assert_eq!(wasm_info.functions[2].name, "tail_leaf");
+
+        let mut emu = ZirEmulator::new(Architecture::Wasm, Endian::Little);
+        emu.set_reg("r0", 7);
+        let res = emu
+            .run_with_images(&analysis, &[], wasm_info.functions[1].va, 32, false)
+            .expect("wasm simd + return_call");
+        assert_eq!(res.unlifted_steps, 0, "{res:?}");
+        // (3 + 30) + 7 + 100 = 140
+        assert_eq!(res.return_value, 140);
     }
 }

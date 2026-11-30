@@ -179,7 +179,7 @@ pub(crate) fn collect<'a>(
             } else {
                 lift_blocks(
                     &function.name,
-                    analysis.layout.architecture,
+                    analysis.layout.architecture_at(function.start),
                     &body.graph.native_blocks(&body.instructions),
                 )
             };

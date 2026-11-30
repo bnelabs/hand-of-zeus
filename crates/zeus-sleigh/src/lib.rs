@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod cache;
+mod decision;
 mod engine;
 mod parser;
 mod sla_xml;
@@ -420,7 +421,7 @@ sub_imm: val is rs [ val = 0; ] { export *[const]:4 val; }
         // .zsla round-trip & fail-closed checks
         let blob = eng.to_zsla(bundle.sha256).unwrap();
         let (reloaded, meta) = SleighEngine::from_zsla(&blob, Some(bundle.sha256)).unwrap();
-        assert_eq!(meta.format_version, 1);
+        assert_eq!(meta.format_version, 2);
         let add2 = reloaded
             .lift_result(&[0x12, 0x10], 0x1000, None, 0)
             .unwrap();
@@ -437,5 +438,84 @@ sub_imm: val is rs [ val = 0; ] { export *[const]:4 val; }
         assert!(SleighEngine::from_zsla(&blob, Some(wrong_digest)).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decision_tree_matches_linear_across_1024_constructors_and_upstream_syntax() {
+        let mut src = String::from(
+            r#"
+define endian=little;
+define alignment=2;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+define register offset=0 size=8 [ r0 r1 r2 r3 ];
+define context ctf mode=(0,1);
+define token op16(16) opc=(6,15) rd=(3,5) rs=(0,2);
+define token op32(32) full=(0,31) ext_opc=(20,31);
+attach variables [ rd rs ] [ r0 r1 r2 r3 r0 r1 r2 r3 ];
+with : [ mode = 1; ] {
+    :skip2 rd is opc=0x3FE & rd & rs=0 { r0 = inst_next2; }
+}
+:sub_op rd is ... opc=0x3FD & rd & rs=0 {
+    local x:8 = r1;
+    rd = zext(x(4):4) + lzcount(x) + popcount(x);
+}
+"#,
+        );
+        for k in 0..1024u32 {
+            use std::fmt::Write;
+            let _ = writeln!(
+                src,
+                ":op_{k:04} rd, rs is opc={k} & rd & rs {{ rd = rd + rs + {k}; }}"
+            );
+        }
+        let eng = SleighEngine::from_slaspec(&src).unwrap();
+        let (nodes, depth) = eng.decision_stats();
+        assert!(nodes > 16 && depth <= 12, "nodes={nodes}, depth={depth}");
+
+        for i in 0..1000u32 {
+            let word = ((i.wrapping_mul(2654435761)) >> 16) as u16;
+            let bytes = word.to_le_bytes();
+            let got = eng
+                .decode(&bytes, 0x1000, None, 0)
+                .map(|d| (d.mnemonic, d.size));
+            let expected = eng.match_table_linear_for_test(&bytes, 0);
+            assert_eq!(got, expected, "mismatch at word 0x{word:04X}");
+        }
+
+        // Verify inst_next2 skips a 4-byte instruction cleanly, and ... + subpiece + lzcount + popcount lift cleanly.
+        let mut code = Vec::new();
+        code.extend_from_slice(&(0x3FEu16 << 6).to_le_bytes()); // 2 bytes
+        code.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // 4-byte op_? or 2-byte
+        let l1 = eng.lift_result(&code, 0x1000, None, 0).unwrap();
+        assert!(l1.decoded.mnemonic == "skip2");
+        assert!(
+            l1.ops
+                .iter()
+                .any(|op| matches!(op, SleighPcodeOp::Copy { input, .. } if input.offset > 0x1002))
+        );
+
+        let mut ellip_bytes = vec![0u8, 0u8];
+        ellip_bytes.extend_from_slice(&(0x3FDu16 << 6).to_le_bytes());
+        let l2 = eng.lift_result(&ellip_bytes, 0x2000, None, 0).unwrap();
+        assert_eq!(l2.decoded.mnemonic, "sub_op");
+        assert!(l2.ops.iter().any(|op| matches!(
+            op,
+            SleighPcodeOp::ExtractBits {
+                bit_offset: 32,
+                bit_len: 32,
+                ..
+            }
+        )));
+        assert!(
+            l2.ops
+                .iter()
+                .any(|op| matches!(op, SleighPcodeOp::UserOp { name, .. } if name == "lzcount"))
+        );
+        assert!(
+            l2.ops
+                .iter()
+                .any(|op| matches!(op, SleighPcodeOp::UserOp { name, .. } if name == "popcount"))
+        );
     }
 }

@@ -13,10 +13,23 @@ define register offset=0x300 size=16 [
     v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15
     v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31
 ];
+define register offset=0x500 size=16 [
+    vs0 vs1 vs2 vs3 vs4 vs5 vs6 vs7 vs8 vs9 vs10 vs11 vs12 vs13 vs14 vs15
+    vs16 vs17 vs18 vs19 vs20 vs21 vs22 vs23 vs24 vs25 vs26 vs27 vs28 vs29 vs30 vs31
+];
 define pcodeop [
-    ppc_mfspr ppc_mtspr ppc_sc
-    vmx_lvx vmx_stvx vmx_vaddubm vmx_vadduwm vmx_vsubuwm
-    vmx_vxor vmx_vand vmx_vor vmx_vspltisw vmx_vperm
+    ppc_mfspr ppc_mtspr ppc_sc lzcount
+    vmx_lvx vmx_lvsl vmx_lvsr vmx_stvx vmx_vaddubm vmx_vadduhm vmx_vadduwm
+    vmx_vsububm vmx_vsubuhm vmx_vsubuwm vmx_vxor vmx_vand vmx_vor
+    vmx_vspltisb vmx_vspltish vmx_vspltisw vmx_vspltb vmx_vsplth vmx_vspltw
+    vmx_vperm vmx_vsel vmx_vsldoi vmx_vsumsws
+    vmx_vmaxsb vmx_vmaxsh vmx_vmaxsw vmx_vmaxub vmx_vmaxuh vmx_vmaxuw
+    vmx_vminsb vmx_vminsh vmx_vminsw vmx_vminub vmx_vminuh vmx_vminuw
+    vmx_vcmpequb vmx_vcmpequh vmx_vcmpequw
+    vmx_vcmpgtub vmx_vcmpgtuh vmx_vcmpgtuw
+    vmx_vcmpgtsb vmx_vcmpgtsh vmx_vcmpgtsw
+    vmx_vmrghh vmx_vmrglh vmx_vmrghw vmx_vmrglw vmx_vpkuhum vmx_vpkuwum
+    vsx_lxvw4x vsx_stxvw4x vsx_lxvd2x vsx_stxvd2x vsx_xxspltw vsx_xxpermdi
 ];
 define register offset=0x90 size=8 [
     f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15
@@ -48,17 +61,35 @@ define token op32(32)
     rc_sh = (11,15)
     rc_bit = (0,0)
     xo10 = (1,10)
+    xo10_lo = (0,9)
+    vcmp_rc = (10,10)
     xo11 = (0,10)
     xo9 = (1,9)
+    xo9_vsx = (2,10)
+    xo8 = (3,10)
     xo6 = (0,5)
     xo5 = (1,5)
+    xo5_3 = (3,7)
+    xo10_bit = (10,10)
     xo4 = (1,4)
+    tx = (0,0)
+    bx = (1,1)
+    ax = (2,2)
+    dm = (8,9)
+    uim = (16,17)
+    ra_hi = (18,20)
+    shb = (6,9)
     vd = (21,25)
     vs = (21,25)
     va = (16,20)
     vb = (11,15)
     vc = (6,10)
+    isel_bc = (6,10)
+    vsd = (21,25)
+    vsa = (16,20)
+    vsb = (11,15)
     vsimm5 = (16,20) signed
+    vuim5 = (16,20)
     simm16 = (0,15) signed hex
     uimm16 = (0,15) hex
     bo = (21,25)
@@ -103,6 +134,10 @@ attach variables [ rd rs ra rb ] [
 attach variables [ vd vs va vb vc ] [
     v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15
     v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31
+];
+attach variables [ vsd vsa vsb ] [
+    vs0 vs1 vs2 vs3 vs4 vs5 vs6 vs7 vs8 vs9 vs10 vs11 vs12 vs13 vs14 vs15
+    vs16 vs17 vs18 vs19 vs20 vs21 vs22 vs23 vs24 vs25 vs26 vs27 vs28 vs29 vs30 vs31
 ];
 attach variables [ frd frs fra frb frc ] [
     f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15
@@ -230,6 +265,25 @@ macro build_rlw_mask(mb_v, me_v, out) {
 :nor ra, rs, rb is vle=0 & op=31 & xo10=124 & rc_bit=0 & rs & ra & rb { ra = ~(rs | rb); }
 :nand ra, rs, rb is vle=0 & op=31 & xo10=476 & rc_bit=0 & rs & ra & rb { ra = ~(rs & rb); }
 :eqv ra, rs, rb is vle=0 & op=31 & xo10=284 & rc_bit=0 & rs & ra & rb { ra = ~(rs ^ rb); }
+:cntlzw ra, rs is vle=0 & op=31 & xo10=26 & rc_bit=0 & rs & ra { ra = lzcount(rs); }
+:isel rd, ra, rb, isel_bc is vle=0 & op=31 & xo5=15 & rc_bit=0 & rd & ra!=0 & rb & isel_bc {
+    local cbit:1 = ((cr >> (31 - isel_bc)) & 1):1;
+    if (cbit != 0) goto <take_a>;
+    rd = rb;
+    goto <done>;
+    <take_a>
+    rd = ra;
+    <done>
+}
+:isel rd, "0,"rb, isel_bc is vle=0 & op=31 & xo5=15 & rc_bit=0 & rd & ra=0 & rb & isel_bc {
+    local cbit:1 = ((cr >> (31 - isel_bc)) & 1):1;
+    if (cbit != 0) goto <take_a>;
+    rd = rb;
+    goto <done>;
+    <take_a>
+    rd = 0;
+    <done>
+}
 :extsb ra, rs is vle=0 & op=31 & xo10=954 & rc_bit=0 & rs & ra { ra = sext(rs:1); }
 :extsh ra, rs is vle=0 & op=31 & xo10=922 & rc_bit=0 & rs & ra { ra = sext(rs:2); }
 :slw ra, rs, rb is vle=0 & op=31 & xo10=24 & rc_bit=0 & rs & ra & rb { ra = rs << (rb & 31); }
@@ -327,19 +381,83 @@ macro build_rlw_mask(mb_v, me_v, out) {
 :sync       is vle=0 & op=31 & xo10=598 & rd=0 & ra=0 & rb=0 { }
 :sc         is vle=0 & op=17 { ppc_sc(r0); }
 
-# AltiVec / VMX (128-bit vector)
+# AltiVec / VMX & VSX (128-bit vector)
+vsr_d: vsd is tx=0 & vsd { export vsd; }
+vsr_d: vd  is tx=1 & vd  { export vd; }
+vsr_a: vsa is ax=0 & vsa { export vsa; }
+vsr_a: va  is ax=1 & va  { export va; }
+vsr_b: vsb is bx=0 & vsb { export vsb; }
+vsr_b: vb  is bx=1 & vb  { export vb; }
+
 :lvx vd, ra, rb     is vle=0 & op=31 & xo10=103 & vd & ra!=0 & rb { vd = vmx_lvx(ra + rb); }
 :lvx vd, "0,"rb     is vle=0 & op=31 & xo10=103 & vd & ra=0  & rb { vd = vmx_lvx(rb); }
+:lvsl vd, ra, rb    is vle=0 & op=31 & xo10=6   & vd & ra!=0 & rb { vd = vmx_lvsl(ra + rb); }
+:lvsl vd, "0,"rb    is vle=0 & op=31 & xo10=6   & vd & ra=0  & rb { vd = vmx_lvsl(rb); }
+:lvsr vd, ra, rb    is vle=0 & op=31 & xo10=38  & vd & ra!=0 & rb { vd = vmx_lvsr(ra + rb); }
+:lvsr vd, "0,"rb    is vle=0 & op=31 & xo10=38  & vd & ra=0  & rb { vd = vmx_lvsr(rb); }
 :stvx vs, ra, rb    is vle=0 & op=31 & xo10=231 & vs & ra!=0 & rb { vmx_stvx(vs, ra + rb); }
 :stvx vs, "0,"rb    is vle=0 & op=31 & xo10=231 & vs & ra=0  & rb { vmx_stvx(vs, rb); }
 :vaddubm vd, va, vb is vle=0 & op=4 & xo11=0    & vd & va & vb { vd = vmx_vaddubm(va, vb); }
+:vadduhm vd, va, vb is vle=0 & op=4 & xo11=64   & vd & va & vb { vd = vmx_vadduhm(va, vb); }
 :vadduwm vd, va, vb is vle=0 & op=4 & xo11=128  & vd & va & vb { vd = vmx_vadduwm(va, vb); }
+:vsububm vd, va, vb is vle=0 & op=4 & xo11=1024 & vd & va & vb { vd = vmx_vsububm(va, vb); }
+:vsubuhm vd, va, vb is vle=0 & op=4 & xo11=1088 & vd & va & vb { vd = vmx_vsubuhm(va, vb); }
 :vsubuwm vd, va, vb is vle=0 & op=4 & xo11=1152 & vd & va & vb { vd = vmx_vsubuwm(va, vb); }
 :vand vd, va, vb    is vle=0 & op=4 & xo11=1028 & vd & va & vb { vd = vmx_vand(va, vb); }
 :vor vd, va, vb     is vle=0 & op=4 & xo11=1156 & vd & va & vb { vd = vmx_vor(va, vb); }
 :vxor vd, va, vb    is vle=0 & op=4 & xo11=1220 & vd & va & vb { vd = vmx_vxor(va, vb); }
+:vmaxub vd, va, vb  is vle=0 & op=4 & xo11=2    & vd & va & vb { vd = vmx_vmaxub(va, vb); }
+:vmaxuh vd, va, vb  is vle=0 & op=4 & xo11=66   & vd & va & vb { vd = vmx_vmaxuh(va, vb); }
+:vmaxuw vd, va, vb  is vle=0 & op=4 & xo11=130  & vd & va & vb { vd = vmx_vmaxuw(va, vb); }
+:vmaxsb vd, va, vb  is vle=0 & op=4 & xo11=258  & vd & va & vb { vd = vmx_vmaxsb(va, vb); }
+:vmaxsh vd, va, vb  is vle=0 & op=4 & xo11=322  & vd & va & vb { vd = vmx_vmaxsh(va, vb); }
+:vmaxsw vd, va, vb  is vle=0 & op=4 & xo11=386  & vd & va & vb { vd = vmx_vmaxsw(va, vb); }
+:vminub vd, va, vb  is vle=0 & op=4 & xo11=514  & vd & va & vb { vd = vmx_vminub(va, vb); }
+:vminuh vd, va, vb  is vle=0 & op=4 & xo11=578  & vd & va & vb { vd = vmx_vminuh(va, vb); }
+:vminuw vd, va, vb  is vle=0 & op=4 & xo11=642  & vd & va & vb { vd = vmx_vminuw(va, vb); }
+:vminsb vd, va, vb  is vle=0 & op=4 & xo11=770  & vd & va & vb { vd = vmx_vminsb(va, vb); }
+:vminsh vd, va, vb  is vle=0 & op=4 & xo11=834  & vd & va & vb { vd = vmx_vminsh(va, vb); }
+:vminsw vd, va, vb  is vle=0 & op=4 & xo11=898  & vd & va & vb { vd = vmx_vminsw(va, vb); }
+:vcmpequb vd, va, vb is vle=0 & op=4 & xo10_lo=6   & vcmp_rc & vd & va & vb { vd = vmx_vcmpequb(va, vb, vcmp_rc); }
+:vcmpequh vd, va, vb is vle=0 & op=4 & xo10_lo=70  & vcmp_rc & vd & va & vb { vd = vmx_vcmpequh(va, vb, vcmp_rc); }
+:vcmpequw vd, va, vb is vle=0 & op=4 & xo10_lo=134 & vcmp_rc & vd & va & vb { vd = vmx_vcmpequw(va, vb, vcmp_rc); }
+:vcmpgtub vd, va, vb is vle=0 & op=4 & xo10_lo=518 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtub(va, vb, vcmp_rc); }
+:vcmpgtuh vd, va, vb is vle=0 & op=4 & xo10_lo=582 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtuh(va, vb, vcmp_rc); }
+:vcmpgtuw vd, va, vb is vle=0 & op=4 & xo10_lo=646 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtuw(va, vb, vcmp_rc); }
+:vcmpgtsb vd, va, vb is vle=0 & op=4 & xo10_lo=774 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtsb(va, vb, vcmp_rc); }
+:vcmpgtsh vd, va, vb is vle=0 & op=4 & xo10_lo=838 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtsh(va, vb, vcmp_rc); }
+:vcmpgtsw vd, va, vb is vle=0 & op=4 & xo10_lo=902 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtsw(va, vb, vcmp_rc); }
+:vspltisb vd, vsimm5 is vle=0 & op=4 & xo11=780 & vd & vsimm5 { vd = vmx_vspltisb(sext(vsimm5:1)); }
+:vspltish vd, vsimm5 is vle=0 & op=4 & xo11=844 & vd & vsimm5 { vd = vmx_vspltish(sext(vsimm5:1)); }
 :vspltisw vd, vsimm5 is vle=0 & op=4 & xo11=908 & vd & vsimm5 { vd = vmx_vspltisw(sext(vsimm5:1)); }
+:vspltb vd, vb, vuim5  is vle=0 & op=4 & xo11=524 & vd & vb & vuim5 { vd = vmx_vspltb(vb, vuim5); }
+:vsplth vd, vb, vuim5  is vle=0 & op=4 & xo11=588 & vd & vb & vuim5 { vd = vmx_vsplth(vb, vuim5); }
+:vspltw vd, vb, vuim5  is vle=0 & op=4 & xo11=652 & vd & vb & vuim5 { vd = vmx_vspltw(vb, vuim5); }
+:vmrghh vd, va, vb   is vle=0 & op=4 & xo11=76  & vd & va & vb { vd = vmx_vmrghh(va, vb); }
+:vmrghw vd, va, vb   is vle=0 & op=4 & xo11=140 & vd & va & vb { vd = vmx_vmrghw(va, vb); }
+:vmrglh vd, va, vb   is vle=0 & op=4 & xo11=332 & vd & va & vb { vd = vmx_vmrglh(va, vb); }
+:vmrglw vd, va, vb   is vle=0 & op=4 & xo11=396 & vd & va & vb { vd = vmx_vmrglw(va, vb); }
+:vpkuhum vd, va, vb  is vle=0 & op=4 & xo11=14  & vd & va & vb { vd = vmx_vpkuhum(va, vb); }
+:vpkuwum vd, va, vb  is vle=0 & op=4 & xo11=78  & vd & va & vb { vd = vmx_vpkuwum(va, vb); }
+:vsumsws vd, va, vb  is vle=0 & op=4 & xo11=1928 & vd & va & vb { vd = vmx_vsumsws(va, vb); }
+# Note: op=4 & xo6=42 (xo5=21, rc=0) is reserved for Gekko/Broadway ps_add on 32-bit PPC; vsel lives in ppc64.
 :vperm vd, va, vb, vc is vle=0 & op=4 & xo6=43 & vd & va & vb & vc { vd = vmx_vperm(va, vb, vc); }
+:vsldoi vd, va, vb, shb is vle=0 & op=4 & xo6=44 & vd & va & vb & shb { vd = vmx_vsldoi(va, vb, shb); }
+
+# VSX (op=31 XX1 loads/stores, op=60 XX2/XX3 vector ops)
+:lxvw4x vsr_d, ra, rb  is vle=0 & op=31 & xo10=780 & vsr_d & ra!=0 & rb { vsr_d = vsx_lxvw4x(ra + rb); }
+:lxvw4x vsr_d, "0,"rb  is vle=0 & op=31 & xo10=780 & vsr_d & ra=0  & rb { vsr_d = vsx_lxvw4x(rb); }
+:stxvw4x vsr_d, ra, rb is vle=0 & op=31 & xo10=908 & vsr_d & ra!=0 & rb { vsx_stxvw4x(vsr_d, ra + rb); }
+:stxvw4x vsr_d, "0,"rb is vle=0 & op=31 & xo10=908 & vsr_d & ra=0  & rb { vsx_stxvw4x(vsr_d, rb); }
+:lxvd2x vsr_d, ra, rb  is vle=0 & op=31 & xo10=844 & vsr_d & ra!=0 & rb { vsr_d = vsx_lxvd2x(ra + rb); }
+:lxvd2x vsr_d, "0,"rb  is vle=0 & op=31 & xo10=844 & vsr_d & ra=0  & rb { vsr_d = vsx_lxvd2x(rb); }
+:stxvd2x vsr_d, ra, rb is vle=0 & op=31 & xo10=972 & vsr_d & ra!=0 & rb { vsx_stxvd2x(vsr_d, ra + rb); }
+:stxvd2x vsr_d, "0,"rb is vle=0 & op=31 & xo10=972 & vsr_d & ra=0  & rb { vsx_stxvd2x(vsr_d, rb); }
+:xxland vsr_d, vsr_a, vsr_b is vle=0 & op=60 & xo8=130 & vsr_d & vsr_a & vsr_b { vsr_d = vmx_vand(vsr_a, vsr_b); }
+:xxlor vsr_d, vsr_a, vsr_b  is vle=0 & op=60 & xo8=146 & vsr_d & vsr_a & vsr_b { vsr_d = vmx_vor(vsr_a, vsr_b); }
+:xxlxor vsr_d, vsr_a, vsr_b is vle=0 & op=60 & xo8=154 & vsr_d & vsr_a & vsr_b { vsr_d = vmx_vxor(vsr_a, vsr_b); }
+:xxspltw vsr_d, vsr_b, uim is vle=0 & op=60 & xo9_vsx=164 & ra_hi=0 & vsr_d & vsr_b & uim { vsr_d = vsx_xxspltw(vsr_b, uim); }
+:xxpermdi vsr_d, vsr_a, vsr_b, dm is vle=0 & op=60 & xo10_bit=0 & xo5_3=10 & dm & vsr_d & vsr_a & vsr_b { vsr_d = vsx_xxpermdi(vsr_a, vsr_b, dm); }
 
 # Branches
 b_rel: tgt is li24 [ tgt = inst_start + (li24 * 4); ] { export tgt; }

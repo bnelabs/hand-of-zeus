@@ -189,7 +189,18 @@ fn lift_blocks_internal(
                 if let Some(it_cond) = it_queue.pop_front() {
                     let mut it_cmp = last_cmp.clone();
                     let mut inner = Vec::new();
-                    lift_instruction(architecture, insn, &mut it_cmp, frame, &mut inner);
+                    let mut effective_insn = insn.clone();
+                    let stripped = effective_insn.mnemonic.trim_end_matches(".w").to_owned();
+                    if let Some((base, _)) = ext::parse_arm_cond_suffix(&stripped) {
+                        effective_insn.mnemonic = base.to_string();
+                    }
+                    lift_instruction(
+                        architecture,
+                        &effective_insn,
+                        &mut it_cmp,
+                        frame,
+                        &mut inner,
+                    );
                     let mut seq = 48u64;
                     ext::emit_thumb_predicated(insn.address, it_cond, inner, &mut seq, &mut lifted);
                     frame = frame.after(architecture, insn);
@@ -873,6 +884,29 @@ fn parse_lsl_shift(tokens: &[&str]) -> Option<u32> {
     None
 }
 
+fn is_arm_shift_token(tok: &str) -> bool {
+    let lower = tok.trim().to_ascii_lowercase();
+    let head = lower
+        .split_once(char::is_whitespace)
+        .map_or(lower.as_str(), |(k, _)| k);
+    matches!(
+        head,
+        "lsl"
+            | "lsr"
+            | "asr"
+            | "ror"
+            | "rrx"
+            | "sxtb"
+            | "sxth"
+            | "sxtw"
+            | "sxtx"
+            | "uxtb"
+            | "uxth"
+            | "uxtw"
+            | "uxtx"
+    )
+}
+
 fn emit_address_calc(
     arch: Architecture,
     addr: u64,
@@ -985,7 +1019,11 @@ fn mem_expr_ir(
         if let [base_s, index, rest @ ..] = parts.as_slice() {
             let base_var = parse_atom(arch, base_s);
             let idx_var = parse_atom(arch, index);
-            let shifted_idx = if arch == Architecture::Arm64 && !rest.is_empty() {
+            let shifted_idx = if matches!(
+                arch,
+                Architecture::Arm64 | Architecture::Arm | Architecture::Thumb
+            ) && !rest.is_empty()
+            {
                 let modifier = rest.join(" ").to_ascii_lowercase();
                 if let Some(modified) =
                     arm64_flags::modified(idx_var.clone(), w, Some(&modifier), addr, seq, out)
@@ -1627,8 +1665,8 @@ fn lift_instruction(
                 note: None,
             });
         }
-        "cmp" | "cmn" | "subs" | "fcmp" | "fcmpe" | "ucomiss" | "ucomisd" | "comiss" | "comisd"
-        | "ccmp" | "ccmn"
+        "cmp" | "cmn" | "fcmp" | "fcmpe" | "ucomiss" | "ucomisd" | "comiss" | "comisd" | "ccmp"
+        | "ccmn"
             if ops.len() >= 2 =>
         {
             if matches!(
@@ -1647,19 +1685,7 @@ fn lift_instruction(
                 let r = parse_fp_atom(arch, ops[1], fp_bytes);
                 *last_cmp = Some(CmpState::fp(l, r));
             } else {
-                let (l, r) = if mnem == "subs" && ops.len() >= 3 {
-                    let dst = parse_atom(arch, ops[0]);
-                    let a = parse_atom(arch, ops[1]);
-                    let b = parse_atom(arch, ops[2]);
-                    out.push(ZirInsn {
-                        address: addr,
-                        op: Op::Sub,
-                        output: Some(dst.clone()),
-                        inputs: vec![a, b],
-                        note: None,
-                    });
-                    (dst, VarNode::constant(0, w))
-                } else if matches!(mnem, "cmn" | "ccmn") {
+                let (l, r) = if matches!(mnem, "cmn" | "ccmn") {
                     let neg = next_temp(addr, &mut seq, w);
                     out.push(ZirInsn {
                         address: addr,
@@ -2210,6 +2236,59 @@ fn lift_instruction(
                 inputs: vec![masked, VarNode::constant((imm & 0xffff) << shift, w)],
                 note: None,
             });
+        }
+        "bx" | "bxj" => {
+            if ops
+                .first()
+                .is_some_and(|op| op.trim().eq_ignore_ascii_case("lr"))
+            {
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Return,
+                    output: None,
+                    inputs: vec![return_reg(arch)],
+                    note: None,
+                });
+            } else {
+                let target_var = ops
+                    .first()
+                    .map(|op| {
+                        eval_operand(arch, addr, &mut seq, op, insn.data_target, w, frame, out)
+                    })
+                    .unwrap_or_else(|| VarNode::reg("target", w));
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::BranchInd,
+                    output: None,
+                    inputs: vec![target_var],
+                    note: Some(insn.operands.clone()),
+                });
+            }
+        }
+        "blx" => {
+            if let Some(target) = insn.target {
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Call,
+                    output: Some(return_reg(arch)),
+                    inputs: vec![VarNode::constant(target, w)],
+                    note: None,
+                });
+            } else {
+                let target_var = ops
+                    .first()
+                    .map(|op| {
+                        eval_operand(arch, addr, &mut seq, op, insn.data_target, w, frame, out)
+                    })
+                    .unwrap_or_else(|| VarNode::reg("target", w));
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CallInd,
+                    output: Some(return_reg(arch)),
+                    inputs: vec![target_var],
+                    note: Some(insn.operands.clone()),
+                });
+            }
         }
         "lea" if ops.len() >= 2 => {
             let dst = parse_atom(arch, ops[0]);
@@ -2874,6 +2953,61 @@ fn lift_instruction(
                 });
             }
         }
+        "smull" | "umull"
+            if matches!(arch, Architecture::Arm | Architecture::Thumb) && ops.len() >= 4 =>
+        {
+            let rdlo = parse_atom(arch, ops[0]);
+            let rdhi = parse_atom(arch, ops[1]);
+            let rn = parse_atom(arch, ops[2]);
+            let rm = parse_atom(arch, ops[3]);
+            let ext_op = if mnem == "smull" { Op::SExt } else { Op::ZExt };
+            let rn64 = next_temp(addr, &mut seq, 8);
+            let rm64 = next_temp(addr, &mut seq, 8);
+            let prod64 = next_temp(addr, &mut seq, 8);
+            let hi64 = next_temp(addr, &mut seq, 8);
+            out.push(ZirInsn {
+                address: addr,
+                op: ext_op,
+                output: Some(rn64.clone()),
+                inputs: vec![rn],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: ext_op,
+                output: Some(rm64.clone()),
+                inputs: vec![rm],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Mul,
+                output: Some(prod64.clone()),
+                inputs: vec![rn64, rm64],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Trunc,
+                output: Some(rdlo),
+                inputs: vec![prod64.clone()],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::LShr,
+                output: Some(hi64.clone()),
+                inputs: vec![prod64, VarNode::constant(32, 8)],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Trunc,
+                output: Some(rdhi),
+                inputs: vec![hi64],
+                note: None,
+            });
+        }
         "smull" | "umull" if ops.len() >= 3 => {
             let dst = parse_atom(arch, ops[0]);
             out.push(ZirInsn {
@@ -2998,16 +3132,20 @@ fn lift_instruction(
                 *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
             }
         }
-        "bic" | "bics" | "orn" | "eon" if ops.len() >= 2 => {
+        "bic" | "bics" | "orn" | "orns" | "eon" if ops.len() >= 2 => {
             let dst = parse_atom(arch, ops[0]);
             let (lhs, mut rhs) = if ops.len() >= 3 {
                 (parse_atom(arch, ops[1]), parse_atom(arch, ops[2]))
             } else {
                 (dst.clone(), parse_atom(arch, ops[1]))
             };
-            if arch == Architecture::Arm64 {
+            if matches!(
+                arch,
+                Architecture::Arm64 | Architecture::Arm | Architecture::Thumb
+            ) {
+                let modifier = ops.get(3).map(|s| s.to_ascii_lowercase());
                 let Some(modified) =
-                    arm64_flags::modified(rhs, dst.size, ops.get(3).copied(), addr, &mut seq, out)
+                    arm64_flags::modified(rhs, dst.size, modifier.as_deref(), addr, &mut seq, out)
                 else {
                     out.push(unimplemented(insn));
                     return;
@@ -3023,7 +3161,7 @@ fn lift_instruction(
                 note: None,
             });
             let op = match mnem {
-                "orn" => Op::Or,
+                "orn" | "orns" => Op::Or,
                 "eon" => Op::Xor,
                 _ => Op::And,
             };
@@ -3034,7 +3172,7 @@ fn lift_instruction(
                 inputs: vec![lhs, inv],
                 note: None,
             });
-            if mnem == "bics" {
+            if matches!(mnem, "bics" | "orns") {
                 *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
             }
         }
@@ -3087,19 +3225,19 @@ fn lift_instruction(
             arm64_flags::lift_shift(mnem, &ops, addr, &mut seq, out);
         }
         "add" | "adds" | "addi" | "addiu" | "addu" | "daddiu" | "daddu" | "addw" | "addiw"
-        | "c.addi" | "c.add" | "sub" | "subu" | "dsubu" | "subw" | "c.sub" | "mul" | "muls"
-        | "imul" | "sdiv" | "udiv" | "rem" | "remu" | "and" | "ands" | "andi" | "c.and"
-        | "c.andi" | "or" | "orr" | "orrs" | "ori" | "c.or" | "xor" | "eor" | "eors" | "xori"
-        | "c.xor" | "xorps" | "xorpd" | "pxor" | "shl" | "lsl" | "lsls" | "sll" | "slli"
-        | "c.slli" | "shr" | "lsr" | "lsrs" | "srl" | "srli" | "c.srli" | "sar" | "asr"
-        | "asrs" | "sra" | "srai" | "c.srai" | "fadd" | "fsub" | "fmul" | "fdiv" | "addss"
-        | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd"
+        | "c.addi" | "c.add" | "sub" | "subs" | "subu" | "dsubu" | "subw" | "c.sub" | "mul"
+        | "muls" | "imul" | "sdiv" | "udiv" | "rem" | "remu" | "and" | "ands" | "andi"
+        | "c.and" | "c.andi" | "or" | "orr" | "orrs" | "ori" | "c.or" | "xor" | "eor" | "eors"
+        | "xori" | "c.xor" | "xorps" | "xorpd" | "pxor" | "shl" | "lsl" | "lsls" | "sll"
+        | "slli" | "c.slli" | "shr" | "lsr" | "lsrs" | "srl" | "srli" | "c.srli" | "sar"
+        | "asr" | "asrs" | "sra" | "srai" | "c.srai" | "fadd" | "fsub" | "fmul" | "fdiv"
+        | "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd"
             if ops.len() >= 2 =>
         {
             let op = match mnem {
                 "add" | "adds" | "addi" | "addiu" | "addu" | "daddiu" | "daddu" | "addw"
                 | "addiw" | "c.addi" | "c.add" => Op::Add,
-                "sub" | "subu" | "dsubu" | "subw" | "c.sub" => Op::Sub,
+                "sub" | "subs" | "subu" | "dsubu" | "subw" | "c.sub" => Op::Sub,
                 "mul" | "muls" | "imul" => Op::Mul,
                 "sdiv" => Op::SDiv,
                 "udiv" => Op::UDiv,
@@ -3158,11 +3296,35 @@ fn lift_instruction(
                 }
                 return;
             }
-            let (mut lhs, mut rhs) = if arch == Architecture::Arm64 && ops.len() >= 3 {
-                let lhs = parse_atom(arch, ops[1]);
-                let rhs = parse_atom(arch, ops[2]);
+            let (mut lhs, mut rhs) = if matches!(
+                arch,
+                Architecture::Arm64 | Architecture::Arm | Architecture::Thumb
+            ) && (ops.len() >= 4
+                || (ops.len() == 3 && !is_arm_shift_token(ops[2])))
+            {
+                let lhs = eval_operand(
+                    arch,
+                    addr,
+                    &mut seq,
+                    ops[1],
+                    insn.data_target,
+                    w,
+                    frame,
+                    out,
+                );
+                let rhs = eval_operand(
+                    arch,
+                    addr,
+                    &mut seq,
+                    ops[2],
+                    insn.data_target,
+                    w,
+                    frame,
+                    out,
+                );
+                let modifier = ops.get(3).map(|s| s.to_ascii_lowercase());
                 let Some(rhs) =
-                    arm64_flags::modified(rhs, dst.size, ops.get(3).copied(), addr, &mut seq, out)
+                    arm64_flags::modified(rhs, dst.size, modifier.as_deref(), addr, &mut seq, out)
                 else {
                     out.push(unimplemented(insn));
                     return;
@@ -3317,7 +3479,7 @@ fn lift_instruction(
                 && matches!(mnem, "add" | "sub" | "and" | "or" | "xor");
             if matches!(
                 mnem,
-                "adds" | "ands" | "orrs" | "eors" | "lsls" | "lsrs" | "asrs" | "muls"
+                "adds" | "subs" | "ands" | "orrs" | "eors" | "lsls" | "lsrs" | "asrs" | "muls"
             ) || x86_flag_update
             {
                 *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
@@ -3392,7 +3554,7 @@ fn lift_instruction(
             });
             *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
         }
-        "neg" | "negs" | "not" | "mvn" if !ops.is_empty() => {
+        "neg" | "negs" | "not" | "mvn" | "mvns" if !ops.is_empty() => {
             let dst = parse_atom(arch, ops[0]);
             let src = ops
                 .get(1)
@@ -3409,7 +3571,7 @@ fn lift_instruction(
                 inputs: vec![src],
                 note: None,
             });
-            if mnem == "negs" {
+            if matches!(mnem, "negs" | "mvns") {
                 *last_cmp = Some(CmpState::int(dst, VarNode::constant(0, w)));
             }
         }

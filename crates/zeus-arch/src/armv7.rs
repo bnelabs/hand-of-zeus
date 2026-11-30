@@ -13,6 +13,11 @@ pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Inst
     {
         return Some(extra);
     }
+    if arch == Architecture::Arm
+        && let Some(extra) = decode_arm_extra(bytes, address)
+    {
+        return Some(extra);
+    }
 
     let decoder = match arch {
         Architecture::Thumb => InstDecoder::default_thumb(),
@@ -179,11 +184,13 @@ fn extract_branch_target(
                 return address.checked_add_signed(byte_delta);
             }
             Operand::BranchThumbOffset(delta) => {
-                // Thumb branch displacement in halfwords relative to PC (address + 4)
+                // Thumb branch displacement in halfwords relative to PC (address + 4).
+                // For Thumb `BLX <label>`, target is Align(PC, 4) + imm.
                 let byte_delta = i64::from(delta) << 1;
-                let base = match arch {
-                    Architecture::Thumb => address.checked_add(4)?,
-                    Architecture::Arm => address.checked_add(8)?,
+                let base = match (arch, insn.opcode) {
+                    (Architecture::Thumb, Opcode::BLX) => address.checked_add(4)? & !3,
+                    (Architecture::Thumb, _) => address.checked_add(4)?,
+                    (Architecture::Arm, _) => address.checked_add(8)?,
                     _ => address,
                 };
                 return base.checked_add_signed(byte_delta);
@@ -280,16 +287,30 @@ fn classify_armv7_flow(
     operands: &str,
 ) -> Flow {
     let base = mnemonic.trim_end_matches(".w");
-    if (base == "bx" && operands == "lr")
-        || (base == "pop" && operands.trim_end_matches('}').ends_with("pc"))
+    let uncond = insn.condition == ConditionCode::AL;
+    if uncond
+        && ((base == "bx" && operands == "lr")
+            || (base == "pop" && operands.trim_end_matches('}').ends_with("pc")))
     {
         return Flow::Return;
     }
     match insn.opcode {
-        Opcode::BL | Opcode::BLX => Flow::Call,
-        Opcode::B if insn.condition == ConditionCode::AL => Flow::Jump,
+        Opcode::BL | Opcode::BLX => {
+            if uncond {
+                Flow::Call
+            } else {
+                Flow::Linear
+            }
+        }
+        Opcode::B if uncond => Flow::Jump,
         Opcode::B => Flow::Conditional,
-        Opcode::BX | Opcode::BXJ => Flow::Jump,
+        Opcode::BX | Opcode::BXJ => {
+            if uncond {
+                Flow::Jump
+            } else {
+                Flow::Linear
+            }
+        }
         Opcode::CBZ | Opcode::CBNZ => Flow::Conditional,
         _ => Flow::Linear,
     }
@@ -553,6 +574,113 @@ fn decode_thumb2_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
             delay_slots: 0,
             sleigh: None,
         });
+    }
+
+    // 32-bit Thumb-2 RBIT: 1111 1010 1001 Rm | 1111 Rd 1010 Rm
+    if (hw0 & 0xFFF0) == 0xFA90 && (hw1 & 0xF0F0) == 0xF0A0 {
+        let rm = thumb_reg_name(hw0 & 0xF);
+        let rd = thumb_reg_name((hw1 >> 8) & 0xF);
+        return Some(Instruction {
+            address,
+            size: 4,
+            mnemonic: "rbit".into(),
+            operands: format!("{rd}, {rm}"),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    // 32-bit Thumb-2 SDIV / UDIV: 1111 1011 10x1 Rn | 1111 Rd 1111 Rm
+    if matches!(hw0 & 0xFFF0, 0xFB90 | 0xFBB0) && (hw1 & 0xF0F0) == 0xF0F0 {
+        let is_udiv = (hw0 & 0x0020) != 0;
+        let rn = thumb_reg_name(hw0 & 0xF);
+        let rd = thumb_reg_name((hw1 >> 8) & 0xF);
+        let rm = thumb_reg_name(hw1 & 0xF);
+        return Some(Instruction {
+            address,
+            size: 4,
+            mnemonic: if is_udiv { "udiv" } else { "sdiv" }.into(),
+            operands: format!("{rd}, {rn}, {rm}"),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    None
+}
+
+fn decode_arm_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
+    let word = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+    let cond_bits = ((word >> 28) & 0xF) as u8;
+    if cond_bits == 0xF {
+        return None;
+    }
+    let cond = arm_cond_name(cond_bits);
+    let suf = if cond == "al" { "" } else { cond };
+    let make = |mnem: &str, operands: String| Instruction {
+        address,
+        size: 4,
+        mnemonic: format!("{mnem}{suf}"),
+        operands,
+        flow: Flow::Linear,
+        target: None,
+        data_target: None,
+        delay_slots: 0,
+        sleigh: None,
+    };
+
+    // RBIT / REV / REV16 / REVSH
+    match word & 0x0FFF_0FF0 {
+        0x06FF_0F30 => {
+            let rd = thumb_reg_name(((word >> 12) & 0xF) as u16);
+            let rm = thumb_reg_name((word & 0xF) as u16);
+            return Some(make("rbit", format!("{rd}, {rm}")));
+        }
+        0x06BF_0F30 => {
+            let rd = thumb_reg_name(((word >> 12) & 0xF) as u16);
+            let rm = thumb_reg_name((word & 0xF) as u16);
+            return Some(make("rev", format!("{rd}, {rm}")));
+        }
+        0x06BF_0FB0 => {
+            let rd = thumb_reg_name(((word >> 12) & 0xF) as u16);
+            let rm = thumb_reg_name((word & 0xF) as u16);
+            return Some(make("rev16", format!("{rd}, {rm}")));
+        }
+        0x06FF_0FB0 => {
+            let rd = thumb_reg_name(((word >> 12) & 0xF) as u16);
+            let rm = thumb_reg_name((word & 0xF) as u16);
+            return Some(make("revsh", format!("{rd}, {rm}")));
+        }
+        _ => {}
+    }
+
+    // MOVW / MOVT
+    if matches!(word & 0x0FF0_0000, 0x0300_0000 | 0x0340_0000) {
+        let is_t = (word & 0x0040_0000) != 0;
+        let rd = thumb_reg_name(((word >> 12) & 0xF) as u16);
+        let imm16 = (((word >> 16) & 0xF) << 12) | (word & 0xFFF);
+        return Some(make(
+            if is_t { "movt" } else { "movw" },
+            format!("{rd}, #0x{imm16:x}"),
+        ));
+    }
+
+    // SDIV / UDIV
+    if matches!(word & 0x0FF0_F0F0, 0x0710_F010 | 0x0730_F010) {
+        let is_u = (word & 0x0020_0000) != 0;
+        let rd = thumb_reg_name(((word >> 16) & 0xF) as u16);
+        let rm = thumb_reg_name(((word >> 8) & 0xF) as u16);
+        let rn = thumb_reg_name((word & 0xF) as u16);
+        return Some(make(
+            if is_u { "udiv" } else { "sdiv" },
+            format!("{rd}, {rn}, {rm}"),
+        ));
     }
 
     None

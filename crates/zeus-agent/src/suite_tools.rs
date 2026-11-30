@@ -2336,6 +2336,7 @@ pub(crate) fn run_sleigh_compile(args: SleighCompileArgs) -> ToolResult {
         }
     }
     let constructors: usize = engine.spec.tables.values().map(Vec::len).sum();
+    let (decision_nodes, decision_max_depth) = engine.decision_stats();
     let zir_ops: Vec<Value> = zir_insns
         .iter()
         .map(|z| {
@@ -2354,6 +2355,8 @@ pub(crate) fn run_sleigh_compile(args: SleighCompileArgs) -> ToolResult {
         "tokens": engine.spec.tokens.len(),
         "tables": engine.spec.tables.len(),
         "constructors": constructors,
+        "decision_nodes": decision_nodes,
+        "decision_max_depth": decision_max_depth,
         "pcode_ops": engine.spec.pcode_ops,
         "includes": includes,
         "cache_hit": cache_hit,

@@ -50,7 +50,7 @@ pub(crate) fn decode_body(
         .min(bytes.len() as u64) as usize;
     let (Some(bytes), Ok(mut decoder)) = (
         bytes.get(start_offset..end_offset),
-        Decoder::new(layout.architecture, layout.endian),
+        Decoder::new(layout.architecture_at(function.start), layout.endian),
     ) else {
         return (Vec::new(), coverage);
     };

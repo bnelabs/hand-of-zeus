@@ -84,6 +84,8 @@ pub(super) fn parse_arm_cond_suffix(mnem: &str) -> Option<(&str, &str)> {
             | "subs"
             | "mov"
             | "movs"
+            | "movw"
+            | "movt"
             | "and"
             | "ands"
             | "orr"
@@ -91,11 +93,55 @@ pub(super) fn parse_arm_cond_suffix(mnem: &str) -> Option<(&str, &str)> {
             | "eor"
             | "eors"
             | "lsl"
+            | "lsls"
             | "lsr"
+            | "lsrs"
             | "asr"
+            | "asrs"
             | "mvn"
+            | "mvns"
             | "rsb"
+            | "rsbs"
+            | "adc"
+            | "adcs"
+            | "sbc"
+            | "sbcs"
+            | "bic"
+            | "bics"
+            | "orn"
+            | "orns"
+            | "mul"
+            | "muls"
+            | "umull"
+            | "smull"
+            | "mla"
+            | "mls"
+            | "sdiv"
+            | "udiv"
+            | "clz"
+            | "rbit"
+            | "rev"
+            | "rev16"
+            | "uxtb"
+            | "uxth"
+            | "sxtb"
+            | "sxth"
             | "cmp"
+            | "cmn"
+            | "tst"
+            | "teq"
+            | "bx"
+            | "bxj"
+            | "bl"
+            | "blx"
+            | "ldr"
+            | "ldrb"
+            | "ldrh"
+            | "ldrsb"
+            | "ldrsh"
+            | "str"
+            | "strb"
+            | "strh"
     ) {
         Some((base, suf))
     } else {
@@ -276,6 +322,30 @@ pub(super) fn try_lift_arch_ext(
                     output: None,
                     inputs: vec![VarNode::constant(imm, 4)],
                     note: Some("pcodeop:arm_svc".into()),
+                });
+                return true;
+            }
+            "clz" if ops.len() >= 2 => {
+                let dst = parse_atom(arch, ops[0]);
+                let src = parse_atom(arch, ops[1]);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CallOther,
+                    output: Some(dst),
+                    inputs: vec![src],
+                    note: Some("pcodeop:lzcount".into()),
+                });
+                return true;
+            }
+            "rbit" | "rev" | "rev16" if ops.len() >= 2 => {
+                let dst = parse_atom(arch, ops[0]);
+                let src = parse_atom(arch, ops[1]);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::CallOther,
+                    output: Some(dst),
+                    inputs: vec![src],
+                    note: Some(format!("pcodeop:arm_{mnem}")),
                 });
                 return true;
             }
@@ -1138,58 +1208,218 @@ fn try_lift_riscv_ext(
             });
             return true;
         }
-        "vle8.v" | "vle16.v" | "vle32.v" | "vle64.v" if ops.len() >= 2 => {
+        "vle8.v" | "vle16.v" | "vle32.v" | "vle64.v" | "vlm.v" | "vl1re8.v" | "vl1re16.v"
+        | "vl1re32.v" | "vl1re64.v" | "vl2re8.v" | "vl2re16.v" | "vl2re32.v" | "vl2re64.v"
+        | "vl4re8.v" | "vl4re16.v" | "vl4re32.v" | "vl4re64.v" | "vl8re8.v" | "vl8re16.v"
+        | "vl8re32.v" | "vl8re64.v"
+            if ops.len() >= 2 =>
+        {
+            let masked = ops.last().is_some_and(|op| op.trim() == "v0.t");
             let dst = parse_atom(arch, ops[0]);
             let ptr = parse_rv_paren_addr(arch, addr, seq, ops[1], frame, out);
             let stem = mnem.trim_end_matches(".v");
+            let mut inputs = vec![ptr];
+            let note = if masked {
+                inputs.push(dst.clone());
+                inputs.push(VarNode::reg("v0", 64));
+                format!("pcodeop:rvv_{stem}_m")
+            } else {
+                format!("pcodeop:rvv_{stem}")
+            };
             out.push(ZirInsn {
                 address: addr,
                 op: Op::CallOther,
                 output: Some(dst),
-                inputs: vec![ptr],
-                note: Some(format!("pcodeop:rvv_{stem}")),
+                inputs,
+                note: Some(note),
             });
             return true;
         }
-        "vse8.v" | "vse16.v" | "vse32.v" | "vse64.v" if ops.len() >= 2 => {
+        "vse8.v" | "vse16.v" | "vse32.v" | "vse64.v" | "vsm.v" | "vs1r.v" | "vs2r.v" | "vs4r.v"
+        | "vs8r.v"
+            if ops.len() >= 2 =>
+        {
+            let masked = ops.last().is_some_and(|op| op.trim() == "v0.t");
             let vs = parse_atom(arch, ops[0]);
             let ptr = parse_rv_paren_addr(arch, addr, seq, ops[1], frame, out);
             let stem = mnem.trim_end_matches(".v");
+            let mut inputs = vec![vs, ptr];
+            let note = if masked {
+                inputs.push(VarNode::reg("v0", 64));
+                format!("pcodeop:rvv_{stem}_m")
+            } else {
+                format!("pcodeop:rvv_{stem}")
+            };
             out.push(ZirInsn {
                 address: addr,
                 op: Op::CallOther,
                 output: None,
-                inputs: vec![vs, ptr],
-                note: Some(format!("pcodeop:rvv_{stem}")),
+                inputs,
+                note: Some(note),
             });
             return true;
         }
-        "vadd.vv" | "vadd.vx" | "vadd.vi" | "vsub.vv" | "vsub.vx" | "vmul.vv" | "vmul.vx"
-        | "vxor.vv" | "vxor.vx" | "vxor.vi" | "vand.vv" | "vand.vx" | "vand.vi" | "vor.vv"
-        | "vor.vx" | "vor.vi" | "vredsum.vs"
+        "vlse8.v" | "vlse16.v" | "vlse32.v" | "vlse64.v" | "vluxei8.v" | "vluxei16.v"
+        | "vluxei32.v" | "vluxei64.v" | "vloxei8.v" | "vloxei16.v" | "vloxei32.v"
+        | "vloxei64.v"
             if ops.len() >= 3 =>
         {
+            let masked = ops.last().is_some_and(|op| op.trim() == "v0.t");
+            let dst = parse_atom(arch, ops[0]);
+            let ptr = parse_rv_paren_addr(arch, addr, seq, ops[1], frame, out);
+            let arg2 = parse_atom(arch, ops[2]);
+            let stem = mnem.trim_end_matches(".v");
+            let mut inputs = vec![ptr, arg2];
+            let note = if masked {
+                inputs.push(dst.clone());
+                inputs.push(VarNode::reg("v0", 64));
+                format!("pcodeop:rvv_{stem}_m")
+            } else {
+                format!("pcodeop:rvv_{stem}")
+            };
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(dst),
+                inputs,
+                note: Some(note),
+            });
+            return true;
+        }
+        "vsse8.v" | "vsse16.v" | "vsse32.v" | "vsse64.v" | "vsuxei8.v" | "vsuxei16.v"
+        | "vsuxei32.v" | "vsuxei64.v" | "vsoxei8.v" | "vsoxei16.v" | "vsoxei32.v"
+        | "vsoxei64.v"
+            if ops.len() >= 3 =>
+        {
+            let masked = ops.last().is_some_and(|op| op.trim() == "v0.t");
+            let vs = parse_atom(arch, ops[0]);
+            let ptr = parse_rv_paren_addr(arch, addr, seq, ops[1], frame, out);
+            let arg2 = parse_atom(arch, ops[2]);
+            let stem = mnem.trim_end_matches(".v");
+            let mut inputs = vec![vs, ptr, arg2];
+            let note = if masked {
+                inputs.push(VarNode::reg("v0", 64));
+                format!("pcodeop:rvv_{stem}_m")
+            } else {
+                format!("pcodeop:rvv_{stem}")
+            };
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: None,
+                inputs,
+                note: Some(note),
+            });
+            return true;
+        }
+        "vmv.v.v" | "vmv.v.x" | "vmv.v.i" | "vmv.x.s" | "vmv.s.x" | "vfmv.v.f" | "vfmv.f.s"
+        | "vfmv.s.f" | "vcpop.m" | "vfirst.m" | "viota.m" | "vzext.vf2" | "vsext.vf2"
+        | "vzext.vf4" | "vsext.vf4" | "vzext.vf8" | "vsext.vf8"
+            if ops.len() >= 2 =>
+        {
+            let masked = ops.last().is_some_and(|op| op.trim() == "v0.t");
+            let dst = parse_atom(arch, ops[0]);
+            let src = parse_atom(arch, ops[1]);
+            let mut inputs = vec![src];
+            let stem = mnem.replace('.', "_");
+            let note = if masked {
+                inputs.push(dst.clone());
+                inputs.push(VarNode::reg("v0", 64));
+                format!("pcodeop:rvv_{stem}_m")
+            } else {
+                format!("pcodeop:rvv_{stem}")
+            };
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(dst),
+                inputs,
+                note: Some(note),
+            });
+            return true;
+        }
+        "vid.v" if !ops.is_empty() => {
+            let masked = ops.last().is_some_and(|op| op.trim() == "v0.t");
+            let dst = parse_atom(arch, ops[0]);
+            let mut inputs = Vec::new();
+            let note = if masked {
+                inputs.push(dst.clone());
+                inputs.push(VarNode::reg("v0", 64));
+                "pcodeop:rvv_vid_v_m".to_string()
+            } else {
+                "pcodeop:rvv_vid_v".to_string()
+            };
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(dst),
+                inputs,
+                note: Some(note),
+            });
+            return true;
+        }
+        "vmerge.vvm" | "vmerge.vxm" | "vmerge.vim" if ops.len() >= 4 => {
+            let dst = parse_atom(arch, ops[0]);
+            let vs2 = parse_atom(arch, ops[1]);
+            let src1 = parse_atom(arch, ops[2]);
+            let mask = parse_atom(arch, ops[3]);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(dst),
+                inputs: vec![vs2, src1, mask],
+                note: Some(format!("pcodeop:rvv_{}", mnem.replace('.', "_"))),
+            });
+            return true;
+        }
+        "vmacc.vv" | "vmacc.vx" | "vnmsac.vv" | "vnmsac.vx" | "vmadd.vv" | "vmadd.vx"
+        | "vnmsub.vv" | "vnmsub.vx" | "vwmaccu.vv" | "vwmaccu.vx" | "vwmacc.vv" | "vwmacc.vx"
+        | "vwmaccsu.vv" | "vfmacc.vv" | "vfmacc.vf" | "vfnmsac.vv" | "vfnmsac.vf" | "vfmadd.vv"
+        | "vfmadd.vf" | "vfnmsub.vv" | "vfnmsub.vf"
+            if ops.len() >= 3 =>
+        {
+            let masked = ops.last().is_some_and(|op| op.trim() == "v0.t");
+            let dst = parse_atom(arch, ops[0]);
+            let s1 = parse_atom(arch, ops[1]);
+            let s2 = parse_atom(arch, ops[2]);
+            let mut inputs = vec![dst.clone(), s1, s2];
+            let stem = mnem.replace('.', "_");
+            let note = if masked {
+                inputs.push(dst.clone());
+                inputs.push(VarNode::reg("v0", 64));
+                format!("pcodeop:rvv_{stem}_m")
+            } else {
+                format!("pcodeop:rvv_{stem}")
+            };
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(dst),
+                inputs,
+                note: Some(note),
+            });
+            return true;
+        }
+        m if (m.starts_with('v') && ops.len() >= 3) => {
+            let masked = ops.last().is_some_and(|op| op.trim() == "v0.t");
             let dst = parse_atom(arch, ops[0]);
             let vs2 = parse_atom(arch, ops[1]);
             let src2 = parse_atom(arch, ops[2]);
+            let mut inputs = vec![vs2, src2];
+            let stem = mnem.replace('.', "_");
+            let note = if masked {
+                inputs.push(dst.clone());
+                inputs.push(VarNode::reg("v0", 64));
+                format!("pcodeop:rvv_{stem}_m")
+            } else {
+                format!("pcodeop:rvv_{stem}")
+            };
             out.push(ZirInsn {
                 address: addr,
                 op: Op::CallOther,
                 output: Some(dst),
-                inputs: vec![vs2, src2],
-                note: Some(format!("pcodeop:rvv_{}", mnem.replace('.', "_"))),
-            });
-            return true;
-        }
-        "vmv.v.v" | "vmv.v.x" | "vmv.v.i" | "vmv.x.s" | "vmv.s.x" if ops.len() >= 2 => {
-            let dst = parse_atom(arch, ops[0]);
-            let src = parse_atom(arch, ops[1]);
-            out.push(ZirInsn {
-                address: addr,
-                op: Op::CallOther,
-                output: Some(dst),
-                inputs: vec![src],
-                note: Some(format!("pcodeop:rvv_{}", mnem.replace('.', "_"))),
+                inputs,
+                note: Some(note),
             });
             return true;
         }

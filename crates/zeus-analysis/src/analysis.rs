@@ -124,6 +124,42 @@ pub struct Analysis {
     embedded_debug: Arc<OnceLock<Option<EmbeddedDwarf>>>,
 }
 
+fn decode_section_with_layout(
+    layout: &Layout,
+    sec_bytes: &[u8],
+    base_addr: u64,
+    cap: usize,
+    out: &mut Vec<Instruction>,
+) -> bool {
+    if !layout.mode_spans.is_empty() {
+        let sec_end = base_addr.saturating_add(sec_bytes.len() as u64);
+        let mut ok = true;
+        let mut matched_span = false;
+        for span in &layout.mode_spans {
+            if span.end <= base_addr || span.start >= sec_end {
+                continue;
+            }
+            let s = span.start.max(base_addr);
+            let e = span.end.min(sec_end);
+            let lo = (s - base_addr) as usize;
+            let hi = (e - base_addr) as usize;
+            if hi > lo
+                && let Ok(mut span_dec) = Decoder::new(span.architecture, layout.endian)
+            {
+                matched_span = true;
+                ok &= span_dec.section(&sec_bytes[lo..hi], s, cap, out);
+            }
+        }
+        if matched_span {
+            return ok;
+        }
+    }
+    let Ok(mut dec) = Decoder::new(layout.architecture_at(base_addr), layout.endian) else {
+        return false;
+    };
+    dec.section(sec_bytes, base_addr, cap, out)
+}
+
 impl Analysis {
     pub fn read(path: &Path) -> Result<Arc<[u8]>, String> {
         zeus_core::read_bounded_file(path)
@@ -244,7 +280,8 @@ impl Analysis {
                                 }
                                 complete
                             } else {
-                                let ok = dec.section(
+                                let ok = decode_section_with_layout(
+                                    &layout,
                                     sec_bytes,
                                     section.address,
                                     per_section_cap,
@@ -896,9 +933,6 @@ impl Analysis {
         let Some(payload) = self.bytes.get(self.layout.slice.clone()) else {
             return;
         };
-        let Ok(mut decoder) = Decoder::new(self.layout.architecture, self.layout.endian) else {
-            return;
-        };
         let exec_sections: Vec<_> = self
             .layout
             .sections
@@ -924,7 +958,8 @@ impl Analysis {
                 continue;
             }
             let sec_bytes = section.bytes(payload);
-            let fixed_step = match self.layout.architecture {
+            let sec_base_arch = self.layout.architecture_at(section.address);
+            let fixed_step = match sec_base_arch {
                 Architecture::Arm64
                 | Architecture::Arm
                 | Architecture::RiscV32
@@ -941,7 +976,10 @@ impl Analysis {
                 _ => None,
             };
 
-            if sec_bytes.len() > 65_536 {
+            if sec_bytes.len() > 65_536 && self.layout.mode_spans.is_empty() {
+                let Ok(mut decoder) = Decoder::new(sec_base_arch, self.layout.endian) else {
+                    continue;
+                };
                 let mut sec_ranges: Vec<Range<usize>> = overlapping
                     .iter()
                     .filter_map(|r| {
@@ -1054,7 +1092,13 @@ impl Analysis {
                 .clamp(4_096, MAX_INSTRUCTIONS)
                 .max(existing_end.saturating_sub(existing_start));
             let mut local = Vec::new();
-            let complete = decoder.section(sec_bytes, section.address, cap, &mut local);
+            let complete = decode_section_with_layout(
+                &self.layout,
+                sec_bytes,
+                section.address,
+                cap,
+                &mut local,
+            );
             let covered_end = if complete {
                 section.address + section.backed_size() as u64
             } else {
@@ -1073,7 +1117,13 @@ impl Analysis {
                     && let Some(tail) = sec_bytes.get(local_off..)
                 {
                     let mut extra = Vec::new();
-                    let _ = decoder.section(tail, patch_addr, 4_096, &mut extra);
+                    let _ = decode_section_with_layout(
+                        &self.layout,
+                        tail,
+                        patch_addr,
+                        4_096,
+                        &mut extra,
+                    );
                     let extra_end = extra
                         .last()
                         .map(|ins| ins.address.saturating_add(u64::from(ins.size)))
@@ -1145,7 +1195,8 @@ impl Analysis {
         let Some(payload) = self.bytes.get(self.layout.slice.clone()) else {
             return false;
         };
-        let Ok(mut decoder) = Decoder::new(self.layout.architecture, self.layout.endian) else {
+        let arch_at = self.layout.architecture_at(address);
+        let Ok(mut decoder) = Decoder::new(arch_at, self.layout.endian) else {
             return false;
         };
         let local = (address - section.address) as usize;
@@ -1220,7 +1271,8 @@ impl Analysis {
         let Some(payload) = self.bytes.get(self.layout.slice.clone()) else {
             return false;
         };
-        let Ok(mut decoder) = Decoder::new(self.layout.architecture, self.layout.endian) else {
+        let arch_at = self.layout.architecture_at(address);
+        let Ok(mut decoder) = Decoder::new(arch_at, self.layout.endian) else {
             return false;
         };
         let local = (address - section.address) as usize;

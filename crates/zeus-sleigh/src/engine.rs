@@ -1,10 +1,12 @@
 use crate::ast::*;
+use crate::decision::{TableDecisionTree, extract_field, read_token_word};
 use std::collections::BTreeMap;
 use zeus_core::arch::Endian;
 
 pub struct SleighEngine {
     pub spec: SleighSpec,
     sorted_tables: BTreeMap<String, Vec<ConstructorDef>>,
+    decision_trees: BTreeMap<String, TableDecisionTree>,
 }
 
 struct MatchEnv<'a> {
@@ -40,6 +42,7 @@ struct EmitCtx {
 impl SleighEngine {
     pub fn from_spec(spec: SleighSpec) -> Self {
         let mut sorted_tables = BTreeMap::new();
+        let mut decision_trees = BTreeMap::new();
         for (name, ctors) in &spec.tables {
             let mut list = ctors.clone();
             list.sort_by(|a, b| {
@@ -47,12 +50,46 @@ impl SleighEngine {
                     .cmp(&a.specificity)
                     .then_with(|| a.ordinal.cmp(&b.ordinal))
             });
+            decision_trees.insert(name.clone(), TableDecisionTree::build(&list, &spec));
             sorted_tables.insert(name.clone(), list);
         }
         Self {
             spec,
             sorted_tables,
+            decision_trees,
         }
+    }
+
+    pub fn decision_stats(&self) -> (usize, usize) {
+        let nodes: usize = self
+            .decision_trees
+            .values()
+            .map(TableDecisionTree::node_count)
+            .sum();
+        let depth = self
+            .decision_trees
+            .values()
+            .map(|t| t.max_depth)
+            .max()
+            .unwrap_or(0);
+        (nodes, depth)
+    }
+
+    pub fn match_table_linear_for_test(
+        &self,
+        bytes: &[u8],
+        initial_context: u32,
+    ) -> Option<(String, u8)> {
+        let ctors = self.sorted_tables.get("instruction")?;
+        for ctor in ctors {
+            if let Some(env) =
+                self.match_pattern(&ctor.pattern, ctor, bytes, 0, None, initial_context, 0)
+            {
+                let (m, _) = self.format_display(&env, 0, env.byte_len as u64);
+                return Some((m, env.byte_len as u8));
+            }
+        }
+        None
     }
 
     pub fn decode(
@@ -109,6 +146,13 @@ impl SleighEngine {
         } else {
             inst_next
         };
+        self.resolve_inst_next2_symbols(
+            &mut matched,
+            address,
+            inst_next,
+            inst_next2,
+            initial_context,
+        );
 
         let (mnemonic, operands) = self.format_display(&matched, address, inst_next);
         let mut ctx = EmitCtx {
@@ -180,21 +224,28 @@ impl SleighEngine {
             return None;
         }
         let ctors = self.sorted_tables.get(table)?;
-        for ctor in ctors {
-            if let Some(mut env) = self.match_pattern(
-                &ctor.pattern,
-                ctor,
-                bytes,
-                offset,
-                endian_override,
-                context,
-                depth,
-            ) {
+        let tree = self.decision_trees.get(table)?;
+        tree.find_first_match(
+            bytes,
+            offset,
+            self.spec.endian,
+            endian_override,
+            context,
+            |ctor_idx| {
+                let ctor = &ctors[ctor_idx];
+                let mut env = self.match_pattern(
+                    &ctor.pattern,
+                    ctor,
+                    bytes,
+                    offset,
+                    endian_override,
+                    context,
+                    depth,
+                )?;
                 env.context_out = self.apply_context_actions(&ctor.context_actions, &env, context);
-                return Some(env);
-            }
-        }
-        None
+                Some(env)
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -327,6 +378,30 @@ impl SleighEngine {
                 a.context_out = b.context_out;
                 Some(a)
             }
+            PatternExpr::EllipsisRight(inner) => {
+                self.match_pattern(inner, ctor, bytes, offset, endian_override, context, depth)
+            }
+            PatternExpr::EllipsisLeft(inner) => {
+                let step = usize::from(self.spec.alignment.max(1));
+                let avail = bytes.len().saturating_sub(offset).min(16);
+                let mut shift = 0usize;
+                while shift < avail {
+                    if let Some(mut env) = self.match_pattern(
+                        inner,
+                        ctor,
+                        bytes,
+                        offset + shift,
+                        endian_override,
+                        context,
+                        depth,
+                    ) {
+                        env.byte_len += shift;
+                        return Some(env);
+                    }
+                    shift += step;
+                }
+                None
+            }
         }
     }
 
@@ -337,9 +412,27 @@ impl SleighEngine {
         inst_next: u64,
         initial_context: u32,
     ) {
+        self.resolve_inst_next2_symbols(env, inst_start, inst_next, inst_next, initial_context);
+    }
+
+    fn resolve_inst_next2_symbols(
+        &self,
+        env: &mut MatchEnv<'_>,
+        inst_start: u64,
+        inst_next: u64,
+        inst_next2: u64,
+        initial_context: u32,
+    ) {
         for sub in env.subtables.values_mut() {
-            self.resolve_computed_symbols(sub, inst_start, inst_next, initial_context);
+            self.resolve_inst_next2_symbols(
+                sub,
+                inst_start,
+                inst_next,
+                inst_next2,
+                initial_context,
+            );
         }
+        env.global_context_sets.clear();
         for action in &env.ctor.context_actions {
             match action {
                 ContextAction::Assign { field, expr } => {
@@ -350,6 +443,7 @@ impl SleighEngine {
                         initial_context,
                         inst_start,
                         inst_next,
+                        inst_next2,
                     ) {
                         if let Some(def) = self.spec.context_fields.get(field) {
                             let width = def.bit_len();
@@ -369,6 +463,7 @@ impl SleighEngine {
                     let target_addr = match addr_sym.as_str() {
                         "inst_start" => Some(inst_start),
                         "inst_next" => Some(inst_next),
+                        "inst_next2" => Some(inst_next2),
                         other => {
                             lookup_ctx_sym(other, env, &self.spec.context_fields, env.context_out)
                                 .map(|v| v as u64)
@@ -403,7 +498,7 @@ impl SleighEngine {
             if let ContextAction::Assign { field, expr } = action
                 && let Some(def) = self.spec.context_fields.get(field)
                 && let Some(val) =
-                    eval_ctx_expr(expr, env, &self.spec.context_fields, initial_ctx, 0, 0)
+                    eval_ctx_expr(expr, env, &self.spec.context_fields, initial_ctx, 0, 0, 0)
             {
                 let width = def.bit_len();
                 let mask = if width >= 32 {
@@ -1044,6 +1139,35 @@ impl SleighEngine {
                 ctx.ops.push(op);
                 Ok(out)
             }
+            PcodeExpr::Subpiece {
+                expr,
+                byte_offset,
+                size,
+            } => {
+                let target_size = size.or(size_hint).unwrap_or(self.spec.pointer_bytes).max(1);
+                let inner = self.eval_expr(expr, None, env, sub_exports, sub_mem_exports, ctx)?;
+                let bit_offset = byte_offset.saturating_mul(8);
+                let bit_len = target_size.saturating_mul(8);
+                if inner.space == SleighSpace::Constant {
+                    let shifted = if bit_offset >= 64 {
+                        0
+                    } else {
+                        inner.offset >> bit_offset
+                    };
+                    return Ok(SleighVar::constant(
+                        shifted & width_mask(target_size),
+                        target_size,
+                    ));
+                }
+                let out = alloc_temp(ctx, target_size);
+                ctx.ops.push(SleighPcodeOp::ExtractBits {
+                    output: out.clone(),
+                    input: inner,
+                    bit_offset,
+                    bit_len,
+                });
+                Ok(out)
+            }
             PcodeExpr::Load {
                 space: _,
                 size,
@@ -1479,10 +1603,20 @@ impl SleighEngine {
             }
             "trunc" => {
                 let v = vals.into_iter().next().ok_or("trunc requires 1 argument")?;
-                let out = alloc_temp(ctx, self.spec.pointer_bytes);
+                let out = alloc_temp(ctx, size_hint.unwrap_or(self.spec.pointer_bytes));
                 ctx.ops.push(SleighPcodeOp::FloatToInt {
                     output: out.clone(),
                     input: v,
+                });
+                Ok(out)
+            }
+            "lzcount" | "popcount" | "abs" | "sqrt" | "ceil" | "floor" | "round" | "nan"
+            | "float2float" => {
+                let out = alloc_temp(ctx, size_hint.unwrap_or(self.spec.pointer_bytes));
+                ctx.ops.push(SleighPcodeOp::UserOp {
+                    name: name.to_string(),
+                    output: Some(out.clone()),
+                    inputs: vals,
                 });
                 Ok(out)
             }
@@ -1568,38 +1702,6 @@ fn width_mask(bytes: u16) -> u64 {
     }
 }
 
-fn read_token_word(bytes: &[u8], endian: Endian) -> Option<u64> {
-    if bytes.is_empty() || bytes.len() > 8 {
-        return None;
-    }
-    let mut buf = [0u8; 8];
-    match endian {
-        Endian::Little => {
-            buf[..bytes.len()].copy_from_slice(bytes);
-            Some(u64::from_le_bytes(buf))
-        }
-        Endian::Big => {
-            buf[8 - bytes.len()..].copy_from_slice(bytes);
-            Some(u64::from_be_bytes(buf))
-        }
-    }
-}
-
-fn extract_field(word: u64, field: &FieldDef) -> i64 {
-    let len = field.bit_len();
-    let raw = if len >= 64 {
-        word
-    } else {
-        (word >> field.bit_start) & ((1u64 << len) - 1)
-    };
-    if field.signed && len > 0 && len < 64 {
-        let shift = 64 - len;
-        ((raw << shift) as i64) >> shift
-    } else {
-        raw as i64
-    }
-}
-
 fn cmp_i64(lhs: i64, op: CmpOp, rhs: i64) -> bool {
     match op {
         CmpOp::Eq => lhs == rhs,
@@ -1657,16 +1759,26 @@ fn eval_ctx_expr(
     context: u32,
     inst_start: u64,
     inst_next: u64,
+    inst_next2: u64,
 ) -> Option<i64> {
     match expr {
         ContextExpr::Const(v) => Some(*v),
         ContextExpr::Sym(s) => match s.as_str() {
             "inst_start" => Some(inst_start as i64),
             "inst_next" => Some(inst_next as i64),
+            "inst_next2" => Some(inst_next2 as i64),
             _ => lookup_ctx_sym(s, env, context_fields, context),
         },
         ContextExpr::Unary(op, inner) => {
-            let v = eval_ctx_expr(inner, env, context_fields, context, inst_start, inst_next)?;
+            let v = eval_ctx_expr(
+                inner,
+                env,
+                context_fields,
+                context,
+                inst_start,
+                inst_next,
+                inst_next2,
+            )?;
             Some(match op {
                 UnaryOp::Neg => -v,
                 UnaryOp::Not => !v,
@@ -1674,8 +1786,24 @@ fn eval_ctx_expr(
             })
         }
         ContextExpr::Binary(op, l, r) => {
-            let lv = eval_ctx_expr(l, env, context_fields, context, inst_start, inst_next)?;
-            let rv = eval_ctx_expr(r, env, context_fields, context, inst_start, inst_next)?;
+            let lv = eval_ctx_expr(
+                l,
+                env,
+                context_fields,
+                context,
+                inst_start,
+                inst_next,
+                inst_next2,
+            )?;
+            let rv = eval_ctx_expr(
+                r,
+                env,
+                context_fields,
+                context,
+                inst_start,
+                inst_next,
+                inst_next2,
+            )?;
             Some(match op {
                 BinOp::Add => lv.wrapping_add(rv),
                 BinOp::Sub => lv.wrapping_sub(rv),

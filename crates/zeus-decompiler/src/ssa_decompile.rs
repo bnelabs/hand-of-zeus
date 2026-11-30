@@ -140,7 +140,7 @@ pub fn decompile_ssa_with_pipeline(
         .ok_or("Select a recognized function.")?;
     let exception_sites = analysis.exception_sites(function);
     let graph = Graph::for_pseudocode(analysis, function).map_err(str::to_owned)?;
-    let arch = analysis.layout.architecture;
+    let arch = analysis.layout.architecture_at(function.start);
 
     let raw_blocks = graph.native_blocks(&analysis.instructions);
 
@@ -4382,7 +4382,10 @@ impl<'a> Emitter<'a> {
                 let cand_comment = insn
                     .note
                     .as_deref()
-                    .and_then(|n| n.strip_prefix("wasm_call_indirect:"))
+                    .and_then(|n| {
+                        n.strip_prefix("wasm_call_indirect:")
+                            .or_else(|| n.strip_prefix("wasm_return_call_indirect:"))
+                    })
                     .and_then(|rest| {
                         let mut parts = rest.split(':');
                         let tbl = parts.next()?.parse::<u32>().ok()?;
@@ -4480,9 +4483,33 @@ impl<'a> Emitter<'a> {
                         LineKind::Control,
                     ));
                 }
+                if raw_name == "wasm_throw" || raw_name == "wasm_throw_ref" {
+                    let args: Vec<String> = (0..insn.inputs.len())
+                        .map(|slot| strip_outer_parens(&arg(slot)).to_owned())
+                        .collect();
+                    return Some((
+                        format!("__builtin_{raw_name}({});", args.join(", ")),
+                        LineKind::Control,
+                    ));
+                }
+                let mapped_name_owned: String;
                 let mapped_name = match raw_name {
                     "wasm_memory_copy" => "memcpy",
                     "wasm_memory_fill" => "memset",
+                    other
+                        if other.starts_with("wasm_v128_")
+                            || other.starts_with("wasm_i8x16_")
+                            || other.starts_with("wasm_i16x8_")
+                            || other.starts_with("wasm_i32x4_")
+                            || other.starts_with("wasm_i64x2_")
+                            || other.starts_with("wasm_f32x4_")
+                            || other.starts_with("wasm_f64x2_")
+                            || other == "wasm_mem_load"
+                            || other == "wasm_mem_store" =>
+                    {
+                        mapped_name_owned = other.strip_prefix("wasm_").unwrap_or(other).to_owned();
+                        mapped_name_owned.as_str()
+                    }
                     other => other,
                 };
                 let args: Vec<String> = (0..insn.inputs.len())

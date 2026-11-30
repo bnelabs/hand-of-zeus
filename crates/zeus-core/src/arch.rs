@@ -511,6 +511,14 @@ pub struct Layout {
     pub raw: Option<RawOptions>,
     pub banks: Vec<MemoryBank>,
     pub wasm: Option<Box<WasmModuleInfo>>,
+    pub mode_spans: Vec<ModeSpan>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModeSpan {
+    pub start: u64,
+    pub end: u64,
+    pub architecture: Architecture,
 }
 
 impl Layout {
@@ -560,7 +568,23 @@ impl Layout {
             raw: None,
             banks: Vec::new(),
             wasm: None,
+            mode_spans: Vec::new(),
         }
+    }
+
+    pub fn architecture_at(&self, address: u64) -> Architecture {
+        if let Ok(idx) = self.mode_spans.binary_search_by(|span| {
+            if address < span.start {
+                std::cmp::Ordering::Greater
+            } else if address >= span.end {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }) {
+            return self.mode_spans[idx].architecture;
+        }
+        self.architecture
     }
 
     pub fn section(&self, address: u64) -> Option<&Section> {

@@ -150,18 +150,51 @@ fn decode_riscv_extra(word: u32, address: u64) -> Option<Instruction> {
             let vm = (word >> 25) & 1;
             let mask_suffix = if vm == 0 { ", v0.t" } else { "" };
             let simm5 = ((rs1 as i32) << 27) >> 27;
+            let uimm5 = rs1;
             match funct3 {
                 // OPIVV
                 0 => {
+                    if funct6 == 0x17 {
+                        if vm == 1 && rs1 == 0 {
+                            return Some(make("vmv.v.v", format!("v{rd}, v{rs2}"), Flow::Linear));
+                        }
+                        if vm == 0 {
+                            return Some(make(
+                                "vmerge.vvm",
+                                format!("v{rd}, v{rs2}, v{rs1}, v0"),
+                                Flow::Linear,
+                            ));
+                        }
+                        return None;
+                    }
                     let m = match funct6 {
                         0x00 => "vadd.vv",
                         0x02 => "vsub.vv",
+                        0x04 => "vminu.vv",
+                        0x05 => "vmin.vv",
+                        0x06 => "vmaxu.vv",
+                        0x07 => "vmax.vv",
                         0x09 => "vand.vv",
                         0x0A => "vor.vv",
                         0x0B => "vxor.vv",
-                        0x17 if rs1 == 0 => {
-                            return Some(make("vmv.v.v", format!("v{rd}, v{rs2}"), Flow::Linear));
-                        }
+                        0x0C => "vrgather.vv",
+                        0x18 => "vmseq.vv",
+                        0x19 => "vmsne.vv",
+                        0x1A => "vmsltu.vv",
+                        0x1B => "vmslt.vv",
+                        0x1C => "vmsleu.vv",
+                        0x1D => "vmsle.vv",
+                        0x20 => "vsaddu.vv",
+                        0x21 => "vsadd.vv",
+                        0x22 => "vssubu.vv",
+                        0x23 => "vssub.vv",
+                        0x25 => "vsll.vv",
+                        0x28 => "vsrl.vv",
+                        0x29 => "vsra.vv",
+                        0x2C => "vnsrl.wv",
+                        0x2D => "vnsra.wv",
+                        0x2E => "vnclipu.wv",
+                        0x2F => "vnclip.wv",
                         _ => return None,
                     };
                     Some(make(
@@ -170,6 +203,105 @@ fn decode_riscv_extra(word: u32, address: u64) -> Option<Instruction> {
                         Flow::Linear,
                     ))
                 }
+                // OPFVV
+                1 => match funct6 {
+                    0x00 => Some(make(
+                        "vfadd.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x01 => Some(make(
+                        "vfredusum.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x02 => Some(make(
+                        "vfsub.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x03 => Some(make(
+                        "vfredosum.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x04 => Some(make(
+                        "vfmin.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x05 => Some(make(
+                        "vfredmin.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x06 => Some(make(
+                        "vfmax.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x07 => Some(make(
+                        "vfredmax.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x10 if rs1 == 0 => Some(make(
+                        "vfmv.f.s",
+                        format!("{}, v{rs2}", freg(rd)),
+                        Flow::Linear,
+                    )),
+                    0x18 => Some(make(
+                        "vmfeq.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x19 => Some(make(
+                        "vmfle.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x1B => Some(make(
+                        "vmflt.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x1C => Some(make(
+                        "vmfne.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x20 => Some(make(
+                        "vfdiv.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x24 => Some(make(
+                        "vfmul.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x29 => Some(make(
+                        "vfmadd.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x2B => Some(make(
+                        "vfnmsub.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x2D => Some(make(
+                        "vfmacc.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x2F => Some(make(
+                        "vfnmsac.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    _ => None,
+                },
                 // OPMVV
                 2 => match funct6 {
                     0x00 => Some(make(
@@ -177,9 +309,116 @@ fn decode_riscv_extra(word: u32, address: u64) -> Option<Instruction> {
                         format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
                         Flow::Linear,
                     )),
-                    0x10 if rs1 == 0 => Some(make(
-                        "vmv.x.s",
-                        format!("{}, v{rs2}", reg(Some(rd))),
+                    0x01 => Some(make(
+                        "vredand.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x02 => Some(make(
+                        "vredor.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x03 => Some(make(
+                        "vredxor.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x04 => Some(make(
+                        "vredminu.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x05 => Some(make(
+                        "vredmin.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x06 => Some(make(
+                        "vredmaxu.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x07 => Some(make(
+                        "vredmax.vs",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x10 => match rs1 {
+                        0 => Some(make(
+                            "vmv.x.s",
+                            format!("{}, v{rs2}", reg(Some(rd))),
+                            Flow::Linear,
+                        )),
+                        0x10 => Some(make(
+                            "vcpop.m",
+                            format!("{}, v{rs2}{mask_suffix}", reg(Some(rd))),
+                            Flow::Linear,
+                        )),
+                        0x11 => Some(make(
+                            "vfirst.m",
+                            format!("{}, v{rs2}{mask_suffix}", reg(Some(rd))),
+                            Flow::Linear,
+                        )),
+                        _ => None,
+                    },
+                    0x12 => {
+                        let m = match rs1 {
+                            2 => "vzext.vf8",
+                            3 => "vsext.vf8",
+                            4 => "vzext.vf4",
+                            5 => "vsext.vf4",
+                            6 => "vzext.vf2",
+                            7 => "vsext.vf2",
+                            _ => return None,
+                        };
+                        Some(make(m, format!("v{rd}, v{rs2}{mask_suffix}"), Flow::Linear))
+                    }
+                    0x14 => match rs1 {
+                        0x10 => Some(make(
+                            "viota.m",
+                            format!("v{rd}, v{rs2}{mask_suffix}"),
+                            Flow::Linear,
+                        )),
+                        0x11 => Some(make("vid.v", format!("v{rd}{mask_suffix}"), Flow::Linear)),
+                        _ => None,
+                    },
+                    0x18..=0x1F => {
+                        let m = match funct6 {
+                            0x18 => "vmandn.mm",
+                            0x19 => "vmand.mm",
+                            0x1A => "vmor.mm",
+                            0x1B => "vmxor.mm",
+                            0x1C => "vmorn.mm",
+                            0x1D => "vmnand.mm",
+                            0x1E => "vmnor.mm",
+                            _ => "vmxnor.mm",
+                        };
+                        Some(make(m, format!("v{rd}, v{rs2}, v{rs1}"), Flow::Linear))
+                    }
+                    0x20 => Some(make(
+                        "vdivu.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x21 => Some(make(
+                        "vdiv.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x22 => Some(make(
+                        "vremu.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x23 => Some(make(
+                        "vrem.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x24 => Some(make(
+                        "vmulhu.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
                         Flow::Linear,
                     )),
                     0x25 => Some(make(
@@ -187,41 +426,188 @@ fn decode_riscv_extra(word: u32, address: u64) -> Option<Instruction> {
                         format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
                         Flow::Linear,
                     )),
+                    0x26 => Some(make(
+                        "vmulhsu.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x27 => Some(make(
+                        "vmulh.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x29 => Some(make(
+                        "vmadd.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x2B => Some(make(
+                        "vnmsub.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x2D => Some(make(
+                        "vmacc.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x2F => Some(make(
+                        "vnmsac.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x30 => Some(make(
+                        "vwaddu.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x31 => Some(make(
+                        "vwadd.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x32 => Some(make(
+                        "vwsubu.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x33 => Some(make(
+                        "vwsub.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x38 => Some(make(
+                        "vwmulu.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x3A => Some(make(
+                        "vwmulsu.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x3B => Some(make(
+                        "vwmul.vv",
+                        format!("v{rd}, v{rs2}, v{rs1}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x3C => Some(make(
+                        "vwmaccu.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x3D => Some(make(
+                        "vwmacc.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
+                    0x3F => Some(make(
+                        "vwmaccsu.vv",
+                        format!("v{rd}, v{rs1}, v{rs2}{mask_suffix}"),
+                        Flow::Linear,
+                    )),
                     _ => None,
                 },
                 // OPIVI
                 3 => {
-                    let m = match funct6 {
-                        0x00 => "vadd.vi",
-                        0x09 => "vand.vi",
-                        0x0A => "vor.vi",
-                        0x0B => "vxor.vi",
-                        0x17 if rs2 == 0 => {
+                    if funct6 == 0x17 {
+                        if vm == 1 && rs2 == 0 {
                             return Some(make("vmv.v.i", format!("v{rd}, {simm5}"), Flow::Linear));
                         }
+                        if vm == 0 {
+                            return Some(make(
+                                "vmerge.vim",
+                                format!("v{rd}, v{rs2}, {simm5}, v0"),
+                                Flow::Linear,
+                            ));
+                        }
+                        return None;
+                    }
+                    let (m, use_uimm) = match funct6 {
+                        0x00 => ("vadd.vi", false),
+                        0x03 => ("vrsub.vi", false),
+                        0x09 => ("vand.vi", false),
+                        0x0A => ("vor.vi", false),
+                        0x0B => ("vxor.vi", false),
+                        0x0C => ("vrgather.vi", true),
+                        0x0E => ("vslideup.vi", true),
+                        0x0F => ("vslidedown.vi", true),
+                        0x18 => ("vmseq.vi", false),
+                        0x19 => ("vmsne.vi", false),
+                        0x1C => ("vmsleu.vi", false),
+                        0x1D => ("vmsle.vi", false),
+                        0x1E => ("vmsgtu.vi", false),
+                        0x1F => ("vmsgt.vi", false),
+                        0x20 => ("vsaddu.vi", false),
+                        0x21 => ("vsadd.vi", false),
+                        0x25 => ("vsll.vi", true),
+                        0x28 => ("vsrl.vi", true),
+                        0x29 => ("vsra.vi", true),
+                        0x2C => ("vnsrl.wi", true),
+                        0x2D => ("vnsra.wi", true),
                         _ => return None,
+                    };
+                    let imm = if use_uimm {
+                        i32::try_from(uimm5).unwrap_or(0)
+                    } else {
+                        simm5
                     };
                     Some(make(
                         m,
-                        format!("v{rd}, v{rs2}, {simm5}{mask_suffix}"),
+                        format!("v{rd}, v{rs2}, {imm}{mask_suffix}"),
                         Flow::Linear,
                     ))
                 }
                 // OPIVX
                 4 => {
-                    let m = match funct6 {
-                        0x00 => "vadd.vx",
-                        0x02 => "vsub.vx",
-                        0x09 => "vand.vx",
-                        0x0A => "vor.vx",
-                        0x0B => "vxor.vx",
-                        0x17 if rs2 == 0 => {
+                    if funct6 == 0x17 {
+                        if vm == 1 && rs2 == 0 {
                             return Some(make(
                                 "vmv.v.x",
                                 format!("v{rd}, {}", reg(Some(rs1))),
                                 Flow::Linear,
                             ));
                         }
+                        if vm == 0 {
+                            return Some(make(
+                                "vmerge.vxm",
+                                format!("v{rd}, v{rs2}, {}, v0", reg(Some(rs1))),
+                                Flow::Linear,
+                            ));
+                        }
+                        return None;
+                    }
+                    let m = match funct6 {
+                        0x00 => "vadd.vx",
+                        0x02 => "vsub.vx",
+                        0x03 => "vrsub.vx",
+                        0x04 => "vminu.vx",
+                        0x05 => "vmin.vx",
+                        0x06 => "vmaxu.vx",
+                        0x07 => "vmax.vx",
+                        0x09 => "vand.vx",
+                        0x0A => "vor.vx",
+                        0x0B => "vxor.vx",
+                        0x0C => "vrgather.vx",
+                        0x0E => "vslideup.vx",
+                        0x0F => "vslidedown.vx",
+                        0x18 => "vmseq.vx",
+                        0x19 => "vmsne.vx",
+                        0x1A => "vmsltu.vx",
+                        0x1B => "vmslt.vx",
+                        0x1C => "vmsleu.vx",
+                        0x1D => "vmsle.vx",
+                        0x1E => "vmsgtu.vx",
+                        0x1F => "vmsgt.vx",
+                        0x20 => "vsaddu.vx",
+                        0x21 => "vsadd.vx",
+                        0x22 => "vssubu.vx",
+                        0x23 => "vssub.vx",
+                        0x25 => "vsll.vx",
+                        0x28 => "vsrl.vx",
+                        0x29 => "vsra.vx",
+                        0x2C => "vnsrl.wx",
+                        0x2D => "vnsra.wx",
                         _ => return None,
                     };
                     Some(make(
@@ -230,16 +616,220 @@ fn decode_riscv_extra(word: u32, address: u64) -> Option<Instruction> {
                         Flow::Linear,
                     ))
                 }
+                // OPFVF
+                5 => match funct6 {
+                    0x00 => Some(make(
+                        "vfadd.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x02 => Some(make(
+                        "vfsub.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x04 => Some(make(
+                        "vfmin.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x06 => Some(make(
+                        "vfmax.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x10 if rs2 == 0 => Some(make(
+                        "vfmv.s.f",
+                        format!("v{rd}, {}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x17 if vm == 1 && rs2 == 0 => Some(make(
+                        "vfmv.v.f",
+                        format!("v{rd}, {}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x18 => Some(make(
+                        "vmfeq.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x19 => Some(make(
+                        "vmfle.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x1B => Some(make(
+                        "vmflt.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x1C => Some(make(
+                        "vmfne.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x1D => Some(make(
+                        "vmfgt.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x1F => Some(make(
+                        "vmfge.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x20 => Some(make(
+                        "vfdiv.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x24 => Some(make(
+                        "vfmul.vf",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x29 => Some(make(
+                        "vfmadd.vf",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x2B => Some(make(
+                        "vfnmsub.vf",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x2D => Some(make(
+                        "vfmacc.vf",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    0x2F => Some(make(
+                        "vfnmsac.vf",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", freg(rs1)),
+                        Flow::Linear,
+                    )),
+                    _ => None,
+                },
                 // OPMVX
                 6 => match funct6 {
+                    0x0E => Some(make(
+                        "vslide1up.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x0F => Some(make(
+                        "vslide1down.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
                     0x10 if rs2 == 0 => Some(make(
                         "vmv.s.x",
                         format!("v{rd}, {}", reg(Some(rs1))),
                         Flow::Linear,
                     )),
+                    0x20 => Some(make(
+                        "vdivu.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x21 => Some(make(
+                        "vdiv.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x22 => Some(make(
+                        "vremu.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x23 => Some(make(
+                        "vrem.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x24 => Some(make(
+                        "vmulhu.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
                     0x25 => Some(make(
                         "vmul.vx",
                         format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x26 => Some(make(
+                        "vmulhsu.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x27 => Some(make(
+                        "vmulh.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x29 => Some(make(
+                        "vmadd.vx",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x2B => Some(make(
+                        "vnmsub.vx",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x2D => Some(make(
+                        "vmacc.vx",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x2F => Some(make(
+                        "vnmsac.vx",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x30 => Some(make(
+                        "vwaddu.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x31 => Some(make(
+                        "vwadd.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x32 => Some(make(
+                        "vwsubu.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x33 => Some(make(
+                        "vwsub.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x38 => Some(make(
+                        "vwmulu.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x3A => Some(make(
+                        "vwmulsu.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x3B => Some(make(
+                        "vwmul.vx",
+                        format!("v{rd}, v{rs2}, {}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x3C => Some(make(
+                        "vwmaccu.vx",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", reg(Some(rs1))),
+                        Flow::Linear,
+                    )),
+                    0x3D => Some(make(
+                        "vwmacc.vx",
+                        format!("v{rd}, {}, v{rs2}{mask_suffix}", reg(Some(rs1))),
                         Flow::Linear,
                     )),
                     _ => None,
@@ -260,19 +850,53 @@ fn decode_riscv_extra(word: u32, address: u64) -> Option<Instruction> {
             }
             let mop = (word >> 26) & 3;
             let lumop = (word >> 20) & 0x1F;
+            let nf = (word >> 29) & 0x7;
+            let vm = (word >> 25) & 1;
+            let mask_suffix = if vm == 0 { ", v0.t" } else { "" };
+            let elem = match funct3 {
+                0 => "8",
+                5 => "16",
+                6 => "32",
+                7 => "64",
+                _ => return None,
+            };
             if mop == 0 && lumop == 0 {
-                let vm = (word >> 25) & 1;
-                let mask_suffix = if vm == 0 { ", v0.t" } else { "" };
-                let mnem = match funct3 {
-                    0 => "vle8.v",
-                    5 => "vle16.v",
-                    6 => "vle32.v",
-                    7 => "vle64.v",
-                    _ => return None,
-                };
                 return Some(make(
-                    mnem,
+                    &format!("vle{elem}.v"),
                     format!("v{rd}, ({}){mask_suffix}", reg(Some(rs1))),
+                    Flow::Linear,
+                ));
+            }
+            if mop == 0 && lumop == 0x0B && funct3 == 0 {
+                return Some(make(
+                    "vlm.v",
+                    format!("v{rd}, ({})", reg(Some(rs1))),
+                    Flow::Linear,
+                ));
+            }
+            if mop == 0 && lumop == 0x08 && matches!(nf, 0 | 1 | 3 | 7) {
+                return Some(make(
+                    &format!("vl{}re{elem}.v", nf + 1),
+                    format!("v{rd}, ({})", reg(Some(rs1))),
+                    Flow::Linear,
+                ));
+            }
+            if mop == 2 {
+                return Some(make(
+                    &format!("vlse{elem}.v"),
+                    format!(
+                        "v{rd}, ({}), {}{mask_suffix}",
+                        reg(Some(rs1)),
+                        reg(Some(rs2))
+                    ),
+                    Flow::Linear,
+                ));
+            }
+            if matches!(mop, 1 | 3) {
+                let kind = if mop == 1 { "u" } else { "o" };
+                return Some(make(
+                    &format!("vl{kind}xei{elem}.v"),
+                    format!("v{rd}, ({}), v{rs2}{mask_suffix}", reg(Some(rs1))),
                     Flow::Linear,
                 ));
             }
@@ -292,19 +916,53 @@ fn decode_riscv_extra(word: u32, address: u64) -> Option<Instruction> {
             }
             let mop = (word >> 26) & 3;
             let sumop = (word >> 20) & 0x1F;
+            let nf = (word >> 29) & 0x7;
+            let vm = (word >> 25) & 1;
+            let mask_suffix = if vm == 0 { ", v0.t" } else { "" };
+            let elem = match funct3 {
+                0 => "8",
+                5 => "16",
+                6 => "32",
+                7 => "64",
+                _ => return None,
+            };
             if mop == 0 && sumop == 0 {
-                let vm = (word >> 25) & 1;
-                let mask_suffix = if vm == 0 { ", v0.t" } else { "" };
-                let mnem = match funct3 {
-                    0 => "vse8.v",
-                    5 => "vse16.v",
-                    6 => "vse32.v",
-                    7 => "vse64.v",
-                    _ => return None,
-                };
                 return Some(make(
-                    mnem,
+                    &format!("vse{elem}.v"),
                     format!("v{rd}, ({}){mask_suffix}", reg(Some(rs1))),
+                    Flow::Linear,
+                ));
+            }
+            if mop == 0 && sumop == 0x0B && funct3 == 0 {
+                return Some(make(
+                    "vsm.v",
+                    format!("v{rd}, ({})", reg(Some(rs1))),
+                    Flow::Linear,
+                ));
+            }
+            if mop == 0 && sumop == 0x08 && matches!(nf, 0 | 1 | 3 | 7) {
+                return Some(make(
+                    &format!("vs{}r.v", nf + 1),
+                    format!("v{rd}, ({})", reg(Some(rs1))),
+                    Flow::Linear,
+                ));
+            }
+            if mop == 2 {
+                return Some(make(
+                    &format!("vsse{elem}.v"),
+                    format!(
+                        "v{rd}, ({}), {}{mask_suffix}",
+                        reg(Some(rs1)),
+                        reg(Some(rs2))
+                    ),
+                    Flow::Linear,
+                ));
+            }
+            if matches!(mop, 1 | 3) {
+                let kind = if mop == 1 { "u" } else { "o" };
+                return Some(make(
+                    &format!("vs{kind}xei{elem}.v"),
+                    format!("v{rd}, ({}), v{rs2}{mask_suffix}", reg(Some(rs1))),
                     Flow::Linear,
                 ));
             }
@@ -538,13 +1196,38 @@ fn decode_riscv_extra(word: u32, address: u64) -> Option<Instruction> {
 }
 
 fn format_riscv(decoded: &raki::Instruction) -> (String, String) {
-    // Canonical pseudo-instruction: `jalr zero, ra, 0` -> `ret`
-    if decoded.opc == OpcodeKind::BaseI(BaseIOpcode::JALR)
+    // Canonical pseudo-instruction: `jalr zero, ra, 0` / `c.jr ra` -> `ret`
+    if (decoded.opc == OpcodeKind::BaseI(BaseIOpcode::JALR)
         && decoded.rd == Some(0)
         && decoded.rs1 == Some(1)
-        && decoded.imm.unwrap_or(0) == 0
+        && decoded.imm.unwrap_or(0) == 0)
+        || (decoded.opc == OpcodeKind::C(COpcode::JR) && decoded.rs1 == Some(1))
     {
         return ("ret".into(), String::new());
+    }
+    if decoded.opc == OpcodeKind::C(COpcode::LI) {
+        return (
+            "c.li".into(),
+            format!("{}, {}", reg(decoded.rd), decoded.imm.unwrap_or(0)),
+        );
+    }
+    if decoded.opc == OpcodeKind::C(COpcode::LUI) {
+        return (
+            "c.lui".into(),
+            format!("{}, {}", reg(decoded.rd), decoded.imm.unwrap_or(0)),
+        );
+    }
+    if decoded.opc == OpcodeKind::C(COpcode::BEQZ) {
+        return (
+            "c.beqz".into(),
+            format!("{}, {}", reg(decoded.rs1), decoded.imm.unwrap_or(0)),
+        );
+    }
+    if decoded.opc == OpcodeKind::C(COpcode::BNEZ) {
+        return (
+            "c.bnez".into(),
+            format!("{}, {}", reg(decoded.rs1), decoded.imm.unwrap_or(0)),
+        );
     }
     // Canonical B-format: `beq rs1, rs2, imm`
     if matches!(decoded.inst_format, InstFormat::BFormat) {

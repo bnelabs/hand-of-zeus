@@ -217,6 +217,7 @@ pub fn parse_wasm_layout(data: &[u8]) -> Result<Layout, String> {
     let mut func_type_indices: Vec<u32> = Vec::new();
     let mut exports_by_func: BTreeMap<u32, String> = BTreeMap::new();
     let mut custom_func_names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut linking_data_syms: Vec<(String, u32, u32, u32)> = Vec::new();
     let mut raw_funcs: Vec<(u64, u64, Vec<WasmValType>)> = Vec::new();
     let mut code_sec_file_off = 0usize;
     let mut code_sec_len = 0usize;
@@ -232,35 +233,119 @@ pub fn parse_wasm_layout(data: &[u8]) -> Result<Layout, String> {
 
         match id {
             0 => {
-                // Custom section; parse standard "name" section if present.
+                // Custom section: parse standard "name" section and LLVM "linking" relocatable symbols.
                 let mut r = body;
-                if let Some("name") = take_name(&mut r) {
-                    while !r.is_empty() {
-                        let Some(sub_id) = take_u8(&mut r) else {
-                            break;
-                        };
-                        let Some(sub_len) = leb_u32(&mut r).map(|v| v as usize) else {
-                            break;
-                        };
-                        let Some(mut sub) = take(&mut r, sub_len) else {
-                            break;
-                        };
-                        if sub_id == 1
-                            && let Some(cnt) = leb_u32(&mut sub)
-                        {
-                            for _ in 0..cnt.min(100_000) {
-                                let Some(idx) = leb_u32(&mut sub) else {
-                                    break;
-                                };
-                                let Some(fname) = take_name(&mut sub) else {
-                                    break;
-                                };
-                                if !fname.is_empty() {
-                                    custom_func_names.insert(idx, fname.to_owned());
+                match take_name(&mut r) {
+                    Some("name") => {
+                        while !r.is_empty() {
+                            let Some(sub_id) = take_u8(&mut r) else {
+                                break;
+                            };
+                            let Some(sub_len) = leb_u32(&mut r).map(|v| v as usize) else {
+                                break;
+                            };
+                            let Some(mut sub) = take(&mut r, sub_len) else {
+                                break;
+                            };
+                            if sub_id == 1
+                                && let Some(cnt) = leb_u32(&mut sub)
+                            {
+                                for _ in 0..cnt.min(100_000) {
+                                    let Some(idx) = leb_u32(&mut sub) else {
+                                        break;
+                                    };
+                                    let Some(fname) = take_name(&mut sub) else {
+                                        break;
+                                    };
+                                    if !fname.is_empty() {
+                                        custom_func_names.insert(idx, fname.to_owned());
+                                    }
                                 }
                             }
                         }
                     }
+                    Some("linking") if leb_u32(&mut r) == Some(2) => {
+                        while !r.is_empty() {
+                            let Some(sub_id) = take_u8(&mut r) else {
+                                break;
+                            };
+                            let Some(sub_len) = leb_u32(&mut r).map(|v| v as usize) else {
+                                break;
+                            };
+                            let Some(mut sub) = take(&mut r, sub_len) else {
+                                break;
+                            };
+                            if sub_id == 8
+                                && let Some(cnt) = leb_u32(&mut sub)
+                            {
+                                for _ in 0..cnt.min(100_000) {
+                                    let Some(kind) = take_u8(&mut sub) else {
+                                        break;
+                                    };
+                                    let Some(flags) = leb_u32(&mut sub) else {
+                                        break;
+                                    };
+                                    let undefined = (flags & 0x10) != 0;
+                                    let explicit_name = (flags & 0x40) != 0;
+                                    match kind {
+                                        0 | 2 | 4 | 5 => {
+                                            let Some(elem_idx) = leb_u32(&mut sub) else {
+                                                break;
+                                            };
+                                            let sym_name = if !undefined || explicit_name {
+                                                let Some(n) = take_name(&mut sub) else {
+                                                    break;
+                                                };
+                                                Some(n)
+                                            } else {
+                                                None
+                                            };
+                                            if kind == 0
+                                                && !undefined
+                                                && let Some(sname) = sym_name
+                                                && !sname.is_empty()
+                                            {
+                                                custom_func_names
+                                                    .entry(elem_idx)
+                                                    .or_insert_with(|| sname.to_owned());
+                                            }
+                                        }
+                                        1 => {
+                                            let Some(sname) = take_name(&mut sub) else {
+                                                break;
+                                            };
+                                            if !undefined {
+                                                let Some(seg_idx) = leb_u32(&mut sub) else {
+                                                    break;
+                                                };
+                                                let Some(seg_off) = leb_u32(&mut sub) else {
+                                                    break;
+                                                };
+                                                let Some(sym_sz) = leb_u32(&mut sub) else {
+                                                    break;
+                                                };
+                                                if !sname.is_empty() {
+                                                    linking_data_syms.push((
+                                                        sname.to_owned(),
+                                                        seg_idx,
+                                                        seg_off,
+                                                        sym_sz,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        3 => {
+                                            if leb_u32(&mut sub).is_none() {
+                                                break;
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             1 => {
@@ -572,6 +657,16 @@ pub fn parse_wasm_layout(data: &[u8]) -> Result<Layout, String> {
     }
 
     // Map linear memory [0 .. min(MAX_WASM_MEMORY_MAP, max(0x1_0000, min_pages * 65536))]
+    for (name, seg_idx, seg_off, sym_sz) in linking_data_syms {
+        if let Some(&(base, _, _)) = data_segments.get(seg_idx as usize) {
+            layout.symbols.push(Symbol {
+                name,
+                address: Some(base.saturating_add(u64::from(seg_off))),
+                size: u64::from(sym_sz),
+                kind: SymbolKind::Data,
+            });
+        }
+    }
     data_segments.sort_by_key(|d| d.0);
     let mut mem_cursor = 0u64;
     for (i, &(addr, off, len)) in data_segments.iter().enumerate() {

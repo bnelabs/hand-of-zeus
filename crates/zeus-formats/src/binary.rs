@@ -961,6 +961,7 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
     let mut saw_arm_map = false;
     let mut thumb_funcs = 0usize;
     let mut arm_funcs = 0usize;
+    let mut arm_map_marks: Vec<(usize, u64, Option<Architecture>)> = Vec::new();
     for index in 1..count {
         let section = get_section(index).unwrap();
         let kind = section.u32(4).unwrap();
@@ -1031,17 +1032,37 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
             if label.is_empty() {
                 continue;
             }
-            if architecture == Architecture::Arm {
-                if label == "$t" || label.starts_with("$t.") {
-                    saw_thumb_map = true;
-                } else if label == "$a" || label.starts_with("$a.") {
-                    saw_arm_map = true;
-                }
-            }
             let info = record.data[if wide { 4 } else { 12 }];
             let section_index = record.u16(if wide { 6 } else { 14 }).unwrap() as usize;
             let value = record.word(if wide { 8 } else { 4 }, wide).unwrap();
             let size = record.word(if wide { 16 } else { 8 }, wide).unwrap();
+            if architecture == Architecture::Arm && section_index != 0 {
+                let mark_mode = if label == "$t" || label.starts_with("$t.") {
+                    saw_thumb_map = true;
+                    Some(Some(Architecture::Thumb))
+                } else if label == "$a" || label.starts_with("$a.") {
+                    saw_arm_map = true;
+                    Some(Some(Architecture::Arm))
+                } else if label == "$d" || label.starts_with("$d.") {
+                    Some(None)
+                } else {
+                    None
+                };
+                if let Some(mode_opt) = mark_mode {
+                    let va = if relocatable {
+                        bases
+                            .get(section_index)
+                            .copied()
+                            .flatten()
+                            .and_then(|b| b.checked_add(value))
+                    } else {
+                        Some(value)
+                    };
+                    if let Some(va) = va {
+                        arm_map_marks.push((section_index, va & !1, mode_opt));
+                    }
+                }
+            }
             let symbol_kind = match (section_index, info & 0xf) {
                 (0, _) if info >> 4 != 0 => SymbolKind::Import,
                 (_, 2 | 10) => SymbolKind::Function,
@@ -1095,11 +1116,43 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
             }
         }
     }
-    if architecture == Architecture::Arm
-        && !saw_arm_map
-        && (saw_thumb_map || (entry & 1) == 1 || (thumb_funcs > 0 && arm_funcs == 0))
-    {
-        layout.architecture = Architecture::Thumb;
+    if architecture == Architecture::Arm {
+        if !saw_arm_map
+            && (saw_thumb_map || (entry & 1) == 1 || (thumb_funcs > 0 && arm_funcs == 0))
+        {
+            layout.architecture = Architecture::Thumb;
+        }
+        arm_map_marks.sort_by_key(|&(sec, va, _)| (sec, va));
+        arm_map_marks.dedup_by_key(|item| (item.0, item.1));
+        for sec in &layout.sections {
+            if !sec.executable || sec.size == 0 {
+                continue;
+            }
+            let sec_start = sec.address;
+            let sec_end = sec.address.saturating_add(sec.size);
+            let marks: Vec<(u64, Option<Architecture>)> = arm_map_marks
+                .iter()
+                .filter(|&&(_, va, _)| va >= sec_start && va < sec_end)
+                .map(|&(_, va, m)| (va, m))
+                .collect();
+            for i in 0..marks.len() {
+                let (span_start, Some(arch)) = marks[i] else {
+                    continue;
+                };
+                let span_end = marks
+                    .get(i + 1)
+                    .map_or(sec_end, |&(next_va, _)| next_va)
+                    .min(sec_end);
+                if span_end > span_start {
+                    layout.mode_spans.push(zeus_core::arch::ModeSpan {
+                        start: span_start,
+                        end: span_end,
+                        architecture: arch,
+                    });
+                }
+            }
+        }
+        layout.mode_spans.sort_by_key(|s| s.start);
     }
     if relocatable {
         apply_relocatable_elf_relocs(
@@ -1364,6 +1417,70 @@ fn apply_relocatable_elf_relocs<'a>(
                     // R_SPARC_32
                     let val = (sym_va as i64).wrapping_add(r_addend) as u32;
                     write_u32(buf, off, val);
+                }
+                (Architecture::Arm, 1 | 28 | 29)
+                    if off.checked_add(4).is_some_and(|end| end <= buf.len()) =>
+                {
+                    // R_ARM_PC24 (1), R_ARM_CALL (28), R_ARM_JUMP24 (29)
+                    if let Some(orig) = read_u32(buf, off) {
+                        let addend = i64::from(((orig as i32) << 8) >> 6);
+                        let is_thumb = (sym_va & 1) != 0;
+                        let target = (sym_va & !1) as i64;
+                        let disp = target.wrapping_add(addend).wrapping_sub(reloc_va as i64);
+                        let imm24 = ((disp >> 2) as u32) & 0x00FF_FFFF;
+                        let patched = if r_type == 28 && is_thumb {
+                            let h = (((disp >> 1) & 1) as u32) << 24;
+                            0xFA00_0000 | h | imm24
+                        } else {
+                            (orig & 0xFF00_0000) | imm24
+                        };
+                        write_u32(buf, off, patched);
+                    }
+                }
+                (Architecture::Arm, 10)
+                    if off.checked_add(4).is_some_and(|end| end <= buf.len()) =>
+                {
+                    // R_ARM_THM_CALL (10): 32-bit Thumb BL / BLX
+                    let target_arm = (sym_va & 1) == 0;
+                    let target = (sym_va & !1) as i64;
+                    let pc = (reloc_va as i64).wrapping_add(4);
+                    let mut disp = target.wrapping_sub(pc);
+                    if target_arm {
+                        disp = (target - (pc & !3)) & !3;
+                    }
+                    let s = ((disp >> 24) & 1) as u16;
+                    let j1 = ((((disp >> 23) & 1) ^ 1) ^ s as i64) as u16;
+                    let j2 = ((((disp >> 22) & 1) ^ 1) ^ s as i64) as u16;
+                    let imm10 = ((disp >> 12) & 0x3FF) as u16;
+                    let imm11 = ((disp >> 1) & 0x7FF) as u16;
+                    let hw0 = 0xF000u16 | (s << 10) | imm10;
+                    let hw1 = (if target_arm { 0xC000u16 } else { 0xD000u16 })
+                        | (j1 << 13)
+                        | (j2 << 11)
+                        | imm11;
+                    buf[off..off + 2].copy_from_slice(&hw0.to_le_bytes());
+                    buf[off + 2..off + 4].copy_from_slice(&hw1.to_le_bytes());
+                }
+                (Architecture::Arm, 2)
+                    if off.checked_add(4).is_some_and(|end| end <= buf.len()) =>
+                {
+                    // R_ARM_ABS32
+                    if let Some(orig) = read_u32(buf, off) {
+                        let val = (sym_va as u32).wrapping_add(orig);
+                        write_u32(buf, off, val);
+                    }
+                }
+                (Architecture::Arm, 3)
+                    if off.checked_add(4).is_some_and(|end| end <= buf.len()) =>
+                {
+                    // R_ARM_REL32
+                    if let Some(orig) = read_u32(buf, off) {
+                        let val = ((sym_va as i64)
+                            .wrapping_add(i64::from(orig as i32))
+                            .wrapping_sub(reloc_va as i64))
+                            as u32;
+                        write_u32(buf, off, val);
+                    }
                 }
                 _ => {}
             }

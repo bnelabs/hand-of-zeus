@@ -113,9 +113,330 @@ impl<'a> ByteCursor<'a> {
     }
 
     fn read_memarg(&mut self) -> Option<String> {
-        let align = self.read_leb_u32()?;
+        let align_raw = self.read_leb_u32()?;
+        let mem_idx = if (align_raw & 0x40) != 0 {
+            self.read_leb_u32()?
+        } else {
+            0
+        };
+        let align = align_raw & 0x3F;
         let offset = self.read_leb_u32()?;
-        Some(format!("align={align}, offset={offset}"))
+        if mem_idx == 0 {
+            Some(format!("align={align}, offset={offset}"))
+        } else {
+            Some(format!("align={align}, offset={offset}, mem={mem_idx}"))
+        }
+    }
+}
+
+fn decode_simd_128(
+    sub: u32,
+    cur: &mut ByteCursor<'_>,
+    operands: &mut String,
+) -> Option<&'static str> {
+    match sub {
+        0x00 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load")
+        }
+        0x01 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load8x8_s")
+        }
+        0x02 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load8x8_u")
+        }
+        0x03 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load16x4_s")
+        }
+        0x04 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load16x4_u")
+        }
+        0x05 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load32x2_s")
+        }
+        0x06 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load32x2_u")
+        }
+        0x07 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load8_splat")
+        }
+        0x08 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load16_splat")
+        }
+        0x09 => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load32_splat")
+        }
+        0x0A => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load64_splat")
+        }
+        0x0B => {
+            *operands = cur.read_memarg()?;
+            Some("v128.store")
+        }
+        0x0C => {
+            let raw = cur.read_bytes(16)?;
+            let lo = u64::from_le_bytes(raw[..8].try_into().ok()?);
+            let hi = u64::from_le_bytes(raw[8..].try_into().ok()?);
+            *operands = format!("0x{lo:016x}, 0x{hi:016x}");
+            Some("v128.const")
+        }
+        0x0D => {
+            let raw = cur.read_bytes(16)?;
+            *operands = raw.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
+            Some("i8x16.shuffle")
+        }
+        0x0E => Some("i8x16.swizzle"),
+        0x0F => Some("i8x16.splat"),
+        0x10 => Some("i16x8.splat"),
+        0x11 => Some("i32x4.splat"),
+        0x12 => Some("i64x2.splat"),
+        0x13 => Some("f32x4.splat"),
+        0x14 => Some("f64x2.splat"),
+        0x15..=0x22 => {
+            let lane = cur.read_u8()?;
+            *operands = lane.to_string();
+            Some(match sub {
+                0x15 => "i8x16.extract_lane_s",
+                0x16 => "i8x16.extract_lane_u",
+                0x17 => "i8x16.replace_lane",
+                0x18 => "i16x8.extract_lane_s",
+                0x19 => "i16x8.extract_lane_u",
+                0x1A => "i16x8.replace_lane",
+                0x1B => "i32x4.extract_lane",
+                0x1C => "i32x4.replace_lane",
+                0x1D => "i64x2.extract_lane",
+                0x1E => "i64x2.replace_lane",
+                0x1F => "f32x4.extract_lane",
+                0x20 => "f32x4.replace_lane",
+                0x21 => "f64x2.extract_lane",
+                _ => "f64x2.replace_lane",
+            })
+        }
+        0x23 => Some("i8x16.eq"),
+        0x24 => Some("i8x16.ne"),
+        0x25 => Some("i8x16.lt_s"),
+        0x26 => Some("i8x16.lt_u"),
+        0x27 => Some("i8x16.gt_s"),
+        0x28 => Some("i8x16.gt_u"),
+        0x29 => Some("i8x16.le_s"),
+        0x2A => Some("i8x16.le_u"),
+        0x2B => Some("i8x16.ge_s"),
+        0x2C => Some("i8x16.ge_u"),
+        0x2D => Some("i16x8.eq"),
+        0x2E => Some("i16x8.ne"),
+        0x2F => Some("i16x8.lt_s"),
+        0x30 => Some("i16x8.lt_u"),
+        0x31 => Some("i16x8.gt_s"),
+        0x32 => Some("i16x8.gt_u"),
+        0x33 => Some("i16x8.le_s"),
+        0x34 => Some("i16x8.le_u"),
+        0x35 => Some("i16x8.ge_s"),
+        0x36 => Some("i16x8.ge_u"),
+        0x37 => Some("i32x4.eq"),
+        0x38 => Some("i32x4.ne"),
+        0x39 => Some("i32x4.lt_s"),
+        0x3A => Some("i32x4.lt_u"),
+        0x3B => Some("i32x4.gt_s"),
+        0x3C => Some("i32x4.gt_u"),
+        0x3D => Some("i32x4.le_s"),
+        0x3E => Some("i32x4.le_u"),
+        0x3F => Some("i32x4.ge_s"),
+        0x40 => Some("i32x4.ge_u"),
+        0x41 => Some("f32x4.eq"),
+        0x42 => Some("f32x4.ne"),
+        0x43 => Some("f32x4.lt"),
+        0x44 => Some("f32x4.gt"),
+        0x45 => Some("f32x4.le"),
+        0x46 => Some("f32x4.ge"),
+        0x47 => Some("f64x2.eq"),
+        0x48 => Some("f64x2.ne"),
+        0x49 => Some("f64x2.lt"),
+        0x4A => Some("f64x2.gt"),
+        0x4B => Some("f64x2.le"),
+        0x4C => Some("f64x2.ge"),
+        0x4D => Some("v128.not"),
+        0x4E => Some("v128.and"),
+        0x4F => Some("v128.andnot"),
+        0x50 => Some("v128.or"),
+        0x51 => Some("v128.xor"),
+        0x52 => Some("v128.bitselect"),
+        0x53 => Some("v128.any_true"),
+        0x54..=0x5B => {
+            let memarg = cur.read_memarg()?;
+            let lane = cur.read_u8()?;
+            *operands = format!("{memarg}, lane={lane}");
+            Some(match sub {
+                0x54 => "v128.load8_lane",
+                0x55 => "v128.load16_lane",
+                0x56 => "v128.load32_lane",
+                0x57 => "v128.load64_lane",
+                0x58 => "v128.store8_lane",
+                0x59 => "v128.store16_lane",
+                0x5A => "v128.store32_lane",
+                _ => "v128.store64_lane",
+            })
+        }
+        0x5C => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load32_zero")
+        }
+        0x5D => {
+            *operands = cur.read_memarg()?;
+            Some("v128.load64_zero")
+        }
+        0x5E => Some("f32x4.demote_f64x2_zero"),
+        0x5F => Some("f64x2.promote_low_f32x4"),
+        0x60 => Some("i8x16.abs"),
+        0x61 => Some("i8x16.neg"),
+        0x62 => Some("i8x16.popcnt"),
+        0x63 => Some("i8x16.all_true"),
+        0x64 => Some("i8x16.bitmask"),
+        0x65 => Some("i8x16.narrow_i16x8_s"),
+        0x66 => Some("i8x16.narrow_i16x8_u"),
+        0x67 => Some("f32x4.ceil"),
+        0x68 => Some("f32x4.floor"),
+        0x69 => Some("f32x4.trunc"),
+        0x6A => Some("f32x4.nearest"),
+        0x6B => Some("i8x16.shl"),
+        0x6C => Some("i8x16.shr_s"),
+        0x6D => Some("i8x16.shr_u"),
+        0x6E => Some("i8x16.add"),
+        0x6F => Some("i8x16.add_sat_s"),
+        0x70 => Some("i8x16.add_sat_u"),
+        0x71 => Some("i8x16.sub"),
+        0x72 => Some("i8x16.sub_sat_s"),
+        0x73 => Some("i8x16.sub_sat_u"),
+        0x74 => Some("f64x2.ceil"),
+        0x75 => Some("f64x2.floor"),
+        0x76 => Some("i8x16.min_s"),
+        0x77 => Some("i8x16.min_u"),
+        0x78 => Some("i8x16.max_s"),
+        0x79 => Some("i8x16.max_u"),
+        0x7A => Some("f64x2.trunc"),
+        0x7B => Some("i8x16.avgr_u"),
+        0x7C => Some("i16x8.extadd_pairwise_i8x16_s"),
+        0x7D => Some("i16x8.extadd_pairwise_i8x16_u"),
+        0x7E => Some("i32x4.extadd_pairwise_i16x8_s"),
+        0x7F => Some("i32x4.extadd_pairwise_i16x8_u"),
+        0x80 => Some("i16x8.abs"),
+        0x81 => Some("i16x8.neg"),
+        0x82 => Some("i16x8.q15mulr_sat_s"),
+        0x83 => Some("i16x8.all_true"),
+        0x84 => Some("i16x8.bitmask"),
+        0x85 => Some("i16x8.narrow_i32x4_s"),
+        0x86 => Some("i16x8.narrow_i32x4_u"),
+        0x87 => Some("i16x8.extend_low_i8x16_s"),
+        0x88 => Some("i16x8.extend_high_i8x16_s"),
+        0x89 => Some("i16x8.extend_low_i8x16_u"),
+        0x8A => Some("i16x8.extend_high_i8x16_u"),
+        0x8B => Some("i16x8.shl"),
+        0x8C => Some("i16x8.shr_s"),
+        0x8D => Some("i16x8.shr_u"),
+        0x8E => Some("i16x8.add"),
+        0x8F => Some("i16x8.add_sat_s"),
+        0x90 => Some("i16x8.add_sat_u"),
+        0x91 => Some("i16x8.sub"),
+        0x92 => Some("i16x8.sub_sat_s"),
+        0x93 => Some("i16x8.sub_sat_u"),
+        0x94 => Some("f64x2.nearest"),
+        0x95 => Some("i16x8.mul"),
+        0x96 => Some("i16x8.min_s"),
+        0x97 => Some("i16x8.min_u"),
+        0x98 => Some("i16x8.max_s"),
+        0x99 => Some("i16x8.max_u"),
+        0x9B => Some("i16x8.avgr_u"),
+        0x9C => Some("i16x8.extmul_low_i8x16_s"),
+        0x9D => Some("i16x8.extmul_high_i8x16_s"),
+        0x9E => Some("i16x8.extmul_low_i8x16_u"),
+        0x9F => Some("i16x8.extmul_high_i8x16_u"),
+        0xA0 => Some("i32x4.abs"),
+        0xA1 => Some("i32x4.neg"),
+        0xA3 => Some("i32x4.all_true"),
+        0xA4 => Some("i32x4.bitmask"),
+        0xA7 => Some("i32x4.extend_low_i16x8_s"),
+        0xA8 => Some("i32x4.extend_high_i16x8_s"),
+        0xA9 => Some("i32x4.extend_low_i16x8_u"),
+        0xAA => Some("i32x4.extend_high_i16x8_u"),
+        0xAB => Some("i32x4.shl"),
+        0xAC => Some("i32x4.shr_s"),
+        0xAD => Some("i32x4.shr_u"),
+        0xAE => Some("i32x4.add"),
+        0xB1 => Some("i32x4.sub"),
+        0xB5 => Some("i32x4.mul"),
+        0xB6 => Some("i32x4.min_s"),
+        0xB7 => Some("i32x4.min_u"),
+        0xB8 => Some("i32x4.max_s"),
+        0xB9 => Some("i32x4.max_u"),
+        0xBA => Some("i32x4.dot_i16x8_s"),
+        0xBC => Some("i32x4.extmul_low_i16x8_s"),
+        0xBD => Some("i32x4.extmul_high_i16x8_s"),
+        0xBE => Some("i32x4.extmul_low_i16x8_u"),
+        0xBF => Some("i32x4.extmul_high_i16x8_u"),
+        0xC0 => Some("i64x2.abs"),
+        0xC1 => Some("i64x2.neg"),
+        0xC3 => Some("i64x2.all_true"),
+        0xC4 => Some("i64x2.bitmask"),
+        0xC7 => Some("i64x2.extend_low_i32x4_s"),
+        0xC8 => Some("i64x2.extend_high_i32x4_s"),
+        0xC9 => Some("i64x2.extend_low_i32x4_u"),
+        0xCA => Some("i64x2.extend_high_i32x4_u"),
+        0xCB => Some("i64x2.shl"),
+        0xCC => Some("i64x2.shr_s"),
+        0xCD => Some("i64x2.shr_u"),
+        0xCE => Some("i64x2.add"),
+        0xD1 => Some("i64x2.sub"),
+        0xD5 => Some("i64x2.mul"),
+        0xD6 => Some("i64x2.eq"),
+        0xD7 => Some("i64x2.ne"),
+        0xD8 => Some("i64x2.lt_s"),
+        0xD9 => Some("i64x2.gt_s"),
+        0xDA => Some("i64x2.le_s"),
+        0xDB => Some("i64x2.ge_s"),
+        0xDC => Some("i64x2.extmul_low_i32x4_s"),
+        0xDD => Some("i64x2.extmul_high_i32x4_s"),
+        0xDE => Some("i64x2.extmul_low_i32x4_u"),
+        0xDF => Some("i64x2.extmul_high_i32x4_u"),
+        0xE0 => Some("f32x4.abs"),
+        0xE1 => Some("f32x4.neg"),
+        0xE3 => Some("f32x4.sqrt"),
+        0xE4 => Some("f32x4.add"),
+        0xE5 => Some("f32x4.sub"),
+        0xE6 => Some("f32x4.mul"),
+        0xE7 => Some("f32x4.div"),
+        0xE8 => Some("f32x4.min"),
+        0xE9 => Some("f32x4.max"),
+        0xEA => Some("f32x4.pmin"),
+        0xEB => Some("f32x4.pmax"),
+        0xEC => Some("f64x2.abs"),
+        0xED => Some("f64x2.neg"),
+        0xEF => Some("f64x2.sqrt"),
+        0xF0 => Some("f64x2.add"),
+        0xF1 => Some("f64x2.sub"),
+        0xF2 => Some("f64x2.mul"),
+        0xF3 => Some("f64x2.div"),
+        0xF4 => Some("f64x2.min"),
+        0xF5 => Some("f64x2.max"),
+        0xF6 => Some("f64x2.pmin"),
+        0xF7 => Some("f64x2.pmax"),
+        0xF8 => Some("i32x4.trunc_sat_f32x4_s"),
+        0xF9 => Some("i32x4.trunc_sat_f32x4_u"),
+        0xFA => Some("f32x4.convert_i32x4_s"),
+        0xFB => Some("f32x4.convert_i32x4_u"),
+        0xFC => Some("i32x4.trunc_sat_f64x2_s_zero"),
+        0xFD => Some("i32x4.trunc_sat_f64x2_u_zero"),
+        0xFE => Some("f64x2.convert_low_i32x4_s"),
+        0xFF => Some("f64x2.convert_low_i32x4_u"),
+        _ => None,
     }
 }
 
@@ -144,6 +465,15 @@ pub fn decode_one(bytes: &[u8], address: u64) -> Option<Instruction> {
             "if".into()
         }
         0x05 => "else".into(),
+        0x08 => {
+            flow = Flow::Return;
+            operands = cur.read_leb_u32()?.to_string();
+            "throw".into()
+        }
+        0x0A => {
+            flow = Flow::Return;
+            "throw_ref".into()
+        }
         0x0B => "end".into(),
         0x0C => {
             operands = cur.read_leb_u32()?.to_string();
@@ -179,6 +509,37 @@ pub fn decode_one(bytes: &[u8], address: u64) -> Option<Instruction> {
             let table_idx = cur.read_leb_u32()?;
             operands = format!("type={type_idx}, table={table_idx}");
             "call_indirect".into()
+        }
+        0x12 => {
+            flow = Flow::Return;
+            operands = cur.read_leb_u32()?.to_string();
+            "return_call".into()
+        }
+        0x13 => {
+            flow = Flow::Return;
+            let type_idx = cur.read_leb_u32()?;
+            let table_idx = cur.read_leb_u32()?;
+            operands = format!("type={type_idx}, table={table_idx}");
+            "return_call_indirect".into()
+        }
+        0x1F => {
+            let bt = cur.read_blocktype()?;
+            let count = cur.read_leb_u32()?.min(256);
+            for _ in 0..count {
+                let kind = cur.read_u8()?;
+                match kind {
+                    0 | 1 => {
+                        let _tag = cur.read_leb_u32()?;
+                        let _lbl = cur.read_leb_u32()?;
+                    }
+                    2 | 3 => {
+                        let _lbl = cur.read_leb_u32()?;
+                    }
+                    _ => return None,
+                }
+            }
+            operands = bt;
+            "try_table".into()
         }
         0x1A => "drop".into(),
         0x1B => "select".into(),
@@ -478,6 +839,10 @@ pub fn decode_one(bytes: &[u8], address: u64) -> Option<Instruction> {
                 }
                 _ => return None,
             }
+        }
+        0xFD => {
+            let sub = cur.read_leb_u32()?;
+            decode_simd_128(sub, &mut cur, &mut operands)?.into()
         }
         _ => return None,
     };

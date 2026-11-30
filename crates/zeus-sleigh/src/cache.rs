@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use zeus_core::arch::Endian;
 
 const ZSLA_MAGIC: [u8; 4] = *b"ZSLA";
-const ZSLA_VERSION: u32 = 1;
+const ZSLA_VERSION: u32 = 2;
 const FLAG_LZ4: u32 = 1;
 const HEADER_LEN: usize = 48; // 4 magic + 4 version + 4 flags + 32 digest + 4 uncompressed_len
 const TRAILER_LEN: usize = 32; // SHA-256 over header || payload
@@ -444,6 +444,14 @@ impl<'a> Writer<'a> {
                 self.write_pattern(r);
             }
             PatternExpr::Any => self.u8(6),
+            PatternExpr::EllipsisLeft(inner) => {
+                self.u8(7);
+                self.write_pattern(inner);
+            }
+            PatternExpr::EllipsisRight(inner) => {
+                self.u8(8);
+                self.write_pattern(inner);
+            }
         }
     }
 
@@ -607,6 +615,16 @@ impl<'a> Writer<'a> {
             PcodeExpr::AddrOf { sym, size } => {
                 self.u8(8);
                 self.str(sym);
+                self.opt_u16(*size);
+            }
+            PcodeExpr::Subpiece {
+                expr,
+                byte_offset,
+                size,
+            } => {
+                self.u8(9);
+                self.write_expr(expr);
+                self.u16(*byte_offset);
                 self.opt_u16(*size);
             }
         }
@@ -1079,6 +1097,8 @@ impl<'a> Reader<'a> {
                 Box::new(self.read_pattern(depth + 1)?),
             ),
             6 => PatternExpr::Any,
+            7 => PatternExpr::EllipsisLeft(Box::new(self.read_pattern(depth + 1)?)),
+            8 => PatternExpr::EllipsisRight(Box::new(self.read_pattern(depth + 1)?)),
             other => return Err(format!("Corrupted .zsla pattern tag {other}")),
         })
     }
@@ -1215,6 +1235,11 @@ impl<'a> Reader<'a> {
             }
             8 => PcodeExpr::AddrOf {
                 sym: self.str()?,
+                size: self.opt_u16()?,
+            },
+            9 => PcodeExpr::Subpiece {
+                expr: Box::new(self.read_expr(depth + 1)?),
+                byte_offset: self.u16()?,
                 size: self.opt_u16()?,
             },
             other => return Err(format!("Corrupted .zsla expr tag {other}")),

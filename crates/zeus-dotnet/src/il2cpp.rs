@@ -90,6 +90,10 @@ pub struct Il2CppMetadata {
     pub properties: Vec<Il2CppPropertyDef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decrypted_xor_key: Option<String>,
+    #[serde(default)]
+    pub header_recovered_heuristically: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decryption_method: Option<String>,
     pub string_literals: Vec<String>,
     pub vtable_methods: Vec<u32>,
 }
@@ -214,7 +218,93 @@ pub fn decrypt_il2cpp_metadata<'a>(
 }
 
 pub fn is_il2cpp_metadata(bytes: &[u8]) -> bool {
-    decrypt_il2cpp_metadata(bytes, None).is_ok()
+    decrypt_il2cpp_metadata(bytes, None).is_ok() || infer_stripped_metadata_version(bytes).is_some()
+}
+
+/// Structural v24–v32+ heuristic recovery when header magic (`0xFAB11BAF`) and version are stripped/zeroed.
+pub fn infer_stripped_metadata_version(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 184 {
+        return None;
+    }
+    let pair = |idx: usize| -> Option<(usize, usize)> {
+        let off = 8 + idx * 8;
+        let o = le32(bytes, off)? as usize;
+        let s = le32(bytes, off + 4)? as usize;
+        Some((o, s))
+    };
+    let in_bounds = |o: usize, s: usize| -> bool {
+        s > 0 && o >= 176 && o.checked_add(s).is_some_and(|e| e <= bytes.len())
+    };
+    let (str_off, str_sz) = pair(2)?;
+    let (mth_off, mth_sz) = pair(5)?;
+    let (typ_off, typ_sz) = pair(19)?;
+    if !in_bounds(str_off, str_sz) || !in_bounds(mth_off, mth_sz) || !in_bounds(typ_off, typ_sz) {
+        return None;
+    }
+    if !(mth_sz.is_multiple_of(32) || mth_sz.is_multiple_of(40)) {
+        return None;
+    }
+    let t_stride = [88usize, 92, 100, 104, 112]
+        .into_iter()
+        .find(|&s| typ_sz.is_multiple_of(s))?;
+    let num_types = typ_sz / t_stride;
+    let str_table = bytes.get(str_off..str_off + str_sz)?;
+    let read_ascii_str = |idx: usize| -> Option<&str> {
+        let tail = str_table.get(idx..)?;
+        let nul = tail.iter().take(256).position(|&b| b == 0)?;
+        if nul == 0 {
+            return None;
+        }
+        let s = std::str::from_utf8(&tail[..nul]).ok()?;
+        s.bytes()
+            .all(|b| b.is_ascii_graphic() || b == b' ')
+            .then_some(s)
+    };
+
+    // Validate TypeDef[0] name is printable ASCII
+    let t0_name_idx = le32(bytes, typ_off)? as usize;
+    read_ascii_str(t0_name_idx)?;
+
+    // Probe pair 20 (v27–v32+ images) vs pair 21 (v24–v26 images)
+    let check_images = |pair_idx: usize| -> Option<usize> {
+        let (io, isz) = pair(pair_idx)?;
+        if !in_bounds(io, isz) {
+            return None;
+        }
+        let i_stride = if isz.is_multiple_of(40) {
+            40usize
+        } else if isz.is_multiple_of(24) {
+            24usize
+        } else {
+            return None;
+        };
+        let img0_name_idx = le32(bytes, io)? as usize;
+        let img0_name = read_ascii_str(img0_name_idx)?;
+        if img0_name.is_empty() {
+            return None;
+        }
+        let type_start = le32(bytes, io + 8)? as usize;
+        let type_count = le32(bytes, io + 12)? as usize;
+        if type_start.checked_add(type_count)? > num_types {
+            return None;
+        }
+        Some(i_stride)
+    };
+
+    if let Some(i_stride) = check_images(20) {
+        if mth_sz.is_multiple_of(32) && !mth_sz.is_multiple_of(40) {
+            // Compact 32-byte MethodDef -> v29..=v32+
+            if str_off >= 264 || i_stride == 40 {
+                return Some(31);
+            }
+            return Some(29);
+        }
+        return Some(27);
+    }
+    if check_images(21).is_some() {
+        return Some(24);
+    }
+    None
 }
 
 impl Il2CppMetadata {
@@ -223,9 +313,23 @@ impl Il2CppMetadata {
     }
 
     pub fn parse_with_key(raw_bytes: &[u8], explicit_key: Option<&[u8]>) -> Result<Self, String> {
-        let (dec_cow, decrypted_xor_key) = decrypt_il2cpp_metadata(raw_bytes, explicit_key)?;
+        let (dec_cow, decrypted_xor_key, version, header_recovered_heuristically) =
+            match decrypt_il2cpp_metadata(raw_bytes, explicit_key) {
+                Ok((cow, xk)) => {
+                    let ver = le32(&cow, 4).ok_or("Missing metadata version.")?;
+                    (cow, xk, ver, false)
+                }
+                Err(orig_err) => {
+                    if explicit_key.is_none()
+                        && let Some(inferred_ver) = infer_stripped_metadata_version(raw_bytes)
+                    {
+                        (Cow::Borrowed(raw_bytes), None, inferred_ver, true)
+                    } else {
+                        return Err(orig_err);
+                    }
+                }
+            };
         let bytes: &[u8] = &dec_cow;
-        let version = le32(bytes, 4).ok_or("Missing metadata version.")?;
         if !(24..=35).contains(&version) {
             return Err(format!("Unsupported IL2CPP metadata version {version}."));
         }
@@ -480,19 +584,44 @@ impl Il2CppMetadata {
             generic_params,
             properties,
             decrypted_xor_key,
+            header_recovered_heuristically,
+            decryption_method: None,
             string_literals,
             vtable_methods,
         })
     }
 
-    /// Reconstruct native methods, class layouts, and string literals against a mounted ELF/PE binary.
+    /// Reconstruct native methods, class layouts, and string literals against a mounted ELF/PE/Mach-O binary.
     pub fn reconstruct_against_binary(
         &self,
         bin_bytes: &[u8],
         layout: &Layout,
     ) -> Il2CppReconstruction {
+        self.reconstruct_against_binary_with_overrides(
+            bin_bytes,
+            layout,
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Reconstruct against binary with optional runtime-recovered `Il2CppCodeRegistration`,
+    /// `Il2CppMetadataRegistration`, and emulated `.data` RAM overlay bytes.
+    pub fn reconstruct_against_binary_with_overrides(
+        &self,
+        bin_bytes: &[u8],
+        layout: &Layout,
+        code_reg_override: Option<u64>,
+        meta_reg_override: Option<u64>,
+        mem_overlay: &BTreeMap<u64, u8>,
+    ) -> Il2CppReconstruction {
         let ptr_bytes = usize::from(layout.bits / 8).clamp(4, 8);
-        let payload = bin_bytes.get(layout.slice.clone()).unwrap_or(bin_bytes);
+        let payload = if layout.slice.is_empty() {
+            bin_bytes
+        } else {
+            bin_bytes.get(layout.slice.clone()).unwrap_or(bin_bytes)
+        };
 
         // Materialize ELF `.rela.dyn` R_*_RELATIVE relocations in case the primary ET_DYN hasn't been rebased.
         let mut rela_ptrs: BTreeMap<u64, u64> = BTreeMap::new();
@@ -519,35 +648,75 @@ impl Il2CppMetadata {
             }
         }
 
-        let read_va_bytes = |va: u64, len: usize| -> Option<&[u8]> {
-            let sec = layout.section(va)?;
-            let delta = usize::try_from(va - sec.address).ok()?;
-            sec.bytes(payload).get(delta..delta.checked_add(len)?)
+        let read_va_bytes = |va: u64, len: usize| -> Option<Vec<u8>> {
+            if len > 4096 {
+                return None;
+            }
+            let sec = layout.section(va);
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let addr = va.checked_add(i as u64)?;
+                if let Some(&b) = mem_overlay.get(&addr) {
+                    out.push(b);
+                } else if let Some(s) = sec
+                    && let Ok(delta) = usize::try_from(addr.saturating_sub(s.address))
+                    && let Some(&b) = s.bytes(payload).get(delta)
+                {
+                    out.push(b);
+                } else {
+                    return None;
+                }
+            }
+            Some(out)
+        };
+        let decode_ptr_val = |raw: u64, va: u64| -> Option<u64> {
+            if raw == 0 {
+                return rela_ptrs.get(&va).copied().or(Some(0));
+            }
+            if layout.section(raw).is_some() || mem_overlay.contains_key(&raw) {
+                return Some(raw);
+            }
+            if layout.format == "Mach-O" && layout.macho_chained_fixups.is_some() {
+                let target = raw & ((1u64 << 36) - 1);
+                if let Some(base) = layout.image_base
+                    && let Some(cand) = base.checked_add(target)
+                    && layout.section(cand).is_some()
+                {
+                    return Some(cand);
+                }
+            }
+            Some(raw)
         };
         let read_ptr = |va: u64| -> Option<u64> {
             let b = read_va_bytes(va, ptr_bytes)?;
             let raw = if ptr_bytes == 8 {
-                le64(b, 0)
+                le64(&b, 0)
             } else {
-                le32(b, 0).map(u64::from)
+                le32(&b, 0).map(u64::from)
             }?;
-            if raw != 0 {
-                Some(raw)
-            } else {
-                rela_ptrs.get(&va).copied().or(Some(0))
-            }
+            decode_ptr_val(raw, va)
         };
         let read_u32_va = |va: u64| -> Option<u32> {
             let b = read_va_bytes(va, 4)?;
-            le32(b, 0)
+            le32(&b, 0)
         };
         let read_cstr = |va: u64| -> Option<String> {
-            let sec = layout.section(va)?;
-            let delta = usize::try_from(va - sec.address).ok()?;
-            let payload = bin_bytes.get(layout.slice.clone()).unwrap_or(bin_bytes);
-            let tail = sec.bytes(payload).get(delta..)?;
-            let nul = tail.iter().take(256).position(|&b| b == 0)?;
-            std::str::from_utf8(&tail[..nul]).ok().map(str::to_owned)
+            let mut buf = Vec::new();
+            for i in 0..256u64 {
+                let addr = va.checked_add(i)?;
+                let b = if let Some(&ov) = mem_overlay.get(&addr) {
+                    ov
+                } else {
+                    let sec = layout.section(addr)?;
+                    let delta = usize::try_from(addr - sec.address).ok()?;
+                    *sec.bytes(payload).get(delta)?
+                };
+                if b == 0 {
+                    return std::str::from_utf8(&buf).ok().map(str::to_owned);
+                }
+                buf.push(b);
+            }
+            None
         };
         let is_exec =
             |va: u64| -> bool { va != 0 && layout.section(va).is_some_and(|s| s.executable) };
@@ -564,8 +733,12 @@ impl Il2CppMetadata {
                 .and_then(|s| s.address)
         };
 
-        let mut code_reg_va = find_sym(&["CodeRegistration"]);
-        let mut meta_reg_va = find_sym(&["MetadataRegistration"]);
+        let mut code_reg_va = code_reg_override
+            .filter(|&a| a != 0)
+            .or_else(|| find_sym(&["CodeRegistration"]));
+        let mut meta_reg_va = meta_reg_override
+            .filter(|&a| a != 0)
+            .or_else(|| find_sym(&["MetadataRegistration"]));
 
         // Fallback structural scan across non-executable data sections for CodeGenModule / methodPointers.
         let mut module_method_ptrs: BTreeMap<String, Vec<u64>> = BTreeMap::new();
@@ -871,5 +1044,54 @@ impl Il2CppReconstruction {
             ));
         }
         (structs, sigs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovers_stripped_header_v29_v31_metadata() {
+        let strings = b"Assembly-CSharp.dll\0Player\0Game\0TakeDamage\0";
+        let tdef = {
+            let mut b = vec![0u8; 88];
+            b[0..4].copy_from_slice(&20u32.to_le_bytes()); // "Player"
+            b[4..8].copy_from_slice(&27u32.to_le_bytes()); // "Game"
+            b[64..66].copy_from_slice(&1u16.to_le_bytes()); // 1 method
+            b
+        };
+        let mut method = vec![0u8; 32];
+        method[0..4].copy_from_slice(&32u32.to_le_bytes()); // "TakeDamage"
+        method[20..24].copy_from_slice(&0x0600_0001u32.to_le_bytes());
+        let mut img = vec![0u8; 40];
+        img[0..4].copy_from_slice(&0u32.to_le_bytes()); // "Assembly-CSharp.dll"
+        img[8..12].copy_from_slice(&0u32.to_le_bytes());
+        img[12..16].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut buf = vec![0u8; 256];
+        // Deliberately zero magic + version!
+        let mut append = |idx: usize, data: &[u8]| {
+            let off = buf.len() as u32;
+            buf.extend_from_slice(data);
+            let p = 8 + idx * 8;
+            buf[p..p + 4].copy_from_slice(&off.to_le_bytes());
+            buf[p + 4..p + 8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        };
+        append(2, strings);
+        append(5, &method);
+        append(19, &tdef);
+        append(20, &img);
+
+        assert!(is_il2cpp_metadata(&buf));
+        let meta = Il2CppMetadata::parse(&buf).expect("heuristic stripped parse");
+        assert!(meta.header_recovered_heuristically);
+        assert!(meta.version >= 29);
+        assert_eq!(meta.images[0].name, "Assembly-CSharp.dll");
+        assert_eq!(meta.types[0].full_name, "Game.Player");
+        assert_eq!(meta.methods[0].name, "TakeDamage");
+
+        // Fuzz garbage must fail closed
+        assert!(Il2CppMetadata::parse(&[0u8; 200]).is_err());
     }
 }

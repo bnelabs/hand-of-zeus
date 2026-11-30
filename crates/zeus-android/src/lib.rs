@@ -16,7 +16,8 @@ use arsc::ResourceTable;
 use axml::AndroidManifest;
 use dalvik::format_smali;
 use decompile::{
-    DalvikDecompileResult, DalvikTaintReport, decompile_method, trace_dalvik_taint_in_bundle,
+    AndroidDecompileOptions, DalvikDecompileResult, DalvikTaintReport, decompile_method_in_bundle,
+    trace_dalvik_taint_in_bundle,
 };
 use dex::{
     ACC_NATIVE, DexClass, DexEncodedMethod, DexFile, OatContainerInfo, VdexContainerInfo,
@@ -98,17 +99,40 @@ impl AndroidBundle {
                 dex_members.push((path.as_str(), data));
             }
         }
-        dex_members.sort_by(|a, b| a.0.cmp(b.0));
+        dex_members.sort_by_key(|(p, _)| {
+            let num = p
+                .strip_prefix("classes")
+                .and_then(|s| s.strip_suffix(".dex"))
+                .and_then(|n| {
+                    if n.is_empty() {
+                        Some(1usize)
+                    } else {
+                        n.parse::<usize>().ok()
+                    }
+                })
+                .unwrap_or(usize::MAX);
+            (num, (*p).to_owned())
+        });
 
         let resources = arsc_bytes.and_then(|b| ResourceTable::parse(b).ok());
         let manifest =
             manifest_bytes.and_then(|b| AndroidManifest::parse(b, resources.as_ref()).ok());
         let mut dex_files = Vec::with_capacity(dex_members.len());
+        let mut first_dex_err: Option<String> = None;
         for (dex_name, dex_bytes) in dex_members {
-            dex_files.push(DexFile::parse(dex_bytes, dex_name, false)?);
+            match DexFile::parse(dex_bytes, dex_name, false) {
+                Ok(parsed) => dex_files.push(parsed),
+                Err(err) => {
+                    if first_dex_err.is_none() {
+                        first_dex_err = Some(err);
+                    }
+                }
+            }
         }
         if dex_files.is_empty() && manifest.is_none() && resources.is_none() {
-            return Err("APK contains neither DEX bytecode nor AndroidManifest.xml.".into());
+            return Err(first_dex_err.unwrap_or_else(|| {
+                "APK contains neither DEX bytecode nor AndroidManifest.xml.".into()
+            }));
         }
         Ok(Self {
             name: name.into(),
@@ -266,15 +290,45 @@ impl AndroidBundle {
         Ok(format_smali(dex, code, self.resources.as_ref()))
     }
 
+    pub fn resolve_class<'a>(&'a self, class_query: &str) -> Option<(&'a DexFile, &'a DexClass)> {
+        for dex in &self.dex_files {
+            for cls in &dex.classes {
+                if cls.java_name.eq_ignore_ascii_case(class_query)
+                    || cls.java_name.ends_with(&format!(".{class_query}"))
+                    || cls.descriptor.eq_ignore_ascii_case(class_query)
+                {
+                    return Some((dex, cls));
+                }
+            }
+        }
+        None
+    }
+
     pub fn decompile_method(
         &self,
         class_query: Option<&str>,
         method_query: &str,
     ) -> Result<DalvikDecompileResult, String> {
+        self.decompile_method_with_options(class_query, method_query, false)
+    }
+
+    pub fn decompile_method_with_options(
+        &self,
+        class_query: Option<&str>,
+        method_query: &str,
+        raw_kotlin: bool,
+    ) -> Result<DalvikDecompileResult, String> {
         let (dex, cls, method) = self
             .find_method(class_query, method_query)
             .ok_or_else(|| format!("Android method '{method_query}' not found."))?;
-        Ok(decompile_method(dex, cls, method, self.resources.as_ref()))
+        Ok(decompile_method_in_bundle(
+            &self.dex_files,
+            dex,
+            cls,
+            method,
+            self.resources.as_ref(),
+            AndroidDecompileOptions { raw_kotlin },
+        ))
     }
 
     pub fn trace_taint(
@@ -297,7 +351,7 @@ impl AndroidBundle {
         ))
     }
 
-    /// Collect all internal Dalvik call edges (`caller_fq -> callee_fq`) for unified call-path BFS.
+    /// Collect all internal Dalvik call edges (`caller_fq -> callee_fq`) including R8 reflection targets.
     pub fn call_edges(&self) -> Vec<(String, String)> {
         let mut edges = Vec::new();
         for dex in &self.dex_files {
@@ -306,17 +360,61 @@ impl AndroidBundle {
                     let Some(code) = &m.code else { continue };
                     let caller = format!("{}.{}", cls.java_name, m.name);
                     let (insns, _) = dalvik::disassemble_code(dex, code, None);
+                    let mut const_strs: std::collections::BTreeMap<u16, String> =
+                        std::collections::BTreeMap::new();
+                    let mut cls_regs: std::collections::BTreeMap<u16, String> =
+                        std::collections::BTreeMap::new();
+                    let mut last_ret_cls: Option<String> = None;
                     for di in insns {
-                        if matches!(di.opcode, 0x6E..=0x78)
-                            && let Some(idx) = di.ref_idx
-                            && let Some(target) = dex.methods.get(idx as usize)
-                        {
-                            let callee = format!(
-                                "{}.{}",
-                                descriptor_to_java(&target.class_desc),
-                                target.name
-                            );
-                            edges.push((caller.clone(), callee));
+                        match di.opcode {
+                            0x1A | 0x1B => {
+                                if let (Some(&r), Some(idx)) = (di.regs.first(), di.ref_idx)
+                                    && let Some(s) = dex.strings.get(idx as usize)
+                                {
+                                    const_strs.insert(r, s.clone());
+                                }
+                            }
+                            0x1C => {
+                                if let (Some(&r), Some(idx)) = (di.regs.first(), di.ref_idx)
+                                    && let Some(td) = dex.types.get(idx as usize)
+                                {
+                                    cls_regs.insert(r, descriptor_to_java(td));
+                                }
+                            }
+                            0x0C => {
+                                if let (Some(&r), Some(c)) = (di.regs.first(), last_ret_cls.take())
+                                {
+                                    cls_regs.insert(r, c);
+                                }
+                            }
+                            0x6E..=0x78 => {
+                                if let Some(idx) = di.ref_idx
+                                    && let Some(target) = dex.methods.get(idx as usize)
+                                {
+                                    let t_cls = descriptor_to_java(&target.class_desc);
+                                    let callee = format!("{t_cls}.{}", target.name);
+                                    edges.push((caller.clone(), callee));
+                                    if t_cls == "java.lang.Class" && target.name == "forName" {
+                                        last_ret_cls = di
+                                            .regs
+                                            .first()
+                                            .and_then(|r| const_strs.get(r))
+                                            .cloned();
+                                    } else if t_cls == "java.lang.Class"
+                                        && matches!(
+                                            target.name.as_str(),
+                                            "getDeclaredMethod" | "getMethod"
+                                        )
+                                        && let Some(rc) =
+                                            di.regs.first().and_then(|r| cls_regs.get(r))
+                                        && let Some(rm) =
+                                            di.regs.get(1).and_then(|r| const_strs.get(r))
+                                    {
+                                        edges.push((caller.clone(), format!("{rc}.{rm}")));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -462,5 +560,133 @@ mod tests {
             .trace_taint(Some("com.zeus.Test"), "add", Some(0), None)
             .expect("taint");
         assert!(taint.returns_tainted);
+    }
+
+    #[test]
+    fn fuzz_hardened_parsers_never_panic() {
+        // Bogus ARSC string_count = 0x7FFF_FFFF in 32-byte chunk
+        let mut bogus_arsc = vec![0u8; 64];
+        bogus_arsc[0..2].copy_from_slice(&0x0002u16.to_le_bytes()); // RES_TABLE_TYPE
+        bogus_arsc[2..4].copy_from_slice(&12u16.to_le_bytes());
+        bogus_arsc[4..8].copy_from_slice(&64u32.to_le_bytes());
+        bogus_arsc[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bogus_arsc[12..14].copy_from_slice(&0x0001u16.to_le_bytes()); // RES_STRING_POOL_TYPE
+        bogus_arsc[14..16].copy_from_slice(&28u16.to_le_bytes());
+        bogus_arsc[16..20].copy_from_slice(&52u32.to_le_bytes());
+        bogus_arsc[20..24].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes()); // string_count
+        let _ = ResourceTable::parse(&bogus_arsc);
+
+        // Bogus AXML negative attr name & massive attr count
+        let mut bogus_axml = vec![0u8; 96];
+        bogus_axml[0..2].copy_from_slice(&0x0003u16.to_le_bytes()); // RES_XML_TYPE
+        bogus_axml[2..4].copy_from_slice(&8u16.to_le_bytes());
+        bogus_axml[4..8].copy_from_slice(&96u32.to_le_bytes());
+        bogus_axml[8..10].copy_from_slice(&0x0102u16.to_le_bytes()); // START_ELEMENT
+        bogus_axml[10..12].copy_from_slice(&16u16.to_le_bytes());
+        bogus_axml[12..16].copy_from_slice(&88u32.to_le_bytes());
+        bogus_axml[36..38].copy_from_slice(&0xFFFFu16.to_le_bytes()); // attr_count
+        bogus_axml[48..52].copy_from_slice(&(-5i32).to_le_bytes()); // negative attr name
+        let _ = AndroidManifest::parse(&bogus_axml, None);
+
+        // Bogus DEX with huge string_ids_size
+        let mut bogus_dex = vec![0u8; 128];
+        bogus_dex[0..8].copy_from_slice(b"dex\n039\0");
+        bogus_dex[32..36].copy_from_slice(&128u32.to_le_bytes());
+        bogus_dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        bogus_dex[56..60].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        bogus_dex[60..64].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        assert!(DexFile::parse(&bogus_dex, "bad.dex", false).is_err());
+
+        // Bogus Dalvik FillArrayData payload with giant count
+        let code = dex::DexCodeItem {
+            registers_size: 2,
+            ins_size: 0,
+            outs_size: 0,
+            insns: vec![0x0300, 8, 0xFFFF, 0x7FFF, 1, 2],
+            tries: Vec::new(),
+            debug: None,
+        };
+        let empty_dex = DexFile {
+            name: "empty.dex".into(),
+            version: "035".into(),
+            is_odex: false,
+            strings: Vec::new(),
+            types: Vec::new(),
+            protos: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            call_sites: Vec::new(),
+            method_handles: Vec::new(),
+            classes: Vec::new(),
+        };
+        let (_, payloads) = dalvik::disassemble_code(&empty_dex, &code, None);
+        assert!(payloads.contains_key(&0));
+    }
+
+    #[test]
+    fn decodes_kotlin_sealed_and_nullable_metadata() {
+        fn varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+        fn field_bytes(num: u32, data: &[u8]) -> Vec<u8> {
+            let mut out = varint(u64::from((num << 3) | 2));
+            out.extend(varint(data.len() as u64));
+            out.extend_from_slice(data);
+            out
+        }
+        fn field_varint(num: u32, v: u64) -> Vec<u8> {
+            let mut out = varint(u64::from(num << 3));
+            out.extend(varint(v));
+            out
+        }
+
+        let d2 = vec![
+            "com/zeus/Result".into(),    // 0
+            "kotlin/String".into(),      // 1
+            "fetch".into(),              // 2
+            "token".into(),              // 3
+            "com/zeus/Result$Ok".into(), // 4
+        ];
+        // Type: nullable=true (field 1 = 1), class_name=1 (field 9 = 1)
+        let mut ty = field_varint(1, 1);
+        ty.extend(field_varint(9, 1));
+        // ValueParam: flags=0x02 (default), name=3 ("token"), type=ty
+        let mut vp = field_varint(1, 0x02);
+        vp.extend(field_varint(2, 3));
+        vp.extend(field_bytes(3, &ty));
+        // Function: flags=0x400 (suspend), name=2 ("fetch"), value_param=vp
+        let mut fn_msg = field_varint(1, 0x400);
+        fn_msg.extend(field_varint(6, 2));
+        fn_msg.extend(field_bytes(8, &vp));
+        // Class: flags = 3 << 4 (SEALED), fq_name=0, function=fn_msg, sealed_subclass=4
+        let mut cls_msg = field_varint(1, 3 << 4);
+        cls_msg.extend(field_varint(2, 0));
+        cls_msg.extend(field_bytes(9, &fn_msg));
+        cls_msg.extend(field_varint(16, 4));
+
+        // Escape-raw d1 format (`\u0000` + bytes)
+        let raw_s: String = std::iter::once('\0')
+            .chain(cls_msg.iter().map(|&b| char::from(b)))
+            .collect();
+        let meta = kotlin::decode_kotlin_metadata(1, vec![1, 9, 0], &[raw_s], &d2);
+        assert!(meta.is_sealed);
+        assert!(meta.has_coroutines);
+        assert_eq!(meta.sealed_subclasses, vec!["com.zeus.Result$Ok"]);
+        assert_eq!(meta.functions.len(), 1);
+        assert!(meta.functions[0].is_suspend);
+        assert!(meta.functions[0].param_details[0].is_nullable);
+        assert!(meta.functions[0].param_details[0].has_default_value);
     }
 }

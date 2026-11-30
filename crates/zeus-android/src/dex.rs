@@ -262,6 +262,9 @@ impl DexFile {
             return Err("Unsupported big-endian DEX endian_tag.".into());
         }
         let file_size = (le32(bytes, 32)? as usize).min(bytes.len());
+        if file_size < 112 {
+            return Err("Truncated DEX file_size header.".into());
+        }
         let dex = &bytes[..file_size];
 
         let strings = parse_strings(dex)?;
@@ -499,11 +502,19 @@ fn extract_embedded_dexes(bytes: &[u8], kind_prefix: &str) -> Vec<DexFile> {
 }
 
 fn parse_strings(dex: &[u8]) -> Result<Vec<String>, String> {
-    let count = (le32(dex, 56)? as usize).min(500_000);
+    let declared = (le32(dex, 56)? as usize).min(500_000);
     let start = le32(dex, 60)? as usize;
+    if declared > 0 && start >= dex.len() {
+        return Err("DEX string_ids table out of bounds.".into());
+    }
+    let count = declared.min(dex.len().saturating_sub(start) / 4);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let data_off = le32(dex, start + i * 4)? as usize;
+        if data_off >= dex.len() {
+            out.push(String::new());
+            continue;
+        }
         let mut p = data_off;
         let _utf16_len = read_uleb128(dex, &mut p).unwrap_or(0);
         out.push(read_mutf8(dex, p));
@@ -512,8 +523,12 @@ fn parse_strings(dex: &[u8]) -> Result<Vec<String>, String> {
 }
 
 fn parse_types(dex: &[u8], strings: &[String]) -> Result<Vec<String>, String> {
-    let count = (le32(dex, 64)? as usize).min(200_000);
+    let declared = (le32(dex, 64)? as usize).min(200_000);
     let start = le32(dex, 68)? as usize;
+    if declared > 0 && start >= dex.len() {
+        return Err("DEX type_ids table out of bounds.".into());
+    }
+    let count = declared.min(dex.len().saturating_sub(start) / 4);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let str_idx = le32(dex, start + i * 4)? as usize;
@@ -523,8 +538,12 @@ fn parse_types(dex: &[u8], strings: &[String]) -> Result<Vec<String>, String> {
 }
 
 fn parse_protos(dex: &[u8], strings: &[String], types: &[String]) -> Result<Vec<DexProto>, String> {
-    let count = (le32(dex, 72)? as usize).min(200_000);
+    let declared = (le32(dex, 72)? as usize).min(200_000);
     let start = le32(dex, 76)? as usize;
+    if declared > 0 && start >= dex.len() {
+        return Err("DEX proto_ids table out of bounds.".into());
+    }
+    let count = declared.min(dex.len().saturating_sub(start) / 12);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = start + i * 12;
@@ -532,7 +551,10 @@ fn parse_protos(dex: &[u8], strings: &[String], types: &[String]) -> Result<Vec<
         let ret_idx = le32(dex, off + 4)? as usize;
         let params_off = le32(dex, off + 8)? as usize;
         let params = if params_off != 0 && params_off + 4 <= dex.len() {
-            let pcount = (le32(dex, params_off).unwrap_or(0) as usize).min(255);
+            let max_p = dex.len().saturating_sub(params_off + 4) / 2;
+            let pcount = (le32(dex, params_off).unwrap_or(0) as usize)
+                .min(255)
+                .min(max_p);
             let mut list = Vec::with_capacity(pcount);
             for j in 0..pcount {
                 if let Ok(tidx) = le16(dex, params_off + 4 + j * 2) {
@@ -557,8 +579,12 @@ fn parse_field_ids(
     strings: &[String],
     types: &[String],
 ) -> Result<Vec<DexFieldId>, String> {
-    let count = (le32(dex, 80)? as usize).min(300_000);
+    let declared = (le32(dex, 80)? as usize).min(300_000);
     let start = le32(dex, 84)? as usize;
+    if declared > 0 && start >= dex.len() {
+        return Err("DEX field_ids table out of bounds.".into());
+    }
+    let count = declared.min(dex.len().saturating_sub(start) / 8);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = start + i * 8;
@@ -579,8 +605,12 @@ fn parse_method_ids(
     strings: &[String],
     types: &[String],
 ) -> Result<Vec<DexMethodId>, String> {
-    let count = (le32(dex, 88)? as usize).min(300_000);
+    let declared = (le32(dex, 88)? as usize).min(300_000);
     let start = le32(dex, 92)? as usize;
+    if declared > 0 && start >= dex.len() {
+        return Err("DEX method_ids table out of bounds.".into());
+    }
+    let count = declared.min(dex.len().saturating_sub(start) / 8);
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = start + i * 8;
@@ -679,8 +709,12 @@ fn parse_class_defs(
     fields: &[DexFieldId],
     methods: &[DexMethodId],
 ) -> Result<Vec<DexClass>, String> {
-    let count = (le32(dex, 96)? as usize).min(100_000);
+    let declared = (le32(dex, 96)? as usize).min(100_000);
     let start = le32(dex, 100)? as usize;
+    if declared > 0 && start >= dex.len() {
+        return Err("DEX class_defs table out of bounds.".into());
+    }
+    let count = declared.min(dex.len().saturating_sub(start) / 32);
     let mut out = Vec::with_capacity(count);
 
     for i in 0..count {
@@ -735,13 +769,16 @@ fn parse_class_defs(
         let mut enc_methods = Vec::new();
         if class_data_off != 0 && class_data_off < dex.len() {
             let mut p = class_data_off;
-            let static_count = read_uleb128(dex, &mut p).unwrap_or(0) as usize;
-            let inst_count = read_uleb128(dex, &mut p).unwrap_or(0) as usize;
-            let direct_count = read_uleb128(dex, &mut p).unwrap_or(0) as usize;
-            let virtual_count = read_uleb128(dex, &mut p).unwrap_or(0) as usize;
+            let static_count = (read_uleb128(dex, &mut p).unwrap_or(0) as usize).min(65_536);
+            let inst_count = (read_uleb128(dex, &mut p).unwrap_or(0) as usize).min(65_536);
+            let direct_count = (read_uleb128(dex, &mut p).unwrap_or(0) as usize).min(65_536);
+            let virtual_count = (read_uleb128(dex, &mut p).unwrap_or(0) as usize).min(65_536);
 
             let mut f_idx = 0u32;
             for idx in 0..static_count {
+                if p >= dex.len() {
+                    break;
+                }
                 f_idx = f_idx.saturating_add(read_uleb128(dex, &mut p).unwrap_or(0));
                 let f_flags = read_uleb128(dex, &mut p).unwrap_or(0);
                 let fid = fields.get(f_idx as usize);
@@ -759,6 +796,9 @@ fn parse_class_defs(
             }
             let mut f_idx = 0u32;
             for _ in 0..inst_count {
+                if p >= dex.len() {
+                    break;
+                }
                 f_idx = f_idx.saturating_add(read_uleb128(dex, &mut p).unwrap_or(0));
                 let f_flags = read_uleb128(dex, &mut p).unwrap_or(0);
                 let fid = fields.get(f_idx as usize);
@@ -778,6 +818,9 @@ fn parse_class_defs(
             let mut parse_method_list = |count: usize, is_direct: bool| {
                 let mut m_idx = 0u32;
                 for _ in 0..count {
+                    if p >= dex.len() {
+                        break;
+                    }
                     m_idx = m_idx.saturating_add(read_uleb128(dex, &mut p).unwrap_or(0));
                     let m_flags = read_uleb128(dex, &mut p).unwrap_or(0);
                     let code_off = read_uleb128(dex, &mut p).unwrap_or(0) as usize;
@@ -890,9 +933,16 @@ fn parse_annotations_directory(
         }
     }
 
-    let methods_base = off + 16 + fields_size * 8;
+    let Some(methods_base) = off
+        .checked_add(16)
+        .and_then(|b| fields_size.checked_mul(8).and_then(|fs| b.checked_add(fs)))
+    else {
+        return out;
+    };
     for i in 0..methods_size.min(4096) {
-        let m_off = methods_base + i * 8;
+        let Some(m_off) = i.checked_mul(8).and_then(|d| methods_base.checked_add(d)) else {
+            break;
+        };
         if m_off + 8 > dex.len() {
             break;
         }
@@ -1023,10 +1073,36 @@ fn parse_encoded_array(
     types: &[String],
     methods: &[DexMethodId],
 ) -> Vec<EncodedVal> {
-    let count = (read_uleb128(dex, p).unwrap_or(0) as usize).min(4096);
+    parse_encoded_array_depth(dex, p, strings, types, methods, 0)
+}
+
+fn parse_encoded_array_depth(
+    dex: &[u8],
+    p: &mut usize,
+    strings: &[String],
+    types: &[String],
+    methods: &[DexMethodId],
+    depth: usize,
+) -> Vec<EncodedVal> {
+    if depth >= 16 || *p >= dex.len() {
+        return Vec::new();
+    }
+    let count = (read_uleb128(dex, p).unwrap_or(0) as usize)
+        .min(dex.len().saturating_sub(*p))
+        .min(4096);
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        out.push(parse_encoded_value(dex, p, strings, types, methods));
+        if *p >= dex.len() {
+            break;
+        }
+        out.push(parse_encoded_value_depth(
+            dex,
+            p,
+            strings,
+            types,
+            methods,
+            depth + 1,
+        ));
     }
     out
 }
@@ -1038,6 +1114,20 @@ fn parse_encoded_value(
     types: &[String],
     methods: &[DexMethodId],
 ) -> EncodedVal {
+    parse_encoded_value_depth(dex, p, strings, types, methods, 0)
+}
+
+fn parse_encoded_value_depth(
+    dex: &[u8],
+    p: &mut usize,
+    strings: &[String],
+    types: &[String],
+    methods: &[DexMethodId],
+    depth: usize,
+) -> EncodedVal {
+    if depth >= 16 {
+        return EncodedVal::Other("?".into());
+    }
     let Some(&header) = dex.get(*p) else {
         return EncodedVal::Other("?".into());
     };
@@ -1098,13 +1188,25 @@ fn parse_encoded_value(
                     .unwrap_or_default(),
             )
         }
-        0x1C => EncodedVal::Array(parse_encoded_array(dex, p, strings, types, methods)),
+        0x1C => EncodedVal::Array(parse_encoded_array_depth(
+            dex,
+            p,
+            strings,
+            types,
+            methods,
+            depth + 1,
+        )),
         0x1D => {
             let _type_idx = read_uleb128(dex, p).unwrap_or(0);
-            let sz = (read_uleb128(dex, p).unwrap_or(0) as usize).min(64);
+            let sz = (read_uleb128(dex, p).unwrap_or(0) as usize)
+                .min(dex.len().saturating_sub(*p))
+                .min(64);
             for _ in 0..sz {
+                if *p >= dex.len() {
+                    break;
+                }
                 let _name = read_uleb128(dex, p);
-                let _ = parse_encoded_value(dex, p, strings, types, methods);
+                let _ = parse_encoded_value_depth(dex, p, strings, types, methods, depth + 1);
             }
             EncodedVal::Other("annotation".into())
         }
@@ -1129,10 +1231,13 @@ fn parse_code_item(
     let registers_size = le16(dex, off).ok()?;
     let ins_size = le16(dex, off + 2).ok()?;
     let outs_size = le16(dex, off + 4).ok()?;
-    let tries_size = le16(dex, off + 6).ok()? as usize;
+    let tries_size = (le16(dex, off + 6).ok()? as usize).min(4096);
     let debug_info_off = le32(dex, off + 8).ok()? as usize;
-    let insns_size = (le32(dex, off + 12).ok()? as usize).min(262_144);
     let insns_start = off + 16;
+    let max_insns = dex.len().saturating_sub(insns_start) / 2;
+    let insns_size = (le32(dex, off + 12).ok()? as usize)
+        .min(max_insns)
+        .min(262_144);
     let insns_end = insns_start.checked_add(insns_size * 2)?;
     if insns_end > dex.len() {
         return None;
@@ -1147,14 +1252,25 @@ fn parse_code_item(
         if insns_size % 2 == 1 {
             tries_start += 2;
         }
-        let handlers_base = tries_start + tries_size * 8;
+        let handlers_base = tries_start.saturating_add(tries_size.saturating_mul(8));
         for i in 0..tries_size {
-            let t_off = tries_start + i * 8;
+            let Some(t_off) = i.checked_mul(8).and_then(|d| tries_start.checked_add(d)) else {
+                break;
+            };
             if t_off + 8 > dex.len() {
                 break;
             }
             let start_addr = le32(dex, t_off).ok()?;
             let insn_count = le16(dex, t_off + 4).ok()?;
+            if (start_addr as usize) >= insns.len() {
+                continue;
+            }
+            let max_span = (insns.len() as u32).saturating_sub(start_addr);
+            let clamped_count = u32::from(insn_count).min(max_span).min(u32::from(u16::MAX)) as u16;
+            if clamped_count == 0 {
+                continue;
+            }
+            let try_end = start_addr.saturating_add(u32::from(clamped_count));
             let handler_off = le16(dex, t_off + 6).ok()? as usize;
             let mut p = handlers_base.saturating_add(handler_off);
             let mut typed_handlers = Vec::new();
@@ -1163,21 +1279,33 @@ fn parse_code_item(
                 let sz = read_sleb128(dex, &mut p).unwrap_or(0);
                 let abs_sz = sz.unsigned_abs().min(64);
                 for _ in 0..abs_sz {
+                    if p >= dex.len() {
+                        break;
+                    }
                     let t_idx = read_uleb128(dex, &mut p).unwrap_or(0) as usize;
-                    let addr = read_uleb128(dex, &mut p).unwrap_or(0);
-                    let ty_name = types.get(t_idx).map(|d| descriptor_to_java(d));
-                    typed_handlers.push((ty_name, addr));
+                    let addr = read_uleb128(dex, &mut p).unwrap_or(u32::MAX);
+                    if (addr as usize) < insns.len() && !(addr >= start_addr && addr < try_end) {
+                        let ty_name = types.get(t_idx).map(|d| descriptor_to_java(d));
+                        typed_handlers.push((ty_name, addr));
+                    }
                 }
-                if sz <= 0 {
-                    catch_all_addr = read_uleb128(dex, &mut p);
+                if sz <= 0
+                    && p < dex.len()
+                    && let Some(addr) = read_uleb128(dex, &mut p)
+                    && (addr as usize) < insns.len()
+                    && !(addr >= start_addr && addr < try_end)
+                {
+                    catch_all_addr = Some(addr);
                 }
             }
-            tries.push(DexTryItem {
-                start_addr,
-                insn_count,
-                handlers: typed_handlers,
-                catch_all_addr,
-            });
+            if !typed_handlers.is_empty() || catch_all_addr.is_some() {
+                tries.push(DexTryItem {
+                    start_addr,
+                    insn_count: clamped_count,
+                    handlers: typed_handlers,
+                    catch_all_addr,
+                });
+            }
         }
     }
     let debug = if debug_info_off != 0 && debug_info_off < dex.len() {
@@ -1306,7 +1434,9 @@ fn parse_debug_info(
 
 fn read_mutf8(buf: &[u8], mut off: usize) -> String {
     let mut out = String::new();
-    while let Some(&b) = buf.get(off) {
+    while out.len() < 65_536
+        && let Some(&b) = buf.get(off)
+    {
         if b == 0 {
             break;
         }

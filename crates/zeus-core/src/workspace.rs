@@ -68,6 +68,7 @@ pub enum CrossXrefKind {
     JniNativeCallback,
     PInvokeImport,
     R2RPrecompiled,
+    NativeAotMethod,
     Il2CppMethod,
     OatPrecompiled,
 }
@@ -93,6 +94,7 @@ impl CrossXrefKind {
             Self::JniNativeCallback => "JniNativeCallback",
             Self::PInvokeImport => "PInvokeImport",
             Self::R2RPrecompiled => "R2RPrecompiled",
+            Self::NativeAotMethod => "NativeAotMethod",
             Self::Il2CppMethod => "Il2CppMethod",
             Self::OatPrecompiled => "OatPrecompiled",
         }
@@ -108,6 +110,7 @@ pub enum ManagedKind {
     Vdex,
     Oat,
     DotNet,
+    NativeAot,
     Il2CppMetadata,
 }
 
@@ -120,6 +123,7 @@ impl ManagedKind {
             Self::Vdex => "VDEX",
             Self::Oat => "OAT",
             Self::DotNet => ".NET",
+            Self::NativeAot => "NativeAOT",
             Self::Il2CppMetadata => "IL2CPP",
         }
     }

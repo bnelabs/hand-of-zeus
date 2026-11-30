@@ -126,6 +126,10 @@ pub struct DotNetTypeDef {
     pub generic_params: Vec<String>,
     #[serde(default)]
     pub is_compiler_generated: bool,
+    #[serde(default)]
+    pub is_record: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_declaration: Option<String>,
     pub fields: Vec<DotNetField>,
     pub methods: Vec<DotNetMethod>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -174,7 +178,7 @@ impl PeSectionMap {
             if let Some(delta) = rva.checked_sub(sec_rva)
                 && delta < raw_size
             {
-                return Some(raw_ptr as usize + delta as usize);
+                return (raw_ptr as usize).checked_add(delta as usize);
             }
         }
         None
@@ -831,7 +835,7 @@ pub fn parse_cli_assembly(bytes: &[u8]) -> Result<CliAssemblyInfo, String> {
     let user_strings = parse_user_strings(us_heap);
 
     // Build TypeDefs with Fields & Methods
-    let mut types = Vec::with_capacity(row_counts[0x02]);
+    let mut types = Vec::with_capacity(row_counts[0x02].min(100_000));
     for td_row in 1..=row_counts[0x02] {
         let Some(td) = get_row(0x02, td_row) else {
             continue;
@@ -964,6 +968,8 @@ pub fn parse_cli_assembly(bytes: &[u8]) -> Result<CliAssemblyInfo, String> {
         let mut td_gparams = generic_params_map.get(&td_tok).cloned().unwrap_or_default();
         td_gparams.sort_by_key(|(n, _)| *n);
 
+        let (is_record, record_declaration) = detect_cs_record(&name, extends.as_deref(), &methods);
+
         types.push(DotNetTypeDef {
             token: td_tok,
             flags,
@@ -977,6 +983,8 @@ pub fn parse_cli_assembly(bytes: &[u8]) -> Result<CliAssemblyInfo, String> {
                 .map(|&enc| 0x0200_0000 | enc),
             generic_params: td_gparams.into_iter().map(|(_, n)| n).collect(),
             is_compiler_generated: compiler_gen_tokens.contains(&td_tok),
+            is_record,
+            record_declaration,
             fields,
             methods,
             properties: type_props.remove(&td_tok).unwrap_or_default(),
@@ -1030,10 +1038,13 @@ fn parse_cil_method_body(
             let flags = le16(bytes, off)?;
             let hdr_dwords = usize::from((flags >> 12) & 0xF);
             let hdr_bytes = hdr_dwords * 4;
+            if hdr_bytes < 12 {
+                return None;
+            }
             let max_stack = le16(bytes, off + 2)?;
             let code_size = le32(bytes, off + 4)? as usize;
             let local_var_sig_token = le32(bytes, off + 8)?;
-            let code_start = off + hdr_bytes;
+            let code_start = off.checked_add(hdr_bytes)?;
             let code_end = code_start.checked_add(code_size)?;
             let code = bytes.get(code_start..code_end)?.to_vec();
             let mut eh_clauses = Vec::new();
@@ -1051,7 +1062,10 @@ fn parse_cil_method_body(
                     if is_eh {
                         if is_fat {
                             let data_sz = (le32(bytes, sec_off).unwrap_or(0) >> 8) as usize;
-                            let count = data_sz.saturating_sub(4) / 24;
+                            if data_sz < 4 {
+                                break;
+                            }
+                            let count = (data_sz.saturating_sub(4) / 24).min(256);
                             for i in 0..count {
                                 let c = sec_off + 4 + i * 24;
                                 if c + 24 > bytes.len() {
@@ -1067,10 +1081,13 @@ fn parse_cil_method_body(
                                     filter_offset: le32(bytes, c + 20).unwrap_or(0),
                                 });
                             }
-                            sec_off += data_sz.max(4);
+                            sec_off = sec_off.saturating_add(data_sz);
                         } else {
                             let data_sz = usize::from(bytes[sec_off + 1]);
-                            let count = data_sz.saturating_sub(4) / 12;
+                            if data_sz < 4 {
+                                break;
+                            }
+                            let count = (data_sz.saturating_sub(4) / 12).min(256);
                             for i in 0..count {
                                 let c = sec_off + 4 + i * 12;
                                 if c + 12 > bytes.len() {
@@ -1114,7 +1131,7 @@ fn parse_cil_method_body(
 fn parse_user_strings(us: &[u8]) -> BTreeMap<u32, String> {
     let mut out = BTreeMap::new();
     let mut pos = 1usize; // skip initial 0 byte
-    while pos < us.len() {
+    while pos < us.len() && out.len() < 200_000 {
         let tok = 0x7000_0000 | (pos as u32);
         let Some(byte_len) = decode_compressed_uint(us, &mut pos).map(|v| v as usize) else {
             break;
@@ -1133,6 +1150,50 @@ fn parse_user_strings(us: &[u8]) -> BTreeMap<u32, String> {
         pos = end;
     }
     out
+}
+
+fn detect_cs_record(
+    type_name: &str,
+    extends: Option<&str>,
+    methods: &[DotNetMethod],
+) -> (bool, Option<String>) {
+    let has_clone = methods.iter().any(|m| m.name == "<Clone>$");
+    let has_eq_contract = methods.iter().any(|m| m.name == "get_EqualityContract");
+    let has_print = methods.iter().any(|m| m.name == "PrintMembers");
+    let has_equals = methods.iter().any(|m| m.name == "Equals");
+    let is_rec = has_clone || has_eq_contract || (has_print && has_equals);
+    if !is_rec {
+        return (false, None);
+    }
+    let is_struct = extends.is_some_and(|e| e.ends_with("ValueType"));
+    let kw = if is_struct { "record struct" } else { "record" };
+    let clean_name = type_name.split('`').next().unwrap_or(type_name);
+    let primary_ctor = methods
+        .iter()
+        .filter(|m| m.name == ".ctor" && !m.signature.params.is_empty())
+        .max_by_key(|m| m.signature.params.len());
+    let decl = if let Some(ctor) = primary_ctor {
+        let params: Vec<String> = ctor
+            .signature
+            .params
+            .iter()
+            .enumerate()
+            .map(|(idx, pty)| {
+                let pname = ctor
+                    .params
+                    .iter()
+                    .find(|p| usize::from(p.sequence) == idx + 1)
+                    .map(|p| p.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| format!("arg{idx}"));
+                format!("{} {pname}", pty.format_cs())
+            })
+            .collect();
+        format!("public {kw} {clean_name}({});", params.join(", "))
+    } else {
+        format!("public {kw} {clean_name};")
+    };
+    (true, Some(decl))
 }
 
 fn decode_has_custom_attribute(coded: u32) -> u32 {

@@ -63,7 +63,7 @@ impl ResourceTable {
         let mut global_pool = Vec::new();
         let mut pos = hdr_size as usize;
 
-        while pos + 8 <= bound && table.packages.len() <= pkg_count.saturating_add(4) {
+        while pos + 8 <= bound && table.packages.len() <= pkg_count.min(64).saturating_add(4) {
             let (ct, chdr, csize) = read_chunk_header(bytes, pos)?;
             let cend = pos.saturating_add(csize as usize).min(bound);
             if cend <= pos || (chdr as usize) < 8 {
@@ -71,10 +71,12 @@ impl ResourceTable {
             }
             match ct {
                 RES_STRING_POOL_TYPE => {
-                    global_pool = parse_string_pool(&bytes[pos..cend])?;
+                    if let Ok(pool) = parse_string_pool(&bytes[pos..cend]) {
+                        global_pool = pool;
+                    }
                 }
                 RES_TABLE_PACKAGE_TYPE => {
-                    parse_package(&bytes[pos..cend], &global_pool, &mut table)?;
+                    let _ = parse_package(&bytes[pos..cend], &global_pool, &mut table);
                 }
                 _ => {}
             }
@@ -92,7 +94,9 @@ fn parse_package(
     if chunk.len() < 288 {
         return Err("Truncated ResTable_package header.".into());
     }
-    let hdr_size = read_u16(chunk, 2).ok_or("Truncated package header.")? as usize;
+    let hdr_size = (read_u16(chunk, 2).ok_or("Truncated package header.")? as usize)
+        .max(288)
+        .min(chunk.len());
     let pkg_id = read_u32(chunk, 8).ok_or("Truncated package id.")?;
     let pkg_name = read_utf16_fixed(&chunk[12..268]);
     if !pkg_name.is_empty() && !table.packages.contains(&pkg_name) {
@@ -119,10 +123,12 @@ fn parse_package(
     };
 
     let mut pos = hdr_size;
-    while pos + 8 <= chunk.len() {
-        let (ct, _chdr, csize) = read_chunk_header(chunk, pos)?;
+    let mut chunk_guard = 0usize;
+    while pos + 8 <= chunk.len() && chunk_guard < 65_536 {
+        chunk_guard += 1;
+        let (ct, chdr, csize) = read_chunk_header(chunk, pos)?;
         let cend = pos.saturating_add(csize as usize).min(chunk.len());
-        if cend <= pos {
+        if cend <= pos || (chdr as usize) < 8 {
             break;
         }
         if ct == RES_TABLE_TYPE_TYPE {
@@ -161,7 +167,7 @@ fn parse_type_chunk(
     let flags = chunk[9];
     let entry_count = read_u32(chunk, 12).unwrap_or(0) as usize;
     let entries_start = read_u32(chunk, 16).unwrap_or(0) as usize;
-    if hdr_size > chunk.len() || entries_start > chunk.len() {
+    if hdr_size < 20 || hdr_size > chunk.len() || entries_start > chunk.len() {
         return;
     }
     let type_name = type_pool
@@ -170,8 +176,9 @@ fn parse_type_chunk(
         .unwrap_or_else(|| format!("type_{type_id}"));
     let is_sparse = (flags & FLAG_SPARSE) != 0;
     let table_slice = &chunk[hdr_size..];
+    let max_entries = entry_count.min(table_slice.len() / 4).min(65_536);
 
-    for i in 0..entry_count.min(65_536) {
+    for i in 0..max_entries {
         let (res_idx, rel_off) = if is_sparse {
             let Some(idx) = read_u16(table_slice, i * 4) else {
                 break;
@@ -192,7 +199,9 @@ fn parse_type_chunk(
             }
             (i as u32, off as usize)
         };
-        let entry_off = entries_start.saturating_add(rel_off);
+        let Some(entry_off) = entries_start.checked_add(rel_off) else {
+            continue;
+        };
         if entry_off + 8 > chunk.len() {
             continue;
         }
@@ -205,11 +214,16 @@ fn parse_type_chunk(
             .unwrap_or_else(|| format!("res_{res_idx:04x}"));
         let res_id = (pkg_id << 24) | (u32::from(type_id) << 16) | (res_idx & 0xFFFF);
         let value = if (entry_flags & FLAG_COMPLEX) != 0 {
-            let bag_off = entry_off + entry_size.max(8);
-            read_u32(chunk, bag_off + 4).map(|count| format!("bag({count} items)"))
+            entry_off
+                .checked_add(entry_size.max(8))
+                .and_then(|bag_off| bag_off.checked_add(4))
+                .filter(|&off| off + 4 <= chunk.len())
+                .and_then(|off| read_u32(chunk, off))
+                .map(|count| format!("bag({count} items)"))
         } else {
-            let val_off = entry_off + entry_size.max(8);
-            decode_res_value(chunk, val_off, global_pool, None)
+            entry_off
+                .checked_add(entry_size.max(8))
+                .and_then(|val_off| decode_res_value(chunk, val_off, global_pool, None))
         };
         let r_name = format!("R.{type_name}.{key_name}");
         table
@@ -273,14 +287,24 @@ pub(crate) fn parse_string_pool(chunk: &[u8]) -> Result<Vec<String>, String> {
     let flags = read_u32(chunk, 16).ok_or("Truncated string pool flags.")?;
     let strings_start = read_u32(chunk, 20).ok_or("Truncated string pool start.")? as usize;
     let is_utf8 = (flags & UTF8_FLAG) != 0;
-    let offsets_base = hdr_size as usize;
-    let mut out = Vec::with_capacity(string_count);
+    let offsets_base = (hdr_size as usize).max(28);
+    if offsets_base > chunk.len() {
+        return Ok(Vec::new());
+    }
+    let bounded_count = string_count.min(chunk.len().saturating_sub(offsets_base) / 4);
+    let mut out = Vec::with_capacity(bounded_count);
 
-    for i in 0..string_count {
-        let Some(rel_off) = read_u32(chunk, offsets_base + i * 4) else {
+    for i in 0..bounded_count {
+        let Some(off_pos) = offsets_base.checked_add(i * 4) else {
             break;
         };
-        let off = strings_start.saturating_add(rel_off as usize);
+        let Some(rel_off) = read_u32(chunk, off_pos) else {
+            break;
+        };
+        let Some(off) = strings_start.checked_add(rel_off as usize) else {
+            out.push(String::new());
+            continue;
+        };
         if off >= chunk.len() {
             out.push(String::new());
             continue;
@@ -289,12 +313,23 @@ pub(crate) fn parse_string_pool(chunk: &[u8]) -> Result<Vec<String>, String> {
             let mut p = off;
             let _utf16_len = read_pool_len8(chunk, &mut p);
             let byte_len = read_pool_len8(chunk, &mut p);
-            let end = p.saturating_add(byte_len).min(chunk.len());
+            if p >= chunk.len() {
+                out.push(String::new());
+                continue;
+            }
+            let end = p
+                .saturating_add(byte_len.min(chunk.len().saturating_sub(p)))
+                .min(chunk.len());
             out.push(String::from_utf8_lossy(&chunk[p..end]).into_owned());
         } else {
             let mut p = off;
             let char_len = read_pool_len16(chunk, &mut p);
-            let byte_len = char_len.saturating_mul(2);
+            if p >= chunk.len() {
+                out.push(String::new());
+                continue;
+            }
+            let max_bytes = chunk.len().saturating_sub(p);
+            let byte_len = char_len.saturating_mul(2).min(max_bytes);
             let end = p.saturating_add(byte_len).min(chunk.len());
             let mut units = Vec::with_capacity((end - p) / 2);
             for pair in chunk[p..end].as_chunks::<2>().0 {

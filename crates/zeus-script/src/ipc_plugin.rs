@@ -553,6 +553,146 @@ fn handle_ipc_callback(
     }
 }
 
+/// Spawn an out-of-process JSON-RPC 2.0 decryptor plugin (`zeus/decrypt_metadata`),
+/// passing `data_hex` and `args`, enforcing wall-clock `timeout_ms` and guaranteed process cleanup.
+pub fn run_ipc_decryptor(
+    command: &[String],
+    input: &[u8],
+    args: &Value,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, String> {
+    if input.len() > 16 * 1024 * 1024 {
+        return Err("Encrypted metadata payload exceeds 16 MiB IPC decryptor cap.".into());
+    }
+    let program = command
+        .first()
+        .ok_or("Supply a non-empty command for IPC metadata decryptor.")?;
+    let mut child = Command::new(program)
+        .args(&command[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn IPC decryptor '{program}': {e}"))?;
+
+    let mut stdin = child.stdin.take().ok_or("IPC decryptor missing stdin.")?;
+    let stdout = child.stdout.take().ok_or("IPC decryptor missing stdout.")?;
+    let stderr = child.stderr.take();
+    let stderr_handle = stderr.map(|err_pipe| {
+        thread::spawn(move || {
+            let mut reader = BufReader::new(err_pipe);
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(
+                &mut std::io::Read::take(&mut reader, 64 * 1024),
+                &mut buf,
+            );
+            buf
+        })
+    });
+
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let max_line = 32 * 1024 * 1024 + 4096;
+        match std::io::Read::take(&mut reader, (max_line + 1) as u64).read_line(&mut line) {
+            Ok(0) => {
+                let _ = tx.send(Err("EOF".into()));
+            }
+            Ok(n) if n > max_line => {
+                let _ = tx.send(Err("IPC decryptor response exceeds 32 MiB limit.".into()));
+            }
+            Ok(_) => {
+                let _ = tx.send(Ok(line));
+            }
+            Err(e) => {
+                let _ = tx.send(Err(format!("IPC decryptor stdout read error: {e}")));
+            }
+        }
+    });
+
+    let mut data_hex = String::with_capacity(input.len() * 2);
+    for &b in input {
+        use std::fmt::Write;
+        let _ = write!(data_hex, "{b:02x}");
+    }
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "zeus/decrypt_metadata",
+        "params": {
+            "data_hex": data_hex,
+            "args": args,
+        }
+    });
+    if let Err(e) = send_json_line(&mut stdin, &req) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    drop(stdin);
+
+    let bounded_timeout = timeout_ms.clamp(50, 30_000);
+    let line = match rx.recv_timeout(Duration::from_millis(bounded_timeout)) {
+        Ok(Ok(l)) => l,
+        Ok(Err(reason)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err_tail = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            return Err(format!(
+                "IPC decryptor failed ({reason}): {}",
+                err_tail.trim()
+            ));
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "IPC decryptor timed out after {bounded_timeout} ms."
+            ));
+        }
+    };
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting on IPC decryptor: {e}"))?;
+    if !status.success() {
+        let err_tail = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        return Err(format!(
+            "IPC decryptor exited with status {status}: {}",
+            err_tail.trim()
+        ));
+    }
+
+    let msg: Value = serde_json::from_str(line.trim())
+        .map_err(|e| format!("IPC decryptor emitted invalid JSON-RPC: {e}"))?;
+    if let Some(err_obj) = msg.get("error") {
+        return Err(format!("IPC decryptor error: {err_obj}"));
+    }
+    let out_hex = msg
+        .pointer("/result/data_hex")
+        .and_then(Value::as_str)
+        .ok_or("IPC decryptor result missing `data_hex`.")?;
+    decode_hex_string(out_hex)
+}
+
+fn decode_hex_string(s: &str) -> Result<Vec<u8>, String> {
+    let trimmed = s.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return Err("IPC decryptor `data_hex` has odd length.".into());
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for chunk in trimmed.as_bytes().as_chunks::<2>().0 {
+        let pair = std::str::from_utf8(chunk).map_err(|_| "Invalid UTF-8 in data_hex.")?;
+        let b = u8::from_str_radix(pair, 16).map_err(|_| "Invalid hex byte in data_hex.")?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

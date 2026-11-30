@@ -14,6 +14,11 @@ use zeus_core::arch::Architecture;
 use zeus_ir::structured::{CfgNode, CfgTermKind, Region, structure_cfg};
 use zeus_ir::{Op, VarNode, ZirBlock, ZirFunction, ZirInsn};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AndroidDecompileOptions {
+    pub raw_kotlin: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DalvikDecompileResult {
     pub class_name: String,
@@ -29,6 +34,16 @@ pub struct DalvikDecompileResult {
     pub struct_loops: usize,
     #[serde(default)]
     pub folded_constants: usize,
+    #[serde(default)]
+    pub folded_kotlin_checks: usize,
+    #[serde(default)]
+    pub string_switches_collapsed: usize,
+    #[serde(default)]
+    pub coroutine_lifted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered_reflection: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub r8_notes: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_locals: BTreeMap<String, String>,
     #[serde(default)]
@@ -67,12 +82,54 @@ pub fn decompile_method(
     method: &DexEncodedMethod,
     resources: Option<&ResourceTable>,
 ) -> DalvikDecompileResult {
-    let is_kotlin = cls.kotlin_metadata.is_some();
-    let kotlin_fn = cls
-        .kotlin_metadata
-        .as_ref()
-        .and_then(|k| k.functions.iter().find(|f| f.name == method.name));
+    decompile_method_in_bundle(
+        std::slice::from_ref(dex),
+        dex,
+        cls,
+        method,
+        resources,
+        AndroidDecompileOptions::default(),
+    )
+}
+
+/// Lift a Dalvik method with bundle-wide cross-DEX metadata lookup and Kotlin/R8 options.
+pub fn decompile_method_in_bundle(
+    all_dexes: &[DexFile],
+    dex: &DexFile,
+    cls: &DexClass,
+    method: &DexEncodedMethod,
+    resources: Option<&ResourceTable>,
+    opts: AndroidDecompileOptions,
+) -> DalvikDecompileResult {
+    let enclosing_kotlin = if cls.kotlin_metadata.is_none() {
+        cls.java_name
+            .split('$')
+            .next()
+            .filter(|outer| *outer != cls.java_name)
+            .and_then(|outer| {
+                all_dexes.iter().find_map(|d| {
+                    d.classes
+                        .iter()
+                        .find(|c| c.java_name == outer)
+                        .and_then(|c| c.kotlin_metadata.as_ref())
+                })
+            })
+    } else {
+        None
+    };
+    let effective_kotlin = cls.kotlin_metadata.as_ref().or(enclosing_kotlin);
+    let is_kotlin = effective_kotlin.is_some();
+    let base_mname = method.name.strip_suffix("$default").unwrap_or(&method.name);
+    let kotlin_fn =
+        effective_kotlin.and_then(|k| k.functions.iter().find(|f| f.name == base_mname));
+    let is_continuation_invoke_suspend = method.name == "invokeSuspend"
+        && (cls
+            .superclass
+            .as_deref()
+            .is_some_and(|s| s.contains("ContinuationImpl"))
+            || cls.interfaces.iter().any(|i| i.contains("Continuation")));
     let is_suspend = kotlin_fn.is_some_and(|f| f.is_suspend)
+        || is_continuation_invoke_suspend
         || method
             .proto
             .params
@@ -81,16 +138,34 @@ pub fn decompile_method(
     let is_native = (method.access_flags & ACC_NATIVE) != 0;
     let is_static = (method.access_flags & ACC_STATIC) != 0;
 
-    let sig = format_method_signature(cls, method, is_kotlin, is_suspend, is_static);
+    let sig = format_method_signature(
+        cls,
+        method,
+        effective_kotlin,
+        kotlin_fn,
+        is_kotlin,
+        is_suspend,
+        is_static,
+    );
 
     let mut resolved_resources = Vec::new();
     let mut lines = Vec::new();
+    let mut r8_notes = Vec::new();
+
+    if cls.fields.iter().any(|f| f.name == "$r8$classId") {
+        r8_notes.push("R8 merged class dispatch ($r8$classId)".into());
+    }
+    if cls.java_name.contains("$EnumUnboxing")
+        || cls.methods.iter().any(|m| m.name.contains("$EnumUnboxing"))
+    {
+        r8_notes.push("R8 enum-unboxing utility".into());
+    }
 
     if let Some(code) = &method.code {
         let cfg = build_cfg(dex, code, resources);
         let (zir, ssa_phi_count) = lift_to_zir_ssa(dex, method, &cfg);
         let zir_count = zir.instruction_count();
-        let reg_names = build_reg_names(cls, method, code, is_static);
+        let reg_names = build_reg_names(cls, method, code, kotlin_fn, is_static);
         let reg_types = infer_register_types(dex, cls, method, code, &cfg, is_static);
         let first_param = code.registers_size.saturating_sub(code.ins_size);
         let mut inferred_locals = BTreeMap::new();
@@ -116,16 +191,23 @@ pub fn decompile_method(
             resources,
             is_kotlin,
             is_suspend,
+            raw_kotlin: opts.raw_kotlin,
             resolved_resources: &mut resolved_resources,
             reg_names,
             reg_types,
             reg_exprs: BTreeMap::new(),
             const_ints: BTreeMap::new(),
+            const_strings: BTreeMap::new(),
+            class_regs: BTreeMap::new(),
+            method_regs: BTreeMap::new(),
             last_result: None,
             pending_new: BTreeMap::new(),
             sb_chains: BTreeMap::new(),
             array_inits: BTreeMap::new(),
             folded_constants: 0,
+            folded_kotlin_checks: 0,
+            recovered_reflection: Vec::new(),
+            r8_notes: r8_notes.clone(),
         };
         if (method.access_flags & ACC_SYNCHRONIZED) != 0 {
             lines.push("    synchronized (this) {".into());
@@ -135,6 +217,38 @@ pub fn decompile_method(
             lines.push("    }".into());
         }
         folded_constants += ctx.folded_constants;
+        let folded_kotlin_checks = ctx.folded_kotlin_checks;
+        let recovered_reflection = ctx.recovered_reflection;
+        r8_notes = ctx.r8_notes;
+
+        if !opts.raw_kotlin && method.name.ends_with("$default") {
+            let mut note = format!("    // Kotlin $default trampoline -> {base_mname}(...)");
+            if let Some(kf) = kotlin_fn {
+                let def_params: Vec<&str> = kf
+                    .param_details
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.has_default_value)
+                    .map(|(_, p)| p.name.as_str())
+                    .collect();
+                if !def_params.is_empty() {
+                    let _ = write!(note, " (defaults: {})", def_params.join(", "));
+                }
+            }
+            lines.insert(0, note);
+        }
+
+        let (mut lines_after_sw, string_switches_collapsed) = collapse_string_switches(lines);
+        let mut coroutine_lifted = false;
+        if !opts.raw_kotlin
+            && (is_continuation_invoke_suspend || (is_suspend && has_coroutine_sm(dex, &cfg)))
+        {
+            let (lifted, did_lift) =
+                lift_kotlin_coroutine_lines(lines_after_sw, is_continuation_invoke_suspend);
+            lines_after_sw = lifted;
+            coroutine_lifted = did_lift;
+        }
+        lines = lines_after_sw;
 
         // Prepend inferred typed local variable declarations when referenced in statements.
         let mut decls = Vec::new();
@@ -151,6 +265,12 @@ pub fn decompile_method(
         }
 
         let mut text = String::new();
+        if let Some(km) = effective_kotlin {
+            emit_kotlin_header_comments(&mut text, cls, km);
+        }
+        for note in &r8_notes {
+            let _ = writeln!(text, "// {note}");
+        }
         if let Some(gen_sig) = &method.signature_annotation {
             let _ = writeln!(text, "// Generic signature: {gen_sig}");
         }
@@ -171,6 +291,11 @@ pub fn decompile_method(
             block_count: cfg.blocks.len(),
             struct_loops,
             folded_constants,
+            folded_kotlin_checks,
+            string_switches_collapsed,
+            coroutine_lifted,
+            recovered_reflection,
+            r8_notes,
             inferred_locals,
             structured_ast: true,
             resolved_resources,
@@ -207,6 +332,11 @@ pub fn decompile_method(
             block_count: 0,
             struct_loops: 0,
             folded_constants: 0,
+            folded_kotlin_checks: 0,
+            string_switches_collapsed: 0,
+            coroutine_lifted: false,
+            recovered_reflection: Vec::new(),
+            r8_notes,
             inferred_locals: BTreeMap::new(),
             structured_ast: false,
             resolved_resources,
@@ -217,9 +347,54 @@ pub fn decompile_method(
     }
 }
 
+fn emit_kotlin_header_comments(
+    text: &mut String,
+    cls: &DexClass,
+    km: &crate::kotlin::KotlinClassMetadata,
+) {
+    let mut tags = Vec::new();
+    if km.is_data_class {
+        tags.push("data class");
+    } else if km.is_sealed {
+        tags.push("sealed class");
+    } else if km.is_object {
+        tags.push("object");
+    } else if km.is_value_class {
+        tags.push("value class");
+    }
+    if !tags.is_empty() {
+        let cname = km.fq_name.as_deref().unwrap_or(&cls.java_name);
+        let _ = write!(text, "// Kotlin {} {cname}", tags.join(" "));
+        if !km.properties.is_empty() {
+            let props: Vec<String> = km
+                .properties
+                .iter()
+                .map(|p| {
+                    let kw = if p.is_var { "var" } else { "val" };
+                    match &p.type_name {
+                        Some(t) => format!(
+                            "{kw} {}: {t}{}",
+                            p.name,
+                            if p.is_nullable { "?" } else { "" }
+                        ),
+                        None => format!("{kw} {}", p.name),
+                    }
+                })
+                .collect();
+            let _ = write!(text, " ({})", props.join(", "));
+        }
+        if !km.sealed_subclasses.is_empty() {
+            let _ = write!(text, " [subclasses: {}]", km.sealed_subclasses.join(", "));
+        }
+        text.push('\n');
+    }
+}
+
 fn format_method_signature(
     cls: &DexClass,
     method: &DexEncodedMethod,
+    kotlin_meta: Option<&crate::kotlin::KotlinClassMetadata>,
+    kotlin_fn: Option<&crate::kotlin::KotlinFunction>,
     is_kotlin: bool,
     is_suspend: bool,
     is_static: bool,
@@ -234,16 +409,48 @@ fn format_method_signature(
         .map(|d| d.param_names.as_slice())
         .unwrap_or(&[]);
 
+    let is_default_trampoline = method.name.ends_with("$default");
+    let ctor_params = (method.name == "<init>")
+        .then(|| kotlin_meta.and_then(|k| k.constructors.first()))
+        .flatten();
+
+    let mut non_cont_idx = 0usize;
     for (idx, p) in method.proto.params.iter().enumerate() {
         if is_suspend && p.contains("Continuation") {
             continue;
         }
+        let k_param = kotlin_fn
+            .and_then(|kf| kf.param_details.get(non_cont_idx))
+            .or_else(|| ctor_params.and_then(|cp| cp.get(non_cont_idx)));
+        let k_name = kotlin_fn
+            .and_then(|kf| kf.value_params.get(non_cont_idx))
+            .map(String::as_str)
+            .or_else(|| k_param.map(|kp| kp.name.as_str()));
         let pname = param_names
             .get(idx)
             .and_then(|n| n.as_deref())
+            .or(k_name)
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("arg{idx}"));
-        params.push(format!("{} {pname}", descriptor_to_java(p)));
+            .unwrap_or_else(|| {
+                if is_default_trampoline && idx == method.proto.params.len().saturating_sub(2) {
+                    "defaultMask".into()
+                } else {
+                    format!("arg{idx}")
+                }
+            });
+        let ptype = descriptor_to_java(p);
+        let null_suffix = if is_kotlin && k_param.is_some_and(|kp| kp.is_nullable) {
+            "?"
+        } else {
+            ""
+        };
+        let def_suffix = if is_kotlin && k_param.is_some_and(|kp| kp.has_default_value) {
+            " = /* default */"
+        } else {
+            ""
+        };
+        params.push(format!("{ptype}{null_suffix} {pname}{def_suffix}"));
+        non_cont_idx += 1;
     }
     let _ = (cls, is_static);
     if is_kotlin {
@@ -254,14 +461,24 @@ fn format_method_signature(
             format!("{susp}fun {}", method.name)
         };
         let k_ret = if ret == "void" || (is_suspend && ret == "java.lang.Object") {
-            "Unit".to_owned()
+            kotlin_fn
+                .and_then(|kf| kf.return_type.clone())
+                .unwrap_or_else(|| "Unit".to_owned())
         } else {
             ret
         };
-        if flags.is_empty() {
-            format!("{fn_name}({}): {k_ret}", params.join(", "))
+        let ret_null = if kotlin_fn.is_some_and(|kf| kf.return_nullable) {
+            "?"
         } else {
-            format!("{flags} {fn_name}({}): {k_ret}", params.join(", "))
+            ""
+        };
+        if flags.is_empty() {
+            format!("{fn_name}({}): {k_ret}{ret_null}", params.join(", "))
+        } else {
+            format!(
+                "{flags} {fn_name}({}): {k_ret}{ret_null}",
+                params.join(", ")
+            )
         }
     } else if method.name == "<init>" {
         let short_cls = cls.java_name.rsplit('.').next().unwrap_or(&cls.java_name);
@@ -279,6 +496,7 @@ fn build_reg_names(
     cls: &DexClass,
     method: &DexEncodedMethod,
     code: &crate::dex::DexCodeItem,
+    kotlin_fn: Option<&crate::kotlin::KotlinFunction>,
     is_static: bool,
 ) -> BTreeMap<u16, String> {
     let mut names = BTreeMap::new();
@@ -293,15 +511,33 @@ fn build_reg_names(
         .as_ref()
         .map(|d| d.param_names.as_slice())
         .unwrap_or(&[]);
+    let is_default_trampoline = method.name.ends_with("$default");
+    let mut k_idx = 0usize;
     for (idx, desc) in method.proto.params.iter().enumerate() {
         if reg >= code.registers_size {
             break;
         }
+        let k_name = if !desc.contains("Continuation") {
+            let res = kotlin_fn
+                .and_then(|kf| kf.value_params.get(k_idx))
+                .map(String::as_str);
+            k_idx += 1;
+            res
+        } else {
+            Some("$completion")
+        };
         let pname = dbg_params
             .get(idx)
             .and_then(|n| n.as_deref())
+            .or(k_name)
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("arg{idx}"));
+            .unwrap_or_else(|| {
+                if is_default_trampoline && idx == method.proto.params.len().saturating_sub(2) {
+                    "defaultMask".into()
+                } else {
+                    format!("arg{idx}")
+                }
+            });
         names.insert(reg, pname);
         reg += if matches!(desc.as_str(), "J" | "D") {
             2
@@ -881,16 +1117,23 @@ struct DecompileCtx<'a> {
     resources: Option<&'a ResourceTable>,
     is_kotlin: bool,
     is_suspend: bool,
+    raw_kotlin: bool,
     resolved_resources: &'a mut Vec<String>,
     reg_names: BTreeMap<u16, String>,
     reg_types: BTreeMap<u16, String>,
     reg_exprs: BTreeMap<u16, String>,
     const_ints: BTreeMap<u16, i64>,
+    const_strings: BTreeMap<u16, String>,
+    class_regs: BTreeMap<u16, String>,
+    method_regs: BTreeMap<u16, (String, String)>,
     last_result: Option<String>,
     pending_new: BTreeMap<u16, String>,
     sb_chains: BTreeMap<u16, Vec<String>>,
     array_inits: BTreeMap<u16, (String, Vec<String>)>,
     folded_constants: usize,
+    folded_kotlin_checks: usize,
+    recovered_reflection: Vec<String>,
+    r8_notes: Vec<String>,
 }
 
 impl<'a> DecompileCtx<'a> {
@@ -920,7 +1163,8 @@ impl<'a> DecompileCtx<'a> {
 struct EmitState {
     tries: Vec<DexTryItem>,
     pc_to_blk: BTreeMap<u32, usize>,
-    active_try_idx: Option<usize>,
+    active_tries: Vec<usize>,
+    handled_tries: BTreeSet<usize>,
     emitted_handlers: BTreeSet<u32>,
     monitor_depth: usize,
 }
@@ -948,13 +1192,14 @@ fn emit_structured_ast(ctx: &mut DecompileCtx<'_>, region: &Region, lines: &mut 
     let mut state = EmitState {
         tries,
         pc_to_blk,
-        active_try_idx: None,
+        active_tries: Vec::new(),
+        handled_tries: BTreeSet::new(),
         emitted_handlers: BTreeSet::new(),
         monitor_depth: 0,
     };
 
     emit_region(ctx, &mut state, region, 1, lines, false);
-    close_active_try(ctx, &mut state, 1, lines);
+    close_tries_outside(ctx, &mut state, u32::MAX, 1, lines, 0);
 
     while state.monitor_depth > 0 {
         state.monitor_depth -= 1;
@@ -962,48 +1207,71 @@ fn emit_structured_ast(ctx: &mut DecompileCtx<'_>, region: &Region, lines: &mut 
     }
 }
 
-fn close_active_try(
+fn close_tries_outside(
     ctx: &mut DecompileCtx<'_>,
     state: &mut EmitState,
+    next_pc: u32,
     indent: usize,
     lines: &mut Vec<String>,
+    depth: usize,
 ) {
-    let Some(t_idx) = state.active_try_idx.take() else {
+    if depth >= 16 {
+        state.active_tries.clear();
         return;
-    };
-    let pad = "    ".repeat(indent);
-    lines.push(format!("{pad}}}"));
-    let try_item = state.tries[t_idx].clone();
-
-    let mut grouped: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    for (ty, h_pc) in &try_item.handlers {
-        let label = ty.as_deref().unwrap_or("Throwable").to_owned();
-        grouped.entry(*h_pc).or_default().push(label);
     }
-    if let Some(all_pc) = try_item.catch_all_addr {
-        grouped
-            .entry(all_pc)
-            .or_default()
-            .push("finally / Throwable".into());
-    }
-
-    for (h_pc, h_types) in grouped {
-        state.emitted_handlers.insert(h_pc);
-        let typed: Vec<&str> = h_types
-            .iter()
-            .map(String::as_str)
-            .filter(|t| !t.contains("finally"))
-            .collect();
-        if !typed.is_empty() {
-            lines.push(format!("{pad}catch ({} ex) {{", typed.join(" | ")));
-        } else {
-            lines.push(format!("{pad}finally {{"));
+    while let Some(&t_idx) = state.active_tries.last() {
+        let t = &state.tries[t_idx];
+        let end = t.start_addr.saturating_add(u32::from(t.insn_count));
+        if next_pc != u32::MAX && next_pc >= t.start_addr && next_pc < end {
+            break;
         }
-        if let Some(&hb) = state.pc_to_blk.get(&h_pc) {
-            let sub = structure_cfg(ctx.cfg_nodes, hb);
-            emit_region(ctx, state, &sub.region, indent + 1, lines, false);
+        state.active_tries.pop();
+        if !state.handled_tries.insert(t_idx) {
+            continue;
         }
+        let pad = "    ".repeat(indent + state.active_tries.len());
         lines.push(format!("{pad}}}"));
+        let try_item = state.tries[t_idx].clone();
+
+        let mut grouped: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        for (ty, h_pc) in &try_item.handlers {
+            let label = ty.as_deref().unwrap_or("Throwable").to_owned();
+            grouped.entry(*h_pc).or_default().push(label);
+        }
+        if let Some(all_pc) = try_item.catch_all_addr {
+            grouped
+                .entry(all_pc)
+                .or_default()
+                .push("finally / Throwable".into());
+        }
+
+        for (h_pc, h_types) in grouped {
+            if !state.emitted_handlers.insert(h_pc) {
+                continue;
+            }
+            let typed: Vec<&str> = h_types
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !t.contains("finally"))
+                .collect();
+            if !typed.is_empty() {
+                lines.push(format!("{pad}catch ({} ex) {{", typed.join(" | ")));
+            } else {
+                lines.push(format!("{pad}finally {{"));
+            }
+            if let Some(&hb) = state.pc_to_blk.get(&h_pc) {
+                let sub = structure_cfg(ctx.cfg_nodes, hb);
+                emit_region(
+                    ctx,
+                    state,
+                    &sub.region,
+                    indent + state.active_tries.len() + 1,
+                    lines,
+                    false,
+                );
+            }
+            lines.push(format!("{pad}}}"));
+        }
     }
 }
 
@@ -1015,7 +1283,6 @@ fn emit_region(
     lines: &mut Vec<String>,
     strip_tail_branch: bool,
 ) {
-    let pad = "    ".repeat(indent);
     match region {
         Region::Seq(items) => {
             let last_idx = items.len().saturating_sub(1);
@@ -1034,24 +1301,29 @@ fn emit_region(
             ctx.const_ints.clear();
             if let Some(blk) = ctx.cfg.blocks.get(*b_id) {
                 let start_pc = blk.start_pc;
-                // Check if leaving an active try range.
-                if let Some(t_idx) = state.active_try_idx {
-                    let t = &state.tries[t_idx];
-                    let end = t.start_addr.saturating_add(u32::from(t.insn_count));
-                    if start_pc < t.start_addr || start_pc >= end {
-                        close_active_try(ctx, state, indent, lines);
+                close_tries_outside(ctx, state, start_pc, indent, lines, 0);
+
+                // Enter any enclosing try ranges starting here (supports nested/overlapping try blocks).
+                if !state.emitted_handlers.contains(&start_pc) {
+                    let mut entering: Vec<(usize, u32)> = state
+                        .tries
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, t)| {
+                            let end = t.start_addr.saturating_add(u32::from(t.insn_count));
+                            start_pc >= t.start_addr
+                                && start_pc < end
+                                && !state.active_tries.contains(idx)
+                                && !state.handled_tries.contains(idx)
+                        })
+                        .map(|(idx, t)| (idx, t.start_addr.saturating_add(u32::from(t.insn_count))))
+                        .collect();
+                    entering.sort_by_key(|&(_, end)| std::cmp::Reverse(end));
+                    for (t_idx, _) in entering {
+                        let tpad = "    ".repeat(indent + state.active_tries.len());
+                        lines.push(format!("{tpad}try {{"));
+                        state.active_tries.push(t_idx);
                     }
-                }
-                // Check if entering a try range (unless this block is itself an exception handler).
-                if state.active_try_idx.is_none()
-                    && !state.emitted_handlers.contains(&start_pc)
-                    && let Some((t_idx, _)) = state.tries.iter().enumerate().find(|(_, t)| {
-                        let end = t.start_addr.saturating_add(u32::from(t.insn_count));
-                        start_pc >= t.start_addr && start_pc < end
-                    })
-                {
-                    lines.push(format!("{pad}try {{"));
-                    state.active_try_idx = Some(t_idx);
                 }
 
                 let insns = &blk.insns;
@@ -1070,9 +1342,8 @@ fn emit_region(
                 for i_idx in 0..count {
                     let insn = &insns[i_idx];
                     let next_insn = (i_idx + 1 < count).then(|| &insns[i_idx + 1]);
-                    let eff_pad = "    ".repeat(
-                        indent + usize::from(state.active_try_idx.is_some()) + state.monitor_depth,
-                    );
+                    let eff_pad =
+                        "    ".repeat(indent + state.active_tries.len() + state.monitor_depth);
                     let mut mdepth = state.monitor_depth;
                     if let Some(stmt) =
                         translate_insn(ctx, insn, next_insn, &eff_pad, &mut mdepth, lines)
@@ -1092,13 +1363,13 @@ fn emit_region(
         } => {
             emit_region(ctx, state, &Region::Block(*head), indent, lines, true);
             let cond = format_branch_cond(ctx, *head, *negate_cond);
-            let eff_indent = indent + usize::from(state.active_try_idx.is_some());
+            let eff_indent = indent + state.active_tries.len();
             let eff_pad = "    ".repeat(eff_indent);
             lines.push(format!("{eff_pad}if ({cond}) {{"));
-            emit_region(ctx, state, then_body, eff_indent + 1, lines, false);
+            emit_region(ctx, state, then_body, indent + 1, lines, false);
             if let Some(eb) = else_body {
                 lines.push(format!("{eff_pad}}} else {{"));
-                emit_region(ctx, state, eb, eff_indent + 1, lines, false);
+                emit_region(ctx, state, eb, indent + 1, lines, false);
             }
             lines.push(format!("{eff_pad}}}"));
         }
@@ -1116,10 +1387,10 @@ fn emit_region(
             } else {
                 "true".to_owned()
             };
-            let eff_indent = indent + usize::from(state.active_try_idx.is_some());
+            let eff_indent = indent + state.active_tries.len();
             let eff_pad = "    ".repeat(eff_indent);
             lines.push(format!("{eff_pad}while ({cond}) {{"));
-            emit_region(ctx, state, body, eff_indent + 1, lines, false);
+            emit_region(ctx, state, body, indent + 1, lines, false);
             lines.push(format!("{eff_pad}}}"));
         }
         Region::DoWhile {
@@ -1127,10 +1398,10 @@ fn emit_region(
             latch,
             negate_cond,
         } => {
-            let eff_indent = indent + usize::from(state.active_try_idx.is_some());
+            let eff_indent = indent + state.active_tries.len();
             let eff_pad = "    ".repeat(eff_indent);
             lines.push(format!("{eff_pad}do {{"));
-            emit_region(ctx, state, body, eff_indent + 1, lines, true);
+            emit_region(ctx, state, body, indent + 1, lines, true);
             let cond = format_branch_cond(ctx, *latch, *negate_cond);
             lines.push(format!("{eff_pad}}} while ({cond});"));
         }
@@ -1148,7 +1419,7 @@ fn emit_region(
                 .and_then(|i| i.regs.first().copied())
                 .map(|r| ctx.expr(r))
                 .unwrap_or_else(|| "selector".into());
-            let eff_indent = indent + usize::from(state.active_try_idx.is_some());
+            let eff_indent = indent + state.active_tries.len();
             let eff_pad = "    ".repeat(eff_indent);
             let case_pad = "    ".repeat(eff_indent + 1);
             lines.push(format!("{eff_pad}switch ({sel}) {{"));
@@ -1156,14 +1427,14 @@ fn emit_region(
                 for k in keys {
                     lines.push(format!("{case_pad}case {k}:"));
                 }
-                emit_region(ctx, state, body, eff_indent + 2, lines, false);
+                emit_region(ctx, state, body, indent + 2, lines, false);
                 if !region_ends_terminally(body) {
                     lines.push(format!("{}break;", "    ".repeat(eff_indent + 2)));
                 }
             }
             if let Some(def) = default {
                 lines.push(format!("{case_pad}default:"));
-                emit_region(ctx, state, def, eff_indent + 2, lines, false);
+                emit_region(ctx, state, def, indent + 2, lines, false);
                 if !region_ends_terminally(def) {
                     lines.push(format!("{}break;", "    ".repeat(eff_indent + 2)));
                 }
@@ -1171,11 +1442,11 @@ fn emit_region(
             lines.push(format!("{eff_pad}}}"));
         }
         Region::Break => {
-            let eff_pad = "    ".repeat(indent + usize::from(state.active_try_idx.is_some()));
+            let eff_pad = "    ".repeat(indent + state.active_tries.len());
             lines.push(format!("{eff_pad}break;"));
         }
         Region::Continue => {
-            let eff_pad = "    ".repeat(indent + usize::from(state.active_try_idx.is_some()));
+            let eff_pad = "    ".repeat(indent + state.active_tries.len());
             lines.push(format!("{eff_pad}continue;"));
         }
         Region::Goto(b_id) => {
@@ -1185,7 +1456,7 @@ fn emit_region(
                 .get(*b_id)
                 .map(|b| b.start_pc)
                 .unwrap_or(*b_id as u32);
-            let eff_pad = "    ".repeat(indent + usize::from(state.active_try_idx.is_some()));
+            let eff_pad = "    ".repeat(indent + state.active_tries.len());
             lines.push(format!("{eff_pad}goto label_0x{pc:04X};"));
         }
     }
@@ -1292,14 +1563,40 @@ fn translate_insn(
             } else {
                 ctx.const_ints.remove(&dst);
             }
+            if let Some(s) = ctx.const_strings.get(&src).cloned() {
+                ctx.const_strings.insert(dst, s);
+            } else {
+                ctx.const_strings.remove(&dst);
+            }
+            if let Some(c) = ctx.class_regs.get(&src).cloned() {
+                ctx.class_regs.insert(dst, c);
+            }
+            if let Some(m) = ctx.method_regs.get(&src).cloned() {
+                ctx.method_regs.insert(dst, m);
+            }
             None
         }
         0x0A..=0x0C => {
             let dst = insn.regs[0];
             ctx.const_ints.remove(&dst);
+            ctx.const_strings.remove(&dst);
             if let Some(res) = ctx.last_result.take() {
                 if res.starts_with("__sb_") {
                     return None;
+                }
+                if let Some(cname) = res.strip_prefix("__r8_cls:") {
+                    ctx.class_regs.insert(dst, cname.to_owned());
+                    let rname = ctx.rname(dst);
+                    ctx.reg_exprs.insert(dst, format!("{cname}.class"));
+                    return Some(format!("{rname} = Class.forName({cname:?});"));
+                }
+                if let Some(rest) = res.strip_prefix("__r8_mth:")
+                    && let Some((c, m)) = rest.split_once("::")
+                {
+                    ctx.method_regs.insert(dst, (c.to_owned(), m.to_owned()));
+                    let rname = ctx.rname(dst);
+                    ctx.reg_exprs.insert(dst, format!("{c}::{m}"));
+                    return Some(format!("{rname} = {c}.class.getDeclaredMethod({m:?});"));
                 }
                 let rname = ctx.rname(dst);
                 ctx.reg_exprs.insert(dst, rname.clone());
@@ -1342,23 +1639,26 @@ fn translate_insn(
         0x1A | 0x1B => {
             let dst = insn.regs[0];
             ctx.const_ints.remove(&dst);
-            let s = insn
+            let raw = insn
                 .ref_idx
                 .and_then(|i| ctx.dex.strings.get(i as usize))
-                .map(|s| format!("{s:?}"))
-                .unwrap_or_else(|| "\"\"".into());
-            ctx.reg_exprs.insert(dst, s);
+                .cloned()
+                .unwrap_or_default();
+            ctx.const_strings.insert(dst, raw.clone());
+            ctx.reg_exprs.insert(dst, format!("{raw:?}"));
             None
         }
         0x1C => {
             let dst = insn.regs[0];
             ctx.const_ints.remove(&dst);
+            ctx.const_strings.remove(&dst);
             let t = insn
                 .ref_idx
                 .and_then(|i| ctx.dex.types.get(i as usize))
-                .map(|d| format!("{}.class", descriptor_to_java(d)))
-                .unwrap_or_else(|| "Object.class".into());
-            ctx.reg_exprs.insert(dst, t);
+                .map(|d| descriptor_to_java(d))
+                .unwrap_or_else(|| "Object".into());
+            ctx.class_regs.insert(dst, t.clone());
+            ctx.reg_exprs.insert(dst, format!("{t}.class"));
             None
         }
         0x1D => {
@@ -1587,6 +1887,112 @@ fn translate_insn(
                 }
             }
 
+            if !ctx.raw_kotlin
+                && cls_java == "kotlin.jvm.internal.Intrinsics"
+                && matches!(
+                    mname,
+                    "checkNotNullParameter"
+                        | "checkParameterIsNotNull"
+                        | "checkNotNullExpressionValue"
+                        | "checkExpressionValueIsNotNull"
+                        | "checkNotNull"
+                        | "throwUninitializedPropertyAccessException"
+                )
+            {
+                ctx.folded_kotlin_checks += 1;
+                return None;
+            }
+
+            if !ctx.raw_kotlin
+                && is_static
+                && let Some(base_name) = mname.strip_suffix("$default")
+                && args.len() >= 3
+            {
+                let mask_val = insn
+                    .regs
+                    .get(insn.regs.len().saturating_sub(2))
+                    .and_then(|r| ctx.const_ints.get(r).copied());
+                let real_args: Vec<String> = args
+                    .iter()
+                    .take(args.len().saturating_sub(2))
+                    .cloned()
+                    .collect();
+                let mut call_expr = format!("{cls_java}.{base_name}({})", real_args.join(", "));
+                if let Some(m) = mask_val {
+                    let _ = write!(call_expr, " /* $default mask=0x{m:X} */");
+                } else {
+                    call_expr.push_str(" /* $default */");
+                }
+                let consumed_by_move_result =
+                    next_insn.is_some_and(|n| matches!(n.opcode, 0x0A..=0x0C));
+                if !ret_void && consumed_by_move_result {
+                    ctx.last_result = Some(call_expr);
+                    return None;
+                }
+                return Some(format!("{call_expr};"));
+            }
+
+            // R8 / Java reflection resolution: Class.forName -> getDeclaredMethod -> Method.invoke
+            let consumed_by_move_result =
+                next_insn.is_some_and(|n| matches!(n.opcode, 0x0A..=0x0C));
+            if is_static
+                && cls_java == "java.lang.Class"
+                && mname == "forName"
+                && let Some(cname) = insn.regs.first().and_then(|r| ctx.const_strings.get(r))
+            {
+                if !ctx.recovered_reflection.contains(cname) {
+                    ctx.recovered_reflection.push(cname.clone());
+                }
+                if consumed_by_move_result {
+                    ctx.last_result = Some(format!("__r8_cls:{cname}"));
+                    return None;
+                }
+            }
+            if !is_static
+                && cls_java == "java.lang.Class"
+                && matches!(mname, "getDeclaredMethod" | "getMethod")
+                && let Some(rr) = recv_reg
+                && let Some(cname) = ctx.class_regs.get(&rr).cloned()
+                && let Some(target_m) = insn.regs.get(1).and_then(|r| ctx.const_strings.get(r))
+            {
+                let fq = format!("{cname}.{target_m}");
+                if !ctx.recovered_reflection.contains(&fq) {
+                    ctx.recovered_reflection.push(fq);
+                }
+                if consumed_by_move_result {
+                    ctx.last_result = Some(format!("__r8_mth:{cname}::{target_m}"));
+                    return None;
+                }
+            }
+            if !is_static
+                && cls_java == "java.lang.reflect.Method"
+                && mname == "invoke"
+                && let Some(rr) = recv_reg
+                && let Some((rc, rm)) = ctx.method_regs.get(&rr).cloned()
+            {
+                let fq = format!("{rc}.{rm}");
+                if !ctx.recovered_reflection.contains(&fq) {
+                    ctx.recovered_reflection.push(fq);
+                }
+                let invoke_args: Vec<String> = args.iter().skip(1).cloned().collect();
+                let target_recv = args.first().map(String::as_str).unwrap_or("null");
+                let expr = format!(
+                    "/* R8/reflection -> {rc}.{rm} */ {target_recv}.{rm}({})",
+                    invoke_args.join(", ")
+                );
+                if consumed_by_move_result {
+                    ctx.last_result = Some(expr);
+                    return None;
+                }
+                return Some(format!("{expr};"));
+            }
+
+            if cls_java.contains("$EnumUnboxing")
+                && !ctx.r8_notes.iter().any(|n| n.contains("enum-unboxing"))
+            {
+                ctx.r8_notes.push("R8 enum-unboxing call".into());
+            }
+
             if mname == "<init>"
                 && let Some(rr) = recv_reg
                 && let Some(ty) = ctx.pending_new.remove(&rr)
@@ -1612,8 +2018,6 @@ fn translate_insn(
                 }
             };
 
-            let consumed_by_move_result =
-                next_insn.is_some_and(|n| matches!(n.opcode, 0x0A..=0x0C));
             if !ret_void && consumed_by_move_result {
                 ctx.last_result = Some(call_expr);
                 None
@@ -2080,7 +2484,7 @@ fn trace_dalvik_taint_recursive(
     }
 
     visited.remove(&visit_key);
-    let reg_names = build_reg_names(cls, method, code, is_static);
+    let reg_names = build_reg_names(cls, method, code, None, is_static);
     report.tainted_registers = tainted_regs
         .into_iter()
         .map(|r| {
@@ -2116,4 +2520,361 @@ fn find_callee_in_dexes<'a>(
         }
     }
     None
+}
+
+fn java_string_hash_code(s: &str) -> i32 {
+    let mut h = 0i32;
+    for cu in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(i32::from(cu));
+    }
+    h
+}
+
+/// Collapse Java/Kotlin `switch`-over-`String` (`s.hashCode()` + `s.equals("...")`) into
+/// `switch (s) { case "...": ... }`. Supports both 2-stage (dx/d8/javac) and 1-stage patterns.
+fn collapse_string_switches(lines: Vec<String>) -> (Vec<String>, usize) {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut collapsed = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let mut subject: Option<String> = None;
+        if let Some((_, rhs)) = trimmed.split_once(" = ")
+            && let Some(recv) = rhs.strip_suffix(".hashCode();")
+            && i + 1 < lines.len()
+            && lines[i + 1].trim().starts_with("switch (")
+        {
+            subject = Some(recv.trim().to_owned());
+        } else if let Some(inner) = trimmed
+            .strip_prefix("switch (")
+            .and_then(|s| s.strip_suffix(") {"))
+            && let Some(recv) = inner.strip_suffix(".hashCode()")
+        {
+            subject = Some(recv.trim().to_owned());
+        }
+
+        if let Some(subj) = subject {
+            let sw_idx = if trimmed.starts_with("switch (") {
+                i
+            } else {
+                i + 1
+            };
+            let Some(sw_end) = find_matching_brace(&lines, sw_idx) else {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            };
+            let pad_len = lines[sw_idx].len() - lines[sw_idx].trim_start().len();
+            let pad = &lines[sw_idx][..pad_len];
+            let case_pad = format!("{pad}    ");
+            let body_pad = format!("{pad}        ");
+
+            // Parse stage-1 cases looking for `<subj>.equals("lit")`
+            let mut idx_to_str: BTreeMap<String, String> = BTreeMap::new();
+            let mut single_stage_cases: Vec<(String, Vec<String>)> = Vec::new();
+            let mut default_body: Vec<String> = Vec::new();
+            let mut idx_var: Option<String> = None;
+            let mut k = sw_idx + 1;
+            let mut cur_hash: Option<i64> = None;
+            let mut in_default = false;
+            let mut cur_case_lines: Vec<String> = Vec::new();
+
+            let flush_case = |in_def: bool,
+                              hash_opt: Option<i64>,
+                              clines: &[String],
+                              idx_var: &mut Option<String>,
+                              idx_map: &mut BTreeMap<String, String>,
+                              single: &mut Vec<(String, Vec<String>)>,
+                              def_out: &mut Vec<String>| {
+                if in_def {
+                    for l in clines {
+                        if l.trim() != "break;" {
+                            def_out.push(l.clone());
+                        }
+                    }
+                    return;
+                }
+                if hash_opt.is_none() {
+                    return;
+                }
+                // Check for `if (<subj>.equals("lit") != 0)` or `if (<subj>.equals("lit"))`
+                let mut lit: Option<String> = None;
+                let mut body_start = 0usize;
+                for (li, cl) in clines.iter().enumerate() {
+                    let ct = cl.trim();
+                    if let Some(pos) = ct.find(".equals(\"") {
+                        let after = &ct[pos + ".equals(\"".len()..];
+                        if let Some(endq) = after.find('"') {
+                            let cand = &after[..endq];
+                            if hash_opt.is_some_and(|h| i64::from(java_string_hash_code(cand)) == h)
+                                || hash_opt.is_some()
+                            {
+                                lit = Some(cand.to_owned());
+                                body_start = li + 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(lit_str) = lit {
+                    // Check if body assigns an index variable (`vIdx = 0;`) for 2-stage switch
+                    let mut inner_stmts = Vec::new();
+                    let mut brace_depth = 1isize;
+                    for cl in &clines[body_start..] {
+                        let ct = cl.trim();
+                        if ct == "}" {
+                            brace_depth -= 1;
+                            if brace_depth <= 0 {
+                                break;
+                            }
+                        }
+                        if ct.ends_with('{') {
+                            brace_depth += 1;
+                        }
+                        if ct != "break;" {
+                            inner_stmts.push(cl.clone());
+                        }
+                    }
+                    if inner_stmts.len() == 1
+                        && let Some((lhs, rhs)) = inner_stmts[0].trim().split_once(" = ")
+                        && let Some(val) = rhs.strip_suffix(';')
+                        && val.trim().parse::<i64>().is_ok()
+                    {
+                        *idx_var = Some(lhs.trim().to_owned());
+                        idx_map.insert(val.trim().to_owned(), lit_str);
+                    } else if !inner_stmts.is_empty() {
+                        single.push((lit_str, inner_stmts));
+                    }
+                }
+            };
+
+            while k < sw_end {
+                let lt = lines[k].trim();
+                if let Some(rest) = lt.strip_prefix("case ").and_then(|s| s.strip_suffix(':')) {
+                    flush_case(
+                        in_default,
+                        cur_hash,
+                        &cur_case_lines,
+                        &mut idx_var,
+                        &mut idx_to_str,
+                        &mut single_stage_cases,
+                        &mut default_body,
+                    );
+                    cur_case_lines.clear();
+                    in_default = false;
+                    cur_hash = rest.trim().parse::<i64>().ok();
+                } else if lt == "default:" {
+                    flush_case(
+                        in_default,
+                        cur_hash,
+                        &cur_case_lines,
+                        &mut idx_var,
+                        &mut idx_to_str,
+                        &mut single_stage_cases,
+                        &mut default_body,
+                    );
+                    cur_case_lines.clear();
+                    cur_hash = None;
+                    in_default = true;
+                } else {
+                    cur_case_lines.push(lines[k].clone());
+                }
+                k += 1;
+            }
+            flush_case(
+                in_default,
+                cur_hash,
+                &cur_case_lines,
+                &mut idx_var,
+                &mut idx_to_str,
+                &mut single_stage_cases,
+                &mut default_body,
+            );
+
+            // 2-stage switch? Look for immediate `switch (<idx_var>) { ... }` after `sw_end`
+            if let Some(ref iv) = idx_var
+                && !idx_to_str.is_empty()
+                && sw_end + 1 < lines.len()
+                && lines[sw_end + 1].trim() == format!("switch ({iv}) {{")
+                && let Some(sw2_end) = find_matching_brace(&lines, sw_end + 1)
+            {
+                out.push(format!("{pad}switch ({subj}) {{"));
+                let mut m = sw_end + 2;
+                while m < sw2_end {
+                    let lt = lines[m].trim();
+                    if let Some(rest) = lt.strip_prefix("case ").and_then(|s| s.strip_suffix(':')) {
+                        if let Some(str_lit) = idx_to_str.get(rest.trim()) {
+                            out.push(format!("{case_pad}case {str_lit:?}:"));
+                        } else {
+                            out.push(lines[m].clone());
+                        }
+                    } else {
+                        out.push(lines[m].clone());
+                    }
+                    m += 1;
+                }
+                out.push(format!("{pad}}}"));
+                collapsed += 1;
+                i = sw2_end + 1;
+                continue;
+            }
+
+            if !single_stage_cases.is_empty() {
+                out.push(format!("{pad}switch ({subj}) {{"));
+                for (lit, stmts) in single_stage_cases {
+                    out.push(format!("{case_pad}case {lit:?}:"));
+                    let mut has_ret = false;
+                    for s in stmts {
+                        let st = s.trim();
+                        if st.starts_with("return ") || st == "return;" {
+                            has_ret = true;
+                        }
+                        out.push(format!("{body_pad}{st}"));
+                    }
+                    if !has_ret {
+                        out.push(format!("{body_pad}break;"));
+                    }
+                }
+                if !default_body.is_empty() {
+                    out.push(format!("{case_pad}default:"));
+                    for s in default_body {
+                        out.push(format!("{body_pad}{}", s.trim()));
+                    }
+                }
+                out.push(format!("{pad}}}"));
+                collapsed += 1;
+                i = sw_end + 1;
+                continue;
+            }
+        }
+        out.push(lines[i].clone());
+        i += 1;
+    }
+    (out, collapsed)
+}
+
+fn find_matching_brace(lines: &[String], open_idx: usize) -> Option<usize> {
+    let mut depth = 0isize;
+    for (idx, l) in lines.iter().enumerate().skip(open_idx) {
+        let t = l.trim();
+        if t.ends_with('{') {
+            depth += 1;
+        }
+        if t == "}" || t.starts_with("} ") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn has_coroutine_sm(dex: &DexFile, cfg: &DalvikCfg) -> bool {
+    let has_const = dex
+        .strings
+        .iter()
+        .any(|s| s.contains("COROUTINE_SUSPENDED") || s.contains("invokeSuspend"));
+    has_const
+        && cfg
+            .blocks
+            .iter()
+            .any(|b| b.insns.iter().any(|i| i.is_switch))
+}
+
+/// Lift Kotlin `ContinuationImpl.invokeSuspend` label switch state machines into linear
+/// `suspend fun` control flow with `await` / suspension annotations.
+fn lift_kotlin_coroutine_lines(lines: Vec<String>, is_invoke_suspend: bool) -> (Vec<String>, bool) {
+    let has_label_switch = lines
+        .iter()
+        .any(|l| l.trim().starts_with("switch (") && l.contains(".label"))
+        || (is_invoke_suspend && lines.iter().any(|l| l.trim().starts_with("switch (")));
+    if !has_label_switch {
+        return (lines, false);
+    }
+
+    let mut out =
+        vec!["    // Kotlin suspend coroutine state machine lifted to linear flow".to_owned()];
+    let mut suspend_idx = 0usize;
+    let mut i = 0usize;
+    let mut inside_switch = false;
+    let mut switch_depth = 0isize;
+
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("// Kotlin suspend coroutine state machine recovered") {
+            i += 1;
+            continue;
+        }
+        if !inside_switch
+            && t.starts_with("switch (")
+            && (t.contains(".label") || is_invoke_suspend)
+        {
+            inside_switch = true;
+            switch_depth = 1;
+            i += 1;
+            continue;
+        }
+        if inside_switch {
+            if t.ends_with('{') {
+                switch_depth += 1;
+            }
+            if t == "}" || t.starts_with("} ") {
+                switch_depth -= 1;
+                if switch_depth <= 0 {
+                    inside_switch = false;
+                    i += 1;
+                    continue;
+                }
+            }
+            if t.starts_with("case ") || t == "default:" || t == "break;" {
+                i += 1;
+                continue;
+            }
+        }
+
+        // Filter out coroutine machinery boilerplate.
+        if t.contains("getCOROUTINE_SUSPENDED(")
+            || t.contains("ResultKt.throwOnFailure(")
+            || (t.contains(".label = ") && t.ends_with(';'))
+            || t == "/* suspend point */"
+            || t.contains("call to 'resume' before 'invoke'")
+        {
+            i += 1;
+            continue;
+        }
+
+        // Skip `if (v == coroutine_suspended) { /* suspend point */ }`
+        if t.starts_with("if (")
+            && (t.contains("COROUTINE_SUSPENDED") || t.contains("coroutine_suspended") || {
+                i + 1 < lines.len() && lines[i + 1].trim() == "/* suspend point */"
+            })
+            && let Some(end_if) = find_matching_brace(&lines, i)
+        {
+            i = end_if + 1;
+            continue;
+        }
+
+        // Rewrite suspension calls that pass `this` as continuation into `await ...`.
+        let mut clean = lines[i].clone();
+        if (clean.contains(", this)") || clean.contains("(this)"))
+            && clean.contains('(')
+            && !clean.trim_start().starts_with("return ")
+            && !clean.contains("await ")
+        {
+            suspend_idx += 1;
+            if let Some((lhs, rhs)) = clean.split_once(" = ") {
+                clean = format!("{lhs} = await {} // suspend #{suspend_idx}", rhs.trim());
+            } else {
+                let lead = &clean[..clean.len() - clean.trim_start().len()];
+                clean = format!("{lead}await {} // suspend #{suspend_idx}", clean.trim());
+            }
+        } else if inside_switch && clean.starts_with("        ") {
+            clean = clean[4..].to_owned();
+        }
+        out.push(clean);
+        i += 1;
+    }
+
+    (out, true)
 }

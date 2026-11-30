@@ -15,8 +15,8 @@
 - [docs/wiki/Apple-Swift-ObjC-and-DSC.md](docs/wiki/Apple-Swift-ObjC-and-DSC.md): Swift 5/6 reflection & async recovery, ObjC ARC folding & stack/`__block` reconstruction, streaming DSC cross-image redb graph.
 - [docs/wiki/Architectures-and-SLEIGH.md](docs/wiki/Architectures-and-SLEIGH.md): Supported ISAs, AVX-512/SVE/RVV/VSX vectors, ARM/Thumb interworking, Wasm 2.0 SIMD128, and pure-Rust SLEIGH + `.zsla` v2 cache.
 - [docs/wiki/Deobfuscation-Dynamic-and-Debugging.md](docs/wiki/Deobfuscation-Dynamic-and-Debugging.md): MBA/Z3 SMT proofs, OLLVM, VM devirt, W^X unpacker, ZIR VM + taint, TTD, `zeus-stub` GDB RSP, dumps & hypervisor.
-- [docs/wiki/Managed-Mobile-and-Firmware.md](docs/wiki/Managed-Mobile-and-Firmware.md): Android APK/DEX/OAT/JNI, .NET/IL2CPP/R2R, and Binwalk++ pure-Rust firmware forensics.
-- [docs/wiki/Plugins-Collaboration-and-Verification.md](docs/wiki/Plugins-Collaboration-and-Verification.md): Rhai/Wasm/IPC plugins, CRDT `.zeuslog` & `zeus-sync`, closed-loop `zeus_verify` + P-256 attestations, and 48-suite benchmark matrix.
+- [docs/wiki/Managed-Mobile-and-Firmware.md](docs/wiki/Managed-Mobile-and-Firmware.md): Android multi-DEX/Kotlin/R8/JNI, modern .NET/NativeAOT/hardened IL2CPP/R2R, and Binwalk++ pure-Rust firmware forensics.
+- [docs/wiki/Plugins-Collaboration-and-Verification.md](docs/wiki/Plugins-Collaboration-and-Verification.md): Rhai/Wasm/IPC plugins, CRDT `.zeuslog` & `zeus-sync`, closed-loop `zeus_verify` + P-256 attestations, and 52-suite benchmark matrix.
 
 ## Benchmark & Evaluation Reports (`docs/`)
 - [docs/UPGRADE_PLAN.md](docs/UPGRADE_PLAN.md): Original architectural upgrade blueprint.
@@ -32,3 +32,4 @@
 - [docs/N2_COMPARISON.md](docs/N2_COMPARISON.md): Upstream SLEIGH compiler, privileged/vector ISAs & Wasm/WASI.
 - [docs/N2_5_COMPARISON.md](docs/N2_5_COMPARISON.md): Compiled SLEIGH decision trees, ARM/Thumb interworking, RVV/VSX `-O2` & Wasm SIMD128.
 - [docs/N3_COMPARISON.md](docs/N3_COMPARISON.md): Deep Swift 5/6 reflection/async, ObjC ARC folding + `__block` recovery & bounded cross-image DSC graph.
+- [docs/N4_COMPARISON.md](docs/N4_COMPARISON.md): Fuzz-hardened Android/Kotlin/R8, modern C# + static NativeAOT (`RTR\0`/`DehydratedData`) & hardened IL2CPP (`.init_array`/Wasm/IPC).

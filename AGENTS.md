@@ -12,20 +12,20 @@ This file provides high-signal instructions for **autonomous AI coding agents** 
 | `crates/zeus-sleigh` | Pure-Rust (`#![forbid(unsafe_code)]`) SLEIGH `.slaspec`/`.sla` compiler, `TableDecisionTree`, `.zsla` v2 cache |
 | `crates/zeus-formats` | `#![forbid(unsafe_code)]` loaders: Mach-O, ELF, PE, `dsc`, Swift (`metadata/swift.rs`), ObjC blocks (`metadata/objc_blocks.rs`), DWARF, PDB, `minidump`, `wasm`, `rebuild` |
 | `crates/zeus-android` | `#![forbid(unsafe_code)]` APK/DEX/ODEX/VDEX/OAT/AXML/ARSC, Smali, SSA Java/Kotlin decompiler |
-| `crates/zeus-dotnet` | `#![forbid(unsafe_code)]` ECMA-335 CLR, CIL, SSA C# decompiler, R2R, IL2CPP |
+| `crates/zeus-dotnet` | `#![forbid(unsafe_code)]` ECMA-335 CLR, CIL, modern SSA C# decompiler, R2R, NativeAOT (`native_aot.rs`), hardened IL2CPP |
 | `crates/zeus-arch` | Pure-Rust disassemblers, inline assemblers, embedded `.slaspec` specs, `wasm.rs` (`#![forbid(unsafe_code)]`) |
 | `crates/zeus-ir` | ZIR lifters (`lift/`, `wasm_lift.rs`), Value & Memory SSA, `mba.rs`, `smt.rs`, `deobf.rs`, `magic_div.rs` |
 | `crates/zeus-types` | C declaration parser, ABI layouts, `STDLIB_DECLS`, ObjC method/block type encodings, type packs |
 | `crates/zeus-firmware` | Recursive pure-Rust firmware forensics (SquashFS, CramFS, JFFS2, U-Boot, UEFI, DTB→DTS, SVD, secrets, Hilbert entropy) |
 | `crates/zeus-analysis` | Analysis orchestrator, `Workspace`, `DscSession` (`dsc_loader.rs`), streaming DSC index (`dsc_index.rs`), `objc_blocks.rs`, WARP v2, FLIRT, YARA-X, BinDiff |
 | `crates/zeus-decompiler` | HIR + SSA C emitter (`ssa_decompile.rs`), `apple_runtime.rs` (`#![forbid(unsafe_code)]`), `dispatch.rs`, `native_abi.rs` |
-| `crates/zeus-dynamic` | `ZirEmulator`, taint, GDB RSP, Mach/`ptrace` probes, `ttd`, `devirt`, `unpack`, `dump_session`, `kdnet`, `hypervisor` |
+| `crates/zeus-dynamic` | `ZirEmulator`, taint, GDB RSP, Mach/`ptrace` probes, `ttd`, `devirt`, `unpack`, `dump_session`, `kdnet`, `hypervisor`, `il2cpp_probe.rs` |
 | `crates/zeus-script` | Sandboxed Rhai scripting, `wasmi` Wasm host, JSON-RPC IPC plugins (`sdk/`) |
 | `crates/zeus-agent` | 38-tool MCP stdio server (`lib.rs`, `session.rs`, `suite_tools.rs`, `evidence.rs`), `verify.rs` (`#![forbid(unsafe_code)]`) |
 | `crates/zeus-ui` | Native `egui`/`eframe` desktop GUI (`m16_panel.rs` `#![forbid(unsafe_code)]`) |
 | `binaries/zeus` | Executables: `zeus` (desktop+CLI+MCP), `zeus-headless`, `zeus-stub`, `zeus-sync` |
 | `docs/wiki/` | Full modular Wiki (`Home.md`, `Architecture.md`, `MCP-and-AI-Agents.md`, etc.) |
-| `benchmarks/` | `48` end-to-end verification suites (`m10`–`m16`, `n1`, `n2`, `n2_5`, `n3`) |
+| `benchmarks/` | `52` end-to-end verification suites (`m10`–`m16`, `n1`, `n2`, `n2_5`, `n3`, `n4`) |
 
 ---
 

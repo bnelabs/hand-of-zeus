@@ -7,6 +7,7 @@
 pub mod cil;
 pub mod decompile;
 pub mod il2cpp;
+pub mod native_aot;
 pub mod pe_cli;
 pub mod r2r;
 pub mod sig;
@@ -16,6 +17,10 @@ use decompile::{CilDecompileResult, CilTaintReport, decompile_method, trace_cil_
 pub use il2cpp::{
     Il2CppMetadata, Il2CppReconstructedClass, Il2CppReconstructedMethod, Il2CppReconstruction,
     is_il2cpp_metadata,
+};
+pub use native_aot::{
+    NativeAotFrozenString, NativeAotInfo, NativeAotMethod, NativeAotMethodTable, NativeAotSection,
+    is_native_aot_binary, parse_native_aot,
 };
 pub use pe_cli::{
     CliAssemblyInfo, DotNetMethod, DotNetTypeDef, PInvokeInfo, is_dotnet_pe, parse_cli_assembly,

@@ -1292,7 +1292,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
             "zeus_managed",
             "Inspect, disassemble (Smali/CIL), SSA-decompile (Java/Kotlin/C#), link JNI/P/Invoke/R2R/IL2CPP bridges, and trace cross-boundary call paths and taint across Android (APK/DEX/ODEX/VDEX/OAT/AXML/ARSC) and .NET/Unity (ECMA-335/R2R/IL2CPP).",
             json!({
-                "action": {"enum": ["info", "manifest", "resources", "classes", "methods", "disassemble", "decompile", "bridges", "apply_il2cpp", "mount", "call_path", "taint"]},
+                "action": {"enum": ["info", "manifest", "resources", "classes", "methods", "disassemble", "decompile", "bridges", "apply_il2cpp", "mount", "call_path", "taint", "native_aot"]},
                 "path": {"type": "string"},
                 "image": {"type": "string"},
                 "image_id": {"type": "integer", "minimum": 1},
@@ -1306,6 +1306,14 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "param_index": {"type": "integer", "minimum": 0},
                 "source_substring": {"type": "string"},
                 "xor_key": {"type": "string"},
+                "raw": {"type": "boolean"},
+                "decrypt_wasm_path": {"type": "string"},
+                "decrypt_func": {"type": "string"},
+                "decrypt_fuel": {"type": "integer", "minimum": 1},
+                "decrypt_command": {"type": "array", "items": {"type": "string"}},
+                "decrypt_args": {"type": "object"},
+                "decrypt_timeout_ms": {"type": "integer", "minimum": 100, "maximum": 120000},
+                "emulate_init": {"type": "boolean"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 5000}
             }),
             &["action"],

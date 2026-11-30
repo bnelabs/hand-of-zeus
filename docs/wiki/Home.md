@@ -27,13 +27,13 @@ Welcome to the **Hand of Zeus (`bnelabs/hand-of-zeus`)** technical wiki — a cl
 | [Apple Swift, ObjC & DSC](Apple-Swift-ObjC-and-DSC.md) | Swift 5/6 reflection (`__swift5_*`, `*WP`, `*WV`, `*Ma`, `*Tu`, `TY0_`/`TQ0_`), witness-table resolution, `fold_arc`, ObjC stack/`__block` recovery, bounded streaming DSC graph |
 | [Architectures & SLEIGH](Architectures-and-SLEIGH.md) | Multi-ISA decoders/lifters (`x86`/`x64`, `ARM64` + `SVE`, `ARM`/`Thumb`, `RV32/64` + `RVV`, `PPC`/`VSX`, `MIPS`, `SH`, `TriCore`, `Xtensa`, `Wasm 2.0`), upstream `.slaspec` compiler & `.zsla` v2 |
 | [Deobfuscation, Dynamic & Debugging](Deobfuscation-Dynamic-and-Debugging.md) | MBA/SMT (Z3), OLLVM unflattening, VM devirtualizer, W^X unpacker, ZIR VM + forward taint, Time-Travel Debugging (PT/ETMv4/perf), `zeus-stub` GDB RSP, crash dumps & HV |
-| [Managed, Mobile & Firmware](Managed-Mobile-and-Firmware.md) | Android (`APK`/`DEX`/`ODEX`/`VDEX`/`OAT`/`AXML`/`ARSC`/JNI), .NET/IL2CPP/R2R, and Binwalk++ recursive firmware extraction, DTB→DTS, SVD, secrets & Hilbert maps |
-| [Plugins, Collaboration & Verification](Plugins-Collaboration-and-Verification.md) | Rhai, Wasm/WAT & IPC plugins (`sdk/`), CRDT `.zeuslog` Git 3-way merge & `zeus-sync`, closed-loop `zeus_verify` proofs + ECDSA P-256 chains, 48-suite verification matrix |
+| [Managed, Mobile & Firmware](Managed-Mobile-and-Firmware.md) | Fuzz-hardened Android (multi-DEX/Kotlin/R8/JNI), modern .NET + static NativeAOT (`RTR\0`), hardened IL2CPP (`.init_array`/Wasm/IPC decryptors), and Binwalk++ recursive firmware extraction |
+| [Plugins, Collaboration & Verification](Plugins-Collaboration-and-Verification.md) | Rhai, Wasm/WAT & IPC plugins (`sdk/`), CRDT `.zeuslog` Git 3-way merge & `zeus-sync`, closed-loop `zeus_verify` proofs + ECDSA P-256 chains, 52-suite verification matrix |
 
 ---
 
 ## Milestone Benchmarks & Engineering Reports
 
 - [Upgrade Plan](../../docs/UPGRADE_PLAN.md) · [M9–M16 Roadmap](../../docs/ROADMAP_M9_M16.md) · [System Mechanics](../../MECHANICS.md)
-- **Evaluations (`M10` → `N3`)**:
-  [M10](../M10_COMPARISON.md) · [M11](../M11_COMPARISON.md) · [M12](../M12_COMPARISON.md) · [M13](../M13_COMPARISON.md) · [M14](../M14_COMPARISON.md) · [M15](../M15_COMPARISON.md) · [M16](../M16_COMPARISON.md) · [N1](../N1_COMPARISON.md) · [N2](../N2_COMPARISON.md) · [N2.5](../N2_5_COMPARISON.md) · [N3](../N3_COMPARISON.md)
+- **Evaluations (`M10` → `N4`)**:
+  [M10](../M10_COMPARISON.md) · [M11](../M11_COMPARISON.md) · [M12](../M12_COMPARISON.md) · [M13](../M13_COMPARISON.md) · [M14](../M14_COMPARISON.md) · [M15](../M15_COMPARISON.md) · [M16](../M16_COMPARISON.md) · [N1](../N1_COMPARISON.md) · [N2](../N2_COMPARISON.md) · [N2.5](../N2_5_COMPARISON.md) · [N3](../N3_COMPARISON.md) · [N4](../N4_COMPARISON.md)

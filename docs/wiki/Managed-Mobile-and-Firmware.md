@@ -4,17 +4,17 @@ Hand of Zeus includes `#![forbid(unsafe_code)]` managed-runtime engines for mobi
 
 ---
 
-## 1. Android & .NET / Unity (`zeus_managed`, `#![forbid(unsafe_code)]`)
+## 1. Android & .NET / NativeAOT / Unity IL2CPP (`zeus_managed`, `#![forbid(unsafe_code)]`)
 
 ### Android (`crates/zeus-android`)
-- **Package & Container Parsing**: APK, AAB, multi-DEX, ODEX/VDEX/OAT ELF containers, Binary XML (`AXML` `AndroidManifest.xml`), and `resources.arsc` (`ARSC` string & resource tables).
-- **Disassembly & Decompilation**: Smali method disassembly and structured SSA Java/Kotlin pseudocode (`zeus_managed` actions `disassemble`, `decompile`).
+- **Hardened Package & Container Parsing**: APK, AAB, multi-DEX (`classes.dex`..`classesN.dex`), ODEX/VDEX/OAT ELF containers, Binary XML (`AXML` `AndroidManifest.xml`), and `resources.arsc` (`ARSC`) with checked bounds, MUTF-8 length caps, and resilient nested/cyclic `try/catch/finally` handling.
+- **Disassembly, Kotlin & R8 Recovery**: Smali disassembly and structured SSA Java/Kotlin pseudocode (`zeus_managed` actions `disassemble`, `decompile`, `raw: true/false`), `@kotlin.Metadata` decoding (sealed/data/object/value classes, nullability, default-arg masks), linear `ContinuationImpl::invokeSuspend` coroutine lifting, `$default` & `Intrinsics` folding, `String.hashCode()` `switch` collapse, and R8 reflection (`Class.forName`/`getDeclaredMethod`/`$r8$classId`).
 - **Native-Managed Bridge (`JNI` & `RegisterNatives`)**: Automatically pairs Java `native` methods (`Java_*` exports and dynamically registered `RegisterNatives` tables recovered via `zeus_workspace recover_jni`) with ARM64/ARM/x86-64 ELF `.so` implementations, supporting cross-boundary `call_path` and parameter-to-sink `taint`.
 
-### .NET & Unity IL2CPP (`crates/zeus-dotnet`)
-- **ECMA-335 CLR & CIL**: Parses `.NET` PE metadata streams/tables, disassembles CIL bytecode, and decompiles methods to SSA C# pseudocode.
-- **.NET ReadyToRun (R2R)**: Maps R2R `READYTORUN_HEADER` runtime functions cleanly to managed methods.
-- **Unity IL2CPP Overlay**: Parses `global-metadata.dat` alongside native `libil2cpp.so` / `GameAssembly.dll`, applying recovered class/method names and types onto native stripped functions (`zeus_managed apply_il2cpp` / `zeus_workspace`).
+### .NET, NativeAOT & Unity IL2CPP (`crates/zeus-dotnet`, `#![forbid(unsafe_code)]`)
+- **Modern C# & ECMA-335 CLR**: Parses `.NET` PE metadata streams/tables, disassembles CIL bytecode, and decompiles `async`/`await`, `yield return`/`break`, capturing LINQ closures, `using`, `foreach`, `lock`, `switch` expressions, and `record` types to clean C#.
+- **.NET ReadyToRun (R2R) & Static NativeAOT (`native_aot.rs`)**: Maps R2R `READYTORUN_HEADER` runtime functions and parses static `PublishAot=true` (`RTR\0`) Mach-O/ELF/PE binaries (`zeus_managed action="native_aot"`) to recover section tables, `FrozenObject` & `DehydratedData` strings, `MethodTable` vtable targets, demangled C# methods, `GCInfo`, and `DispatchMap` counts across both unstripped and stripped binaries.
+- **Hardened Unity IL2CPP Overlay**: Recovers stripped/zeroed `global-metadata.dat` headers (`v24`–`v31+`), supports bounded Wasm (`decrypt_wasm_path`) and JSON-RPC 2.0 IPC (`decrypt_command`) decryptor plugins alongside `emulate_init: true` `.init_array`/`__mod_init_func`/`.CRT$XCU` ZIR emulation (`crates/zeus-dynamic/src/il2cpp_probe.rs`), and persists decrypted overlays directly into `.zeusdb`.
 
 ---
 

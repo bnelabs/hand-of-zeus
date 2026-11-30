@@ -378,16 +378,21 @@ pub fn build_cfg(
 fn decode_payload(insns: &[u16], pc: usize) -> Option<(DalvikPayload, usize)> {
     let ident = *insns.get(pc)?;
     let size = usize::from(*insns.get(pc + 1)?);
+    let avail = insns.len().saturating_sub(pc);
     match ident {
         0x0100 => {
+            if avail < 4 {
+                return None;
+            }
             let first_key = i32::from_le_bytes([
                 (insns.get(pc + 2)? & 0xFF) as u8,
                 (insns.get(pc + 2)? >> 8) as u8,
                 (insns.get(pc + 3)? & 0xFF) as u8,
                 (insns.get(pc + 3)? >> 8) as u8,
             ]);
-            let mut cases = Vec::with_capacity(size.min(4096));
-            for i in 0..size.min(4096) {
+            let bounded = size.min(avail.saturating_sub(4) / 2).min(4096);
+            let mut cases = Vec::with_capacity(bounded);
+            for i in 0..bounded {
                 let w0 = *insns.get(pc + 4 + i * 2)?;
                 let w1 = *insns.get(pc + 5 + i * 2)?;
                 let rel = (u32::from(w1) << 16) | u32::from(w0);
@@ -396,11 +401,15 @@ fn decode_payload(insns: &[u16], pc: usize) -> Option<(DalvikPayload, usize)> {
                     target_pc: rel,
                 });
             }
-            Some((DalvikPayload::PackedSwitch { cases }, 4 + size * 2))
+            Some((DalvikPayload::PackedSwitch { cases }, 4 + bounded * 2))
         }
         0x0200 => {
-            let mut cases = Vec::with_capacity(size.min(4096));
-            for i in 0..size.min(4096) {
+            if avail < 2 {
+                return None;
+            }
+            let bounded = size.min(avail.saturating_sub(2) / 4).min(4096);
+            let mut cases = Vec::with_capacity(bounded);
+            for i in 0..bounded {
                 let k0 = *insns.get(pc + 2 + i * 2)?;
                 let k1 = *insns.get(pc + 3 + i * 2)?;
                 let key = ((u32::from(k1) << 16) | u32::from(k0)) as i32;
@@ -412,26 +421,35 @@ fn decode_payload(insns: &[u16], pc: usize) -> Option<(DalvikPayload, usize)> {
                     target_pc: rel,
                 });
             }
-            Some((DalvikPayload::SparseSwitch { cases }, 2 + size * 4))
+            Some((DalvikPayload::SparseSwitch { cases }, 2 + bounded * 4))
         }
         0x0300 => {
+            if avail < 4 {
+                return None;
+            }
             let elem_width = *insns.get(pc + 1)?;
             let count =
                 ((u32::from(*insns.get(pc + 3)?) << 16) | u32::from(*insns.get(pc + 2)?)) as usize;
             let total_bytes = count.saturating_mul(usize::from(elem_width));
-            let total_words = total_bytes.div_ceil(2);
+            let total_words = total_bytes
+                .div_ceil(2)
+                .min(avail.saturating_sub(4))
+                .min(16_384);
             let mut raw_bytes = Vec::with_capacity(total_words * 2);
-            for i in 0..total_words.min(16_384) {
+            for i in 0..total_words {
                 let w = insns.get(pc + 4 + i).copied().unwrap_or(0);
                 raw_bytes.push((w & 0xFF) as u8);
                 raw_bytes.push((w >> 8) as u8);
             }
             let w = usize::from(elem_width.max(1));
-            let mut elements = Vec::with_capacity(count.min(4096));
-            for chunk in raw_bytes.chunks(w).take(count.min(4096)) {
+            let max_elems = (raw_bytes.len() / w).min(count).min(4096);
+            let mut elements = Vec::with_capacity(max_elems);
+            for chunk in raw_bytes.chunks(w).take(max_elems) {
                 let mut v = 0i64;
                 for (bi, &b) in chunk.iter().enumerate() {
-                    v |= i64::from(b) << (bi * 8);
+                    if bi < 8 {
+                        v |= i64::from(b) << (bi * 8);
+                    }
                 }
                 elements.push(v);
             }

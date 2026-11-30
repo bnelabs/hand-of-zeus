@@ -144,7 +144,10 @@ pub fn disassemble_cil(cli: &CliAssemblyInfo, code: &[u8]) -> Vec<CilInsn> {
                 CilOperand::UserString(tok)
             }
             OpFmt::Switch => {
-                let count = (le32(code, op_off).unwrap_or(0) as usize).min(4096);
+                let avail = code.len().saturating_sub(op_off + 4) / 4;
+                let count = (le32(code, op_off).unwrap_or(0) as usize)
+                    .min(avail)
+                    .min(4096);
                 size += 4 + count * 4;
                 let base = pc + size;
                 let mut sw_targets = Vec::with_capacity(count);

@@ -39,8 +39,8 @@ use zeus_dynamic::{
     emulate_analysis_with_hooks, emulate_workspace_function, explore_and_devirtualize,
     import_jsonl_trace, import_pc_list_trace, lift_analysis_function,
     load_windows_dependencies_with_search, load_windows_modules, native_platform_info,
-    parse_target_xml_registers, record_function_trace, recover_jni_register_natives,
-    resolve_elf_ifunc_via_emu, unpack_binary_via_emu,
+    parse_target_xml_registers, record_function_trace, recover_il2cpp_init_registration,
+    recover_jni_register_natives, resolve_elf_ifunc_via_emu, unpack_binary_via_emu,
 };
 use zeus_firmware::{chi_square, decompile_dtb_to_dts, extract_recursive, triage_bytes};
 use zeus_formats::{
@@ -57,7 +57,8 @@ use zeus_ir::{infer_entry_arity, optimize, to_ssa};
 use zeus_script::{
     DEFAULT_FUEL, PluginCapability, PluginManifest, PluginResourceLimits, PluginRole,
     PluginRunResult, ScriptMutation, WasmPlugin, WasmPluginHost, ZEUS_PLUGIN_ABI_VERSION,
-    ZeusScript, build_analysis_from_loader_image, run_ipc_plugin,
+    ZeusScript, build_analysis_from_loader_image, run_ipc_decryptor, run_ipc_plugin,
+    run_wasm_decryptor,
 };
 use zeus_types::pack::{self, PackTarget};
 use zeus_types::{
@@ -3701,6 +3702,22 @@ pub(crate) struct ManagedArgs {
     #[serde(default)]
     pub xor_key: Option<String>,
     #[serde(default)]
+    pub raw: Option<bool>,
+    #[serde(default)]
+    pub decrypt_wasm_path: Option<String>,
+    #[serde(default)]
+    pub decrypt_func: Option<String>,
+    #[serde(default)]
+    pub decrypt_fuel: Option<u64>,
+    #[serde(default)]
+    pub decrypt_command: Option<Vec<String>>,
+    #[serde(default)]
+    pub decrypt_args: Option<Value>,
+    #[serde(default)]
+    pub decrypt_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub emulate_init: Option<bool>,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
@@ -3827,6 +3844,8 @@ pub(crate) fn run_managed(
                         "generic_params_count": meta.generic_params.len(),
                         "properties_count": meta.properties.len(),
                         "decrypted_xor_key": meta.decrypted_xor_key,
+                        "header_recovered_heuristically": meta.header_recovered_heuristically,
+                        "decryption_method": meta.decryption_method,
                         "reconstructed_methods": recon.methods.len(),
                         "reconstructed_classes": recon.classes.len(),
                         "string_literals_count": recon.string_literals.len(),
@@ -3835,13 +3854,103 @@ pub(crate) fn run_managed(
                     })
                 })
                 .collect();
+            let native_aot_summaries: Vec<Value> = ws
+                .native_aot_modules()
+                .iter()
+                .map(|(&img_id, aot)| {
+                    json!({
+                        "image_id": img_id,
+                        "image_name": ws.images().find(|i| i.meta.id == img_id).map(|i| i.meta.name.as_str()),
+                        "format": aot.format,
+                        "rtr_header_va": aot.rtr_header_va.map(|v| format!("0x{v:X}")),
+                        "major_version": aot.major_version,
+                        "minor_version": aot.minor_version,
+                        "has_hydrated_section": aot.has_hydrated_section,
+                        "sections_count": aot.sections.len(),
+                        "frozen_strings_count": aot.frozen_strings.len(),
+                        "method_tables_count": aot.method_tables.len(),
+                        "methods_count": aot.methods.len(),
+                        "gc_info_count": aot.gc_info_count,
+                        "dispatch_map_count": aot.dispatch_map_count,
+                        "reflection_blob_size": aot.reflection_blob_size,
+                    })
+                })
+                .collect();
             Ok(json!({
                 "managed_modules": ws.managed_modules(),
                 "android": android_summaries,
                 "dotnet": dotnet_summaries,
                 "il2cpp": il2cpp_summaries,
+                "native_aot": native_aot_summaries,
                 "bridges_count": ws.managed_bridges().len(),
             }))
+        }
+        "native_aot" => {
+            let target_img_id = args.image_id.or_else(|| {
+                args.image
+                    .as_deref()
+                    .and_then(|n| ws.image_by_name(n).map(|i| i.meta.id))
+            });
+            let q = args.query.as_deref().unwrap_or("").to_ascii_lowercase();
+            let modules: Vec<Value> = ws
+                .native_aot_modules()
+                .iter()
+                .filter(|&(&id, _)| target_img_id.is_none_or(|t| t == id))
+                .map(|(&img_id, aot)| {
+                    let methods: Vec<_> = aot
+                        .methods
+                        .iter()
+                        .filter(|m| {
+                            q.is_empty()
+                                || m.name.to_ascii_lowercase().contains(&q)
+                                || m.class_name.to_ascii_lowercase().contains(&q)
+                        })
+                        .take(limit)
+                        .collect();
+                    let frozen_strings: Vec<_> = aot
+                        .frozen_strings
+                        .iter()
+                        .filter(|s| q.is_empty() || s.value.to_ascii_lowercase().contains(&q))
+                        .take(limit)
+                        .collect();
+                    let method_tables: Vec<_> = aot
+                        .method_tables
+                        .iter()
+                        .filter(|mt| {
+                            q.is_empty()
+                                || mt
+                                    .name
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(&q)
+                        })
+                        .take(limit)
+                        .collect();
+                    json!({
+                        "image_id": img_id,
+                        "image_name": ws.images().find(|i| i.meta.id == img_id).map(|i| i.meta.name.as_str()),
+                        "format": aot.format,
+                        "rtr_header_va": aot.rtr_header_va.map(|v| format!("0x{v:X}")),
+                        "major_version": aot.major_version,
+                        "minor_version": aot.minor_version,
+                        "has_hydrated_section": aot.has_hydrated_section,
+                        "module_section_name": aot.module_section_name,
+                        "sections_count": aot.sections.len(),
+                        "sections": aot.sections,
+                        "frozen_strings_count": aot.frozen_strings.len(),
+                        "frozen_strings": frozen_strings,
+                        "method_tables_count": aot.method_tables.len(),
+                        "method_tables": method_tables,
+                        "methods_count": aot.methods.len(),
+                        "methods": methods,
+                        "gc_info_count": aot.gc_info_count,
+                        "dispatch_map_count": aot.dispatch_map_count,
+                        "reflection_blob_size": aot.reflection_blob_size,
+                    })
+                })
+                .collect();
+            Ok(json!({ "count": modules.len(), "modules": modules }))
         }
         "manifest" => {
             let manifest = ws
@@ -3901,6 +4010,11 @@ pub(crate) fn run_managed(
                         "fields_count": cls.fields.len(),
                         "is_kotlin": cls.kotlin_metadata.is_some(),
                         "has_coroutines": cls.kotlin_metadata.as_ref().is_some_and(|k| k.has_coroutines),
+                        "is_data_class": cls.kotlin_metadata.as_ref().is_some_and(|k| k.is_data_class),
+                        "is_sealed": cls.kotlin_metadata.as_ref().is_some_and(|k| k.is_sealed),
+                        "is_object": cls.kotlin_metadata.as_ref().is_some_and(|k| k.is_object),
+                        "is_value_class": cls.kotlin_metadata.as_ref().is_some_and(|k| k.is_value_class),
+                        "fq_name": cls.kotlin_metadata.as_ref().and_then(|k| k.fq_name.as_deref()),
                     }));
                     if items.len() >= limit {
                         break;
@@ -3921,6 +4035,8 @@ pub(crate) fn run_managed(
                         "fields_count": td.fields.len(),
                         "properties_count": td.properties.len(),
                         "events_count": td.events.len(),
+                        "is_record": td.is_record,
+                        "record_declaration": td.record_declaration,
                     }));
                     if items.len() >= limit {
                         break;
@@ -3941,6 +4057,26 @@ pub(crate) fn run_managed(
                     if items.len() >= limit {
                         break;
                     }
+                }
+            }
+            for (&img_id, aot) in ws.native_aot_modules() {
+                let mut per_class: BTreeMap<&str, usize> = BTreeMap::new();
+                for m in &aot.methods {
+                    *per_class.entry(m.class_name.as_str()).or_insert(0) += 1;
+                }
+                for (cname, mcount) in per_class {
+                    if items.len() >= limit {
+                        break;
+                    }
+                    if !q.is_empty() && !cname.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    items.push(json!({
+                        "runtime": "native_aot",
+                        "image_id": img_id,
+                        "name": cname,
+                        "methods_count": mcount,
+                    }));
                 }
             }
             Ok(json!({ "count": items.len(), "classes": items }))
@@ -4009,6 +4145,34 @@ pub(crate) fn run_managed(
                     }
                 }
             }
+            for (&img_id, aot) in ws.native_aot_modules() {
+                for m in &aot.methods {
+                    if items.len() >= limit {
+                        break;
+                    }
+                    if let Some(ref cq) = cls_q
+                        && !m.class_name.to_ascii_lowercase().contains(cq)
+                    {
+                        continue;
+                    }
+                    if !q.is_empty()
+                        && !m.name.to_ascii_lowercase().contains(&q)
+                        && !m.class_name.to_ascii_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    items.push(json!({
+                        "runtime": "native_aot",
+                        "image_id": img_id,
+                        "class_name": m.class_name,
+                        "method_name": m.method_name,
+                        "full_name": m.name,
+                        "va": format!("0x{:X}", m.native_va),
+                        "size": m.size,
+                        "source": m.source,
+                    }));
+                }
+            }
             Ok(json!({ "count": items.len(), "methods": items }))
         }
         "disassemble" => {
@@ -4045,8 +4209,9 @@ pub(crate) fn run_managed(
                 .or(args.location.as_deref())
                 .ok_or("Supply `method` or `location` for zeus_managed decompile.")?;
             let cls = args.class_name.as_deref();
+            let raw = args.raw.unwrap_or(false);
             for b in ws.android_bundles().values() {
-                if let Ok(res) = b.decompile_method(cls, loc) {
+                if let Ok(res) = b.decompile_method_with_options(cls, loc, raw) {
                     return Ok(json!({
                         "runtime": "android",
                         "result": res,
@@ -4123,21 +4288,103 @@ pub(crate) fn run_managed(
                     Some(s.as_bytes().to_vec())
                 }
             });
-            let (meta, methods_applied, classes_count) = ws.apply_il2cpp_metadata_with_key(
-                Path::new(path),
-                target_id,
-                key_bytes.as_deref(),
+            let meta_abs = std::fs::canonicalize(path)
+                .map_err(|e| format!("Could not resolve {path}: {e}"))?;
+            let mut payload =
+                std::fs::read(&meta_abs).map_err(|e| format!("Could not read {path}: {e}"))?;
+            let mut decrypt_method: Option<String> = None;
+            if let Some(ref wasm_path) = args.decrypt_wasm_path {
+                let wasm_abs = std::fs::canonicalize(wasm_path)
+                    .map_err(|e| format!("Could not resolve decryptor {wasm_path}: {e}"))?;
+                let wasm_bytes = std::fs::read(&wasm_abs)
+                    .map_err(|e| format!("Could not read decryptor {wasm_path}: {e}"))?;
+                let func = args.decrypt_func.as_deref().unwrap_or("decrypt_metadata");
+                let fuel = args.decrypt_fuel.unwrap_or(2_000_000);
+                payload = run_wasm_decryptor(
+                    &wasm_bytes,
+                    func,
+                    &payload,
+                    key_bytes.as_deref(),
+                    fuel,
+                    64 * 1024 * 1024,
+                )?;
+                decrypt_method = Some("wasm_plugin".into());
+            } else if let Some(ref cmd) = args.decrypt_command {
+                let ipc_args = args.decrypt_args.as_ref().unwrap_or(&Value::Null);
+                let timeout_ms = args.decrypt_timeout_ms.unwrap_or(10_000);
+                payload = run_ipc_decryptor(cmd, &payload, ipc_args, timeout_ms)?;
+                decrypt_method = Some("ipc_plugin".into());
+            }
+
+            let resolved_tid = target_id
+                .or_else(|| {
+                    ws.images()
+                        .find(|i| {
+                            let low = i.meta.name.to_ascii_lowercase();
+                            low.contains("il2cpp") || low.contains("gameassembly")
+                        })
+                        .map(|i| i.meta.id)
+                })
+                .unwrap_or_else(|| ws.primary_id());
+
+            let init_recovery = if args.emulate_init.unwrap_or(false) {
+                let target_img = ws
+                    .images()
+                    .find(|i| i.meta.id == resolved_tid)
+                    .ok_or_else(|| format!("Target image id {resolved_tid} not found."))?;
+                let extra: Vec<&zeus_analysis::analysis::Analysis> = ws
+                    .images()
+                    .filter(|i| i.meta.id != resolved_tid)
+                    .map(|i| &i.analysis)
+                    .collect();
+                recover_il2cpp_init_registration(
+                    &target_img.analysis,
+                    &extra,
+                    ws.slot_bindings(),
+                    ws.stub_redirects(),
+                    100_000,
+                )
+            } else {
+                None
+            };
+            let reg_overrides = init_recovery.as_ref().map(|r| {
+                (
+                    Some(r.code_registration_va).filter(|&v| v != 0),
+                    Some(r.metadata_registration_va).filter(|&v| v != 0),
+                    r.ram_overlay.clone(),
+                )
+            });
+
+            let (meta, methods_applied, classes_count) = ws.apply_il2cpp_metadata_bytes(
+                &meta_abs,
+                &payload,
+                Some(resolved_tid),
+                if decrypt_method.is_some() {
+                    None
+                } else {
+                    key_bytes.as_deref()
+                },
+                decrypt_method,
+                reg_overrides,
             )?;
-            let overlay_meta = ws.il2cpp_overlays().get(&meta.id).map(|(m, _)| m.clone());
+            let overlay_pair = ws.il2cpp_overlays().get(&meta.id).cloned();
+            let overlay_meta = overlay_pair.as_ref().map(|(m, _)| m);
+            let overlay_recon = overlay_pair.as_ref().map(|(_, r)| r);
             sync_workspace_primary_symbols(ws, document);
             Ok(json!({
                 "module": meta,
                 "methods_applied": methods_applied,
                 "classes_count": classes_count,
                 "bridges_count": ws.managed_bridges().len(),
-                "decrypted_xor_key": overlay_meta.as_ref().and_then(|m| m.decrypted_xor_key.clone()),
-                "generic_params_count": overlay_meta.as_ref().map_or(0, |m| m.generic_params.len()),
-                "properties_count": overlay_meta.as_ref().map_or(0, |m| m.properties.len()),
+                "decrypted_xor_key": overlay_meta.and_then(|m| m.decrypted_xor_key.clone()),
+                "decryption_method": overlay_meta.and_then(|m| m.decryption_method.clone()),
+                "header_recovered_heuristically": overlay_meta.is_some_and(|m| m.header_recovered_heuristically),
+                "init_emulated": init_recovery.is_some(),
+                "init_func_va": init_recovery.as_ref().map(|r| format!("0x{:X}", r.init_func_va)),
+                "code_registration_va": overlay_recon.and_then(|r| r.code_registration_va).map(|v| format!("0x{v:X}")),
+                "metadata_registration_va": overlay_recon.and_then(|r| r.metadata_registration_va).map(|v| format!("0x{v:X}")),
+                "generic_params_count": overlay_meta.map_or(0, |m| m.generic_params.len()),
+                "properties_count": overlay_meta.map_or(0, |m| m.properties.len()),
             }))
         }
         "mount" => {

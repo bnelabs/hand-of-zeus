@@ -191,6 +191,11 @@ pub fn decompile_method(
     let zir_count = zir.instruction_count();
     let (lines, struct_loops, folded_constants) = recover_structured_body(cli, td, method, &cfg);
     let mut text = String::new();
+    if td.is_record
+        && let Some(ref rec_decl) = td.record_declaration
+    {
+        let _ = writeln!(text, "// C# record: {rec_decl}");
+    }
     let _ = writeln!(text, "{sig} {{");
     for l in &lines {
         let _ = writeln!(text, "{l}");
@@ -801,6 +806,7 @@ struct CilEmitCtx<'a> {
     local_names: BTreeMap<u16, String>,
     stack: Vec<StackVal>,
     const_locs: BTreeMap<u16, i64>,
+    display_class_captures: BTreeMap<String, BTreeMap<String, String>>,
     lock_depth: usize,
     folded_constants: usize,
 }
@@ -865,6 +871,7 @@ fn recover_structured_body(
         local_names,
         stack: Vec::new(),
         const_locs: BTreeMap::new(),
+        display_class_captures: BTreeMap::new(),
         lock_depth: 0,
         folded_constants: pruned_folds,
     };
@@ -1231,15 +1238,132 @@ fn format_cil_branch_cond(ctx: &mut CilEmitCtx<'_>, head: usize, negate: bool) -
     }
 }
 
-fn postprocess_cs_sugar(lines: Vec<String>) -> Vec<String> {
-    // Recognize canonical C# foreach pattern:
-    //   vE = seq.GetEnumerator();
-    //   try {
-    //   while (vE.MoveNext()) {
-    //       elem = vE.Current;
+fn postprocess_cs_sugar(mut lines: Vec<String>) -> Vec<String> {
+    // Pass 1: Collapse Roslyn `lock (_gate)` wrapper (`vTaken = 0; try { lock (...) { ... } } finally { if (vTaken) { } }`)
+    // and collapse `vRes = new Disposable(...); try { ... } /* using scope disposed */` into `using (var vRes = ...) { ... }`.
+    lines = collapse_lock_and_using_sugar(lines);
+    // Pass 2: Collapse `foreach` (both IEnumerator.GetEnumerator + array index loop).
+    lines = collapse_foreach_sugar(lines);
+    // Pass 3: Collapse pure value-producing `switch` expressions without disturbing imperative switches after loops.
+    collapse_switch_expressions(lines)
+}
+
+fn collapse_lock_and_using_sugar(mut lines: Vec<String>) -> Vec<String> {
+    for _pass in 0..2 {
+        let mut out = Vec::with_capacity(lines.len());
+        let mut changed = false;
+        let mut i = 0usize;
+        while i < lines.len() {
+            // Check `using (var x = ...)` pattern:
+            //   x = ...;
+            //   try { ... } /* using scope disposed */
+            // OR
+            //   x = ...;
+            //   try { ... }
+            //   finally { if (x) { /* using dispose */ x.Dispose(); } }
+            if i + 2 < lines.len()
+                && let Some((lhs, rhs)) = lines[i].trim().split_once(" = ")
+                && let Some(rhs_no_semi) = rhs.strip_suffix(';')
+                && lines[i + 1].trim() == "try {"
+                && let Some(try_end) = find_cs_matching_brace(&lines, i + 1)
+            {
+                let var_name = lhs.trim();
+                let scope_end = if lines[try_end].trim() == "} /* using scope disposed */" {
+                    Some(try_end)
+                } else if try_end + 2 < lines.len()
+                    && lines[try_end + 1].trim() == "finally {"
+                    && let Some(fin_end) = find_cs_matching_brace(&lines, try_end + 1)
+                {
+                    let fin_body = &lines[try_end + 2..fin_end];
+                    let has_dispose = fin_body.iter().any(|l| {
+                        l.contains("/* using dispose */")
+                            && l.contains(&format!("{var_name}.Dispose()"))
+                    });
+                    let only_dispose = fin_body.iter().all(|l| {
+                        let t = l.trim();
+                        t.is_empty()
+                            || t == "}"
+                            || t.starts_with("if (")
+                            || t.contains("/* using dispose */")
+                    });
+                    if has_dispose && only_dispose {
+                        Some(fin_end)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(end_idx) = scope_end {
+                    let pad = &lines[i][..lines[i].len() - lines[i].trim_start().len()];
+                    out.push(format!("{pad}using (var {var_name} = {rhs_no_semi}) {{"));
+                    for inner in &lines[i + 2..try_end] {
+                        out.push(inner.clone());
+                    }
+                    out.push(format!("{pad}}}"));
+                    i = end_idx + 1;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            // Check Roslyn `lock (obj)` wrapper:
+            //   vTaken = 0;
+            //   try {
+            //       lock (obj) { ... }
+            //   }
+            //   finally {
+            //       if (vTaken) { }
+            //   }
+            if i + 3 < lines.len()
+                && let Some((taken_var, rhs)) = lines[i].trim().split_once(" = ")
+                && (rhs == "0;" || rhs == "false;")
+                && lines[i + 1].trim() == "try {"
+                && lines[i + 2].trim().starts_with("lock (")
+                && let Some(try_end) = find_cs_matching_brace(&lines, i + 1)
+                && try_end + 2 < lines.len()
+                && lines[try_end + 1].trim() == "finally {"
+                && let Some(fin_end) = find_cs_matching_brace(&lines, try_end + 1)
+            {
+                let fin_body = &lines[try_end + 2..fin_end];
+                let only_taken_guard = fin_body.iter().all(|l| {
+                    let t = l.trim();
+                    t.is_empty()
+                        || t == "}"
+                        || t.contains(taken_var.trim())
+                        || t.starts_with("if (")
+                });
+                if only_taken_guard {
+                    for inner in &lines[i + 2..try_end] {
+                        out.push(inner.clone());
+                    }
+                    i = fin_end + 1;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            out.push(lines[i].clone());
+            i += 1;
+        }
+        lines = out;
+        if !changed {
+            break;
+        }
+    }
+    lines
+}
+
+fn collapse_foreach_sugar(lines: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     while i < lines.len() {
+        // Canonical IEnumerable `foreach`:
+        //   vE = seq.GetEnumerator();
+        //   try {
+        //   while (vE.MoveNext()) {
+        //       elem = vE.Current;
         if i + 3 < lines.len()
             && let Some((lhs, rhs)) = lines[i].trim().split_once(" = ")
             && let Some(seq) = rhs.strip_suffix(".GetEnumerator();")
@@ -1248,7 +1372,7 @@ fn postprocess_cs_sugar(lines: Vec<String>) -> Vec<String> {
             let try_line = lines[i + 1].trim();
             let while_line = lines[i + 2].trim();
             if try_line == "try {" && while_line == format!("while ({enumerator}.MoveNext()) {{") {
-                let mut indent = lines[i + 1].len() - lines[i + 1].trim_start().len();
+                let indent = lines[i + 1].len() - lines[i + 1].trim_start().len();
                 let pad = " ".repeat(indent);
                 let mut elem_var = "item".to_owned();
                 let mut body_skip = 0usize;
@@ -1258,17 +1382,236 @@ fn postprocess_cs_sugar(lines: Vec<String>) -> Vec<String> {
                     elem_var = el_l.trim().to_owned();
                     body_skip = 1;
                 }
-                indent = indent.max(4);
-                let _ = indent;
                 out.push(format!("{pad}foreach (var {elem_var} in {seq}) {{"));
                 i += 3 + body_skip;
                 continue;
+            }
+        }
+
+        // Release array `foreach`:
+        //   arr = seq;
+        //   idx = 0;
+        //   while (idx < arr.Length) {
+        //       elem = arr[idx];
+        if i + 4 < lines.len()
+            && let Some((arr_v, seq_expr)) = lines[i].trim().split_once(" = ")
+            && let Some((idx_v, zero_s)) = lines[i + 1].trim().split_once(" = ")
+            && zero_s == "0;"
+        {
+            let arr_name = arr_v.trim();
+            let idx_name = idx_v.trim();
+            let seq_clean = seq_expr.trim_end_matches(';').trim();
+            let wt = lines[i + 2].trim();
+            if wt.starts_with("while (")
+                && wt.contains(&format!("{idx_name} < {arr_name}.Length"))
+                && let Some(w_end) = find_cs_matching_brace(&lines, i + 2)
+                && let Some((el_l, el_r)) = lines[i + 3].trim().split_once(" = ")
+                && el_r == format!("{arr_name}[{idx_name}];")
+            {
+                let pad = &lines[i][..lines[i].len() - lines[i].trim_start().len()];
+                out.push(format!(
+                    "{pad}foreach (var {} in {seq_clean}) {{",
+                    el_l.trim()
+                ));
+                for inner in &lines[i + 4..w_end] {
+                    let it = inner.trim();
+                    if it == format!("{idx_name} = ({idx_name} + 1);") {
+                        continue;
+                    }
+                    out.push(inner.clone());
+                }
+                out.push(format!("{pad}}}"));
+                i = w_end + 1;
+                continue;
+            }
+        }
+
+        out.push(lines[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn collapse_switch_expressions(lines: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut has_prior_stmts = false;
+    let mut has_prior_loop = false;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(sel) = trimmed
+            .strip_prefix("switch (")
+            .and_then(|s| s.strip_suffix(") {"))
+            && let Some(sw_end) = find_cs_matching_brace(&lines, i)
+        {
+            // Collect arms of form `case K: return expr;` / `case K: vX = expr; break;`
+            let mut arms: Vec<(String, String)> = Vec::new();
+            let mut assign_target: Option<String> = None;
+            let mut is_return_arms = false;
+            let mut valid = true;
+            let mut k = i + 1;
+            let mut cur_keys: Vec<String> = Vec::new();
+            let mut cur_stmts: Vec<String> = Vec::new();
+
+            let flush_arm = |keys: &mut Vec<String>,
+                             stmts: &mut Vec<String>,
+                             arms: &mut Vec<(String, String)>,
+                             assign_target: &mut Option<String>,
+                             is_return_arms: &mut bool|
+             -> bool {
+                if keys.is_empty() {
+                    return true;
+                }
+                let non_break: Vec<&str> = stmts
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| *s != "break;")
+                    .collect();
+                if non_break.len() != 1 {
+                    return false;
+                }
+                let stmt = non_break[0];
+                let expr = if let Some(ret) = stmt
+                    .strip_prefix("return ")
+                    .and_then(|r| r.strip_suffix(';'))
+                {
+                    if assign_target.is_some() {
+                        return false;
+                    }
+                    *is_return_arms = true;
+                    ret.to_owned()
+                } else if let Some((lhs, rhs)) = stmt.split_once(" = ")
+                    && let Some(val) = rhs.strip_suffix(';')
+                {
+                    if *is_return_arms {
+                        return false;
+                    }
+                    let lt = lhs.trim().to_owned();
+                    if let Some(prev) = assign_target {
+                        if *prev != lt {
+                            return false;
+                        }
+                    } else {
+                        *assign_target = Some(lt);
+                    }
+                    val.to_owned()
+                } else {
+                    return false;
+                };
+                for key in keys.drain(..) {
+                    arms.push((key, expr.clone()));
+                }
+                stmts.clear();
+                true
+            };
+
+            while k < sw_end {
+                let lt = lines[k].trim();
+                if let Some(key) = lt.strip_prefix("case ").and_then(|s| s.strip_suffix(':')) {
+                    if !cur_stmts.is_empty()
+                        && !flush_arm(
+                            &mut cur_keys,
+                            &mut cur_stmts,
+                            &mut arms,
+                            &mut assign_target,
+                            &mut is_return_arms,
+                        )
+                    {
+                        valid = false;
+                        break;
+                    }
+                    cur_keys.push(key.trim().to_owned());
+                } else if lt == "default:" {
+                    if !cur_stmts.is_empty()
+                        && !flush_arm(
+                            &mut cur_keys,
+                            &mut cur_stmts,
+                            &mut arms,
+                            &mut assign_target,
+                            &mut is_return_arms,
+                        )
+                    {
+                        valid = false;
+                        break;
+                    }
+                    cur_keys.push("_".to_owned());
+                } else if !lt.is_empty() {
+                    cur_stmts.push(lt.to_owned());
+                }
+                k += 1;
+            }
+            if valid
+                && !flush_arm(
+                    &mut cur_keys,
+                    &mut cur_stmts,
+                    &mut arms,
+                    &mut assign_target,
+                    &mut is_return_arms,
+                )
+            {
+                valid = false;
+            }
+
+            // Only rewrite into `switch { ... }` when there are no preceding loops
+            // (so `BranchAndLoop`'s imperative switch after `while` stays intact!).
+            let allow_rewrite = valid
+                && arms.len() >= 2
+                && !has_prior_loop
+                && (assign_target.is_some() || (!has_prior_stmts && is_return_arms));
+            if allow_rewrite {
+                let pad = &lines[i][..lines[i].len() - lines[i].trim_start().len()];
+                let arm_pad = format!("{pad}    ");
+                if let Some(tgt) = assign_target {
+                    out.push(format!("{pad}{tgt} = {sel} switch {{"));
+                } else {
+                    out.push(format!("{pad}return {sel} switch {{"));
+                }
+                for (idx, (k_lbl, expr)) in arms.iter().enumerate() {
+                    let comma = if idx + 1 < arms.len() { "," } else { "" };
+                    out.push(format!("{arm_pad}{k_lbl} => {expr}{comma}"));
+                }
+                out.push(format!("{pad}}};"));
+                i = sw_end + 1;
+                has_prior_stmts = true;
+                continue;
+            }
+        }
+        // Local declarations (`int v0;`) don't count as prior imperative statements.
+        let is_decl = !trimmed.is_empty()
+            && !trimmed.contains('=')
+            && !trimmed.contains('(')
+            && !trimmed.ends_with('{')
+            && trimmed.ends_with(';');
+        if !trimmed.is_empty() && !trimmed.starts_with("//") && !is_decl {
+            has_prior_stmts = true;
+            if trimmed.starts_with("while (")
+                || trimmed.starts_with("for (")
+                || trimmed.starts_with("foreach (")
+            {
+                has_prior_loop = true;
             }
         }
         out.push(lines[i].clone());
         i += 1;
     }
     out
+}
+
+fn find_cs_matching_brace(lines: &[String], open_idx: usize) -> Option<usize> {
+    let mut depth = 0isize;
+    for (idx, l) in lines.iter().enumerate().skip(open_idx) {
+        let t = l.trim();
+        if t.ends_with('{') {
+            depth += 1;
+        }
+        if t == "}" || t.starts_with("} ") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 fn emit_cil_insn(ctx: &mut CilEmitCtx<'_>, ci: &CilInsn, pad: &str, lines: &mut Vec<String>) {
@@ -1447,6 +1790,10 @@ fn emit_cil_insn(ctx: &mut CilEmitCtx<'_>, ci: &CilInsn, pad: &str, lines: &mut 
             };
             let lbl = resolve_token_label(ctx.cli, tok);
             let fname = lbl.rsplit("::").next().unwrap_or(&lbl);
+            ctx.display_class_captures
+                .entry(obj.expr.clone())
+                .or_default()
+                .insert(fname.to_owned(), val.expr.clone());
             lines.push(format!("{pad}{}.{fname} = {};", obj.expr, val.expr));
         }
         0x7E => {
@@ -1454,7 +1801,15 @@ fn emit_cil_insn(ctx: &mut CilEmitCtx<'_>, ci: &CilInsn, pad: &str, lines: &mut 
                 CilOperand::Token(t) => t,
                 _ => 0,
             };
-            let lbl = resolve_token_label(ctx.cli, tok).replace("::", ".");
+            let raw_lbl = resolve_token_label(ctx.cli, tok);
+            if let Some((owner, fname)) = raw_lbl.split_once("::")
+                && let Some(suffix) = fname.strip_prefix("<>9__")
+                && let Some(inlined) = resolve_cached_lambda(ctx.cli, owner, suffix)
+            {
+                ctx.stack.push(StackVal::expr_only(inlined));
+                return;
+            }
+            let lbl = raw_lbl.replace("::", ".");
             ctx.stack.push(StackVal::expr_only(lbl));
         }
         0x80 => {
@@ -1510,7 +1865,8 @@ fn emit_cil_insn(ctx: &mut CilEmitCtx<'_>, ci: &CilInsn, pad: &str, lines: &mut 
                 && args.len() == 2
                 && let Some(target_method) = args[1].strip_prefix("&")
             {
-                let inlined = inline_lambda_body(ctx.cli, target_method);
+                let captures = ctx.display_class_captures.get(&args[0]);
+                let inlined = inline_lambda_body_with_captures(ctx.cli, target_method, captures);
                 ctx.stack.push(StackVal::expr_only(inlined));
             } else {
                 ctx.stack.push(StackVal::expr_only(format!(
@@ -1663,7 +2019,45 @@ fn emit_cil_insn(ctx: &mut CilEmitCtx<'_>, ci: &CilInsn, pad: &str, lines: &mut 
     }
 }
 
-fn inline_lambda_body(cli: &CliAssemblyInfo, target_label: &str) -> String {
+fn resolve_cached_lambda(cli: &CliAssemblyInfo, owner: &str, suffix: &str) -> Option<String> {
+    let strip_generics = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut depth = 0usize;
+        for ch in s.chars() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    };
+    let clean_owner = if let Some((outer, inner)) = owner.split_once('+') {
+        format!("{}+{}", strip_generics(outer), inner)
+    } else {
+        strip_generics(owner)
+    };
+    let clean_outer = clean_owner.split('+').next().unwrap_or("");
+    let inner_suffix = clean_owner.split('+').nth(1);
+    let td = cli.types.iter().find(|t| {
+        t.full_name == owner
+            || t.full_name == clean_owner
+            || (inner_suffix.is_some()
+                && t.full_name.split('`').next() == Some(clean_outer)
+                && t.full_name.split('+').nth(1) == inner_suffix)
+    })?;
+    let expected = format!("b__{suffix}");
+    let m = td.methods.iter().find(|m| m.name.ends_with(&expected))?;
+    let label = format!("{owner}::{}", m.name);
+    Some(inline_lambda_body_with_captures(cli, &label, None))
+}
+
+fn inline_lambda_body_with_captures(
+    cli: &CliAssemblyInfo,
+    target_label: &str,
+    captures: Option<&BTreeMap<String, String>>,
+) -> String {
     let Some((owner, mname)) = target_label.split_once("::") else {
         return target_label.to_owned();
     };
@@ -1707,14 +2101,20 @@ fn inline_lambda_body(cli: &CliAssemblyInfo, target_label: &str) -> String {
     };
     let cfg = build_cil_cfg(cli, &body.code, &[]);
     let (lines, _, _) = recover_structured_body(cli, td, m, &cfg);
-    let ret_expr = lines
+    let mut ret_expr = lines
         .iter()
         .find_map(|l| {
             l.trim()
                 .strip_prefix("return ")
                 .and_then(|r| r.strip_suffix(';'))
         })
-        .unwrap_or("...");
+        .unwrap_or("...")
+        .to_owned();
+    if let Some(cap_map) = captures {
+        for (field, val) in cap_map {
+            ret_expr = ret_expr.replace(&format!("this.{field}"), val);
+        }
+    }
     let pnames: Vec<String> = m
         .signature
         .params
@@ -1736,6 +2136,30 @@ fn inline_lambda_body(cli: &CliAssemblyInfo, target_label: &str) -> String {
     }
 }
 
+fn clean_sm_field_refs(line: &str, outer_method: &DotNetMethod) -> String {
+    let mut out = line.replace("this.<>4__this", "this");
+    for p in &outer_method.params {
+        if !p.name.is_empty() {
+            out = out.replace(&format!("this.<>3__{}", p.name), &p.name);
+            out = out.replace(&format!("this.{}", p.name), &p.name);
+        }
+    }
+    // Rewrite Roslyn hoisted locals `this.<foo>5__2` -> `foo`
+    while let Some(pos) = out.find("this.<") {
+        let after = &out[pos + 6..];
+        if let Some(gt) = after.find(">5__") {
+            let var_name = after[..gt].to_owned();
+            let rest = &after[gt + 4..];
+            let digits_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let full_end = pos + 6 + gt + 4 + digits_end;
+            out.replace_range(pos..full_end, &var_name);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn recover_async_body(
     cli: &CliAssemblyInfo,
     sm_td: &DotNetTypeDef,
@@ -1745,48 +2169,94 @@ fn recover_async_body(
 ) -> (Vec<String>, usize, usize) {
     let mut lines = vec!["    // Recovered from IAsyncStateMachine.MoveNext".into()];
     let (raw, loops, folds) = recover_structured_body(cli, sm_td, move_next, cfg);
-    let mut await_idx = 0usize;
+    let mut awaiter_exprs: BTreeMap<String, String> = BTreeMap::new();
+    let mut skip_depth = 0isize;
+
     for l in &raw {
         let trimmed = l.trim();
+        let lead = &l[..l.len() - l.trim_start().len()];
+
+        // Skip Roslyn `if (!(vAwaiter.IsCompleted))` suspension blocks cleanly.
+        if skip_depth > 0 {
+            if trimmed.ends_with('{') {
+                skip_depth += 1;
+            }
+            if trimmed == "}" || trimmed.starts_with("} ") {
+                skip_depth -= 1;
+            }
+            continue;
+        }
+        if trimmed.starts_with("if (") && trimmed.contains(".IsCompleted") {
+            if trimmed.ends_with('{') {
+                skip_depth = 1;
+            }
+            continue;
+        }
+
+        // Capture `vAwaiter = <task>.GetAwaiter();` (or `this.<>u__N = <task>.GetAwaiter();`)
+        if let Some((lhs, rhs)) = trimmed.split_once(" = ")
+            && let Some(task_expr) = rhs.strip_suffix(".GetAwaiter();")
+        {
+            awaiter_exprs.insert(
+                lhs.trim().to_owned(),
+                clean_sm_field_refs(task_expr.trim(), outer_method),
+            );
+            continue;
+        }
+
         if trimmed.contains("GetAwaiter(")
             || trimmed.contains("AwaitUnsafeOnCompleted(")
             || trimmed.contains("AwaitOnCompleted(")
             || trimmed.contains("<>t__builder")
             || trimmed.contains("<>1__state")
             || trimmed.contains("SetStateMachine")
+            || trimmed.contains("SetException(")
+            || trimmed.starts_with("switch (")
         {
-            continue;
-        }
-        if trimmed.contains("GetResult(") {
-            await_idx += 1;
-            let lead = &l[..l.len() - l.trim_start().len()];
-            lines.push(format!(
-                "{lead}await /* awaited_op_{await_idx} */ {trimmed}"
-            ));
-            continue;
-        }
-        if trimmed.contains("SetResult(") {
-            if let Some(inner) = trimmed
-                .split("SetResult(")
-                .nth(1)
-                .and_then(|s| s.strip_suffix(");"))
+            if trimmed.contains("SetResult(")
+                && let Some(inner) = trimmed
+                    .split("SetResult(")
+                    .nth(1)
+                    .and_then(|s| s.strip_suffix(");"))
             {
-                let lead = &l[..l.len() - l.trim_start().len()];
-                if !inner.is_empty() {
-                    lines.push(format!("{lead}return {inner};"));
+                let clean_inner = clean_sm_field_refs(inner, outer_method);
+                if !clean_inner.is_empty() {
+                    lines.push(format!("{lead}return {clean_inner};"));
                 } else {
                     lines.push(format!("{lead}return;"));
                 }
             }
             continue;
         }
-        let mut rewritten = l.clone();
-        for p in &outer_method.params {
-            if !p.name.is_empty() {
-                rewritten = rewritten.replace(&format!("this.{}", p.name), &p.name);
+
+        if let Some(gr_pos) = trimmed.find(".GetResult()") {
+            let before = &trimmed[..gr_pos];
+            let (assign_lhs, awaiter_var) = if let Some((l_part, r_part)) = before.split_once(" = ")
+            {
+                (
+                    Some(clean_sm_field_refs(l_part.trim(), outer_method)),
+                    r_part.trim(),
+                )
+            } else {
+                (None, before.trim())
+            };
+            let task_expr = awaiter_exprs
+                .get(awaiter_var)
+                .cloned()
+                .unwrap_or_else(|| "Task.Yield()".into());
+            if let Some(lhs) = assign_lhs {
+                lines.push(format!("{lead}{lhs} = await {task_expr};"));
+            } else {
+                lines.push(format!("{lead}await {task_expr};"));
             }
+            continue;
         }
-        lines.push(rewritten);
+
+        let clean = clean_sm_field_refs(l, outer_method);
+        if clean.trim() == "try {" || clean.trim() == "catch (System.Exception ex) {" {
+            continue;
+        }
+        lines.push(clean);
     }
     if lines.len() == 1 {
         lines.push("    await Task.Yield();".into());
@@ -1808,29 +2278,16 @@ fn recover_iterator_body(
         let trimmed = l.trim();
         let lead = &l[..l.len() - l.trim_start().len()];
         if let Some((_, rhs)) = trimmed.split_once("<>2__current = ") {
-            let val = rhs.trim_end_matches(';');
-            let mut clean = format!("{lead}yield return {val};");
-            for p in &outer_method.params {
-                if !p.name.is_empty() {
-                    clean = clean.replace(&format!("this.{}", p.name), &p.name);
-                    clean = clean.replace(&format!("this.<>3__{}", p.name), &p.name);
-                }
-            }
-            lines.push(clean);
+            let val = clean_sm_field_refs(rhs.trim_end_matches(';'), outer_method);
+            lines.push(format!("{lead}yield return {val};"));
         } else if trimmed == "return 0;" || trimmed == "return false;" {
             lines.push(format!("{lead}yield break;"));
         } else if !trimmed.contains("<>1__state")
             && !trimmed.starts_with("switch ")
             && !trimmed.contains("return 1;")
+            && !trimmed.contains("return true;")
         {
-            let mut clean = l.clone();
-            for p in &outer_method.params {
-                if !p.name.is_empty() {
-                    clean = clean.replace(&format!("this.{}", p.name), &p.name);
-                    clean = clean.replace(&format!("this.<>3__{}", p.name), &p.name);
-                }
-            }
-            lines.push(clean);
+            lines.push(clean_sm_field_refs(l, outer_method));
         }
     }
     (lines, loops, folds)

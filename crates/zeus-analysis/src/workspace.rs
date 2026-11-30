@@ -22,7 +22,8 @@ use zeus_core::{
     },
 };
 use zeus_dotnet::{
-    DotNetAssembly, Il2CppMetadata, Il2CppReconstruction, is_dotnet_pe, is_il2cpp_metadata,
+    DotNetAssembly, Il2CppMetadata, Il2CppReconstruction, NativeAotInfo, is_dotnet_pe,
+    is_il2cpp_metadata, parse_native_aot,
 };
 use zeus_formats::binary;
 
@@ -43,6 +44,8 @@ pub const WORKSPACE_DEOBF_RULES_KEY: &str = "workspace_m16_deobf_rules_v1";
 pub const WORKSPACE_PLUGIN_LOADERS_KEY: &str = "workspace_m16_plugin_loaders_v1";
 pub const WORKSPACE_IR_TRANSFORMS_KEY: &str = "workspace_m16_ir_transforms_v1";
 pub const WORKSPACE_OBJC_BLOCKS_KEY: &str = "workspace_objc_blocks_v1";
+pub const WORKSPACE_IL2CPP_OVERLAYS_KEY: &str = "workspace_n4_il2cpp_overlays_v1";
+pub const WORKSPACE_NATIVE_AOT_KEY: &str = "workspace_n4_native_aot_v1";
 
 const DEFAULT_REBASE_START: u64 = 0x2_0000_0000;
 const REBASE_ALIGN: u64 = 0x1_0000;
@@ -110,6 +113,7 @@ pub struct Workspace {
     android_bundles: BTreeMap<u32, AndroidBundle>,
     dotnet_assemblies: BTreeMap<u32, DotNetAssembly>,
     il2cpp_overlays: BTreeMap<u32, (Il2CppMetadata, Il2CppReconstruction)>,
+    native_aot_modules: BTreeMap<u32, NativeAotInfo>,
     managed_bridges: Vec<ManagedNativeBridge>,
     pub dsc_cache_path: Option<PathBuf>,
     pub dsc_index_path: Option<PathBuf>,
@@ -189,6 +193,7 @@ impl Workspace {
             android_bundles: BTreeMap::new(),
             dotnet_assemblies: BTreeMap::new(),
             il2cpp_overlays: BTreeMap::new(),
+            native_aot_modules: BTreeMap::new(),
             managed_bridges: Vec::new(),
             dsc_cache_path: None,
             dsc_index_path: None,
@@ -1430,6 +1435,10 @@ impl Workspace {
         &self.il2cpp_overlays
     }
 
+    pub fn native_aot_modules(&self) -> &BTreeMap<u32, NativeAotInfo> {
+        &self.native_aot_modules
+    }
+
     pub fn managed_bridges(&self) -> &[ManagedNativeBridge] {
         &self.managed_bridges
     }
@@ -1475,30 +1484,65 @@ impl Workspace {
         id
     }
 
+    fn register_native_aot(
+        &mut self,
+        img_id: u32,
+        name: String,
+        origin: ManagedOrigin,
+        sha256: String,
+        aot: NativeAotInfo,
+    ) -> u32 {
+        let id = self.next_managed_id;
+        self.next_managed_id = self.next_managed_id.saturating_add(1);
+        self.managed_modules.push(ManagedModuleMeta {
+            id,
+            name,
+            kind: ManagedKind::NativeAot,
+            origin,
+            sha256,
+        });
+        if let Some(img) = self.images.get_mut(&img_id) {
+            for m in &aot.methods {
+                if img
+                    .analysis
+                    .layout
+                    .section(m.native_va)
+                    .is_some_and(|s| s.executable)
+                {
+                    if img
+                        .analysis
+                        .function(m.native_va)
+                        .is_none_or(|f| f.start != m.native_va)
+                    {
+                        let _ = img.analysis.define_code(
+                            m.native_va,
+                            (m.size as usize).clamp(32, 4096),
+                            Some(m.name.clone()),
+                        );
+                    }
+                    img.analysis.rename_symbol(m.native_va, m.name.clone());
+                }
+            }
+        }
+        self.native_aot_modules.insert(img_id, aot);
+        id
+    }
+
     fn auto_register_managed_from_image(&mut self, img_id: u32, name: &str, origin: &ImageOrigin) {
         let Some(img) = self.images.get(&img_id) else {
             return;
         };
         let bytes = &img.analysis.bytes;
         let sha256 = img.analysis.hash.clone();
-        let m_origin = match origin {
-            ImageOrigin::File { path } => ManagedOrigin::File {
-                path: path.clone(),
-                kind: if is_dotnet_pe(bytes) {
-                    ManagedKind::DotNet
-                } else if bytes.starts_with(b"dey\n") {
-                    ManagedKind::Odex
-                } else if bytes.starts_with(b"vdex") {
-                    ManagedKind::Vdex
-                } else if bytes.starts_with(b"\x7fELF") {
-                    ManagedKind::Oat
-                } else {
-                    ManagedKind::Dex
-                },
-            },
+        let file_path = match origin {
+            ImageOrigin::File { path } => path.clone(),
             _ => return,
         };
         if is_dotnet_pe(bytes) {
+            let m_origin = ManagedOrigin::File {
+                path: file_path,
+                kind: ManagedKind::DotNet,
+            };
             if let Ok(asm) = DotNetAssembly::from_bytes(bytes, name)
                 && !self
                     .managed_modules
@@ -1507,14 +1551,36 @@ impl Workspace {
             {
                 self.register_dotnet_assembly(name.to_owned(), m_origin, sha256, asm);
             }
-        } else if is_android_managed_bytes(bytes)
-            && let Ok(bundle) = AndroidBundle::from_bytes(bytes, name)
+        } else if is_android_managed_bytes(bytes) {
+            if let Ok(bundle) = AndroidBundle::from_bytes(bytes, name)
+                && !self
+                    .managed_modules
+                    .iter()
+                    .any(|m| m.sha256 == sha256 && m.kind == bundle.kind)
+            {
+                let m_origin = ManagedOrigin::File {
+                    path: file_path,
+                    kind: bundle.kind,
+                };
+                self.register_android_bundle(
+                    name.to_owned(),
+                    bundle.kind,
+                    m_origin,
+                    sha256,
+                    bundle,
+                );
+            }
+        } else if let Some(aot) = parse_native_aot(bytes, &img.analysis.layout)
             && !self
                 .managed_modules
                 .iter()
-                .any(|m| m.sha256 == sha256 && m.kind == bundle.kind)
+                .any(|m| m.sha256 == sha256 && m.kind == ManagedKind::NativeAot)
         {
-            self.register_android_bundle(name.to_owned(), bundle.kind, m_origin, sha256, bundle);
+            let m_origin = ManagedOrigin::File {
+                path: file_path,
+                kind: ManagedKind::NativeAot,
+            };
+            self.register_native_aot(img_id, name.to_owned(), m_origin, sha256, aot);
         }
     }
 
@@ -1578,8 +1644,29 @@ impl Workspace {
                 .cloned()
                 .expect("registered"));
         }
+        if let Ok(src) = ByteSource::open(&abs)
+            && let Ok(layout) = binary::parse(&src, None, None)
+            && zeus_dotnet::is_native_aot_binary(&bytes, &layout)
+        {
+            let img_id = self.mount_file(&abs, None)?;
+            if let Some(m) = self
+                .managed_modules
+                .iter()
+                .find(|m| m.sha256 == sha && m.kind == ManagedKind::NativeAot)
+                .cloned()
+            {
+                return Ok(m);
+            }
+            if let Some(img) = self.images.get(&img_id) {
+                return Err(format!(
+                    "{} ({}) had no recoverable NativeAOT metadata.",
+                    abs.display(),
+                    img.analysis.layout.format
+                ));
+            }
+        }
         Err(format!(
-            "{} is not a supported managed module (.apk/.dex/.odex/.vdex/.oat/.NET/global-metadata.dat).",
+            "{} is not a supported managed module (.apk/.dex/.odex/.vdex/.oat/.NET/NativeAOT/global-metadata.dat).",
             abs.display()
         ))
     }
@@ -1602,8 +1689,30 @@ impl Workspace {
             .map_err(|e| format!("Could not resolve {}: {e}", metadata_path.display()))?;
         let bytes =
             std::fs::read(&abs).map_err(|e| format!("Could not read {}: {e}", abs.display()))?;
-        let sha = zeus_core::sha256_hex(&bytes);
-        let meta = Il2CppMetadata::parse_with_key(&bytes, xor_key)?;
+        self.apply_il2cpp_metadata_bytes(&abs, &bytes, target_image_id, xor_key, None, None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn apply_il2cpp_metadata_bytes(
+        &mut self,
+        metadata_path: &Path,
+        raw_bytes: &[u8],
+        target_image_id: Option<u32>,
+        xor_key: Option<&[u8]>,
+        decryption_method: Option<String>,
+        reg_overrides: Option<(Option<u64>, Option<u64>, BTreeMap<u64, u8>)>,
+    ) -> Result<(ManagedModuleMeta, usize, usize), String> {
+        let abs =
+            std::fs::canonicalize(metadata_path).unwrap_or_else(|_| metadata_path.to_path_buf());
+        let sha = zeus_core::sha256_hex(raw_bytes);
+        let mut meta = Il2CppMetadata::parse_with_key(raw_bytes, xor_key)?;
+        if decryption_method.is_some() {
+            meta.decryption_method = decryption_method;
+        } else if meta.decrypted_xor_key.is_some() {
+            meta.decryption_method = Some("xor".into());
+        } else if meta.header_recovered_heuristically {
+            meta.decryption_method = Some("stripped_header_heuristic".into());
+        }
 
         let tid = target_image_id
             .or_else(|| {
@@ -1617,6 +1726,7 @@ impl Workspace {
             })
             .unwrap_or(self.primary_id);
 
+        let (code_ov, meta_ov, mem_ov) = reg_overrides.unwrap_or_default();
         let (target_name, recon) = {
             let img = self
                 .images
@@ -1624,7 +1734,13 @@ impl Workspace {
                 .ok_or_else(|| format!("Target image id {tid} not found."))?;
             (
                 img.meta.name.clone(),
-                meta.reconstruct_against_binary(&img.analysis.bytes, &img.analysis.layout),
+                meta.reconstruct_against_binary_with_overrides(
+                    &img.analysis.bytes,
+                    &img.analysis.layout,
+                    code_ov,
+                    meta_ov,
+                    &mem_ov,
+                ),
             )
         };
 
@@ -1965,6 +2081,37 @@ impl Workspace {
             }
         }
 
+        // 3. .NET NativeAOT static binaries
+        for (&img_id, aot) in &self.native_aot_modules {
+            let img_name = self
+                .images
+                .get(&img_id)
+                .map(|i| i.meta.name.clone())
+                .unwrap_or_else(|| format!("image_{img_id}"));
+            for m in &aot.methods {
+                new_xrefs.push(CrossImageXref {
+                    from_image: img_id,
+                    from_addr: m.native_va,
+                    to_image: img_id,
+                    to_addr: m.native_va,
+                    kind: CrossXrefKind::NativeAotMethod,
+                    symbol: Some(m.name.clone()),
+                });
+                new_bridges.push(ManagedNativeBridge {
+                    managed_module: img_name.clone(),
+                    managed_class: m.class_name.clone(),
+                    managed_method: m.method_name.clone(),
+                    managed_signature: m.source.clone(),
+                    native_image_id: img_id,
+                    native_image_name: img_name.clone(),
+                    native_addr: m.native_va,
+                    native_symbol: m.name.clone(),
+                    kind: CrossXrefKind::NativeAotMethod,
+                    direction: "native_aot".into(),
+                });
+            }
+        }
+
         for xref in new_xrefs {
             self.add_cross_xref(xref);
         }
@@ -2066,6 +2213,37 @@ impl Workspace {
             let blocks_json = serde_json::to_string(&self.primary().analysis.metadata.objc_blocks)
                 .map_err(|e| e.to_string())?;
             db.set_kv(WORKSPACE_OBJC_BLOCKS_KEY, Some(&blocks_json))?;
+        }
+        if !self.il2cpp_overlays.is_empty() {
+            let overlays_vec: Vec<(ManagedModuleMeta, Il2CppMetadata, Il2CppReconstruction)> = self
+                .il2cpp_overlays
+                .iter()
+                .filter_map(|(&id, (meta, recon))| {
+                    let mmeta = self.managed_modules.iter().find(|m| m.id == id)?.clone();
+                    Some((mmeta, meta.clone(), recon.clone()))
+                })
+                .collect();
+            let il2cpp_json = serde_json::to_string(&overlays_vec).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_IL2CPP_OVERLAYS_KEY, Some(&il2cpp_json))?;
+        }
+        if !self.native_aot_modules.is_empty() {
+            let aot_vec: Vec<(u32, Option<ManagedModuleMeta>, NativeAotInfo)> = self
+                .native_aot_modules
+                .iter()
+                .map(|(&img_id, aot)| {
+                    let img_sha = self.images.get(&img_id).map(|i| i.meta.sha256.as_str());
+                    let mmeta = self
+                        .managed_modules
+                        .iter()
+                        .find(|m| {
+                            m.kind == ManagedKind::NativeAot && img_sha == Some(m.sha256.as_str())
+                        })
+                        .cloned();
+                    (img_id, mmeta, aot.clone())
+                })
+                .collect();
+            let aot_json = serde_json::to_string(&aot_vec).map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_NATIVE_AOT_KEY, Some(&aot_json))?;
         }
         Ok(())
     }
@@ -2203,6 +2381,75 @@ impl Workspace {
                 .map_err(|e| format!("Corrupt workspace stub redirects in .zeusdb: {e}"))?;
             for (stub, target) in stubs.stubs {
                 self.stub_redirects.insert(stub, target);
+            }
+        }
+        if let Some(raw_il2cpp) = db.get_kv(WORKSPACE_IL2CPP_OVERLAYS_KEY)? {
+            let overlays_vec: Vec<(ManagedModuleMeta, Il2CppMetadata, Il2CppReconstruction)> =
+                serde_json::from_str(&raw_il2cpp)
+                    .map_err(|e| format!("Corrupt workspace IL2CPP overlays in .zeusdb: {e}"))?;
+            for (mmeta, meta, recon) in overlays_vec {
+                let target_tid = match &mmeta.origin {
+                    ManagedOrigin::Il2CppOverlay {
+                        target_image_id, ..
+                    } => *target_image_id,
+                    _ => self.primary_id,
+                };
+                if let Some(img) = self.images.get_mut(&target_tid) {
+                    for m in &recon.methods {
+                        if img.analysis.function(m.va).is_none_or(|f| f.start != m.va) {
+                            let _ = img
+                                .analysis
+                                .define_code(m.va, 256, Some(m.full_name.clone()));
+                        }
+                        img.analysis.rename_symbol(m.va, m.full_name.clone());
+                    }
+                }
+                self.next_managed_id = self.next_managed_id.max(mmeta.id.saturating_add(1));
+                if !self.managed_modules.iter().any(|e| e.id == mmeta.id) {
+                    self.managed_modules.push(mmeta.clone());
+                }
+                self.il2cpp_overlays.insert(mmeta.id, (meta, recon));
+            }
+        }
+        if let Some(raw_aot) = db.get_kv(WORKSPACE_NATIVE_AOT_KEY)? {
+            let aot_vec: Vec<(u32, Option<ManagedModuleMeta>, NativeAotInfo)> =
+                serde_json::from_str(&raw_aot)
+                    .map_err(|e| format!("Corrupt workspace NativeAOT modules in .zeusdb: {e}"))?;
+            for (img_id, mmeta_opt, aot) in aot_vec {
+                if let Some(img) = self.images.get_mut(&img_id) {
+                    for m in &aot.methods {
+                        if img
+                            .analysis
+                            .layout
+                            .section(m.native_va)
+                            .is_some_and(|s| s.executable)
+                        {
+                            if img
+                                .analysis
+                                .function(m.native_va)
+                                .is_none_or(|f| f.start != m.native_va)
+                            {
+                                let _ = img.analysis.define_code(
+                                    m.native_va,
+                                    (m.size as usize).clamp(32, 4096),
+                                    Some(m.name.clone()),
+                                );
+                            }
+                            img.analysis.rename_symbol(m.native_va, m.name.clone());
+                        }
+                    }
+                }
+                if let Some(mmeta) = mmeta_opt {
+                    self.next_managed_id = self.next_managed_id.max(mmeta.id.saturating_add(1));
+                    if !self
+                        .managed_modules
+                        .iter()
+                        .any(|e| e.origin == mmeta.origin && e.sha256 == mmeta.sha256)
+                    {
+                        self.managed_modules.push(mmeta);
+                    }
+                }
+                self.native_aot_modules.insert(img_id, aot);
             }
         }
         for mmeta in &manifest.managed_modules {

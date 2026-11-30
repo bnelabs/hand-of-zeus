@@ -806,6 +806,186 @@ fn link_sdk_imports(linker: &mut Linker<SdkHostState>) -> Result<(), String> {
     Ok(())
 }
 
+struct DecryptHostState {
+    limits: StoreLimits,
+    logs: Vec<String>,
+}
+
+/// Run a sandboxed, fuel-bounded, memory-capped Wasm/WAT metadata decryptor module (`alloc` + `func_name`).
+///
+/// Supports `func_name(ptr, len) -> i32|i64` or `func_name(ptr, len, key_ptr, key_len) -> i32|i64`:
+/// - An `i32` return specifies the decrypted byte length starting at `ptr`.
+/// - An `i64` return packs `(out_ptr << 32) | out_len` (defaulting to `ptr` if high 32 bits are 0).
+pub fn run_wasm_decryptor(
+    source: &[u8],
+    func_name: &str,
+    input: &[u8],
+    key: Option<&[u8]>,
+    max_fuel: u64,
+    max_memory_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if input.len() > 64 * 1024 * 1024 {
+        return Err("Encrypted metadata payload exceeds 64 MiB Wasm decryptor cap.".into());
+    }
+    let binary = parse_wasm_or_wat(source)?;
+    let mut config = Config::default();
+    config.consume_fuel(true);
+    let engine = Engine::new(&config);
+    let module =
+        Module::new(&engine, &binary[..]).map_err(|e| format!("Invalid Wasm decryptor: {e}"))?;
+
+    let capped_mem = max_memory_bytes.clamp(64 * 1024, 128 * 1024 * 1024);
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(capped_mem)
+        .instances(1)
+        .tables(4)
+        .build();
+    let mut store = Store::new(
+        &engine,
+        DecryptHostState {
+            limits,
+            logs: Vec::new(),
+        },
+    );
+    store.limiter(|s| &mut s.limits);
+    store
+        .set_fuel(max_fuel.max(1))
+        .map_err(|e| format!("Could not set decryptor fuel: {e}"))?;
+
+    let mut linker = <Linker<DecryptHostState>>::new(&engine);
+    linker
+        .func_wrap(
+            "env",
+            "zeus_log",
+            |mut caller: Caller<'_, DecryptHostState>, ptr: i32, len: i32| {
+                let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory) else {
+                    return;
+                };
+                let len = (len.max(0) as usize).min(4096);
+                let mut buf = vec![0u8; len];
+                if memory.read(&caller, ptr.max(0) as usize, &mut buf).is_ok()
+                    && caller.data().logs.len() < 256
+                {
+                    caller
+                        .data_mut()
+                        .logs
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                }
+            },
+        )
+        .map_err(|e| format!("Could not link Wasm decryptor host: {e}"))?;
+
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .map_err(|e| format!("Could not instantiate Wasm decryptor: {e}"))?;
+    let memory = instance
+        .get_memory(&store, "memory")
+        .ok_or("Wasm decryptor must export `memory`.")?;
+    let alloc_fn = instance
+        .get_func(&store, "alloc")
+        .ok_or("Wasm decryptor must export `alloc(len: i32) -> i32`.")?;
+
+    let alloc_buf = |st: &mut Store<DecryptHostState>, n: usize| -> Result<i32, String> {
+        let sz = i32::try_from(n).map_err(|_| "Buffer exceeds i32.".to_owned())?;
+        let mut res = [Val::I32(0)];
+        alloc_fn
+            .call(st, &[Val::I32(sz)], &mut res)
+            .map_err(|e| format!("Wasm decryptor `alloc` trapped: {e}"))?;
+        match res[0] {
+            Val::I32(p) if p >= 0 => Ok(p),
+            _ => Err("Wasm decryptor `alloc` returned invalid pointer.".into()),
+        }
+    };
+
+    let in_len = i32::try_from(input.len()).map_err(|_| "Input exceeds i32.".to_owned())?;
+    let in_ptr = alloc_buf(&mut store, input.len())?;
+    memory
+        .write(&mut store, in_ptr as usize, input)
+        .map_err(|e| {
+            format!(
+                "Wasm decryptor memory write failed ({} bytes): {e}",
+                input.len()
+            )
+        })?;
+
+    let func = instance
+        .get_func(&store, func_name)
+        .ok_or_else(|| format!("Wasm decryptor does not export `{func_name}`."))?;
+    let ty = func.ty(&store);
+    let call_args: Vec<Val> = match ty.params().len() {
+        2 => vec![Val::I32(in_ptr), Val::I32(in_len)],
+        4 => {
+            let k = key.unwrap_or(&[]);
+            let k_len = i32::try_from(k.len()).map_err(|_| "Key exceeds i32.".to_owned())?;
+            let k_ptr = alloc_buf(&mut store, k.len().max(1))?;
+            if !k.is_empty() {
+                memory
+                    .write(&mut store, k_ptr as usize, k)
+                    .map_err(|e| format!("Wasm decryptor key write failed: {e}"))?;
+            }
+            vec![
+                Val::I32(in_ptr),
+                Val::I32(in_len),
+                Val::I32(k_ptr),
+                Val::I32(k_len),
+            ]
+        }
+        n => {
+            return Err(format!(
+                "Wasm decryptor `{func_name}` must take 2 or 4 i32 args, found {n}."
+            ));
+        }
+    };
+
+    let mut outputs: Vec<Val> = ty
+        .results()
+        .iter()
+        .map(|t| match t {
+            ValType::I64 => Val::I64(0),
+            _ => Val::I32(0),
+        })
+        .collect();
+    if outputs.len() != 1 {
+        return Err(format!(
+            "Wasm decryptor `{func_name}` must return 1 value (i32 or i64)."
+        ));
+    }
+    func.call(&mut store, &call_args, &mut outputs)
+        .map_err(|e| format!("Wasm decryptor `{func_name}` trapped: {e}"))?;
+
+    let (out_ptr, out_len) = match outputs[0] {
+        Val::I32(len) => {
+            if len <= 0 {
+                return Err(format!(
+                    "Wasm decryptor `{func_name}` returned error {len}."
+                ));
+            }
+            (in_ptr as usize, len as usize)
+        }
+        Val::I64(packed) => {
+            let u = packed as u64;
+            let len = (u & 0xFFFF_FFFF) as usize;
+            let hi = (u >> 32) as usize;
+            let ptr = if hi == 0 { in_ptr as usize } else { hi };
+            if len == 0 {
+                return Err(format!(
+                    "Wasm decryptor `{func_name}` returned empty output."
+                ));
+            }
+            (ptr, len)
+        }
+        _ => return Err("Unsupported Wasm decryptor return type.".into()),
+    };
+    if out_len > 64 * 1024 * 1024 {
+        return Err("Wasm decryptor output exceeds 64 MiB cap.".into());
+    }
+    let mut out = vec![0u8; out_len];
+    memory
+        .read(&store, out_ptr, &mut out)
+        .map_err(|e| format!("Wasm decryptor output read out of bounds: {e}"))?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,6 +1200,64 @@ mod tests {
                 address: 4096,
                 taken: false,
             }]
+        );
+    }
+
+    #[test]
+    fn wasm_decryptor_recovers_xor_payload_and_enforces_fuel() {
+        let dec_wat = r#"
+        (module
+          (memory (export "memory") 2)
+          (global $heap (mut i32) (i32.const 1024))
+          (func (export "alloc") (param $n i32) (result i32) (local $p i32)
+            global.get $heap local.set $p
+            global.get $heap local.get $n i32.add global.set $heap
+            local.get $p)
+          (func (export "decrypt") (param $ptr i32) (param $len i32) (param $kptr i32) (param $klen i32) (result i32)
+            (local $i i32) (local $b i32) (local $kb i32)
+            block $done
+              loop $next
+                local.get $i local.get $len i32.ge_u br_if $done
+                local.get $ptr local.get $i i32.add i32.load8_u local.set $b
+                local.get $kptr local.get $i local.get $klen i32.rem_u i32.add i32.load8_u local.set $kb
+                local.get $ptr local.get $i i32.add
+                local.get $b local.get $kb i32.xor
+                i32.store8
+                local.get $i i32.const 1 i32.add local.set $i
+                br $next
+              end
+            end
+            local.get $len))
+        "#;
+        let plain = b"FAB11BAF_IL2CPP_PAYLOAD";
+        let key = b"\x5A\xA5\x33";
+        let enc: Vec<u8> = plain
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ key[i % key.len()])
+            .collect();
+        let dec = run_wasm_decryptor(
+            dec_wat.as_bytes(),
+            "decrypt",
+            &enc,
+            Some(key),
+            1_000_000,
+            4 * 1024 * 1024,
+        )
+        .expect("wasm decrypt");
+        assert_eq!(dec, plain);
+
+        // Fuel exhaustion trap
+        assert!(
+            run_wasm_decryptor(
+                dec_wat.as_bytes(),
+                "decrypt",
+                &enc,
+                Some(key),
+                5,
+                4 * 1024 * 1024,
+            )
+            .is_err()
         );
     }
 }

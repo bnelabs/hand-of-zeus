@@ -81,20 +81,24 @@ impl AndroidManifest {
         let mut current_component: Option<ManifestComponent> = None;
         let mut in_intent_filter = false;
 
-        let mut pos = hdr_size as usize;
-        while pos + 8 <= bound {
+        let mut pos = (hdr_size as usize).max(8);
+        let mut chunk_guard = 0usize;
+        while pos + 8 <= bound && chunk_guard < 65_536 && xml.len() < 2 * 1024 * 1024 {
+            chunk_guard += 1;
             let (chunk_type, chunk_hdr, chunk_size) = read_chunk_header(bytes, pos)?;
             let cend = pos.saturating_add(chunk_size as usize).min(bound);
-            if cend <= pos || (chunk_hdr as usize) < 8 {
+            if cend <= pos || (chunk_hdr as usize) < 8 || chunk_size < 8 {
                 break;
             }
             let chunk = &bytes[pos..cend];
             match chunk_type {
                 RES_STRING_POOL_TYPE => {
-                    pool = parse_string_pool(chunk)?;
+                    if let Ok(parsed_pool) = parse_string_pool(chunk) {
+                        pool = parsed_pool;
+                    }
                 }
                 RES_XML_RESOURCE_MAP_TYPE => {
-                    let count = (chunk.len().saturating_sub(8)) / 4;
+                    let count = ((chunk.len().saturating_sub(8)) / 4).min(65_536);
                     res_map.reserve(count);
                     for i in 0..count {
                         if let Some(id) = read_u32(chunk, 8 + i * 4) {
@@ -103,7 +107,7 @@ impl AndroidManifest {
                     }
                 }
                 RES_XML_START_NAMESPACE_TYPE => {
-                    if chunk.len() >= 24 {
+                    if chunk.len() >= 24 && namespaces.len() < 64 {
                         let prefix_idx = read_i32(chunk, 16).unwrap_or(-1);
                         let uri_idx = read_i32(chunk, 20).unwrap_or(-1);
                         let prefix = pool_get(&pool, prefix_idx).unwrap_or("android").to_owned();
@@ -129,11 +133,12 @@ impl AndroidManifest {
                         let name_idx = read_i32(chunk, 20).unwrap_or(-1);
                         let attr_start = read_u16(chunk, 24).unwrap_or(20) as usize;
                         let attr_size = read_u16(chunk, 26).unwrap_or(20).max(20) as usize;
-                        let attr_count = read_u16(chunk, 28).unwrap_or(0) as usize;
+                        let attr_count =
+                            (read_u16(chunk, 28).unwrap_or(0) as usize).min(chunk.len() / 20);
                         let tag = pool_get(&pool, name_idx).unwrap_or("node").to_owned();
                         let elem_ns = ns_prefix(&pool, &namespaces, ns_idx);
 
-                        let pad = "  ".repeat(indent);
+                        let pad = "  ".repeat(indent.min(64));
                         let _ = write!(xml, "{pad}<");
                         if let Some(p) = elem_ns {
                             let _ = write!(xml, "{p}:");
@@ -149,7 +154,10 @@ impl AndroidManifest {
                         let attr_base = 16usize.saturating_add(attr_start);
                         let mut attrs: Vec<(String, String)> = Vec::with_capacity(attr_count);
                         for i in 0..attr_count {
-                            let off = attr_base.saturating_add(i * attr_size);
+                            let Some(off) = attr_base.checked_add(i.saturating_mul(attr_size))
+                            else {
+                                break;
+                            };
                             if off + 20 > chunk.len() {
                                 break;
                             }
@@ -160,8 +168,9 @@ impl AndroidManifest {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| {
-                                    res_map
-                                        .get(a_name_idx as usize)
+                                    usize::try_from(a_name_idx)
+                                        .ok()
+                                        .and_then(|idx| res_map.get(idx))
                                         .map(|id| android_attr_name(*id))
                                         .unwrap_or_else(|| format!("attr_{a_name_idx}"))
                                 });
@@ -186,7 +195,7 @@ impl AndroidManifest {
                             attrs.push((a_name, a_val));
                         }
                         xml.push_str(">\n");
-                        indent += 1;
+                        indent = indent.saturating_add(1).min(64);
 
                         update_manifest_model(
                             &tag,

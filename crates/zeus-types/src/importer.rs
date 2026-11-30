@@ -135,6 +135,7 @@ fn convert_fields(raw: &[DebugField]) -> Vec<Field> {
                 },
             ),
             offset: f.offset,
+            bit_width: None,
         })
         .collect()
 }

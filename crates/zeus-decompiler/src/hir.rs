@@ -487,6 +487,18 @@ impl HirFunction {
 
     /// C-like display lines retain the address of each emitted statement and scope boundary.
     pub fn render(&self) -> Vec<Line> {
+        let default_ctx = crate::tokens::TokenizeContext::with_builtins();
+        let default_display = crate::tokens::DisplayOverrides::default();
+        self.render_with_provenance(&default_ctx, &default_display)
+    }
+
+    /// Render HIR statements with direct AST provenance (`statement_id`, `expr_id`,
+    /// `inferred_type`, `location`, `const_value`) and display overrides (`hide_casts`, const formats).
+    pub fn render_with_provenance(
+        &self,
+        tok_ctx: &crate::tokens::TokenizeContext,
+        display: &crate::tokens::DisplayOverrides,
+    ) -> Vec<Line> {
         enum Task {
             Visit(StatementId),
             Line(Line),
@@ -502,13 +514,15 @@ impl HirFunction {
                 Task::Visit(id) => id,
             };
             let statement = &self.statements[id];
-            let default_ctx = crate::tokens::TokenizeContext::with_builtins();
-            let line = |address, text: String, kind| {
-                let tokens = crate::tokens::tokenize_line(&text, address, kind, &default_ctx);
+            let line = |address, text: String, kind, stmt_id: Option<usize>| {
+                let (rendered_text, mut tokens) = crate::tokens::apply_display_overrides_to_line(
+                    &text, address, kind, tok_ctx, display,
+                );
+                crate::tokens::enrich_tokens_from_hir(&mut tokens, stmt_id, address, self, tok_ctx);
                 Line {
                     address,
                     indent: statement.indent,
-                    text,
+                    text: rendered_text,
                     kind,
                     tokens,
                 }
@@ -564,20 +578,26 @@ impl HirFunction {
                     let end = post_test
                         .as_ref()
                         .map_or_else(|| "}".into(), |test| format!("}} while ({});", test.text));
-                    pending.push(Task::Line(line(*end_address, end, LineKind::Control)));
+                    pending.push(Task::Line(line(
+                        *end_address,
+                        end,
+                        LineKind::Control,
+                        Some(id),
+                    )));
                     if let Some(alternative) = alternative {
                         pending.extend(alternative.body.iter().rev().copied().map(Task::Visit));
                         pending.push(Task::Line(line(
                             alternative.address,
                             "} else {".into(),
                             LineKind::Control,
+                            Some(id),
                         )));
                     }
                     pending.extend(body.iter().rev().copied().map(Task::Visit));
                     (header.text(), LineKind::Control)
                 }
             };
-            lines.push(line(statement.address, text, kind));
+            lines.push(line(statement.address, text, kind, Some(id)));
         }
         lines
     }

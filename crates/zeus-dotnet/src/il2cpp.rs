@@ -988,6 +988,7 @@ impl Il2CppReconstruction {
                 name: "klass".into(),
                 ty: TypeKind::Pointer(Box::new(TypeKind::Void)),
                 offset: Some(0),
+                bit_width: None,
             }];
             for f in &cls.fields {
                 fields.push(zeus_types::Field {
@@ -997,6 +998,7 @@ impl Il2CppReconstruction {
                         signed: false,
                     },
                     offset: Some(u64::from(f.offset)),
+                    bit_width: None,
                 });
             }
             structs.push((

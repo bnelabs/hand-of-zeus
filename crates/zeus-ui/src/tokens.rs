@@ -22,6 +22,16 @@ pub struct ActiveTokenSelection {
     pub var_id: Option<String>,
     pub type_name: Option<String>,
     pub function_addr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub const_value: Option<u64>,
 }
 
 impl ActiveTokenSelection {
@@ -41,8 +51,63 @@ impl ActiveTokenSelection {
             var_id: token.var_id.clone(),
             type_name: token.type_name.clone(),
             function_addr,
+            expr_id: token.expr_id,
+            statement_id: token.statement_id,
+            inferred_type: token
+                .inferred_type
+                .clone()
+                .or_else(|| token.type_name.clone()),
+            location: token.location.clone(),
+            const_value: token.const_value,
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TokenPaintOutcome {
+    pub clicked_primary: Option<(usize, Token)>,
+    pub clicked_secondary: Option<(usize, Token, Pos2)>,
+    pub hovered: Option<(usize, Token, Rect)>,
+}
+
+pub fn format_token_hover_tooltip(tok: &Token) -> String {
+    let mut lines = Vec::new();
+    let kind_label = match tok.kind {
+        TokenKind::Keyword => "Keyword",
+        TokenKind::Type => "Type",
+        TokenKind::Var => "Variable",
+        TokenKind::Func => "Function",
+        TokenKind::Field => "Struct Field",
+        TokenKind::Const => "Constant",
+        TokenKind::Addr => "Address",
+        TokenKind::Punct => "Punctuation",
+        TokenKind::Comment => "Comment",
+    };
+    lines.push(format!("{kind_label}: {}", tok.text));
+    if let Some(ty) = tok.inferred_type.as_deref().or(tok.type_name.as_deref()) {
+        lines.push(format!("Type: {ty}"));
+    }
+    if let Some(loc) = &tok.location {
+        lines.push(format!("Location: {loc}"));
+    }
+    if let Some(val) = tok.const_value {
+        let signed = val as i64;
+        let ascii = u8::try_from(val)
+            .ok()
+            .filter(|&b| b.is_ascii_graphic() || b == b' ')
+            .map(|b| format!(" '{}'", b as char))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Value: 0x{val:X} | dec {val} | signed {signed}{ascii}"
+        ));
+    }
+    if let Some(addr) = tok.address {
+        lines.push(format!("Address: 0x{addr:X}"));
+    }
+    if let Some(eid) = tok.expr_id {
+        lines.push(format!("HIR expr#{eid}"));
+    }
+    lines.join("\n")
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +180,7 @@ pub fn count_highlighted_occurrences(code: &Pseudocode, sel: &ActiveTokenSelecti
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_tokenized_line(
     painter: &Painter,
     position: Pos2,
@@ -123,7 +189,9 @@ pub fn paint_tokenized_line(
     active_selection: Option<&ActiveTokenSelection>,
     token_rects_out: &mut Vec<RenderedTokenRect>,
     click_pos: Option<Pos2>,
-) -> Option<(usize, Token)> {
+    secondary_click_pos: Option<Pos2>,
+    hover_pos: Option<Pos2>,
+) -> TokenPaintOutcome {
     let font = code_font(13.0);
     let owned_tokens;
     let tokens: &[Token] = if line.tokens.is_empty() {
@@ -168,7 +236,7 @@ pub fn paint_tokenized_line(
 
     let galley = painter.layout_job(job);
     let offset = position.to_vec2();
-    let mut clicked: Option<(usize, Token)> = None;
+    let mut outcome = TokenPaintOutcome::default();
 
     for (tok_idx, (tok, &(c_start, c_end))) in tokens.iter().zip(char_spans.iter()).enumerate() {
         if tok.text.trim().is_empty() || tok.kind == TokenKind::Punct {
@@ -181,6 +249,7 @@ pub fn paint_tokenized_line(
             Pos2::new(r_end.max.x + offset.x + 1.0, r_end.max.y + offset.y),
         );
 
+        let is_hovered = hover_pos.is_some_and(|hp| token_rect.contains(hp));
         if active_selection.is_some_and(|sel| token_matches_selection(tok, sel)) {
             painter.rect_filled(token_rect, CornerRadius::same(3), palette().selected);
             painter.rect_stroke(
@@ -189,6 +258,8 @@ pub fn paint_tokenized_line(
                 Stroke::new(1.0_f32, palette().accent),
                 StrokeKind::Inside,
             );
+        } else if is_hovered {
+            painter.rect_filled(token_rect, CornerRadius::same(3), palette().hover);
         }
 
         token_rects_out.push(RenderedTokenRect {
@@ -196,16 +267,25 @@ pub fn paint_tokenized_line(
             token: tok.clone(),
         });
 
-        if clicked.is_none()
+        if outcome.clicked_primary.is_none()
             && let Some(pos) = click_pos
             && token_rect.contains(pos)
         {
-            clicked = Some((tok_idx, tok.clone()));
+            outcome.clicked_primary = Some((tok_idx, tok.clone()));
+        }
+        if outcome.clicked_secondary.is_none()
+            && let Some(pos) = secondary_click_pos
+            && token_rect.contains(pos)
+        {
+            outcome.clicked_secondary = Some((tok_idx, tok.clone(), pos));
+        }
+        if outcome.hovered.is_none() && is_hovered {
+            outcome.hovered = Some((tok_idx, tok.clone(), token_rect));
         }
     }
 
     painter.galley(position, galley, palette().fg);
-    clicked
+    outcome
 }
 
 #[cfg(test)]

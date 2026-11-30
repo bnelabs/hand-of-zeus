@@ -13,6 +13,84 @@ use zeus_firmware::{
 use zeus_formats::patch_export;
 use zeus_types::{TypeLibrary, compute_layout};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum CodeIlLevel {
+    Disasm,
+    Zir,
+    Ssa,
+    Hir,
+    #[default]
+    PseudoC,
+}
+
+impl CodeIlLevel {
+    pub const ALL: [Self; 5] = [Self::Disasm, Self::Zir, Self::Ssa, Self::Hir, Self::PseudoC];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disasm => "Disasm",
+            Self::Zir => "ZIR",
+            Self::Ssa => "SSA",
+            Self::Hir => "HIR",
+            Self::PseudoC => "Pseudo-C",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "disasm" | "asm" => Some(Self::Disasm),
+            "zir" => Some(Self::Zir),
+            "ssa" => Some(Self::Ssa),
+            "hir" => Some(Self::Hir),
+            "pseudo" | "pseudo_c" | "pseudoc" | "c" => Some(Self::PseudoC),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct IlStageLines {
+    pub zir: Vec<(u64, String)>,
+    pub ssa: Vec<(u64, String)>,
+    pub hir: Vec<(u64, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TokenContextMenuState {
+    pub fn_addr: u64,
+    pub line_address: u64,
+    pub token: decompiler::Token,
+    pub pos: egui::Pos2,
+}
+
+pub(super) enum SyncJobOutcome {
+    Synced {
+        log: zeus_core::collab::CrdtLog,
+        pushed: usize,
+        pulled: usize,
+    },
+    Presence(Vec<zeus_core::collab::PeerPresence>),
+    Error(String),
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub(super) struct HttpJsonSymbolEntry {
+    pub name: String,
+    pub address: String,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+pub(super) struct SymbolFetchOutcome {
+    pub pdbs: Vec<PathBuf>,
+    pub dwarfs: Vec<PathBuf>,
+    pub json_symbols: Vec<HttpJsonSymbolEntry>,
+    pub downloaded: usize,
+    pub errors: Vec<String>,
+}
+
+pub(super) type IlStageReceiver = mpsc::Receiver<(Vec<decompiler::LocalVarInfo>, IlStageLines)>;
+
 pub(super) struct WorkstationState {
     pub dark_theme: bool,
     pub split_view: bool,
@@ -40,7 +118,7 @@ pub(super) struct WorkstationState {
     pub type_library: TypeLibrary,
     pub local_vars: BTreeMap<u64, BTreeMap<String, decompiler::LocalVarOverride>>,
     pub decompile_vars: BTreeMap<u64, Vec<decompiler::LocalVarInfo>>,
-    pub decompile_vars_job: Option<(u64, mpsc::Receiver<Vec<decompiler::LocalVarInfo>>)>,
+    pub decompile_vars_job: Option<(u64, IlStageReceiver)>,
     // P2: Emulator, Taint & Trace Overlay
     pub emu_regs_input: String,
     pub emu_mem_input: String,
@@ -97,6 +175,16 @@ pub(super) struct WorkstationState {
     pub new_symbol_dir_input: String,
     pub symbol_server_status: Option<String>,
     pub last_export_preview: Option<String>,
+    // N9: AST Provenance Overrides, Multi-IL, Async Sync & HTTP Symbol Server
+    pub display_overrides: BTreeMap<u64, decompiler::DisplayOverrides>,
+    pub code_il_level: CodeIlLevel,
+    pub il_stage_cache: BTreeMap<u64, IlStageLines>,
+    pub token_context_menu: Option<TokenContextMenuState>,
+    pub sync_job: Option<mpsc::Receiver<SyncJobOutcome>>,
+    pub symbol_scan_job: Option<mpsc::Receiver<SymbolFetchOutcome>>,
+    pub symbol_server_urls: Vec<String>,
+    pub new_symbol_url_input: String,
+    pub symbol_cache_dir: String,
 }
 
 impl Default for WorkstationState {
@@ -179,6 +267,18 @@ impl Default for WorkstationState {
             new_symbol_dir_input: String::new(),
             symbol_server_status: None,
             last_export_preview: None,
+            display_overrides: BTreeMap::new(),
+            code_il_level: CodeIlLevel::PseudoC,
+            il_stage_cache: BTreeMap::new(),
+            token_context_menu: None,
+            sync_job: None,
+            symbol_scan_job: None,
+            symbol_server_urls: Vec::new(),
+            new_symbol_url_input: String::new(),
+            symbol_cache_dir: std::env::temp_dir()
+                .join("hoz-symbol-cache")
+                .to_string_lossy()
+                .into_owned(),
         }
     }
 }
@@ -212,8 +312,14 @@ impl WorkstationState {
         self.diff_view.crdt_feedback = None;
         self.diff_view.cached_bindiff_index = None;
         self.diff_view.cached_block_diff.clear();
+        self.diff_view.cached_graph_diff = diff_view::GraphDiffData::default();
         self.diff_view.cached_pseudocode_diff.clear();
         self.last_export_preview = None;
+        self.display_overrides.clear();
+        self.il_stage_cache.clear();
+        self.token_context_menu = None;
+        self.sync_job = None;
+        self.symbol_scan_job = None;
         self.extraction_tree = None;
         self.extraction_job = None;
         self.dts_output = None;

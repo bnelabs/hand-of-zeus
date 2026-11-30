@@ -7,6 +7,10 @@ pub struct FieldLayout {
     pub offset: u64,
     pub size: u64,
     pub align: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_offset: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_width: Option<u16>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -84,18 +88,70 @@ fn compute_depth(
             let mut offset = 0u64;
             let mut max_align = 1u64;
             let mut out_fields = Vec::with_capacity(fields.len());
+            // (unit_offset, unit_bytes, next_bit_cursor)
+            let mut active_bitfield: Option<(u64, u64, u16)> = None;
             for field in fields {
                 let fl = compute_depth(&field.ty, lib, ptr_size, depth + 1)?;
                 let align = if *packed { 1 } else { fl.align.max(1) };
                 max_align = max_align.max(align);
+                if let Some(bw) = field.bit_width {
+                    let unit_bytes = fl.size.max(1);
+                    let unit_bits = u16::try_from(unit_bytes.saturating_mul(8)).unwrap_or(64);
+                    if bw == 0 {
+                        active_bitfield = None;
+                        let field_offset = field.offset.unwrap_or_else(|| align_up(offset, align));
+                        offset = offset.max(field_offset);
+                        out_fields.push(FieldLayout {
+                            name: field.name.clone(),
+                            offset: field_offset,
+                            size: 0,
+                            align,
+                            bit_offset: Some(0),
+                            bit_width: Some(0),
+                        });
+                        continue;
+                    }
+                    if field.offset.is_none()
+                        && let Some((unit_off, cur_bytes, bit_cursor)) = active_bitfield
+                        && cur_bytes == unit_bytes
+                        && bit_cursor.saturating_add(bw) <= unit_bits
+                    {
+                        out_fields.push(FieldLayout {
+                            name: field.name.clone(),
+                            offset: unit_off,
+                            size: unit_bytes,
+                            align,
+                            bit_offset: Some(bit_cursor),
+                            bit_width: Some(bw),
+                        });
+                        active_bitfield = Some((unit_off, cur_bytes, bit_cursor + bw));
+                        continue;
+                    }
+                    let unit_off = field.offset.unwrap_or_else(|| align_up(offset, align));
+                    offset = offset.max(unit_off.saturating_add(unit_bytes));
+                    let clamped_bw = bw.min(unit_bits);
+                    out_fields.push(FieldLayout {
+                        name: field.name.clone(),
+                        offset: unit_off,
+                        size: unit_bytes,
+                        align,
+                        bit_offset: Some(0),
+                        bit_width: Some(clamped_bw),
+                    });
+                    active_bitfield = Some((unit_off, unit_bytes, clamped_bw));
+                    continue;
+                }
+                active_bitfield = None;
                 let field_offset = field.offset.unwrap_or_else(|| align_up(offset, align));
                 out_fields.push(FieldLayout {
                     name: field.name.clone(),
                     offset: field_offset,
                     size: fl.size,
                     align,
+                    bit_offset: None,
+                    bit_width: None,
                 });
-                offset = field_offset.saturating_add(fl.size);
+                offset = offset.max(field_offset.saturating_add(fl.size));
             }
             let total_size = if *packed {
                 offset
@@ -121,6 +177,8 @@ fn compute_depth(
                     offset: 0,
                     size: fl.size,
                     align: fl.align.max(1),
+                    bit_offset: field.bit_width.map(|_| 0),
+                    bit_width: field.bit_width,
                 });
             }
             Ok(TypeLayout {

@@ -1,12 +1,14 @@
 use super::*;
 use crate::tokens::{
-    ActiveTokenSelection, RenderedTokenRect, count_highlighted_occurrences, paint_tokenized_line,
+    ActiveTokenSelection, RenderedTokenRect, TokenPaintOutcome, count_highlighted_occurrences,
+    format_token_hover_tooltip, paint_tokenized_line,
 };
+use crate::workstation::CodeIlLevel;
 use eframe::egui::{
     Align2, Frame, Label, Margin, RichText, ScrollArea, Sense, Stroke, TextFormat, UiBuilder, pos2,
     text::LayoutJob, vec2,
 };
-use zeus_decompiler::{LineKind, Pseudocode, Token, TokenKind};
+use zeus_decompiler::{ConstFormat, LineKind, Pseudocode, Token, TokenKind};
 
 enum Action {
     Select(u64),
@@ -18,6 +20,13 @@ enum Action {
         token: Token,
         line_address: u64,
         double_click: bool,
+    },
+    SecondaryToken {
+        line_index: usize,
+        token_index: usize,
+        token: Token,
+        line_address: u64,
+        pos: egui::Pos2,
     },
     Rename(u64),
     Comment(u64),
@@ -46,9 +55,17 @@ impl Zeus {
             .unwrap_or(&function.name)
             .to_owned();
         let raw_fn_name = function.name.clone();
+        let mut il_jump: Option<u64> = None;
+        let mut toggle_casts = false;
         let result = self.decompile_result.get(&address);
-        let code = result.and_then(|result| result.as_ref().ok());
+        let code = result.and_then(|result| result.as_ref().ok()).cloned();
+        let error_msg = result.and_then(|result| result.as_ref().err().copied());
+        let is_decompile_running = self
+            .decompile_job
+            .as_ref()
+            .is_some_and(|(running, _)| *running == address);
         let scroll_to = code
+            .as_ref()
             .filter(|_| std::mem::take(&mut self.scroll_code))
             .and_then(|code| {
                 code.lines
@@ -72,7 +89,7 @@ impl Zeus {
                         });
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(code) = code
+                        if let Some(ref code) = code
                             && primary(ui, "Copy code").clicked()
                         {
                             ui.ctx().copy_text(code.text(&name));
@@ -114,8 +131,78 @@ impl Zeus {
                         }
                     });
                 });
-                ui.add_space(12.0);
-                if let Some(code) = code {
+                ui.add_space(6.0);
+                // Multi-IL Stage Switcher (Disasm | ZIR | SSA | HIR | Pseudo-C)
+                ui.horizontal_wrapped(|ui| {
+                    small(ui, "IL:");
+                    for lvl in CodeIlLevel::ALL {
+                        let resp =
+                            ui.selectable_label(self.workstation.code_il_level == lvl, lvl.label());
+                        self.widget_rects.insert(
+                            format!("il:{}", lvl.label().to_ascii_lowercase()),
+                            resp.rect,
+                        );
+                        if resp.clicked() {
+                            self.workstation.code_il_level = lvl;
+                        }
+                    }
+                    let casts_hidden = self
+                        .workstation
+                        .display_overrides
+                        .get(&address)
+                        .is_some_and(|o| o.hide_casts);
+                    let casts_resp = ui.selectable_label(casts_hidden, "Hide Casts (\\)");
+                    self.widget_rects
+                        .insert("il:hide_casts".into(), casts_resp.rect);
+                    if casts_resp.clicked() {
+                        toggle_casts = true;
+                    }
+                });
+                ui.add_space(6.0);
+                if self.workstation.code_il_level == CodeIlLevel::Disasm {
+                    self.disassembly(ui, analysis);
+                    return;
+                }
+                if self.workstation.code_il_level != CodeIlLevel::PseudoC {
+                    let stages = self.workstation.il_stage_cache.get(&address).cloned();
+                    if let Some(stages) = stages {
+                        let lines = match self.workstation.code_il_level {
+                            CodeIlLevel::Zir => &stages.zir,
+                            CodeIlLevel::Ssa => &stages.ssa,
+                            CodeIlLevel::Hir => &stages.hir,
+                            _ => &stages.hir,
+                        };
+                        ScrollArea::both()
+                            .id_salt(("il-stage", address, self.workstation.code_il_level.label()))
+                            .max_height(ui.available_height().max(120.0))
+                            .show_rows(ui, 20.0, lines.len(), |ui, rows| {
+                                for idx in rows {
+                                    let (laddr, text) = &lines[idx];
+                                    let selected = *laddr == self.address;
+                                    let row_resp = ui.selectable_label(
+                                        selected,
+                                        RichText::new(format!("0x{laddr:08X}  {text}"))
+                                            .font(code_font(12.5))
+                                            .color(if selected {
+                                                palette().accent
+                                            } else {
+                                                palette().fg
+                                            }),
+                                    );
+                                    if row_resp.clicked() {
+                                        il_jump = Some(*laddr);
+                                    }
+                                }
+                            });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            small(ui, "Computing IR stages…");
+                        });
+                    }
+                    return;
+                }
+                if let Some(ref code) = code {
                     ui.horizontal_wrapped(|ui| {
                         small(ui, format!("{} instructions", code.instructions));
                         ui.separator();
@@ -160,7 +247,8 @@ impl Zeus {
                     ui.add_space(8.0);
                     let height = ui.available_height();
                     self.last_token_rects.clear();
-                    if let Some(edit_action) = editor(
+                    self.last_hover_tooltip = None;
+                    if let Some((edit_action, hover_tip)) = editor(
                         ui,
                         code,
                         &name,
@@ -171,18 +259,28 @@ impl Zeus {
                         self.active_token.as_ref(),
                         &mut self.last_token_rects,
                     ) {
-                        action = Some(edit_action);
+                        if let Some((tip_rect, tip_text)) = hover_tip {
+                            self.last_hover_tooltip = Some(tip_text.clone());
+                            egui::Area::new(egui::Id::new("token-hover-tooltip"))
+                                .order(egui::Order::Tooltip)
+                                .fixed_pos(pos2(tip_rect.left(), tip_rect.bottom() + 4.0))
+                                .show(ui.ctx(), |ui| {
+                                    card_frame(palette().card, 8).show(ui, |ui| {
+                                        mono(ui, &tip_text, palette().fg);
+                                    });
+                                });
+                        }
+                        if let Some(a) = edit_action {
+                            action = Some(a);
+                        }
                     }
                 } else {
                     card_frame(palette().card, 12).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        if let Some(Err(error)) = result
-                            && !self
-                                .decompile_job
-                                .as_ref()
-                                .is_some_and(|(running, _)| *running == address)
+                        if let Some(error) = error_msg
+                            && !is_decompile_running
                         {
-                            ui.colored_label(palette().warm, *error);
+                            ui.colored_label(palette().warm, error);
                             if ui.button("Retry").clicked() {
                                 action = Some(Action::Retry);
                             }
@@ -195,6 +293,12 @@ impl Zeus {
                     });
                 }
             });
+        if toggle_casts {
+            self.toggle_hide_casts_for_current();
+        }
+        if let Some(jaddr) = il_jump {
+            self.sync_all_panes_to(jaddr);
+        }
         match action {
             Some(Action::Select(address)) => {
                 self.select_row(address);
@@ -207,6 +311,7 @@ impl Zeus {
                 line_address,
                 double_click,
             }) => {
+                self.workstation.token_context_menu = None;
                 self.active_token = Some(ActiveTokenSelection::from_token(
                     &token,
                     line_index,
@@ -228,6 +333,28 @@ impl Zeus {
                 }
                 ui.ctx().request_repaint();
             }
+            Some(Action::SecondaryToken {
+                line_index,
+                token_index,
+                token,
+                line_address,
+                pos,
+            }) => {
+                self.active_token = Some(ActiveTokenSelection::from_token(
+                    &token,
+                    line_index,
+                    token_index,
+                    Some(address),
+                ));
+                self.workstation.token_context_menu =
+                    Some(crate::workstation::TokenContextMenuState {
+                        fn_addr: address,
+                        line_address,
+                        token,
+                        pos,
+                    });
+                ui.ctx().request_repaint();
+            }
             Some(Action::Follow(address)) => self.jump(address, None),
             Some(Action::FollowTarget(address)) => {
                 if let Some(target) = self.operand_target(address) {
@@ -247,8 +374,137 @@ impl Zeus {
             Some(Action::Retry) => self.prepare_pseudocode(ui.ctx(), true),
             None => {}
         }
+        self.draw_token_context_menu(ui.ctx());
+    }
+
+    fn draw_token_context_menu(&mut self, ctx: &Context) {
+        let Some(menu) = self.workstation.token_context_menu.clone() else {
+            return;
+        };
+        enum MenuAct {
+            RenameVar(String),
+            RetypeVar(String),
+            RenameSym,
+            Note,
+            Xrefs,
+            Jump,
+            Fmt(ConstFormat),
+            Enum,
+            StructOffset,
+            ToggleCasts,
+        }
+        let mut chosen: Option<MenuAct> = None;
+        let mut rects: Vec<(String, egui::Rect)> = Vec::new();
+        let area_resp = egui::Area::new(egui::Id::new("token-context-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu.pos)
+            .show(ctx, |ui| {
+                card_frame(palette().card, 8).show(ui, |ui| {
+                    ui.set_min_width(190.0);
+                    mono(ui, format!("Token: {}", menu.token.text), palette().accent);
+                    ui.separator();
+
+                    let mut add_btn = |ui: &mut Ui, key: &str, label: &str| -> bool {
+                        let r = ui.button(label);
+                        rects.push((format!("ctx_menu:{key}"), r.rect));
+                        r.clicked()
+                    };
+
+                    if menu.token.kind == TokenKind::Var
+                        && let Some(var_id) = menu.token.var_id.clone()
+                    {
+                        if add_btn(ui, "rename", "Rename Variable (N)") {
+                            chosen = Some(MenuAct::RenameVar(var_id.clone()));
+                        }
+                        if add_btn(ui, "retype", "Retype Variable (Y)") {
+                            chosen = Some(MenuAct::RetypeVar(var_id));
+                        }
+                    } else if add_btn(ui, "rename", "Rename Symbol (N)") {
+                        chosen = Some(MenuAct::RenameSym);
+                    }
+                    if add_btn(ui, "note", "Inline Note (;)") {
+                        chosen = Some(MenuAct::Note);
+                    }
+                    if add_btn(ui, "xrefs", "Xrefs (X)") {
+                        chosen = Some(MenuAct::Xrefs);
+                    }
+                    if add_btn(ui, "jump", "Sync / Jump") {
+                        chosen = Some(MenuAct::Jump);
+                    }
+                    if menu.token.const_value.is_some() {
+                        ui.separator();
+                        if add_btn(ui, "hex", "Format Hex (H)") {
+                            chosen = Some(MenuAct::Fmt(ConstFormat::Hex));
+                        }
+                        if add_btn(ui, "decimal", "Format Decimal (H)") {
+                            chosen = Some(MenuAct::Fmt(ConstFormat::Decimal));
+                        }
+                        if add_btn(ui, "char", "Format Char (R)") {
+                            chosen = Some(MenuAct::Fmt(ConstFormat::Char));
+                        }
+                        if add_btn(ui, "enum", "Apply Enum Member (M)") {
+                            chosen = Some(MenuAct::Enum);
+                        }
+                        if add_btn(ui, "struct_offset", "Apply Struct Offset (T)") {
+                            chosen = Some(MenuAct::StructOffset);
+                        }
+                    }
+                    ui.separator();
+                    if add_btn(ui, "hide_casts", "Toggle Casts (\\)") {
+                        chosen = Some(MenuAct::ToggleCasts);
+                    }
+                });
+            });
+        for (k, r) in rects {
+            self.widget_rects.insert(k, r);
+        }
+        let close = chosen.is_some();
+        match chosen {
+            Some(MenuAct::RenameVar(var_id)) => {
+                self.open_inline_rename_var(menu.fn_addr, var_id, menu.token.text);
+            }
+            Some(MenuAct::RetypeVar(var_id)) => {
+                self.open_inline_retype_var(menu.fn_addr, var_id, menu.token.text);
+            }
+            Some(MenuAct::RenameSym) => {
+                let target = menu.token.address.unwrap_or(menu.line_address);
+                self.open_annotation(target, AnnotationField::Name);
+            }
+            Some(MenuAct::Note) => {
+                self.open_annotation(menu.line_address, AnnotationField::Comment);
+            }
+            Some(MenuAct::Xrefs) => {
+                let target = menu.token.address.unwrap_or(menu.line_address);
+                self.open_references_at(target, true);
+            }
+            Some(MenuAct::Jump) => {
+                let target = menu.token.address.unwrap_or(menu.line_address);
+                self.sync_all_panes_to(target);
+            }
+            Some(MenuAct::Fmt(fmt)) => {
+                self.apply_const_format_at_token(menu.fn_addr, &menu.token, fmt);
+            }
+            Some(MenuAct::Enum) => {
+                self.apply_enum_const_for_token(menu.fn_addr, &menu.token);
+            }
+            Some(MenuAct::StructOffset) => {
+                self.apply_struct_offset_for_token(menu.fn_addr, &menu.token);
+            }
+            Some(MenuAct::ToggleCasts) => {
+                self.toggle_hide_casts_for_current();
+            }
+            None => {}
+        }
+        if close
+            || (ctx.input(|i| i.pointer.any_pressed()) && !area_resp.response.contains_pointer())
+            || ctx.input(|i| i.key_pressed(Key::Escape))
+        {
+            self.workstation.token_context_menu = None;
+        }
     }
 }
+
+type EditorOutcome = Option<(Option<Action>, Option<(egui::Rect, String)>)>;
 
 #[allow(clippy::too_many_arguments)]
 fn editor(
@@ -261,8 +517,9 @@ fn editor(
     height: f32,
     active_token: Option<&ActiveTokenSelection>,
     token_rects_out: &mut Vec<RenderedTokenRect>,
-) -> Option<Action> {
+) -> EditorOutcome {
     let mut action = None;
+    let mut hover_tip: Option<(egui::Rect, String)> = None;
     let rect = ui.available_rect_before_wrap();
     let height = height.max(96.0);
     ui.scope_builder(
@@ -403,11 +660,17 @@ fn editor(
                             } else {
                                 None
                             };
+                            let secondary_pos = if response.secondary_clicked() {
+                                response.interact_pointer_pos()
+                            } else {
+                                None
+                            };
+                            let hover_pos = ui.input(|i| i.pointer.hover_pos());
                             let text_pos = pos2(
                                 gutter + 12.0 + line.map_or(0, |l| l.indent) as f32 * 28.0,
                                 rect.top() + 3.0,
                             );
-                            let hit_token = if let Some(line_ref) = line {
+                            let token_outcome = if let Some(line_ref) = line {
                                 let note =
                                     annotations.get(&line_ref.address).map(|a| a.note.as_str());
                                 paint_tokenized_line(
@@ -418,11 +681,16 @@ fn editor(
                                     active_token,
                                     token_rects_out,
                                     clicked_pos,
+                                    secondary_pos,
+                                    hover_pos,
                                 )
                             } else {
                                 paint_code(&painter, text_pos, "}", LineKind::Control);
-                                None
+                                TokenPaintOutcome::default()
                             };
+                            if let Some((_, htok, hrect)) = token_outcome.hovered {
+                                hover_tip = Some((hrect, format_token_hover_tooltip(&htok)));
+                            }
                             if let Some(line) = line {
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
@@ -431,7 +699,19 @@ fn editor(
                                         format!("{} at {}", line.text, address_text(line.address)),
                                     )
                                 });
-                                if let Some((token_index, token)) = hit_token {
+                                if let Some((token_index, token, spos)) =
+                                    token_outcome.clicked_secondary
+                                {
+                                    action = Some(Action::SecondaryToken {
+                                        line_index: index,
+                                        token_index,
+                                        token,
+                                        line_address: line.address,
+                                        pos: spos,
+                                    });
+                                } else if let Some((token_index, token)) =
+                                    token_outcome.clicked_primary
+                                {
                                     action = Some(Action::ClickToken {
                                         line_index: index,
                                         token_index,
@@ -444,9 +724,10 @@ fn editor(
                                 } else if response.clicked() {
                                     action = Some(Action::Select(line.address));
                                 }
-                                response
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(if line.kind == LineKind::Review {
+                                let row_resp =
+                                    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if hover_tip.is_none() {
+                                    row_resp.on_hover_text(if line.kind == LineKind::Review {
                                         format!(
                                             "{}  ·  Review in assembly (double-click to follow)",
                                             address_text(line.address)
@@ -457,13 +738,14 @@ fn editor(
                                             address_text(line.address)
                                         )
                                     });
+                                }
                             }
                         }
                     });
                 });
         },
     );
-    action
+    Some((action, hover_tip))
 }
 
 fn paint_code(painter: &egui::Painter, position: egui::Pos2, code: &str, kind: LineKind) {

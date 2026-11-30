@@ -3,15 +3,92 @@
 
 use crate::theme::palette;
 use eframe::egui::{
-    self, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder, vec2,
+    self, CornerRadius, CursorIcon, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitAxis {
     Horizontal,
     Vertical,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncGroup {
+    #[default]
+    GroupA,
+    GroupB,
+    GroupC,
+    Unlinked,
+}
+
+impl SyncGroup {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::GroupA => "A",
+            Self::GroupB => "B",
+            Self::GroupC => "C",
+            Self::Unlinked => "—",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::GroupA => Self::GroupB,
+            Self::GroupB => Self::GroupC,
+            Self::GroupC => Self::Unlinked,
+            Self::Unlinked => Self::GroupA,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "a" | "group_a" | "groupa" => Some(Self::GroupA),
+            "b" | "group_b" | "groupb" => Some(Self::GroupB),
+            "c" | "group_c" | "groupc" => Some(Self::GroupC),
+            "unlinked" | "none" | "-" | "—" => Some(Self::Unlinked),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropZone {
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl DropZone {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Center => "center",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "center" | "tab" => Some(Self::Center),
+            "left" | "l" => Some(Self::Left),
+            "right" | "r" => Some(Self::Right),
+            "top" | "t" => Some(Self::Top),
+            "bottom" | "b" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,6 +125,24 @@ impl PaneKind {
         Self::Symbols,
         Self::CollabPlugins,
     ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Disassembly => "disassembly",
+            Self::CfgGraph => "cfg_graph",
+            Self::Pseudocode => "pseudocode",
+            Self::Hex => "hex",
+            Self::Functions => "functions",
+            Self::Inspector => "inspector",
+            Self::StructEditor => "struct_editor",
+            Self::CrdtDiff => "crdt_diff",
+            Self::BinDiff => "bindiff",
+            Self::Debugger => "debugger",
+            Self::Strings => "strings",
+            Self::Symbols => "symbols",
+            Self::CollabPlugins => "collab_plugins",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -140,6 +235,8 @@ pub enum DockNode {
         id: u64,
         tabs: Vec<PaneKind>,
         active: usize,
+        #[serde(default)]
+        sync_group: SyncGroup,
     },
 }
 
@@ -150,20 +247,30 @@ pub struct DockState {
     pub root: DockNode,
     pub next_id: u64,
     pub focused_leaf: u64,
+    #[serde(default)]
+    pub floating_panes: Vec<PaneKind>,
+    #[serde(default)]
+    pub group_locations: BTreeMap<SyncGroup, (u64, usize)>,
+    #[serde(skip)]
+    pub drag_tab: Option<(u64, usize, PaneKind)>,
 }
 
 impl Default for DockState {
     fn default() -> Self {
         let mut state = Self {
-            enabled: false,
+            enabled: true,
             preset: LayoutPreset::StaticTriage,
             root: DockNode::Tabs {
                 id: 1,
                 tabs: vec![PaneKind::Disassembly, PaneKind::Pseudocode],
                 active: 0,
+                sync_group: SyncGroup::GroupA,
             },
             next_id: 2,
             focused_leaf: 1,
+            floating_panes: Vec::new(),
+            group_locations: BTreeMap::new(),
+            drag_tab: None,
         };
         state.build_preset_tree(LayoutPreset::StaticTriage);
         state
@@ -174,6 +281,8 @@ impl DockState {
     pub fn apply_preset(&mut self, preset: LayoutPreset) {
         self.enabled = true;
         self.preset = preset;
+        self.floating_panes.clear();
+        self.drag_tab = None;
         self.build_preset_tree(preset);
     }
 
@@ -182,7 +291,12 @@ impl DockState {
         let mut alloc = |tabs: Vec<PaneKind>, active: usize| -> Box<DockNode> {
             let id = self.next_id;
             self.next_id += 1;
-            Box::new(DockNode::Tabs { id, tabs, active })
+            Box::new(DockNode::Tabs {
+                id,
+                tabs,
+                active,
+                sync_group: SyncGroup::GroupA,
+            })
         };
         self.root = match preset {
             LayoutPreset::StaticTriage => {
@@ -345,6 +459,113 @@ impl DockState {
         }
     }
 
+    pub fn find_leaf_for_pane(&self, pane: PaneKind) -> Option<u64> {
+        find_leaf_for_pane_in(&self.root, pane)
+    }
+
+    pub fn leaf_ids(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        collect_leaf_ids(&self.root, &mut out);
+        out
+    }
+
+    pub fn cycle_leaf_sync_group(&mut self, leaf_id: u64) -> Option<SyncGroup> {
+        cycle_sync_group_in(&mut self.root, leaf_id)
+    }
+
+    pub fn set_leaf_sync_group(&mut self, leaf_id: u64, group: SyncGroup) -> bool {
+        set_sync_group_in(&mut self.root, leaf_id, group)
+    }
+
+    pub fn leaf_sync_group(&self, leaf_id: u64) -> SyncGroup {
+        leaf_sync_group_in(&self.root, leaf_id).unwrap_or(SyncGroup::GroupA)
+    }
+
+    pub fn focused_sync_group(&self) -> SyncGroup {
+        self.leaf_sync_group(self.focused_leaf)
+    }
+
+    pub fn pop_out_tab(&mut self, leaf_id: u64, tab_idx: usize) -> Option<PaneKind> {
+        let pane = get_tab_in(&self.root, leaf_id, tab_idx)?;
+        if self.leaf_ids().len() > 1 || get_tab_count_in(&self.root, leaf_id) > 1 {
+            self.close_tab(leaf_id, tab_idx);
+        }
+        if !self.floating_panes.contains(&pane) {
+            self.floating_panes.push(pane);
+        }
+        Some(pane)
+    }
+
+    pub fn dock_floating_pane(&mut self, pane: PaneKind) {
+        self.floating_panes.retain(|&p| p != pane);
+        self.focus_or_open_pane(pane);
+    }
+
+    pub fn move_or_split_tab(
+        &mut self,
+        from_leaf: u64,
+        from_tab_idx: usize,
+        target_leaf: u64,
+        zone: DropZone,
+    ) -> bool {
+        let Some(pane) = get_tab_in(&self.root, from_leaf, from_tab_idx) else {
+            return false;
+        };
+        if from_leaf == target_leaf && zone == DropZone::Center {
+            return false;
+        }
+        if from_leaf == target_leaf && get_tab_count_in(&self.root, from_leaf) <= 1 {
+            return false;
+        }
+        // Remove source tab first unless source == target and splitting away its own tab is fine
+        self.close_tab(from_leaf, from_tab_idx);
+        // Ensure target still exists (could have collapsed if from_leaf == target_leaf had 1 tab, handled above)
+        let eff_target = if leaf_sync_group_in(&self.root, target_leaf).is_some() {
+            target_leaf
+        } else {
+            self.first_leaf_id().unwrap_or(1)
+        };
+        match zone {
+            DropZone::Center => self.add_tab(eff_target, pane),
+            DropZone::Left | DropZone::Right => {
+                let new_id = self.next_id;
+                self.next_id += 1;
+                let before = zone == DropZone::Left;
+                if split_leaf_directional(
+                    &mut self.root,
+                    eff_target,
+                    SplitAxis::Horizontal,
+                    pane,
+                    new_id,
+                    before,
+                ) {
+                    self.focused_leaf = new_id;
+                    true
+                } else {
+                    false
+                }
+            }
+            DropZone::Top | DropZone::Bottom => {
+                let new_id = self.next_id;
+                self.next_id += 1;
+                let before = zone == DropZone::Top;
+                if split_leaf_directional(
+                    &mut self.root,
+                    eff_target,
+                    SplitAxis::Vertical,
+                    pane,
+                    new_id,
+                    before,
+                ) {
+                    self.focused_leaf = new_id;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     pub fn to_json(&self) -> Result<String, String> {
         serde_json::to_string(self).map_err(|e| e.to_string())
     }
@@ -382,6 +603,81 @@ fn collect_active_panes(node: &DockNode, out: &mut Vec<PaneKind>) {
     }
 }
 
+fn collect_leaf_ids(node: &DockNode, out: &mut Vec<u64>) {
+    match node {
+        DockNode::Tabs { id, .. } => out.push(*id),
+        DockNode::Split { a, b, .. } => {
+            collect_leaf_ids(a, out);
+            collect_leaf_ids(b, out);
+        }
+    }
+}
+
+fn find_leaf_for_pane_in(node: &DockNode, pane: PaneKind) -> Option<u64> {
+    match node {
+        DockNode::Tabs { id, tabs, .. } => tabs.contains(&pane).then_some(*id),
+        DockNode::Split { a, b, .. } => {
+            find_leaf_for_pane_in(a, pane).or_else(|| find_leaf_for_pane_in(b, pane))
+        }
+    }
+}
+
+fn get_tab_in(node: &DockNode, leaf_id: u64, tab_idx: usize) -> Option<PaneKind> {
+    match node {
+        DockNode::Tabs { id, tabs, .. } if *id == leaf_id => tabs.get(tab_idx).copied(),
+        DockNode::Tabs { .. } => None,
+        DockNode::Split { a, b, .. } => {
+            get_tab_in(a, leaf_id, tab_idx).or_else(|| get_tab_in(b, leaf_id, tab_idx))
+        }
+    }
+}
+
+fn get_tab_count_in(node: &DockNode, leaf_id: u64) -> usize {
+    match node {
+        DockNode::Tabs { id, tabs, .. } if *id == leaf_id => tabs.len(),
+        DockNode::Tabs { .. } => 0,
+        DockNode::Split { a, b, .. } => {
+            get_tab_count_in(a, leaf_id).max(get_tab_count_in(b, leaf_id))
+        }
+    }
+}
+
+fn cycle_sync_group_in(node: &mut DockNode, leaf_id: u64) -> Option<SyncGroup> {
+    match node {
+        DockNode::Tabs { id, sync_group, .. } if *id == leaf_id => {
+            *sync_group = sync_group.next();
+            Some(*sync_group)
+        }
+        DockNode::Tabs { .. } => None,
+        DockNode::Split { a, b, .. } => {
+            cycle_sync_group_in(a, leaf_id).or_else(|| cycle_sync_group_in(b, leaf_id))
+        }
+    }
+}
+
+fn set_sync_group_in(node: &mut DockNode, leaf_id: u64, group: SyncGroup) -> bool {
+    match node {
+        DockNode::Tabs { id, sync_group, .. } if *id == leaf_id => {
+            *sync_group = group;
+            true
+        }
+        DockNode::Tabs { .. } => false,
+        DockNode::Split { a, b, .. } => {
+            set_sync_group_in(a, leaf_id, group) || set_sync_group_in(b, leaf_id, group)
+        }
+    }
+}
+
+fn leaf_sync_group_in(node: &DockNode, leaf_id: u64) -> Option<SyncGroup> {
+    match node {
+        DockNode::Tabs { id, sync_group, .. } if *id == leaf_id => Some(*sync_group),
+        DockNode::Tabs { .. } => None,
+        DockNode::Split { a, b, .. } => {
+            leaf_sync_group_in(a, leaf_id).or_else(|| leaf_sync_group_in(b, leaf_id))
+        }
+    }
+}
+
 fn split_leaf_in(
     node: &mut DockNode,
     leaf_id: u64,
@@ -389,32 +685,57 @@ fn split_leaf_in(
     new_pane: PaneKind,
     new_id: u64,
 ) -> bool {
+    split_leaf_directional(node, leaf_id, axis, new_pane, new_id, false)
+}
+
+fn split_leaf_directional(
+    node: &mut DockNode,
+    leaf_id: u64,
+    axis: SplitAxis,
+    new_pane: PaneKind,
+    new_id: u64,
+    insert_before: bool,
+) -> bool {
     match node {
-        DockNode::Tabs { id, .. } if *id == leaf_id => {
-            let existing = node.clone();
-            *node = DockNode::Split {
-                axis,
-                ratio: 0.5,
-                a: Box::new(existing),
-                b: Box::new(DockNode::Tabs {
-                    id: new_id,
-                    tabs: vec![new_pane],
-                    active: 0,
-                }),
+        DockNode::Tabs { id, sync_group, .. } if *id == leaf_id => {
+            let group = *sync_group;
+            let existing = Box::new(node.clone());
+            let inserted = Box::new(DockNode::Tabs {
+                id: new_id,
+                tabs: vec![new_pane],
+                active: 0,
+                sync_group: group,
+            });
+            *node = if insert_before {
+                DockNode::Split {
+                    axis,
+                    ratio: 0.5,
+                    a: inserted,
+                    b: existing,
+                }
+            } else {
+                DockNode::Split {
+                    axis,
+                    ratio: 0.5,
+                    a: existing,
+                    b: inserted,
+                }
             };
             true
         }
         DockNode::Tabs { .. } => false,
         DockNode::Split { a, b, .. } => {
-            split_leaf_in(a, leaf_id, axis, new_pane, new_id)
-                || split_leaf_in(b, leaf_id, axis, new_pane, new_id)
+            split_leaf_directional(a, leaf_id, axis, new_pane, new_id, insert_before)
+                || split_leaf_directional(b, leaf_id, axis, new_pane, new_id, insert_before)
         }
     }
 }
 
 fn add_tab_in(node: &mut DockNode, leaf_id: u64, pane: PaneKind) -> bool {
     match node {
-        DockNode::Tabs { id, tabs, active } if *id == leaf_id => {
+        DockNode::Tabs {
+            id, tabs, active, ..
+        } if *id == leaf_id => {
             if let Some(pos) = tabs.iter().position(|&p| p == pane) {
                 *active = pos;
             } else {
@@ -432,7 +753,9 @@ fn add_tab_in(node: &mut DockNode, leaf_id: u64, pane: PaneKind) -> bool {
 
 fn close_tab_in(node: &mut DockNode, leaf_id: u64, tab_idx: usize) -> bool {
     match node {
-        DockNode::Tabs { id, tabs, active } if *id == leaf_id => {
+        DockNode::Tabs {
+            id, tabs, active, ..
+        } if *id == leaf_id => {
             if tab_idx < tabs.len() {
                 tabs.remove(tab_idx);
                 if *active >= tabs.len() {
@@ -458,7 +781,9 @@ fn close_tab_in(node: &mut DockNode, leaf_id: u64, tab_idx: usize) -> bool {
 
 fn focus_pane_in(node: &mut DockNode, pane: PaneKind, focused_leaf: &mut u64) -> bool {
     match node {
-        DockNode::Tabs { id, tabs, active } => {
+        DockNode::Tabs {
+            id, tabs, active, ..
+        } => {
             if let Some(pos) = tabs.iter().position(|&p| p == pane) {
                 *active = pos;
                 *focused_leaf = *id;
@@ -500,15 +825,27 @@ pub enum DockAction {
     AddTab(u64, PaneKind),
     CloseTab(u64, usize),
     FocusLeaf(u64),
+    CycleSyncGroup(u64),
+    PopOut(u64, usize),
+    DropTab {
+        from_leaf: u64,
+        from_tab: usize,
+        target_leaf: u64,
+        zone: DropZone,
+    },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_dock_node(
     ui: &mut Ui,
     rect: Rect,
     node: &mut DockNode,
+    path: &str,
     focused_leaf: u64,
+    drag_tab: &mut Option<(u64, usize, PaneKind)>,
+    rects_out: &mut BTreeMap<String, Rect>,
     actions: &mut Vec<DockAction>,
-    render_pane: &mut impl FnMut(&mut Ui, PaneKind),
+    render_pane: &mut impl FnMut(&mut Ui, PaneKind, SyncGroup),
 ) {
     if rect.width() < 4.0 || rect.height() < 4.0 {
         return;
@@ -521,29 +858,28 @@ pub fn render_dock_node(
                 SplitAxis::Horizontal => {
                     let usable = (rect.width() - splitter_thickness).max(20.0);
                     let w_a = (usable * *ratio).round();
-                    let ra =
-                        Rect::from_min_max(rect.min, egui::pos2(rect.left() + w_a, rect.bottom()));
+                    let ra = Rect::from_min_max(rect.min, pos2(rect.left() + w_a, rect.bottom()));
                     let sp = Rect::from_min_max(
-                        egui::pos2(ra.right(), rect.top()),
-                        egui::pos2(ra.right() + splitter_thickness, rect.bottom()),
+                        pos2(ra.right(), rect.top()),
+                        pos2(ra.right() + splitter_thickness, rect.bottom()),
                     );
-                    let rb = Rect::from_min_max(egui::pos2(sp.right(), rect.top()), rect.max);
+                    let rb = Rect::from_min_max(pos2(sp.right(), rect.top()), rect.max);
                     (ra, sp, rb)
                 }
                 SplitAxis::Vertical => {
                     let usable = (rect.height() - splitter_thickness).max(20.0);
                     let h_a = (usable * *ratio).round();
-                    let ra =
-                        Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + h_a));
+                    let ra = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + h_a));
                     let sp = Rect::from_min_max(
-                        egui::pos2(rect.left(), ra.bottom()),
-                        egui::pos2(rect.right(), ra.bottom() + splitter_thickness),
+                        pos2(rect.left(), ra.bottom()),
+                        pos2(rect.right(), ra.bottom() + splitter_thickness),
                     );
-                    let rb = Rect::from_min_max(egui::pos2(rect.left(), sp.bottom()), rect.max);
+                    let rb = Rect::from_min_max(pos2(rect.left(), sp.bottom()), rect.max);
                     (ra, sp, rb)
                 }
             };
 
+            rects_out.insert(format!("dock:splitter:{path}"), splitter_rect);
             let resp = ui.allocate_rect(splitter_rect, Sense::drag());
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(match axis {
@@ -569,10 +905,37 @@ pub fn render_dock_node(
                 },
             );
 
-            render_dock_node(ui, rect_a, a, focused_leaf, actions, render_pane);
-            render_dock_node(ui, rect_b, b, focused_leaf, actions, render_pane);
+            let path_a = format!("{path}a");
+            let path_b = format!("{path}b");
+            render_dock_node(
+                ui,
+                rect_a,
+                a,
+                &path_a,
+                focused_leaf,
+                drag_tab,
+                rects_out,
+                actions,
+                render_pane,
+            );
+            render_dock_node(
+                ui,
+                rect_b,
+                b,
+                &path_b,
+                focused_leaf,
+                drag_tab,
+                rects_out,
+                actions,
+                render_pane,
+            );
         }
-        DockNode::Tabs { id, tabs, active } => {
+        DockNode::Tabs {
+            id,
+            tabs,
+            active,
+            sync_group,
+        } => {
             if tabs.is_empty() {
                 return;
             }
@@ -580,6 +943,7 @@ pub fn render_dock_node(
                 *active = 0;
             }
             let leaf_id = *id;
+            let leaf_group = *sync_group;
             let focused = focused_leaf == leaf_id;
             let border = if focused {
                 palette().accent
@@ -618,17 +982,34 @@ pub fn render_dock_node(
                                                 palette().soft
                                             },
                                         );
-                                        if ui.selectable_label(is_active, label).clicked() {
+                                        let resp = ui.add(
+                                            egui::Button::new(label)
+                                                .selected(is_active)
+                                                .frame(is_active)
+                                                .sense(Sense::click_and_drag()),
+                                        );
+                                        rects_out.insert(
+                                            format!("dock:tab:{}", pane.key()),
+                                            resp.rect,
+                                        );
+                                        if resp.drag_started() {
+                                            *drag_tab = Some((leaf_id, idx, pane));
+                                        }
+                                        if resp.clicked() {
                                             *active = idx;
                                             actions.push(DockAction::FocusLeaf(leaf_id));
                                         }
-                                        if tabs.len() > 1
-                                            && ui
+                                        if tabs.len() > 1 {
+                                            let close_resp = ui
                                                 .small_button("×")
-                                                .on_hover_text("Close tab")
-                                                .clicked()
-                                        {
-                                            actions.push(DockAction::CloseTab(leaf_id, idx));
+                                                .on_hover_text("Close tab");
+                                            rects_out.insert(
+                                                format!("dock:close:{}", pane.key()),
+                                                close_resp.rect,
+                                            );
+                                            if close_resp.clicked() {
+                                                actions.push(DockAction::CloseTab(leaf_id, idx));
+                                            }
                                         }
                                     }
                                     ui.with_layout(
@@ -644,27 +1025,53 @@ pub fn render_dock_node(
                                                     }
                                                 }
                                             });
-                                            if ui
+                                            let pop_resp = ui
+                                                .small_button("↗")
+                                                .on_hover_text("Pop out active tab into floating window");
+                                            rects_out.insert(
+                                                format!("dock:popout:{leaf_id}"),
+                                                pop_resp.rect,
+                                            );
+                                            if pop_resp.clicked() {
+                                                actions.push(DockAction::PopOut(leaf_id, *active));
+                                            }
+                                            let v_resp = ui
                                                 .small_button("—")
-                                                .on_hover_text("Split vertically")
-                                                .clicked()
-                                            {
+                                                .on_hover_text("Split vertically");
+                                            rects_out.insert(
+                                                format!("dock:split_v:{leaf_id}"),
+                                                v_resp.rect,
+                                            );
+                                            if v_resp.clicked() {
                                                 actions.push(DockAction::SplitLeaf(
                                                     leaf_id,
                                                     SplitAxis::Vertical,
                                                     PaneKind::Hex,
                                                 ));
                                             }
-                                            if ui
+                                            let h_resp = ui
                                                 .small_button("|")
-                                                .on_hover_text("Split horizontally")
-                                                .clicked()
-                                            {
+                                                .on_hover_text("Split horizontally");
+                                            rects_out.insert(
+                                                format!("dock:split_h:{leaf_id}"),
+                                                h_resp.rect,
+                                            );
+                                            if h_resp.clicked() {
                                                 actions.push(DockAction::SplitLeaf(
                                                     leaf_id,
                                                     SplitAxis::Horizontal,
                                                     PaneKind::Pseudocode,
                                                 ));
+                                            }
+                                            let sync_resp = ui
+                                                .small_button(format!("[{}]", leaf_group.short_label()))
+                                                .on_hover_text("Cycle independent pane Sync Group (A/B/C/Unlinked)");
+                                            rects_out.insert(
+                                                format!("dock:sync:{leaf_id}"),
+                                                sync_resp.rect,
+                                            );
+                                            if sync_resp.clicked() {
+                                                actions.push(DockAction::CycleSyncGroup(leaf_id));
                                             }
                                         },
                                     );
@@ -677,10 +1084,86 @@ pub fn render_dock_node(
                         );
                         let active_pane = tabs[*active];
                         let body_rect = ui.available_rect_before_wrap();
+                        rects_out.insert(format!("dock:body:{leaf_id}"), body_rect);
+                        let zone_rects = [
+                            (
+                                DropZone::Left,
+                                "left",
+                                Rect::from_min_max(
+                                    body_rect.min,
+                                    pos2(body_rect.left() + body_rect.width() * 0.25, body_rect.bottom()),
+                                ),
+                            ),
+                            (
+                                DropZone::Right,
+                                "right",
+                                Rect::from_min_max(
+                                    pos2(body_rect.right() - body_rect.width() * 0.25, body_rect.top()),
+                                    body_rect.max,
+                                ),
+                            ),
+                            (
+                                DropZone::Top,
+                                "top",
+                                Rect::from_min_max(
+                                    pos2(body_rect.left() + body_rect.width() * 0.25, body_rect.top()),
+                                    pos2(body_rect.right() - body_rect.width() * 0.25, body_rect.top() + body_rect.height() * 0.25),
+                                ),
+                            ),
+                            (
+                                DropZone::Bottom,
+                                "bottom",
+                                Rect::from_min_max(
+                                    pos2(body_rect.left() + body_rect.width() * 0.25, body_rect.bottom() - body_rect.height() * 0.25),
+                                    pos2(body_rect.right() - body_rect.width() * 0.25, body_rect.bottom()),
+                                ),
+                            ),
+                            (
+                                DropZone::Center,
+                                "center",
+                                Rect::from_min_max(
+                                    pos2(body_rect.left() + body_rect.width() * 0.25, body_rect.top() + body_rect.height() * 0.25),
+                                    pos2(body_rect.right() - body_rect.width() * 0.25, body_rect.bottom() - body_rect.height() * 0.25),
+                                ),
+                            ),
+                        ];
+                        for &(_, zname, zrect) in &zone_rects {
+                            rects_out.insert(
+                                format!("dock:leaf:{leaf_id}:zone:{zname}"),
+                                zrect,
+                            );
+                            rects_out.insert(
+                                format!("dock:pane:{}:zone:{zname}", active_pane.key()),
+                                zrect,
+                            );
+                        }
+
                         ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
                             ui.set_clip_rect(body_rect.intersect(rect));
-                            render_pane(ui, active_pane);
+                            render_pane(ui, active_pane, leaf_group);
                         });
+
+                        if let Some((from_leaf, from_tab, _drag_pane)) = *drag_tab
+                            && let Some(pointer_pos) = ui.input(|i| i.pointer.latest_pos())
+                            && let Some(&(zone, _, zrect)) =
+                                zone_rects.iter().find(|&&(_, _, zr)| zr.contains(pointer_pos))
+                        {
+                            ui.painter().rect(
+                                zrect,
+                                CornerRadius::same(4),
+                                palette().selected.linear_multiply(0.5),
+                                Stroke::new(2.0_f32, palette().accent),
+                                StrokeKind::Inside,
+                            );
+                            if ui.input(|i| i.pointer.any_released()) {
+                                actions.push(DockAction::DropTab {
+                                    from_leaf,
+                                    from_tab,
+                                    target_leaf: leaf_id,
+                                    zone,
+                                });
+                            }
+                        }
                     });
             });
         }
@@ -694,6 +1177,7 @@ mod tests {
     #[test]
     fn dock_presets_split_resize_and_json_roundtrip() {
         let mut dock = DockState::default();
+        assert!(dock.enabled);
         for preset in LayoutPreset::ALL {
             dock.apply_preset(preset);
             assert!(dock.enabled);
@@ -714,5 +1198,15 @@ mod tests {
         assert!(dock.add_tab(new_id, PaneKind::Strings));
         dock.close_tab(new_id, 1);
         assert!(!dock.contains_pane(PaneKind::Strings));
+
+        // Sync groups + tear-off floating panes + drag/drop reparenting
+        assert_eq!(dock.cycle_leaf_sync_group(first), Some(SyncGroup::GroupB));
+        let popped = dock.pop_out_tab(first, 0);
+        assert!(popped.is_some());
+        assert_eq!(dock.floating_panes.len(), 1);
+        if let Some(p) = popped {
+            dock.dock_floating_pane(p);
+            assert!(dock.floating_panes.is_empty());
+        }
     }
 }

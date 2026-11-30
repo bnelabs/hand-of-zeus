@@ -210,6 +210,9 @@ struct Zeus {
     decompile_job: Option<(u64, mpsc::Receiver<DecompileResult>)>,
     active_token: Option<tokens::ActiveTokenSelection>,
     last_token_rects: Vec<tokens::RenderedTokenRect>,
+    widget_rects: BTreeMap<String, egui::Rect>,
+    last_hover_tooltip: Option<String>,
+    palette_index: palette::PaletteIndex,
     original_bytes: ByteSource,
     live_patched_ranges: Vec<std::ops::Range<usize>>,
     patches: PatchLayer,
@@ -262,6 +265,9 @@ impl Zeus {
             decompile_job: None,
             active_token: None,
             last_token_rects: Vec::new(),
+            widget_rects: BTreeMap::new(),
+            last_hover_tooltip: None,
+            palette_index: palette::PaletteIndex::default(),
             original_bytes,
             live_patched_ranges: Vec::new(),
             patches: PatchLayer::new(),
@@ -397,6 +403,9 @@ impl Zeus {
         self.workstation.reset_document_caches();
         self.active_token = None;
         self.last_token_rects.clear();
+        self.widget_rects.clear();
+        self.last_hover_tooltip = None;
+        self.palette_index.doc_hash.clear();
         if let Some(path) = loaded_path.as_deref().filter(|p| project::is_zeusdb(p))
             && let Ok(db) = ZeusDb::open(path)
         {
@@ -414,6 +423,12 @@ impl Zeus {
                     self.workstation.collab_log = Some(log);
                 }
             }
+            if let Ok(Some(raw_disp)) = db.get_kv("display_overrides")
+                && let Ok(disp) =
+                    serde_json::from_str::<BTreeMap<u64, decompiler::DisplayOverrides>>(&raw_disp)
+            {
+                self.workstation.display_overrides = disp;
+            }
             if let Ok(Some(raw_cfg)) = db.get_kv("workstation_config")
                 && let Ok(cfg) = serde_json::from_str::<PersistedWorkstationConfig>(&raw_cfg)
             {
@@ -421,6 +436,7 @@ impl Zeus {
                 self.workstation.collab_peer_id = cfg.collab_peer_id;
                 self.workstation.sync_security = cfg.sync_security;
                 self.workstation.symbol_server_dirs = cfg.symbol_server_dirs;
+                self.workstation.symbol_server_urls = cfg.symbol_server_urls;
                 self.workstation.plugin_registry_dir = cfg.plugin_registry_dir;
                 self.workstation.plugin_trusted_keys_path = cfg.plugin_trusted_keys_path;
             }
@@ -975,11 +991,163 @@ impl Zeus {
             self.history.push(next);
             self.history_position += 1;
         }
+        let active_group = self.workstation.dock.focused_sync_group();
+        if active_group != dock::SyncGroup::Unlinked {
+            self.workstation
+                .dock
+                .group_locations
+                .insert(active_group, (address, hex_offset));
+        }
         self.address = address;
         self.hex_offset = hex_offset;
         self.scroll_code = true;
         self.scroll_graph = true;
         self.scroll_hex = true;
+    }
+
+    pub(crate) fn apply_const_format_at_token(
+        &mut self,
+        fn_addr: u64,
+        tok: &decompiler::Token,
+        fmt: decompiler::ConstFormat,
+    ) {
+        let Some(cval) = tok.const_value else {
+            return;
+        };
+        let line_addr = tok.address.unwrap_or(fn_addr);
+        let entry = self
+            .workstation
+            .display_overrides
+            .entry(fn_addr)
+            .or_default();
+        if matches!(fmt, decompiler::ConstFormat::Auto) {
+            entry.const_formats.remove(&(line_addr, cval));
+        } else {
+            entry.const_formats.insert((line_addr, cval), fmt);
+        }
+        self.dirty = true;
+        self.redecompile_function_now(fn_addr);
+    }
+
+    pub(crate) fn cycle_hex_dec_for_token(&mut self, fn_addr: u64, tok: &decompiler::Token) {
+        let Some(cval) = tok.const_value else {
+            return;
+        };
+        let line_addr = tok.address.unwrap_or(fn_addr);
+        let cur = self
+            .workstation
+            .display_overrides
+            .get(&fn_addr)
+            .and_then(|o| o.const_formats.get(&(line_addr, cval)));
+        let next = match cur {
+            Some(decompiler::ConstFormat::Hex) => decompiler::ConstFormat::Decimal,
+            Some(decompiler::ConstFormat::Decimal) => decompiler::ConstFormat::Hex,
+            _ => {
+                if tok.text.starts_with("0x") || tok.text.starts_with("0X") {
+                    decompiler::ConstFormat::Decimal
+                } else {
+                    decompiler::ConstFormat::Hex
+                }
+            }
+        };
+        self.apply_const_format_at_token(fn_addr, tok, next);
+    }
+
+    pub(crate) fn toggle_char_for_token(&mut self, fn_addr: u64, tok: &decompiler::Token) {
+        let Some(cval) = tok.const_value else {
+            return;
+        };
+        let line_addr = tok.address.unwrap_or(fn_addr);
+        let is_char = self
+            .workstation
+            .display_overrides
+            .get(&fn_addr)
+            .and_then(|o| o.const_formats.get(&(line_addr, cval)))
+            .is_some_and(|f| matches!(f, decompiler::ConstFormat::Char));
+        let next = if is_char {
+            decompiler::ConstFormat::Auto
+        } else {
+            decompiler::ConstFormat::Char
+        };
+        self.apply_const_format_at_token(fn_addr, tok, next);
+    }
+
+    pub(crate) fn apply_enum_const_for_token(&mut self, fn_addr: u64, tok: &decompiler::Token) {
+        let Some(cval) = tok.const_value else {
+            return;
+        };
+        let target = i128::from(cval);
+        let mut found: Option<(String, String)> = None;
+        for (type_name, ty) in &self.workstation.type_library.definitions {
+            if let zeus_types::TypeKind::Enum { variants, .. } = ty {
+                for (mname, val) in variants {
+                    if *val == target {
+                        found = Some((type_name.clone(), mname.clone()));
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if let Some((type_name, member)) = found {
+            self.apply_const_format_at_token(
+                fn_addr,
+                tok,
+                decompiler::ConstFormat::Enum { type_name, member },
+            );
+        } else {
+            self.notify(format!("No enum variant matching value {cval}"), true);
+        }
+    }
+
+    pub(crate) fn apply_struct_offset_for_token(&mut self, fn_addr: u64, tok: &decompiler::Token) {
+        let Some(cval) = tok.const_value else {
+            return;
+        };
+        let ptr_bytes = u64::from(self.document.analysis.layout.bits / 8).max(4);
+        let mut found: Option<(String, String)> = None;
+        for (type_name, ty) in &self.workstation.type_library.definitions {
+            if let zeus_types::TypeKind::Struct { .. } = ty
+                && let Ok(layout) =
+                    zeus_types::compute_layout(ty, &self.workstation.type_library, ptr_bytes)
+            {
+                for fl in &layout.fields {
+                    if fl.offset == cval {
+                        found = Some((type_name.clone(), fl.name.clone()));
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if let Some((type_name, field)) = found {
+            self.apply_const_format_at_token(
+                fn_addr,
+                tok,
+                decompiler::ConstFormat::StructOffset { type_name, field },
+            );
+        } else {
+            self.notify(format!("No struct field at offset 0x{cval:X}"), true);
+        }
+    }
+
+    pub(crate) fn toggle_hide_casts_for_current(&mut self) {
+        let Some(func) = self.document.analysis.function(self.address) else {
+            return;
+        };
+        let fn_addr = func.start;
+        let entry = self
+            .workstation
+            .display_overrides
+            .entry(fn_addr)
+            .or_default();
+        entry.hide_casts = !entry.hide_casts;
+        self.dirty = true;
+        self.redecompile_function_now(fn_addr);
     }
 
     pub(crate) fn redecompile_function_now(&mut self, address: u64) {
@@ -991,17 +1159,37 @@ impl Zeus {
         let use_ssa = self.workstation.use_ssa_decompiler;
         let types = &self.workstation.type_library;
         let overrides = self.workstation.local_vars.get(&address);
+        let opts = decompiler::DecompileOptions {
+            fold_arc: true,
+            display: self
+                .workstation
+                .display_overrides
+                .get(&address)
+                .cloned()
+                .unwrap_or_default(),
+        };
         let output = if use_ssa {
-            match decompiler::decompile_ssa_with_overrides(
+            match decompiler::decompile_ssa_with_options(
                 &self.document.analysis,
                 address,
                 Some(types),
                 overrides,
+                None,
+                None,
+                opts,
             ) {
                 Ok(res) => {
                     self.workstation
                         .decompile_vars
                         .insert(address, res.local_vars);
+                    self.workstation.il_stage_cache.insert(
+                        address,
+                        workstation::IlStageLines {
+                            zir: res.zir_lines,
+                            ssa: res.ssa_lines,
+                            hir: res.hir_lines,
+                        },
+                    );
                     Ok(res.pseudocode)
                 }
                 Err(_) => Err("SSA decompilation could not lift this function."),
@@ -1284,11 +1472,19 @@ impl Zeus {
                             return false;
                         }
                     }
+                    if let Ok(disp_json) =
+                        serde_json::to_string(&self.workstation.display_overrides)
+                        && let Err(err) = db.set_kv("display_overrides", Some(&disp_json))
+                    {
+                        self.notify(err, true);
+                        return false;
+                    }
                     let cfg = PersistedWorkstationConfig {
                         collab_server_url: self.workstation.collab_server_url.clone(),
                         collab_peer_id: self.workstation.collab_peer_id.clone(),
                         sync_security: self.workstation.sync_security.clone(),
                         symbol_server_dirs: self.workstation.symbol_server_dirs.clone(),
+                        symbol_server_urls: self.workstation.symbol_server_urls.clone(),
                         plugin_registry_dir: self.workstation.plugin_registry_dir.clone(),
                         plugin_trusted_keys_path: self.workstation.plugin_trusted_keys_path.clone(),
                     };
@@ -1431,14 +1627,67 @@ impl Zeus {
         }
         if let Some((address, pending_vars)) = &self.workstation.decompile_vars_job {
             match pending_vars.try_recv() {
-                Ok(vars) => {
+                Ok((vars, stages)) => {
                     self.workstation.decompile_vars.insert(*address, vars);
+                    self.workstation.il_stage_cache.insert(*address, stages);
                     self.workstation.decompile_vars_job = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.workstation.decompile_vars_job = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = self.workstation.sync_job.take() {
+            match rx.try_recv() {
+                Ok(workstation::SyncJobOutcome::Synced {
+                    log,
+                    pushed,
+                    pulled,
+                }) => {
+                    let proj = log.project();
+                    let mut applied = 0usize;
+                    for (addr, label) in &proj.symbols {
+                        self.annotations.entry(*addr).or_default().label = label.clone();
+                        applied += 1;
+                    }
+                    for (addr, note) in &proj.comments {
+                        self.annotations.entry(*addr).or_default().note = note.clone();
+                        applied += 1;
+                    }
+                    if applied > 0 {
+                        self.dirty = true;
+                    }
+                    self.workstation.diff_view.conflict_cards =
+                        diff_view::build_conflict_cards(&log);
+                    let total_ops = log.ops.len();
+                    let conflict_cnt = proj.conflicts.len();
+                    self.workstation.collab_log = Some(log);
+                    self.workstation.collab_status = Some(format!(
+                        "Pushed {pushed}, pulled {pulled} (total ops={total_ops}, conflicts={conflict_cnt})."
+                    ));
+                }
+                Ok(workstation::SyncJobOutcome::Presence(peers)) => {
+                    self.workstation.collab_peers = peers;
+                }
+                Ok(workstation::SyncJobOutcome::Error(err)) => {
+                    self.workstation.collab_status = Some(err);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.workstation.sync_job = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.workstation.symbol_scan_job.take() {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    let _ = self.apply_symbol_fetch_outcome(outcome);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.workstation.symbol_scan_job = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
             }
         }
     }
@@ -1459,16 +1708,35 @@ impl Zeus {
         let use_ssa = self.workstation.use_ssa_decompiler;
         let types = self.workstation.type_library.clone();
         let overrides = self.workstation.local_vars.get(&address).cloned();
+        let display = self
+            .workstation
+            .display_overrides
+            .get(&address)
+            .cloned()
+            .unwrap_or_default();
         std::thread::spawn(move || {
             let output = if use_ssa {
-                match decompiler::decompile_ssa_with_overrides(
+                match decompiler::decompile_ssa_with_options(
                     &doc.analysis,
                     address,
                     Some(&types),
                     overrides.as_ref(),
+                    None,
+                    None,
+                    decompiler::DecompileOptions {
+                        fold_arc: true,
+                        display,
+                    },
                 ) {
                     Ok(res) => {
-                        let _ = vtx.send(res.local_vars);
+                        let _ = vtx.send((
+                            res.local_vars,
+                            workstation::IlStageLines {
+                                zir: res.zir_lines,
+                                ssa: res.ssa_lines,
+                                hir: res.hir_lines,
+                            },
+                        ));
                         Ok(res.pseudocode)
                     }
                     Err(_) => Err("SSA decompilation could not lift this function."),
@@ -1747,6 +2015,56 @@ impl Zeus {
                 let name = func.name.clone();
                 self.open_prototype_editor(name);
             }
+        } else if in_pseudo && plain(Key::Backslash) {
+            self.toggle_hide_casts_for_current();
+        } else if in_pseudo && (plain(Key::H) || plain(Key::R) || plain(Key::M) || plain(Key::T)) {
+            let fn_addr = self
+                .document
+                .analysis
+                .function(self.address)
+                .map_or(self.address, |f| f.start);
+            let tok_opt = self
+                .active_token
+                .as_ref()
+                .filter(|sel| sel.const_value.is_some())
+                .map(|sel| decompiler::Token {
+                    kind: sel.kind.unwrap_or(decompiler::TokenKind::Const),
+                    text: sel.text.clone(),
+                    byte_range: (0, sel.text.len()),
+                    address: sel.address,
+                    symbol_id: sel.symbol_id.clone(),
+                    var_id: sel.var_id.clone(),
+                    type_name: sel.type_name.clone(),
+                    expr_id: sel.expr_id,
+                    statement_id: sel.statement_id,
+                    inferred_type: sel.inferred_type.clone(),
+                    location: sel.location.clone(),
+                    const_value: sel.const_value,
+                })
+                .or_else(|| {
+                    self.decompile_result
+                        .get(&fn_addr)
+                        .and_then(|r| r.as_ref().ok())
+                        .and_then(|code| {
+                            code.lines
+                                .iter()
+                                .filter(|l| l.address == self.address)
+                                .flat_map(|l| l.tokens.iter())
+                                .find(|t| t.const_value.is_some())
+                                .cloned()
+                        })
+                });
+            if let Some(tok) = tok_opt {
+                if plain(Key::H) {
+                    self.cycle_hex_dec_for_token(fn_addr, &tok);
+                } else if plain(Key::R) {
+                    self.toggle_char_for_token(fn_addr, &tok);
+                } else if plain(Key::M) {
+                    self.apply_enum_const_for_token(fn_addr, &tok);
+                } else if plain(Key::T) {
+                    self.apply_struct_offset_for_token(fn_addr, &tok);
+                }
+            }
         } else if in_pseudo && plain(Key::L) {
             if let Some(func) = self.document.analysis.function(self.address) {
                 let start = func.start;
@@ -1925,6 +2243,7 @@ impl Zeus {
     }
 
     fn draw_desktop(&mut self, ctx: &Context) {
+        self.widget_rects.clear();
         let document = Arc::clone(&self.document);
         self.command_bar(ctx, &document);
         self.navigation_band(ctx, &document);
@@ -1965,15 +2284,27 @@ impl Zeus {
                     let rect = ui.available_rect_before_wrap();
                     let mut root = self.workstation.dock.root.clone();
                     let focused_leaf = self.workstation.dock.focused_leaf;
+                    let mut drag_tab = self.workstation.dock.drag_tab;
+                    let mut dock_rects = BTreeMap::new();
                     let mut actions = Vec::new();
                     dock::render_dock_node(
                         ui,
                         rect,
                         &mut root,
+                        "r",
                         focused_leaf,
+                        &mut drag_tab,
+                        &mut dock_rects,
                         &mut actions,
-                        &mut |ui, pane| self.render_dock_pane(ui, ctx, &document, pane),
+                        &mut |ui, pane, group| {
+                            self.render_dock_pane(ui, ctx, &document, pane, group)
+                        },
                     );
+                    self.widget_rects.extend(dock_rects);
+                    if ui.input(|i| i.pointer.any_released()) {
+                        drag_tab = None;
+                    }
+                    self.workstation.dock.drag_tab = drag_tab;
                     self.workstation.dock.root = root;
                     for act in actions {
                         match act {
@@ -1991,6 +2322,44 @@ impl Zeus {
                             }
                             dock::DockAction::FocusLeaf(leaf_id) => {
                                 self.workstation.dock.focused_leaf = leaf_id;
+                            }
+                            dock::DockAction::CycleSyncGroup(leaf_id) => {
+                                if let Some(new_grp) =
+                                    self.workstation.dock.cycle_leaf_sync_group(leaf_id)
+                                {
+                                    self.workstation
+                                        .dock
+                                        .group_locations
+                                        .entry(new_grp)
+                                        .or_insert((self.address, self.hex_offset));
+                                    self.dirty = true;
+                                }
+                            }
+                            dock::DockAction::PopOut(leaf_id, tab_idx) => {
+                                if self
+                                    .workstation
+                                    .dock
+                                    .pop_out_tab(leaf_id, tab_idx)
+                                    .is_some()
+                                {
+                                    self.dirty = true;
+                                }
+                            }
+                            dock::DockAction::DropTab {
+                                from_leaf,
+                                from_tab,
+                                target_leaf,
+                                zone,
+                            } => {
+                                if self.workstation.dock.move_or_split_tab(
+                                    from_leaf,
+                                    from_tab,
+                                    target_leaf,
+                                    zone,
+                                ) {
+                                    self.dirty = true;
+                                }
+                                self.workstation.dock.drag_tab = None;
                             }
                         }
                     }
@@ -2017,6 +2386,30 @@ impl Zeus {
                     self.workspace(ui, &document);
                 }
             });
+
+        // Tear-off floating docked panes
+        let floating = self.workstation.dock.floating_panes.clone();
+        for pane in floating {
+            let mut open = true;
+            let mut re_dock = false;
+            egui::Window::new(format!("Floating: {}", pane.label()))
+                .open(&mut open)
+                .default_width(520.0)
+                .default_height(380.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Dock back").clicked() {
+                            re_dock = true;
+                        }
+                    });
+                    ui.separator();
+                    self.render_dock_pane(ui, ctx, &document, pane, dock::SyncGroup::GroupA);
+                });
+            if re_dock || !open {
+                self.workstation.dock.dock_floating_pane(pane);
+                self.dirty = true;
+            }
+        }
 
         self.raw_window(ctx);
         self.firmware_mapping_window(ctx);
@@ -2045,7 +2438,16 @@ impl Zeus {
         ctx: &Context,
         document: &Document,
         pane: dock::PaneKind,
+        group: dock::SyncGroup,
     ) {
+        let saved = (self.address, self.hex_offset);
+        let group_loc = (group != dock::SyncGroup::GroupA)
+            .then(|| self.workstation.dock.group_locations.get(&group).copied())
+            .flatten();
+        if let Some((ga, ghex)) = group_loc {
+            self.address = ga;
+            self.hex_offset = ghex;
+        }
         let analysis = &document.analysis;
         match pane {
             dock::PaneKind::Disassembly => self.disassembly(ui, analysis),
@@ -2075,6 +2477,21 @@ impl Zeus {
             }
             dock::PaneKind::CollabPlugins => self.draw_m16_panel_contents(ui),
         }
+        if let Some((ga, ghex)) = group_loc {
+            if self.address != ga || self.hex_offset != ghex {
+                self.workstation
+                    .dock
+                    .group_locations
+                    .insert(group, (self.address, self.hex_offset));
+            }
+            self.address = saved.0;
+            self.hex_offset = saved.1;
+        } else if group == dock::SyncGroup::GroupA {
+            self.workstation
+                .dock
+                .group_locations
+                .insert(dock::SyncGroup::GroupA, (self.address, self.hex_offset));
+        }
     }
 }
 
@@ -2088,6 +2505,8 @@ struct PersistedWorkstationConfig {
     sync_security: zeus_core::collab::SyncSecurityConfig,
     #[serde(default)]
     symbol_server_dirs: Vec<String>,
+    #[serde(default)]
+    symbol_server_urls: Vec<String>,
     #[serde(default)]
     plugin_registry_dir: String,
     #[serde(default)]

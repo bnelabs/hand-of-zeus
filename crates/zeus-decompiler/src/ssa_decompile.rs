@@ -47,14 +47,18 @@ pub struct LocalVarInfo {
     pub c_type: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecompileOptions {
     pub fold_arc: bool,
+    pub display: crate::tokens::DisplayOverrides,
 }
 
 impl Default for DecompileOptions {
     fn default() -> Self {
-        Self { fold_arc: true }
+        Self {
+            fold_arc: true,
+            display: crate::tokens::DisplayOverrides::default(),
+        }
     }
 }
 
@@ -78,6 +82,124 @@ pub struct SsaDecompileResult {
     pub arc_folded_calls: usize,
     pub resolved_witness_calls: usize,
     pub swift_async_links: Vec<SwiftAsyncLink>,
+    pub zir_lines: Vec<(u64, String)>,
+    pub ssa_lines: Vec<(u64, String)>,
+    pub hir_lines: Vec<(u64, String)>,
+}
+
+const MAX_STAGE_IL_LINES: usize = 4096;
+
+fn format_zir_stage_lines(func: &ZirFunction) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for block in &func.blocks {
+        if out.len() >= MAX_STAGE_IL_LINES {
+            break;
+        }
+        out.push((
+            block.start_address,
+            format!(
+                "bb_{} @ 0x{:X}:  // preds={:?} succs={:?}",
+                block.id, block.start_address, block.predecessors, block.successors
+            ),
+        ));
+        for insn in &block.insns {
+            if out.len() >= MAX_STAGE_IL_LINES {
+                out.push((block.start_address, "  /* ... truncated ... */".into()));
+                return out;
+            }
+            let out_part = insn
+                .output
+                .as_ref()
+                .map_or_else(String::new, |v| format!("{v} = "));
+            let inputs = insn
+                .inputs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let note = insn
+                .note
+                .as_deref()
+                .map_or_else(String::new, |n| format!("  // {n}"));
+            out.push((
+                insn.address,
+                format!("  {out_part}{:?}({inputs}){note}", insn.op),
+            ));
+        }
+    }
+    out
+}
+
+fn format_hir_stage_lines(hir: &HirFunction) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for (stmt_id, parent_id, alt) in hir.walk() {
+        if out.len() >= MAX_STAGE_IL_LINES {
+            out.push((hir.address, "  /* ... truncated ... */".into()));
+            break;
+        }
+        let stmt = &hir.statements[stmt_id];
+        let indent = "  ".repeat(stmt.indent);
+        let parent_tag = parent_id.map_or_else(String::new, |p| {
+            format!(" ^{p}{}", if alt { ":else" } else { "" })
+        });
+        let summary = match &stmt.kind {
+            StatementKind::Declaration { c_type, name, .. } => {
+                format!("decl {c_type} {name}")
+            }
+            StatementKind::Instruction { instruction } => {
+                let res = instruction
+                    .result
+                    .map_or_else(String::new, |id| format!("expr#{id} = "));
+                let ops = instruction
+                    .operands
+                    .iter()
+                    .map(|id| format!("expr#{id}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{res}{:?}({ops})  // {}", instruction.op, instruction.text)
+            }
+            StatementKind::Label { block } => format!("label bb_{}", block + 1),
+            StatementKind::Jump { jump } => format!("jump {jump:?}"),
+            StatementKind::ConditionalJump { test, jump } => {
+                format!("br (expr#{}: {}) -> {jump:?}", test.expression, test.text)
+            }
+            StatementKind::Region {
+                header,
+                end_address,
+                ..
+            } => {
+                let tag = match header {
+                    Region::If { test } => format!("if (expr#{}: {})", test.expression, test.text),
+                    Region::While { test } => {
+                        format!("while (expr#{}: {})", test.expression, test.text)
+                    }
+                    Region::For { init, test, step } => {
+                        format!(
+                            "for ({init}; expr#{}: {}; {step})",
+                            test.expression, test.text
+                        )
+                    }
+                    Region::DoWhile => "do-while".into(),
+                    Region::Switch { selector, text, .. } => {
+                        format!("switch (expr#{selector}: {text})")
+                    }
+                    Region::Case {
+                        values, is_default, ..
+                    } => {
+                        format!("case {:?} default={is_default}", values)
+                    }
+                    other => format!("{other:?}"),
+                };
+                format!("region {tag} .. 0x{end_address:X}")
+            }
+            other => format!("{other:?}"),
+        };
+        out.push((
+            stmt.address,
+            format!("{indent}[s#{stmt_id}{parent_tag}] {summary}"),
+        ));
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -303,6 +425,7 @@ pub fn decompile_ssa_with_options(
         optimize(body);
     }
     let before = lifted.instruction_count();
+    let zir_lines = format_zir_stage_lines(&lifted);
     let mut trial = false;
     let MiddleIr {
         values: mut zir,
@@ -437,6 +560,7 @@ pub fn decompile_ssa_with_options(
         })
         .collect();
     let native_block_count = zir.blocks.len();
+    let ssa_lines = format_zir_stage_lines(&zir);
     eliminate_phis(&mut zir);
     let after = zir.instruction_count();
     let dom = DomTree::compute(&zir);
@@ -693,7 +817,7 @@ pub fn decompile_ssa_with_options(
     hir.parameter_order = parameter_order;
     hir.return_evidence = return_evidence;
     hir.aggregate_layouts = inferred_types.aggregates;
-    let mut lines = hir.render();
+    let raw_lines = hir.render();
 
     // Keep only local variables actually referenced in the post-cleanup output
     let split_stack_bases: BTreeSet<String> = raw_local_vars
@@ -707,11 +831,10 @@ pub fn decompile_ssa_with_options(
         .collect();
     let mut active_locals = Vec::new();
     let mut declarations = Vec::new();
-    let mut declaration_lines = Vec::new();
     let mut seen_decl = BTreeSet::new();
     let func_start_addr = function.start;
     for info in raw_local_vars {
-        let appeared = lines
+        let appeared = raw_lines
             .iter()
             .any(|l| line_uses_ident(&l.text, &info.display_name));
         if appeared {
@@ -721,13 +844,6 @@ pub fn decompile_ssa_with_options(
                 && (!info.key.starts_with("local_") || is_split_web)
             {
                 let text = format_c_decl(&info.c_type, &info.display_name);
-                declaration_lines.push(crate::Line {
-                    address: func_start_addr,
-                    indent: 1,
-                    kind: LineKind::Statement,
-                    text: text.clone(),
-                    tokens: Vec::new(),
-                });
                 declarations.push(hir.statements.len());
                 hir.statements.push(crate::hir::HirStatement {
                     address: func_start_addr,
@@ -745,8 +861,6 @@ pub fn decompile_ssa_with_options(
     if !declarations.is_empty() {
         declarations.append(&mut hir.body);
         hir.body = declarations;
-        declaration_lines.append(&mut lines);
-        lines = declaration_lines;
     }
     let mut tok_ctx = crate::tokens::TokenizeContext::for_ssa(
         Some(analysis),
@@ -755,11 +869,20 @@ pub fn decompile_ssa_with_options(
         &active_locals,
     );
     for (orig_key, disp_name, c_type) in param_var_overrides {
-        tok_ctx.var_ids.insert(disp_name, (orig_key, c_type));
+        let existing_loc = tok_ctx
+            .var_locations
+            .get(&disp_name)
+            .cloned()
+            .or_else(|| tok_ctx.var_locations.get(&orig_key).cloned());
+        tok_ctx
+            .var_ids
+            .insert(disp_name.clone(), (orig_key, c_type));
+        if let Some(loc) = existing_loc {
+            tok_ctx.var_locations.entry(disp_name).or_insert(loc);
+        }
     }
-    for line in &mut lines {
-        line.tokens = crate::tokens::tokenize_line(&line.text, line.address, line.kind, &tok_ctx);
-    }
+    let lines = hir.render_with_provenance(&tok_ctx, &options.display);
+    let hir_lines = format_hir_stage_lines(&hir);
     let review = lines
         .iter()
         .filter(|line| line.kind == LineKind::Review)
@@ -802,6 +925,9 @@ pub fn decompile_ssa_with_options(
         arc_folded_calls,
         resolved_witness_calls,
         swift_async_links,
+        zir_lines,
+        ssa_lines,
+        hir_lines,
     })
 }
 
@@ -819,6 +945,7 @@ pub fn decompile_zir_function(
     let library = types.unwrap_or(&default_types);
 
     let before = zir_in.instruction_count();
+    let zir_lines = format_zir_stage_lines(zir_in);
     let mut zir = zir_in.clone();
     let memory = MemorySsa::build(&zir);
     if !zir.is_ssa {
@@ -852,6 +979,7 @@ pub fn decompile_zir_function(
     };
 
     let native_block_count = zir.blocks.len();
+    let ssa_lines = format_zir_stage_lines(&zir);
     eliminate_phis(&mut zir);
     let after = zir.instruction_count();
     let dom = DomTree::compute(&zir);
@@ -953,26 +1081,18 @@ pub fn decompile_zir_function(
     hir.parameter_order = parameter_order;
     hir.return_evidence = return_evidence;
     hir.aggregate_layouts = inferred_types.aggregates;
-    let mut lines = hir.render();
+    let raw_lines = hir.render();
 
     let mut active_locals = Vec::new();
     let mut declarations = Vec::new();
-    let mut declaration_lines = Vec::new();
     let mut seen_decl = BTreeSet::new();
     for info in raw_local_vars {
-        let appeared = lines
+        let appeared = raw_lines
             .iter()
             .any(|l| line_uses_ident(&l.text, &info.display_name));
         if appeared {
             if seen_decl.insert(info.display_name.clone()) && !info.key.starts_with("local_") {
                 let text = format_c_decl(&info.c_type, &info.display_name);
-                declaration_lines.push(crate::Line {
-                    address: fn_addr,
-                    indent: 1,
-                    kind: LineKind::Statement,
-                    text: text.clone(),
-                    tokens: Vec::new(),
-                });
                 declarations.push(hir.statements.len());
                 hir.statements.push(crate::hir::HirStatement {
                     address: fn_addr,
@@ -990,8 +1110,6 @@ pub fn decompile_zir_function(
     if !declarations.is_empty() {
         declarations.append(&mut hir.body);
         hir.body = declarations;
-        declaration_lines.append(&mut lines);
-        lines = declaration_lines;
     }
     let tok_ctx = crate::tokens::TokenizeContext::for_ssa(
         Some(analysis),
@@ -999,9 +1117,8 @@ pub fn decompile_zir_function(
         &hir,
         &active_locals,
     );
-    for line in &mut lines {
-        line.tokens = crate::tokens::tokenize_line(&line.text, line.address, line.kind, &tok_ctx);
-    }
+    let lines = hir.render_with_provenance(&tok_ctx, &crate::tokens::DisplayOverrides::default());
+    let hir_lines = format_hir_stage_lines(&hir);
     let review = lines
         .iter()
         .filter(|line| line.kind == LineKind::Review)
@@ -1032,6 +1149,9 @@ pub fn decompile_zir_function(
         arc_folded_calls,
         resolved_witness_calls,
         swift_async_links: Vec::new(),
+        zir_lines,
+        ssa_lines,
+        hir_lines,
     })
 }
 
@@ -1640,7 +1760,49 @@ fn build_var_coalesce_map(
         }
     }
 
-    // Coalesce non-interfering SSA versions of the same base register into clean `vN` slots
+    // Propagate 64-bit widths through Phi/Copy nodes when any non-constant incoming edge is 64-bit.
+    loop {
+        let mut changed = false;
+        for &bid in &rpo {
+            for insn in &zir.blocks[bid].insns {
+                if !matches!(insn.op, Op::Phi | Op::Copy) {
+                    continue;
+                }
+                let Some(out) = &insn.output else {
+                    continue;
+                };
+                if out.space != Space::Register || out.version == 0 {
+                    continue;
+                }
+                let out_key = (out.space, out.offset, out.version);
+                let Some(&cur_bits) = key_bits.get(&out_key) else {
+                    continue;
+                };
+                if cur_bits >= 64 {
+                    continue;
+                }
+                let max_in = insn
+                    .inputs
+                    .iter()
+                    .filter(|inp| inp.space != Space::Constant && inp.version > 0)
+                    .map(|inp| {
+                        key_bits
+                            .get(&(inp.space, inp.offset, inp.version))
+                            .copied()
+                            .unwrap_or(inp.size * 8)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if max_in > cur_bits {
+                    key_bits.insert(out_key, max_in);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let mut base_groups: BTreeMap<(Space, u64), Vec<Vec<SsaKey>>> = BTreeMap::new();
     let mut canonical_key: BTreeMap<SsaKey, String> = BTreeMap::new();
     let mut canon_type: BTreeMap<String, String> = BTreeMap::new();
@@ -1980,22 +2142,53 @@ fn zero_extended_word_writes(zir: &ZirFunction) -> BTreeSet<SsaKey> {
         Architecture::X86_64 => zeus_arch::x86::operand_width(reg) == Some(64),
         _ => false,
     };
-    let mut widths = BTreeMap::<_, u16>::new();
-    for output in zir
-        .blocks
-        .iter()
-        .flat_map(|block| &block.insns)
-        .filter_map(|insn| insn.output.as_ref())
-        .filter(|out| {
-            out.space == Space::Register
-                && out.version > 0
-                && out.name.as_deref().is_some_and(is_gpr)
-        })
-    {
-        let width = widths
-            .entry((output.space, output.offset, output.version))
-            .or_default();
-        *width = (*width).max(output.size);
+    let mut widths = BTreeMap::<SsaKey, u16>::new();
+    for insn in zir.blocks.iter().flat_map(|block| &block.insns) {
+        if let Some(output) = &insn.output
+            && output.space == Space::Register
+            && output.version > 0
+            && output.name.as_deref().is_some_and(is_gpr)
+        {
+            let key = (output.space, output.offset, output.version);
+            let width = widths.entry(key).or_default();
+            *width = (*width).max(output.size);
+        }
+    }
+    // Promote SSA Phi/Copy destinations to 64-bit when any incoming non-constant arm is 64-bit
+    // (prevents spurious `(uint32_t)` truncation inside 64-bit loops seeded with e.g. `mov w0, #1`).
+    loop {
+        let mut changed = false;
+        for insn in zir.blocks.iter().flat_map(|block| &block.insns) {
+            if !matches!(insn.op, Op::Phi | Op::Copy) {
+                continue;
+            }
+            let Some(output) = &insn.output else {
+                continue;
+            };
+            if output.space != Space::Register || output.version == 0 {
+                continue;
+            }
+            let out_key = (output.space, output.offset, output.version);
+            if widths.get(&out_key).copied().unwrap_or(0) >= 8 {
+                continue;
+            }
+            let any_wide_arm = insn.inputs.iter().any(|inp| {
+                inp.space != Space::Constant
+                    && inp.version > 0
+                    && widths
+                        .get(&(inp.space, inp.offset, inp.version))
+                        .copied()
+                        .unwrap_or(inp.size)
+                        >= 8
+            });
+            if any_wide_arm {
+                widths.insert(out_key, 8);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
     }
     widths
         .into_iter()
@@ -4904,6 +5097,24 @@ fn normalize_cmp(lhs: &str, op: &str, rhs: &str, signed: bool, width: u16) -> St
         (lhs, op, rhs)
     };
     let r_fmt = format_cmp_const(r, signed, width);
+    if !signed
+        && matches!(op_out, "<" | "<=" | ">" | ">=")
+        && !is_numeric_lit(l)
+        && !l.starts_with("(uint")
+    {
+        let bits = match width {
+            1 => 8,
+            2 => 16,
+            4 => 32,
+            _ => 64,
+        };
+        let r_cast = if is_numeric_lit(r_fmt.trim()) || r_fmt.starts_with("(uint") {
+            r_fmt.to_owned()
+        } else {
+            format!("(uint{bits}_t)({r_fmt})")
+        };
+        return format!("(uint{bits}_t)({l}) {op_out} {r_cast}");
+    }
     format!("{l} {op_out} {r_fmt}")
 }
 
@@ -5514,5 +5725,123 @@ mod tests {
                 assert_ne!(w[0].trim(), w[1].trim(), "duplicate goto:\n{rendered}");
             }
         }
+    }
+
+    #[test]
+    fn arm64_phi_width_promotion_and_unsigned_loop_comparison() {
+        // Simulates an ARM64 64-bit loop accumulator whose pre-loop seed is a 32-bit `mov w0, #1`
+        // and whose exit test is `cmp x8, #1; b.hi` (Op::ULt inverted / Op::ULe).
+        let rv = |name: &str, off: u64, sz: u16, ver: u32| {
+            let mut v = VarNode::reg(name, sz);
+            v.offset = off;
+            v.version = ver;
+            v
+        };
+        let w0_seed = rv("x0", 0, 4, 1);
+        let x0_phi = rv("x0", 0, 4, 2);
+        let x0_next = rv("x0", 0, 8, 3);
+        let x9 = rv("x9", 72, 8, 1);
+        let x8 = rv("x8", 64, 8, 1);
+        let t_cond = VarNode::temp(1, 1);
+
+        let zir = ZirFunction {
+            name: "phi64_ule".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: true,
+            blocks: vec![
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x1000,
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1000,
+                            op: Op::Copy,
+                            output: Some(w0_seed.clone()),
+                            inputs: vec![VarNode::constant(1, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1004,
+                            op: Op::Branch,
+                            output: None,
+                            inputs: vec![VarNode::constant(0x1010, 8)],
+                            note: None,
+                        },
+                    ],
+                    predecessors: vec![],
+                    successors: vec![1],
+                },
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x1010,
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1010,
+                            op: Op::Phi,
+                            output: Some(x0_phi.clone()),
+                            inputs: vec![w0_seed.clone(), x0_next.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1014,
+                            op: Op::Add,
+                            output: Some(x0_next.clone()),
+                            inputs: vec![x0_phi.clone(), x9.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1018,
+                            op: Op::ULe,
+                            output: Some(t_cond.clone()),
+                            inputs: vec![x8.clone(), VarNode::constant(1, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x101c,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![t_cond, VarNode::constant(0x1030, 8)],
+                            note: None,
+                        },
+                    ],
+                    predecessors: vec![0, 1],
+                    successors: vec![2, 1],
+                },
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x1030,
+                    insns: vec![ZirInsn {
+                        address: 0x1030,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![x0_next],
+                        note: None,
+                    }],
+                    predecessors: vec![1],
+                    successors: vec![],
+                },
+            ],
+        };
+        let empty = Analysis::analyze(
+            Arc::from(&[0xc0, 0x03, 0x5f, 0xd6][..]),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Arm64,
+                base: 0x1000,
+                endian: None,
+            }),
+        )
+        .unwrap();
+        let res = decompile_zir_function(&empty, &zir, None).unwrap();
+        let rendered = res.pseudocode.text("phi64_ule");
+        assert!(
+            !rendered.contains("(uint32_t)"),
+            "64-bit Phi must not be truncated to (uint32_t):\n{rendered}"
+        );
+        assert!(
+            rendered.contains("(uint64_t)("),
+            "Op::ULe must preserve unsigned comparison cast:\n{rendered}"
+        );
     }
 }

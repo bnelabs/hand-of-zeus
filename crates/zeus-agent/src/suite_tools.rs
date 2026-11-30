@@ -558,11 +558,11 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
 
         for cls in &img_analysis.metadata.objc_classes {
             if !cls.ivars.is_empty() && !staged.definitions.contains_key(&cls.name) {
-                let mut fields = vec![Field {
-                    name: "isa".into(),
-                    ty: TypeKind::Pointer(Box::new(TypeKind::Void)),
-                    offset: Some(0),
-                }];
+                let mut fields = vec![Field::new(
+                    "isa",
+                    TypeKind::Pointer(Box::new(TypeKind::Void)),
+                    Some(0),
+                )];
                 let mut sorted_ivars: Vec<_> = cls
                     .ivars
                     .iter()
@@ -581,11 +581,7 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
                             bits,
                             signed: false,
                         });
-                    fields.push(Field {
-                        name: iv.name.clone(),
-                        ty,
-                        offset: Some(off),
-                    });
+                    fields.push(Field::new(iv.name.clone(), ty, Some(off)));
                 }
                 staged.definitions.insert(
                     cls.name.clone(),
@@ -673,31 +669,11 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
                 "BlockByref".into(),
                 TypeKind::Struct {
                     fields: vec![
-                        Field {
-                            name: "isa".into(),
-                            ty: ptr_void(),
-                            offset: Some(0),
-                        },
-                        Field {
-                            name: "forwarding".into(),
-                            ty: ptr_void(),
-                            offset: Some(8),
-                        },
-                        Field {
-                            name: "flags".into(),
-                            ty: uint32.clone(),
-                            offset: Some(16),
-                        },
-                        Field {
-                            name: "size".into(),
-                            ty: uint32,
-                            offset: Some(20),
-                        },
-                        Field {
-                            name: "value".into(),
-                            ty: int64,
-                            offset: Some(24),
-                        },
+                        Field::new("isa", ptr_void(), Some(0)),
+                        Field::new("forwarding", ptr_void(), Some(8)),
+                        Field::new("flags", uint32.clone(), Some(16)),
+                        Field::new("size", uint32, Some(20)),
+                        Field::new("value", int64, Some(24)),
                     ],
                     packed: true,
                 },
@@ -709,24 +685,16 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
                 "SwiftAsyncContext".into(),
                 TypeKind::Struct {
                     fields: vec![
-                        Field {
-                            name: "parent".into(),
-                            ty: ptr_void(),
-                            offset: Some(0),
-                        },
-                        Field {
-                            name: "resume_fn".into(),
-                            ty: ptr_void(),
-                            offset: Some(8),
-                        },
-                        Field {
-                            name: "flags".into(),
-                            ty: TypeKind::Int {
+                        Field::new("parent", ptr_void(), Some(0)),
+                        Field::new("resume_fn", ptr_void(), Some(8)),
+                        Field::new(
+                            "flags",
+                            TypeKind::Int {
                                 bits: 64,
                                 signed: false,
                             },
-                            offset: Some(16),
-                        },
+                            Some(16),
+                        ),
                     ],
                     packed: true,
                 },
@@ -742,31 +710,11 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
                 "SwiftExistentialContainer".into(),
                 TypeKind::Struct {
                     fields: vec![
-                        Field {
-                            name: "buf0".into(),
-                            ty: u64_ty.clone(),
-                            offset: Some(0),
-                        },
-                        Field {
-                            name: "buf1".into(),
-                            ty: u64_ty.clone(),
-                            offset: Some(8),
-                        },
-                        Field {
-                            name: "buf2".into(),
-                            ty: u64_ty,
-                            offset: Some(16),
-                        },
-                        Field {
-                            name: "metadata".into(),
-                            ty: ptr_void(),
-                            offset: Some(24),
-                        },
-                        Field {
-                            name: "witness_table".into(),
-                            ty: ptr_void(),
-                            offset: Some(32),
-                        },
+                        Field::new("buf0", u64_ty.clone(), Some(0)),
+                        Field::new("buf1", u64_ty.clone(), Some(8)),
+                        Field::new("buf2", u64_ty, Some(16)),
+                        Field::new("metadata", ptr_void(), Some(24)),
+                        Field::new("witness_table", ptr_void(), Some(32)),
                     ],
                     packed: true,
                 },
@@ -783,38 +731,18 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
                     signed: false,
                 };
                 let mut fields = vec![
-                    Field {
-                        name: "isa".into(),
-                        ty: ptr_void(),
-                        offset: Some(0),
-                    },
-                    Field {
-                        name: "flags".into(),
-                        ty: uint32.clone(),
-                        offset: Some(8),
-                    },
-                    Field {
-                        name: "reserved".into(),
-                        ty: uint32,
-                        offset: Some(12),
-                    },
-                    Field {
-                        name: "invoke".into(),
-                        ty: ptr_void(),
-                        offset: Some(16),
-                    },
-                    Field {
-                        name: "descriptor".into(),
-                        ty: ptr_void(),
-                        offset: Some(24),
-                    },
+                    Field::new("isa", ptr_void(), Some(0)),
+                    Field::new("flags", uint32.clone(), Some(8)),
+                    Field::new("reserved", uint32, Some(12)),
+                    Field::new("invoke", ptr_void(), Some(16)),
+                    Field::new("descriptor", ptr_void(), Some(24)),
                 ];
                 for cap in &blk.captures {
-                    fields.push(Field {
-                        name: cap.name.clone(),
-                        ty: c_type_str_to_type_kind(&cap.c_type, bits),
-                        offset: Some(cap.offset),
-                    });
+                    fields.push(Field::new(
+                        cap.name.clone(),
+                        c_type_str_to_type_kind(&cap.c_type, bits),
+                        Some(cap.offset),
+                    ));
                 }
                 staged.definitions.insert(
                     struct_name.clone(),
@@ -855,22 +783,22 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
             if !nt.fields.is_empty() && !staged.definitions.contains_key(&nt.name) {
                 let mut fields = Vec::new();
                 if nt.kind == "Class" {
-                    fields.push(Field {
-                        name: "metadata".into(),
-                        ty: TypeKind::Pointer(Box::new(TypeKind::Void)),
-                        offset: Some(0),
-                    });
+                    fields.push(Field::new(
+                        "metadata",
+                        TypeKind::Pointer(Box::new(TypeKind::Void)),
+                        Some(0),
+                    ));
                 }
                 for f in &nt.fields {
                     if let Some(off) = f.offset {
                         if nt.kind == "Class" && off == 0 {
                             continue;
                         }
-                        fields.push(Field {
-                            name: f.name.clone(),
-                            ty: swift_type_name_to_type_kind(f.type_name.as_deref(), bits),
-                            offset: Some(off),
-                        });
+                        fields.push(Field::new(
+                            f.name.clone(),
+                            swift_type_name_to_type_kind(f.type_name.as_deref(), bits),
+                            Some(off),
+                        ));
                     }
                 }
                 if !fields.is_empty() {
@@ -887,25 +815,25 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
 
         for (owner, raw_fields) in &img_analysis.metadata.swift_field_offsets {
             if !raw_fields.is_empty() && !staged.definitions.contains_key(owner) {
-                let mut fields = vec![Field {
-                    name: "metadata".into(),
-                    ty: TypeKind::Pointer(Box::new(TypeKind::Void)),
-                    offset: Some(0),
-                }];
+                let mut fields = vec![Field::new(
+                    "metadata",
+                    TypeKind::Pointer(Box::new(TypeKind::Void)),
+                    Some(0),
+                )];
                 let mut sorted = raw_fields.clone();
                 sorted.sort_by_key(|(_, off)| *off);
                 for (fname, off) in sorted {
                     if off == 0 {
                         continue;
                     }
-                    fields.push(Field {
-                        name: fname,
-                        ty: TypeKind::Int {
+                    fields.push(Field::new(
+                        fname,
+                        TypeKind::Int {
                             bits,
                             signed: false,
                         },
-                        offset: Some(off),
-                    });
+                        Some(off),
+                    ));
                 }
                 staged.definitions.insert(
                     owner.clone(),
@@ -1195,7 +1123,10 @@ pub(crate) fn compute_decompile_ssa_with_options(
     } else {
         types
     };
-    let opts = DecompileOptions { fold_arc };
+    let opts = DecompileOptions {
+        fold_arc,
+        ..DecompileOptions::default()
+    };
     if deobfuscate || smt_solver.is_some() {
         let solver = build_solver_config(smt_solver, None);
         let cfg = DeobfConfig {
@@ -1349,7 +1280,10 @@ pub(crate) fn compute_decompile_ssa_with_pipeline(
         overrides_opt,
         cfg_opt.as_ref(),
         verified_opt.as_ref(),
-        DecompileOptions { fold_arc },
+        DecompileOptions {
+            fold_arc,
+            ..DecompileOptions::default()
+        },
     )
 }
 

@@ -25,7 +25,7 @@ This file provides high-signal instructions for **autonomous AI coding agents** 
 | `crates/zeus-ui` | Native `egui`/`eframe` desktop GUI (`{tokens,palette,dock,struct_editor,diff_view,headless_driver,m16_panel}.rs` `#![forbid(unsafe_code)]`) |
 | `binaries/zeus` | Executables: `zeus` (desktop+CLI+MCP), `zeus-headless`, `zeus-stub`, `zeus-sync` |
 | `docs/wiki/` | Full modular Wiki (`Home.md`, `Architecture.md`, `MCP-and-AI-Agents.md`, etc.) |
-| `benchmarks/` | `73` end-to-end verification suites (`m10`–`m16`, `n1`, `n2`, `n2_5`, `n3`, `n4`, `n5`, `n5_5`, `n6`, `n7`, `n8`) |
+| `benchmarks/` | `77` end-to-end verification suites (`m10`–`m16`, `n1`, `n2`, `n2_5`, `n3`, `n4`, `n5`, `n5_5`, `n6`, `n7`, `n8`, `n9`) |
 
 ---
 

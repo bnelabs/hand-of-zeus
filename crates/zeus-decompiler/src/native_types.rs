@@ -838,6 +838,7 @@ mod tests {
                         signed: true,
                     },
                     offset: Some(0),
+                    bit_width: None,
                 },
                 Field {
                     name: "y".into(),
@@ -846,6 +847,7 @@ mod tests {
                         signed: true,
                     },
                     offset: Some(4),
+                    bit_width: None,
                 },
             ],
             packed: false,
@@ -872,6 +874,7 @@ mod tests {
                         signed: false,
                     },
                     offset: Some(0),
+                    bit_width: None,
                 },
                 Field {
                     name: "pts".into(),
@@ -880,6 +883,7 @@ mod tests {
                         len: 2,
                     },
                     offset: Some(4),
+                    bit_width: None,
                 },
             ],
             packed: false,
@@ -902,11 +906,13 @@ mod tests {
                         signed: false,
                     },
                     offset: Some(0),
+                    bit_width: None,
                 },
                 Field {
                     name: "pt".into(),
                     ty: TypeKind::Named("Point".into()),
                     offset: Some(0),
+                    bit_width: None,
                 },
             ],
         };

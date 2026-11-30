@@ -61,6 +61,19 @@ pub struct Field {
     pub name: String,
     pub ty: TypeKind,
     pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_width: Option<u16>,
+}
+
+impl Field {
+    pub fn new(name: impl Into<String>, ty: TypeKind, offset: Option<u64>) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            offset,
+            bit_width: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

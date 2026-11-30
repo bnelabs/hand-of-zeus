@@ -2,12 +2,13 @@
 //! Span-tagged AST token representation and deterministic tokenizer for decompiled pseudocode.
 
 use crate::LineKind;
-use crate::hir::{ExpressionKind, HirFunction};
+use crate::hir::{ExpressionKind, HirFunction, Region, StatementKind};
 use crate::ssa_decompile::LocalVarInfo;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use zeus_analysis::analysis::Analysis;
-use zeus_types::{TypeKind, TypeLibrary};
+use zeus_ir::{Op, Space};
+use zeus_types::{TypeFact, TypeKind, TypeLibrary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +37,95 @@ pub struct Token {
     pub var_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub const_value: Option<u64>,
+}
+
+impl Token {
+    fn plain(kind: TokenKind, text: String, byte_range: (usize, usize), address: u64) -> Self {
+        Self {
+            kind,
+            text,
+            byte_range,
+            address: Some(address),
+            symbol_id: None,
+            var_id: None,
+            type_name: None,
+            expr_id: None,
+            statement_id: None,
+            inferred_type: None,
+            location: None,
+            const_value: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConstFormat {
+    #[default]
+    Auto,
+    Hex,
+    Decimal,
+    Char,
+    Enum {
+        type_name: String,
+        member: String,
+    },
+    StructOffset {
+        type_name: String,
+        field: String,
+    },
+}
+
+mod tuple_key_map {
+    use super::{BTreeMap, ConstFormat, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(
+        map: &BTreeMap<(u64, u64), ConstFormat>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let entries: Vec<(u64, u64, &ConstFormat)> =
+            map.iter().map(|(&(a, b), fmt)| (a, b, fmt)).collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(u64, u64), ConstFormat>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries: Vec<(u64, u64, ConstFormat)> = Vec::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (a, b, fmt) in entries {
+            out.insert((a, b), fmt);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayOverrides {
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "tuple_key_map"
+    )]
+    pub const_formats: BTreeMap<(u64, u64), ConstFormat>,
+    #[serde(default)]
+    pub hide_casts: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +135,9 @@ pub struct TokenizeContext {
     pub addr_to_symbol: BTreeMap<u64, String>,
     pub type_names: BTreeSet<String>,
     pub field_names: BTreeMap<String, String>,
+    pub var_locations: BTreeMap<String, String>,
+    pub expr_by_var: BTreeMap<String, (usize, String)>,
+    pub const_exprs: BTreeMap<(u64, u64), usize>,
 }
 
 const C_KEYWORDS: &[&str] = &[
@@ -148,22 +241,66 @@ impl TokenizeContext {
             .entry(hir.address)
             .or_insert_with(|| hir.name.clone());
 
-        for param in &hir.parameters {
+        for (idx, param) in hir.parameters.iter().enumerate() {
+            let ptype = format_type_fact(&param.ty);
             ctx.var_ids
                 .entry(param.name.clone())
-                .or_insert_with(|| (param.name.clone(), None));
+                .or_insert_with(|| (param.name.clone(), ptype.clone()));
+            let loc = match (&param.register, param.stack_offset) {
+                (Some(reg), _) => format!("arg{idx} ({reg})"),
+                (None, Some(off)) if off >= 0 => format!("arg{idx} ([sp+0x{off:x}])"),
+                (None, Some(off)) => format!("arg{idx} ([sp-0x{:x}])", off.unsigned_abs()),
+                (None, None) => format!("arg{idx}"),
+            };
+            ctx.var_locations.entry(param.name.clone()).or_insert(loc);
         }
         for info in locals {
             ctx.var_ids.insert(
                 info.display_name.clone(),
                 (info.key.clone(), Some(info.c_type.clone())),
             );
+            if !ctx.var_locations.contains_key(&info.display_name) {
+                let loc = if info.key.starts_with("arg") {
+                    info.key.clone()
+                } else if let Some(hex) = info.key.strip_prefix("local_") {
+                    format!("stack [sp-0x{hex}]")
+                } else if let Some(hex) = info.key.strip_prefix("arg_stack_") {
+                    format!("stack [sp+0x{hex}]")
+                } else {
+                    format!("slot {}", info.key)
+                };
+                ctx.var_locations.insert(info.display_name.clone(), loc);
+            }
         }
-        for expr in &hir.expressions {
-            if let ExpressionKind::Variable { name, .. } = &expr.kind {
-                ctx.var_ids
-                    .entry(name.clone())
-                    .or_insert_with(|| (name.clone(), None));
+        for (expr_id, expr) in hir.expressions.iter().enumerate() {
+            match &expr.kind {
+                ExpressionKind::Variable {
+                    name,
+                    space,
+                    offset,
+                    ..
+                } => {
+                    let ty_str = format_type_fact(&expr.ty);
+                    ctx.var_ids
+                        .entry(name.clone())
+                        .or_insert_with(|| (name.clone(), ty_str.clone()));
+                    if let Some(ty) = ty_str {
+                        ctx.expr_by_var.entry(name.clone()).or_insert((expr_id, ty));
+                    } else {
+                        ctx.expr_by_var
+                            .entry(name.clone())
+                            .or_insert_with(|| (expr_id, "unknown".into()));
+                    }
+                    ctx.var_locations
+                        .entry(name.clone())
+                        .or_insert_with(|| format_var_location(name, *space, *offset));
+                }
+                ExpressionKind::Constant { value } => {
+                    ctx.const_exprs
+                        .entry((expr.address, *value))
+                        .or_insert(expr_id);
+                }
+                _ => {}
             }
         }
         for agg in &hir.aggregate_layouts {
@@ -197,6 +334,50 @@ impl TokenizeContext {
             }
         }
         ctx
+    }
+}
+
+fn format_var_location(name: &str, space: Space, offset: u64) -> String {
+    match space {
+        Space::Register => format!("reg {name}"),
+        Space::Stack => {
+            let signed = offset as i64;
+            if signed < 0 {
+                format!("stack [sp-0x{:x}]", signed.unsigned_abs())
+            } else {
+                format!("stack [sp+0x{signed:x}]")
+            }
+        }
+        Space::Temp => format!("temp {name}"),
+        Space::Ram => format!("mem 0x{offset:X}"),
+        Space::Constant => format!("const 0x{offset:X}"),
+    }
+}
+
+pub fn format_type_fact(fact: &TypeFact) -> Option<String> {
+    match fact {
+        TypeFact::Unknown => None,
+        TypeFact::Bits(b) => Some(format!("uint{b}_t")),
+        TypeFact::Concrete(ty) => Some(format_type_kind(ty)),
+        TypeFact::Conflict => Some("conflict_t".into()),
+    }
+}
+
+fn format_type_kind(ty: &TypeKind) -> String {
+    match ty {
+        TypeKind::Void => "void".into(),
+        TypeKind::Bool => "bool".into(),
+        TypeKind::Int { bits, signed } => {
+            format!("{}{bits}_t", if *signed { "int" } else { "uint" })
+        }
+        TypeKind::Float { bits } => if *bits == 32 { "float" } else { "double" }.into(),
+        TypeKind::Pointer(inner) => format!("{} *", format_type_kind(inner)),
+        TypeKind::Array { elem, len } => format!("{}[{len}]", format_type_kind(elem)),
+        TypeKind::Named(name) => name.clone(),
+        TypeKind::Struct { .. } => "struct".into(),
+        TypeKind::Union { .. } => "union".into(),
+        TypeKind::Enum { .. } => "enum".into(),
+        TypeKind::Function(_) => "fn(*)".into(),
     }
 }
 
@@ -243,6 +424,169 @@ fn prev_non_ws_slice(text: &str, idx: usize) -> &str {
     text[..idx].trim_end()
 }
 
+pub fn parse_c_int(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(ch) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        return match ch {
+            "\\n" => Some(b'\n' as u64),
+            "\\r" => Some(b'\r' as u64),
+            "\\t" => Some(b'\t' as u64),
+            "\\0" => Some(0),
+            "\\\\" => Some(b'\\' as u64),
+            "\\'" => Some(b'\'' as u64),
+            _ if ch.chars().count() == 1 => ch.chars().next().map(|c| c as u64),
+            _ => None,
+        };
+    }
+    let clean = s.trim_end_matches(['u', 'U', 'l', 'L']);
+    if clean.is_empty() || clean.contains('.') {
+        return None;
+    }
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
+        u64::from_str_radix(bin, 2).ok()
+    } else {
+        clean.parse::<u64>().ok()
+    }
+}
+
+pub fn format_const_override(value: u64, fmt: &ConstFormat) -> Option<String> {
+    match fmt {
+        ConstFormat::Auto => None,
+        ConstFormat::Hex => Some(format!("0x{value:X}")),
+        ConstFormat::Decimal => Some(format!("{value}")),
+        ConstFormat::Char => {
+            if let Ok(b) = u8::try_from(value) {
+                match b {
+                    b'\n' => Some("'\\n'".into()),
+                    b'\r' => Some("'\\r'".into()),
+                    b'\t' => Some("'\\t'".into()),
+                    0 => Some("'\\0'".into()),
+                    b'\'' => Some("'\\''".into()),
+                    b'\\' => Some("'\\\\'".into()),
+                    0x20..=0x7e => Some(format!("'{}'", b as char)),
+                    _ => Some(format!("0x{value:02X}")),
+                }
+            } else {
+                Some(format!("0x{value:X}"))
+            }
+        }
+        ConstFormat::Enum { member, .. } => Some(member.clone()),
+        ConstFormat::StructOffset { type_name, field } => {
+            Some(format!("offsetof({type_name}, {field})"))
+        }
+    }
+}
+
+fn is_cast_type_inner(inner: &str, ctx: &TokenizeContext) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut saw_type_word = false;
+    for part in trimmed.replace('*', " * ").split_whitespace() {
+        if part == "*" {
+            continue;
+        }
+        if matches!(part, "struct" | "union" | "enum" | "const" | "volatile") {
+            continue;
+        }
+        if is_builtin_type(part, ctx) || part.ends_with("_t") {
+            saw_type_word = true;
+            continue;
+        }
+        return false;
+    }
+    saw_type_word
+}
+
+/// Strip redundant C type casts such as `(uint32_t)x` or `(struct Foo *)p` without altering calls.
+pub fn strip_c_casts(text: &str, ctx: &TokenizeContext) -> String {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'(' {
+            let prev_char = text[..i].trim_end().chars().next_back();
+            let prev_word = text[..i]
+                .trim_end()
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            let valid_prev = prev_char.is_none()
+                || matches!(
+                    prev_char,
+                    Some(
+                        '=' | '('
+                            | ','
+                            | '?'
+                            | ':'
+                            | '+'
+                            | '-'
+                            | '*'
+                            | '/'
+                            | '%'
+                            | '&'
+                            | '|'
+                            | '^'
+                            | '<'
+                            | '>'
+                            | '!'
+                            | '~'
+                            | ';'
+                            | '['
+                    )
+                )
+                || is_keyword(prev_word);
+
+            if valid_prev {
+                let mut j = i + 1;
+                let mut depth = 1usize;
+                while j < len && depth > 0 {
+                    if bytes[j] == b'(' {
+                        depth += 1;
+                    } else if bytes[j] == b')' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    let inner = &text[i + 1..j - 1];
+                    let after_ws = text[j..].trim_start();
+                    let next_non_ws = after_ws.as_bytes().first().copied();
+                    let followed_by_expr = next_non_ws.is_some_and(|nb| {
+                        is_ident_start(nb)
+                            || nb.is_ascii_digit()
+                            || matches!(nb, b'(' | b'*' | b'&' | b'-' | b'!' | b'~' | b'"' | b'\'')
+                    });
+                    if followed_by_expr && is_cast_type_inner(inner, ctx) {
+                        i = j;
+                        while i < len && bytes[i] == b' ' {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Tokenize a single pseudocode line into contiguous, non-overlapping span-tagged tokens
 /// covering `0..text.len()`.
 pub fn tokenize_line(
@@ -269,30 +613,24 @@ pub fn tokenize_line(
             while i < len && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            tokens.push(Token {
-                kind: TokenKind::Punct,
-                text: text[start..i].to_owned(),
-                byte_range: (start, i),
-                address: Some(line_address),
-                symbol_id: None,
-                var_id: None,
-                type_name: None,
-            });
+            tokens.push(Token::plain(
+                TokenKind::Punct,
+                text[start..i].to_owned(),
+                (start, i),
+                line_address,
+            ));
             continue;
         }
 
         // 2. Line comment `// ...`
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             i = len;
-            tokens.push(Token {
-                kind: TokenKind::Comment,
-                text: text[start..i].to_owned(),
-                byte_range: (start, i),
-                address: Some(line_address),
-                symbol_id: None,
-                var_id: None,
-                type_name: None,
-            });
+            tokens.push(Token::plain(
+                TokenKind::Comment,
+                text[start..i].to_owned(),
+                (start, i),
+                line_address,
+            ));
             prev_non_ws.clear();
             continue;
         }
@@ -304,15 +642,12 @@ pub fn tokenize_line(
                 i += 1;
             }
             i = (i + 2).min(len);
-            tokens.push(Token {
-                kind: TokenKind::Comment,
-                text: text[start..i].to_owned(),
-                byte_range: (start, i),
-                address: Some(line_address),
-                symbol_id: None,
-                var_id: None,
-                type_name: None,
-            });
+            tokens.push(Token::plain(
+                TokenKind::Comment,
+                text[start..i].to_owned(),
+                (start, i),
+                line_address,
+            ));
             prev_non_ws.clear();
             continue;
         }
@@ -332,16 +667,16 @@ pub fn tokenize_line(
                 }
                 i += 1;
             }
-            tokens.push(Token {
-                kind: TokenKind::Const,
-                text: text[start..i].to_owned(),
-                byte_range: (start, i),
-                address: Some(line_address),
-                symbol_id: None,
-                var_id: None,
-                type_name: None,
-            });
-            prev_non_ws = text[start..i].to_owned();
+            let raw = text[start..i].to_owned();
+            let mut tok = Token::plain(TokenKind::Const, raw.clone(), (start, i), line_address);
+            if quote == b'\'' {
+                tok.const_value = parse_c_int(&raw);
+                if let Some(val) = tok.const_value {
+                    tok.expr_id = ctx.const_exprs.get(&(line_address, val)).copied();
+                }
+            }
+            tokens.push(tok);
+            prev_non_ws = raw;
             continue;
         }
 
@@ -356,11 +691,7 @@ pub fn tokenize_line(
                     i += 1;
                 }
                 let raw = &text[start..i];
-                let hex_digits = raw
-                    .trim_start_matches("0x")
-                    .trim_start_matches("0X")
-                    .trim_end_matches(['u', 'U', 'l', 'L']);
-                let parsed = u64::from_str_radix(hex_digits, 16).ok();
+                let parsed = parse_c_int(raw);
                 let before = prev_non_ws_slice(text, start);
                 let is_addr = parsed.is_some_and(|val| {
                     ctx.addr_to_symbol.contains_key(&val)
@@ -371,25 +702,19 @@ pub fn tokenize_line(
                         || (kind == LineKind::Control && val >= 0x1000)
                 });
                 if is_addr && let Some(addr_val) = parsed {
-                    tokens.push(Token {
-                        kind: TokenKind::Addr,
-                        text: raw.to_owned(),
-                        byte_range: (start, i),
-                        address: Some(addr_val),
-                        symbol_id: ctx.addr_to_symbol.get(&addr_val).cloned(),
-                        var_id: None,
-                        type_name: None,
-                    });
+                    let mut tok =
+                        Token::plain(TokenKind::Addr, raw.to_owned(), (start, i), addr_val);
+                    tok.symbol_id = ctx.addr_to_symbol.get(&addr_val).cloned();
+                    tok.const_value = Some(addr_val);
+                    tokens.push(tok);
                 } else {
-                    tokens.push(Token {
-                        kind: TokenKind::Const,
-                        text: raw.to_owned(),
-                        byte_range: (start, i),
-                        address: Some(line_address),
-                        symbol_id: None,
-                        var_id: None,
-                        type_name: None,
-                    });
+                    let mut tok =
+                        Token::plain(TokenKind::Const, raw.to_owned(), (start, i), line_address);
+                    tok.const_value = parsed;
+                    if let Some(val) = parsed {
+                        tok.expr_id = ctx.const_exprs.get(&(line_address, val)).copied();
+                    }
+                    tokens.push(tok);
                 }
                 prev_non_ws = raw.to_owned();
                 continue;
@@ -401,15 +726,12 @@ pub fn tokenize_line(
                 i += 1;
             }
             let raw = &text[start..i];
-            tokens.push(Token {
-                kind: TokenKind::Const,
-                text: raw.to_owned(),
-                byte_range: (start, i),
-                address: Some(line_address),
-                symbol_id: None,
-                var_id: None,
-                type_name: None,
-            });
+            let mut tok = Token::plain(TokenKind::Const, raw.to_owned(), (start, i), line_address);
+            tok.const_value = parse_c_int(raw);
+            if let Some(val) = tok.const_value {
+                tok.expr_id = ctx.const_exprs.get(&(line_address, val)).copied();
+            }
+            tokens.push(tok);
             prev_non_ws = raw.to_owned();
             continue;
         }
@@ -426,89 +748,70 @@ pub fn tokenize_line(
             let after_tag_kw = matches!(prev_non_ws.as_str(), "struct" | "union" | "enum");
 
             let token = if after_member_op {
-                Token {
-                    kind: TokenKind::Field,
-                    text: ident.to_owned(),
-                    byte_range: (start, i),
-                    address: Some(line_address),
-                    symbol_id: Some(ident.to_owned()),
-                    var_id: None,
-                    type_name: ctx.field_names.get(ident).cloned(),
-                }
+                let mut tok =
+                    Token::plain(TokenKind::Field, ident.to_owned(), (start, i), line_address);
+                tok.symbol_id = Some(ident.to_owned());
+                tok.type_name = ctx.field_names.get(ident).cloned();
+                tok
             } else if is_keyword(ident) {
-                Token {
-                    kind: TokenKind::Keyword,
-                    text: ident.to_owned(),
-                    byte_range: (start, i),
-                    address: Some(line_address),
-                    symbol_id: None,
-                    var_id: None,
-                    type_name: None,
-                }
+                Token::plain(
+                    TokenKind::Keyword,
+                    ident.to_owned(),
+                    (start, i),
+                    line_address,
+                )
             } else if let Some((var_id, ty)) = ctx.var_ids.get(ident) {
-                Token {
-                    kind: TokenKind::Var,
-                    text: ident.to_owned(),
-                    byte_range: (start, i),
-                    address: Some(line_address),
-                    symbol_id: None,
-                    var_id: Some(var_id.clone()),
-                    type_name: ty.clone(),
+                let mut tok =
+                    Token::plain(TokenKind::Var, ident.to_owned(), (start, i), line_address);
+                tok.var_id = Some(var_id.clone());
+                tok.type_name = ty.clone();
+                tok.inferred_type = ty.clone();
+                tok.location = ctx.var_locations.get(ident).cloned();
+                if let Some((eid, ety)) = ctx.expr_by_var.get(ident) {
+                    tok.expr_id = Some(*eid);
+                    if tok.inferred_type.is_none() {
+                        tok.inferred_type = Some(ety.clone());
+                    }
                 }
+                tok
             } else if let Some(&sym_addr) = ctx.symbols.get(ident) {
-                Token {
-                    kind: TokenKind::Func,
-                    text: ident.to_owned(),
-                    byte_range: (start, i),
-                    address: Some(if sym_addr != 0 {
+                let mut tok = Token::plain(
+                    TokenKind::Func,
+                    ident.to_owned(),
+                    (start, i),
+                    if sym_addr != 0 {
                         sym_addr
                     } else {
                         line_address
-                    }),
-                    symbol_id: Some(ident.to_owned()),
-                    var_id: None,
-                    type_name: None,
-                }
+                    },
+                );
+                tok.symbol_id = Some(ident.to_owned());
+                tok
             } else if after_tag_kw || is_builtin_type(ident, ctx) {
-                Token {
-                    kind: TokenKind::Type,
-                    text: ident.to_owned(),
-                    byte_range: (start, i),
-                    address: Some(line_address),
-                    symbol_id: None,
-                    var_id: None,
-                    type_name: Some(ident.to_owned()),
-                }
+                let mut tok =
+                    Token::plain(TokenKind::Type, ident.to_owned(), (start, i), line_address);
+                tok.type_name = Some(ident.to_owned());
+                tok
             } else if next_ch == Some(b'(') {
-                Token {
-                    kind: TokenKind::Func,
-                    text: ident.to_owned(),
-                    byte_range: (start, i),
-                    address: Some(line_address),
-                    symbol_id: Some(ident.to_owned()),
-                    var_id: None,
-                    type_name: None,
-                }
+                let mut tok =
+                    Token::plain(TokenKind::Func, ident.to_owned(), (start, i), line_address);
+                tok.symbol_id = Some(ident.to_owned());
+                tok
             } else if ident.starts_with("block_") {
-                Token {
-                    kind: TokenKind::Addr,
-                    text: ident.to_owned(),
-                    byte_range: (start, i),
-                    address: Some(line_address),
-                    symbol_id: Some(ident.to_owned()),
-                    var_id: None,
-                    type_name: None,
-                }
+                let mut tok =
+                    Token::plain(TokenKind::Addr, ident.to_owned(), (start, i), line_address);
+                tok.symbol_id = Some(ident.to_owned());
+                tok
             } else {
-                Token {
-                    kind: TokenKind::Var,
-                    text: ident.to_owned(),
-                    byte_range: (start, i),
-                    address: Some(line_address),
-                    symbol_id: None,
-                    var_id: Some(ident.to_owned()),
-                    type_name: None,
+                let mut tok =
+                    Token::plain(TokenKind::Var, ident.to_owned(), (start, i), line_address);
+                tok.var_id = Some(ident.to_owned());
+                tok.location = ctx.var_locations.get(ident).cloned();
+                if let Some((eid, ety)) = ctx.expr_by_var.get(ident) {
+                    tok.expr_id = Some(*eid);
+                    tok.inferred_type = Some(ety.clone());
                 }
+                tok
             };
             prev_non_ws = ident.to_owned();
             tokens.push(token);
@@ -545,18 +848,253 @@ pub fn tokenize_line(
         }
         let punct = &text[start..i];
         prev_non_ws = punct.to_owned();
-        tokens.push(Token {
-            kind: TokenKind::Punct,
-            text: punct.to_owned(),
-            byte_range: (start, i),
-            address: Some(line_address),
-            symbol_id: None,
-            var_id: None,
-            type_name: None,
-        });
+        tokens.push(Token::plain(
+            TokenKind::Punct,
+            punct.to_owned(),
+            (start, i),
+            line_address,
+        ));
     }
 
     tokens
+}
+
+fn collect_statement_expr_ids(stmt: &StatementKind, hir: &HirFunction) -> Vec<usize> {
+    let mut seeds = Vec::new();
+    match stmt {
+        StatementKind::Instruction { instruction } => {
+            if let Some(r) = instruction.result {
+                seeds.push(r);
+            }
+            seeds.extend(&instruction.operands);
+        }
+        StatementKind::ConditionalJump { test, .. } => {
+            seeds.push(test.expression);
+        }
+        StatementKind::Region {
+            header, post_test, ..
+        } => {
+            match header {
+                Region::If { test } | Region::While { test } | Region::For { test, .. } => {
+                    seeds.push(test.expression);
+                }
+                Region::Switch { selector, .. } => seeds.push(*selector),
+                _ => {}
+            }
+            if let Some(pt) = post_test {
+                seeds.push(pt.expression);
+            }
+        }
+        _ => {}
+    }
+    let mut all = Vec::new();
+    let mut stack = seeds;
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) || id >= hir.expressions.len() {
+            continue;
+        }
+        all.push(id);
+        match &hir.expressions[id].kind {
+            ExpressionKind::Operation { operands, .. } => {
+                stack.extend(operands.iter().copied());
+            }
+            ExpressionKind::LogicalNot { operand } => stack.push(*operand),
+            ExpressionKind::LogicalAnd { left, right }
+            | ExpressionKind::LogicalOr { left, right } => {
+                stack.push(*left);
+                stack.push(*right);
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+/// Enrich tokenized line spans with direct AST provenance from `HirFunction`.
+pub fn enrich_tokens_from_hir(
+    tokens: &mut [Token],
+    statement_id: Option<usize>,
+    line_addr: u64,
+    hir: &HirFunction,
+    ctx: &TokenizeContext,
+) {
+    let stmt_exprs = statement_id
+        .and_then(|sid| hir.statements.get(sid))
+        .map(|s| collect_statement_expr_ids(&s.kind, hir))
+        .unwrap_or_default();
+
+    let decl_info = statement_id
+        .and_then(|sid| hir.statements.get(sid))
+        .and_then(|s| match &s.kind {
+            StatementKind::Declaration { name, c_type, .. } => {
+                Some((name.as_str(), c_type.as_str()))
+            }
+            _ => None,
+        });
+
+    for tok in tokens {
+        if statement_id.is_some() {
+            tok.statement_id = statement_id;
+        }
+        match tok.kind {
+            TokenKind::Var => {
+                if let Some((decl_name, decl_ty)) = decl_info
+                    && tok.text == decl_name
+                {
+                    tok.inferred_type.get_or_insert_with(|| decl_ty.to_owned());
+                }
+                if tok.expr_id.is_none() {
+                    let var_name = tok.var_id.as_deref().unwrap_or(&tok.text);
+                    for &eid in &stmt_exprs {
+                        let expr = &hir.expressions[eid];
+                        if let ExpressionKind::Variable {
+                            name,
+                            space,
+                            offset,
+                            ..
+                        } = &expr.kind
+                            && (name == &tok.text || name == var_name)
+                        {
+                            tok.expr_id = Some(eid);
+                            if tok.inferred_type.is_none() {
+                                tok.inferred_type = format_type_fact(&expr.ty);
+                            }
+                            if tok.location.is_none() {
+                                tok.location = Some(format_var_location(name, *space, *offset));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if tok.expr_id.is_none()
+                    && let Some((eid, ety)) = ctx.expr_by_var.get(&tok.text)
+                {
+                    tok.expr_id = Some(*eid);
+                    if tok.inferred_type.is_none() {
+                        tok.inferred_type = Some(ety.clone());
+                    }
+                }
+                if tok.location.is_none() {
+                    tok.location = ctx.var_locations.get(&tok.text).cloned();
+                }
+                if tok.inferred_type.is_none() {
+                    tok.inferred_type = tok.type_name.clone();
+                }
+            }
+            TokenKind::Const => {
+                if tok.const_value.is_none() {
+                    tok.const_value = parse_c_int(&tok.text);
+                }
+                if let Some(val) = tok.const_value {
+                    if tok.expr_id.is_none() {
+                        for &eid in &stmt_exprs {
+                            let expr = &hir.expressions[eid];
+                            if let ExpressionKind::Constant { value } = expr.kind
+                                && value == val
+                            {
+                                tok.expr_id = Some(eid);
+                                if tok.inferred_type.is_none() {
+                                    tok.inferred_type = format_type_fact(&expr.ty);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if tok.expr_id.is_none() {
+                        tok.expr_id = ctx.const_exprs.get(&(line_addr, val)).copied();
+                    }
+                }
+            }
+            TokenKind::Func => {
+                if tok.expr_id.is_none() {
+                    for &eid in &stmt_exprs {
+                        let expr = &hir.expressions[eid];
+                        if let ExpressionKind::Operation {
+                            op: Op::Call | Op::CallInd,
+                            ..
+                        } = expr.kind
+                        {
+                            tok.expr_id = Some(eid);
+                            if tok.inferred_type.is_none() {
+                                tok.inferred_type = format_type_fact(&expr.ty);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            TokenKind::Field if tok.location.is_none() => {
+                for agg in &hir.aggregate_layouts {
+                    for f in &agg.fields {
+                        if f.field_name.as_deref() == Some(tok.text.as_str()) {
+                            tok.location = Some(format!(
+                                "{}+0x{:x} ({} B)",
+                                agg.parameter, f.offset, f.bytes
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Apply analyst display overrides (`hide_casts`, constant formatting) to a pseudocode line
+/// and emit contiguous span-tagged tokens preserving `const_value` and provenance.
+pub fn apply_display_overrides_to_line(
+    text: &str,
+    line_addr: u64,
+    kind: LineKind,
+    ctx: &TokenizeContext,
+    overrides: &DisplayOverrides,
+) -> (String, Vec<Token>) {
+    let working = if overrides.hide_casts {
+        strip_c_casts(text, ctx)
+    } else {
+        text.to_owned()
+    };
+    let raw_tokens = tokenize_line(&working, line_addr, kind, ctx);
+    if overrides.const_formats.is_empty() {
+        return (working, raw_tokens);
+    }
+
+    let mut out_text = String::with_capacity(working.len());
+    let mut out_tokens = Vec::with_capacity(raw_tokens.len());
+    for mut tok in raw_tokens {
+        let val = tok.const_value;
+        if tok.kind == TokenKind::Const
+            && let Some(cval) = val
+            && let Some(fmt) = overrides.const_formats.get(&(line_addr, cval))
+            && let Some(formatted) = format_const_override(cval, fmt)
+        {
+            let start = out_text.len();
+            out_text.push_str(&formatted);
+            let end = out_text.len();
+            tok.kind = match fmt {
+                ConstFormat::Enum { .. } => TokenKind::Const,
+                ConstFormat::StructOffset { .. } => TokenKind::Field,
+                _ => TokenKind::Const,
+            };
+            if let ConstFormat::Enum { type_name, .. }
+            | ConstFormat::StructOffset { type_name, .. } = fmt
+            {
+                tok.type_name = Some(type_name.clone());
+            }
+            tok.text = formatted;
+            tok.byte_range = (start, end);
+            out_tokens.push(tok);
+            continue;
+        }
+        let start = out_text.len();
+        out_text.push_str(&tok.text);
+        let end = out_text.len();
+        tok.byte_range = (start, end);
+        out_tokens.push(tok);
+    }
+    (out_text, out_tokens)
 }
 
 pub fn tokenize_signature(signature: &str, func_address: u64, ctx: &TokenizeContext) -> Vec<Token> {
@@ -698,5 +1236,116 @@ mod tests {
         assert_eq!(tok.kind, TokenKind::Var);
         assert_eq!(tok.var_id.as_deref(), Some("arg1"));
         assert_eq!(tok.type_name.as_deref(), Some("uint64_t"));
+        assert!(tok.location.is_some(), "expected location provenance");
+        assert!(
+            tok.inferred_type.is_some(),
+            "expected inferred type provenance"
+        );
+    }
+
+    #[test]
+    fn display_overrides_format_constants_strip_casts_and_preserve_provenance() {
+        let mut ctx = TokenizeContext::with_builtins();
+        ctx.var_ids
+            .insert("arg0".into(), ("arg0".into(), Some("uint64_t".into())));
+        ctx.var_locations.insert("arg0".into(), "arg0 (x0)".into());
+        ctx.expr_by_var
+            .insert("arg0".into(), (0, "uint64_t".into()));
+        ctx.const_exprs.insert((0x4010, 65), 1);
+
+        let mut overrides = DisplayOverrides {
+            hide_casts: true,
+            ..DisplayOverrides::default()
+        };
+        overrides
+            .const_formats
+            .insert((0x4010, 65), ConstFormat::Char);
+        overrides.const_formats.insert(
+            (0x4010, 16),
+            ConstFormat::StructOffset {
+                type_name: "Packet".into(),
+                field: "flags".into(),
+            },
+        );
+        overrides.const_formats.insert(
+            (0x4010, 1),
+            ConstFormat::Enum {
+                type_name: "Status".into(),
+                member: "STATUS_ERR".into(),
+            },
+        );
+
+        let line = "if ((uint32_t)arg0 == 65) { return 16 + 1; }";
+        let (rendered, tokens) =
+            apply_display_overrides_to_line(line, 0x4010, LineKind::Control, &ctx, &overrides);
+
+        assert!(
+            !rendered.contains("(uint32_t)"),
+            "cast should be hidden: {rendered}"
+        );
+        assert!(
+            rendered.contains("'A'"),
+            "65 should render as 'A': {rendered}"
+        );
+        assert!(
+            rendered.contains("offsetof(Packet, flags)"),
+            "16 should render as struct offset: {rendered}"
+        );
+        assert!(
+            rendered.contains("STATUS_ERR"),
+            "1 should render as enum member: {rendered}"
+        );
+        // Contiguity invariant
+        let mut cursor = 0usize;
+        for tok in &tokens {
+            assert_eq!(tok.byte_range.0, cursor);
+            assert_eq!(&rendered[tok.byte_range.0..tok.byte_range.1], tok.text);
+            cursor = tok.byte_range.1;
+        }
+        assert_eq!(cursor, rendered.len());
+
+        let char_tok = tokens.iter().find(|t| t.text == "'A'").unwrap();
+        assert_eq!(char_tok.const_value, Some(65));
+        assert_eq!(char_tok.expr_id, Some(1));
+
+        let hex = format_const_override(255, &ConstFormat::Hex);
+        assert_eq!(hex.as_deref(), Some("0xFF"));
+        let dec = format_const_override(255, &ConstFormat::Decimal);
+        assert_eq!(dec.as_deref(), Some("255"));
+
+        // Ensure function calls are never mistaken for C casts
+        let call_line = "foo(arg0);";
+        assert_eq!(strip_c_casts(call_line, &ctx), call_line);
+    }
+
+    #[test]
+    fn ssa_decompile_emits_multi_il_stages_and_ast_provenance() {
+        // ARM64: mov w0, #0x41; add x0, x0, x1; ret
+        let bytes: Vec<u8> = [0x5280_0820_u32, 0x8b01_0000_u32, 0xd65f_03c0_u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let analysis = Analysis::analyze(
+            Arc::from(bytes.as_slice()),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Arm64,
+                base: 0x5000,
+                endian: None,
+            }),
+        )
+        .unwrap();
+        let res = crate::decompile_ssa(&analysis, 0x5000, None).unwrap();
+        assert!(!res.zir_lines.is_empty(), "expected zir_lines");
+        assert!(!res.ssa_lines.is_empty(), "expected ssa_lines");
+        assert!(!res.hir_lines.is_empty(), "expected hir_lines");
+        assert!(
+            res.pseudocode
+                .lines
+                .iter()
+                .flat_map(|l| l.tokens.iter())
+                .any(|t| t.statement_id.is_some()),
+            "expected statement_id provenance on AST tokens"
+        );
     }
 }

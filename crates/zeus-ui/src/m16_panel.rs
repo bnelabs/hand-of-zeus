@@ -3,6 +3,7 @@
 //! and Cryptographic Autonomous Verification Evidence Viewer.
 
 use super::*;
+use crate::workstation::{HttpJsonSymbolEntry, SymbolFetchOutcome, SyncJobOutcome};
 use eframe::egui::{RichText, ScrollArea, TextEdit};
 use zeus_core::collab::{CrdtLog, MutationKind, SyncClient};
 use zeus_core::evidence_chain::{EvidenceChain, VerificationStatus};
@@ -70,74 +71,147 @@ impl Zeus {
         }
     }
 
-    pub(crate) fn scan_symbol_server_dirs(&mut self) -> Result<usize, String> {
-        let mut applied_total = 0usize;
+    pub(crate) fn begin_async_sync(&mut self, ctx: &Context) {
+        if self.workstation.sync_job.is_some() {
+            return;
+        }
+        let sample_sha = self.document.analysis.hash.clone();
+        let peer = self.workstation.collab_peer_id.trim().to_owned();
+        let mut log = self
+            .workstation
+            .collab_log
+            .clone()
+            .unwrap_or_else(|| CrdtLog::new(&sample_sha, &peer));
+        let tok = (!self.workstation.collab_token.trim().is_empty())
+            .then(|| self.workstation.collab_token.trim().to_owned());
+        let client = SyncClient::new(&self.workstation.collab_server_url, tok)
+            .with_security(self.workstation.sync_security.clone());
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.workstation.collab_status = Some("Syncing in background…".into());
+        std::thread::spawn(move || {
+            let outcome = match client.sync_bidirectional(&mut log) {
+                Ok((push, pull)) => SyncJobOutcome::Synced {
+                    log,
+                    pushed: push.accepted,
+                    pulled: pull.accepted,
+                },
+                Err(err) => SyncJobOutcome::Error(format!("Sync error: {err}")),
+            };
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+        self.workstation.sync_job = Some(rx);
+    }
+
+    pub(crate) fn begin_async_refresh_peers(&mut self, ctx: &Context) {
+        if self.workstation.sync_job.is_some() {
+            return;
+        }
+        let sample_sha = self.document.analysis.hash.clone();
+        let peer = self.workstation.collab_peer_id.trim().to_owned();
+        let addr = self.address;
+        let fn_name = self
+            .document
+            .analysis
+            .function(self.address)
+            .map_or_else(|| "entry".to_owned(), |f| f.name.clone());
+        let tok = (!self.workstation.collab_token.trim().is_empty())
+            .then(|| self.workstation.collab_token.trim().to_owned());
+        let client = SyncClient::new(&self.workstation.collab_server_url, tok)
+            .with_security(self.workstation.sync_security.clone());
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = client.update_presence(&sample_sha, &peer, addr, &fn_name, "active");
+            let outcome = match client.get_presence(&sample_sha) {
+                Ok(peers) => SyncJobOutcome::Presence(peers),
+                Err(err) => SyncJobOutcome::Error(format!("Presence error: {err}")),
+            };
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+        self.workstation.sync_job = Some(rx);
+    }
+
+    pub(crate) fn begin_async_symbol_fetch(&mut self, ctx: &Context) {
+        if self.workstation.symbol_scan_job.is_some() {
+            return;
+        }
         let dirs = self.workstation.symbol_server_dirs.clone();
-        for dir in dirs {
-            let root = std::path::Path::new(dir.trim());
-            if !root.exists() {
-                continue;
+        let urls = self.workstation.symbol_server_urls.clone();
+        let cache_dir = PathBuf::from(&self.workstation.symbol_cache_dir);
+        let build_id = self.document.analysis.hash.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.workstation.symbol_server_status =
+            Some("Fetching & scanning symbols in background…".into());
+        std::thread::spawn(move || {
+            let outcome = collect_symbols_worker(dirs, urls, cache_dir, build_id);
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+        self.workstation.symbol_scan_job = Some(rx);
+    }
+
+    pub(crate) fn apply_symbol_fetch_outcome(&mut self, outcome: SymbolFetchOutcome) -> usize {
+        let mut applied_total = 0usize;
+        for p in outcome.pdbs {
+            let doc = Arc::make_mut(&mut self.document);
+            if let Ok(info) =
+                zeus_formats::debuginfo::apply_pdb_file(&mut doc.analysis.layout, &p, true)
+            {
+                doc.analysis.sync_symbols_from_layout();
+                let _ = zeus_types::import_debug_info(&info, &mut self.workstation.type_library);
+                applied_total += info.functions.len().max(1);
             }
-            let mut stack = vec![root.to_path_buf()];
-            while let Some(cur) = stack.pop() {
-                let Ok(entries) = std::fs::read_dir(&cur) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                        continue;
-                    }
-                    let is_pdb = p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("pdb"));
-                    let is_dsym_dwarf = p
-                        .components()
-                        .any(|c| c.as_os_str().to_string_lossy().ends_with(".dSYM"))
-                        && p.parent()
-                            .and_then(|par| par.file_name())
-                            .is_some_and(|n| n == "DWARF");
-                    if is_pdb {
-                        let doc = Arc::make_mut(&mut self.document);
-                        if let Ok(info) = zeus_formats::debuginfo::apply_pdb_file(
-                            &mut doc.analysis.layout,
-                            &p,
-                            true,
-                        ) {
-                            doc.analysis.sync_symbols_from_layout();
-                            let _ = zeus_types::import_debug_info(
-                                &info,
-                                &mut self.workstation.type_library,
-                            );
-                            applied_total += info.functions.len().max(1);
-                        }
-                    } else if is_dsym_dwarf && let Ok(payload) = std::fs::read(&p) {
-                        let doc = Arc::make_mut(&mut self.document);
-                        if let Some(info) = zeus_formats::debuginfo::parse_dwarf_from_payload(
-                            &payload,
-                            &doc.analysis.layout,
-                        ) {
-                            let added = zeus_types::import_debug_info(
-                                &info,
-                                &mut self.workstation.type_library,
-                            );
-                            applied_total += added.max(info.functions.len());
-                        }
-                    }
+        }
+        for p in outcome.dwarfs {
+            if let Ok(payload) = std::fs::read(&p) {
+                let doc = Arc::make_mut(&mut self.document);
+                if let Some(info) = zeus_formats::debuginfo::parse_dwarf_from_payload(
+                    &payload,
+                    &doc.analysis.layout,
+                ) {
+                    let added =
+                        zeus_types::import_debug_info(&info, &mut self.workstation.type_library);
+                    applied_total += added.max(info.functions.len());
                 }
             }
         }
+        for entry in outcome.json_symbols {
+            if let Some(addr) = self.resolve_address(&entry.address) {
+                let ann = self.annotations.entry(addr).or_default();
+                ann.label = entry.name.clone();
+                if let Some(c) = entry.comment {
+                    ann.note = c;
+                }
+                applied_total += 1;
+            }
+        }
         if applied_total > 0 {
+            self.palette_index.doc_hash.clear();
             self.decompile_result.clear();
             self.decompile_job = None;
             self.dirty = true;
         }
-        Ok(applied_total)
+        self.workstation.symbol_server_status = Some(if outcome.errors.is_empty() {
+            format!(
+                "Applied {applied_total} debug symbol(s) (downloaded {} HTTP file(s)).",
+                outcome.downloaded
+            )
+        } else {
+            format!(
+                "Applied {applied_total} symbol(s), downloaded {}; errors: {}",
+                outcome.downloaded,
+                outcome.errors.join("; ")
+            )
+        });
+        applied_total
     }
 
     pub(super) fn draw_m16_panel_contents(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         let sample_sha = self.document.analysis.hash.clone();
         let mut jump_target: Option<u64> = None;
         let mut action_feedback: Option<String> = None;
@@ -241,68 +315,22 @@ impl Zeus {
                         log.ops.len()
                     ));
                 }
-                if primary(ui, "Sync Bidirectional").clicked() {
-                    let peer = self.workstation.collab_peer_id.trim().to_owned();
-                    let log = self
-                        .workstation
-                        .collab_log
-                        .get_or_insert_with(|| CrdtLog::new(&sample_sha, &peer));
-                    let tok = (!self.workstation.collab_token.trim().is_empty())
-                        .then(|| self.workstation.collab_token.trim().to_owned());
-                    let client = SyncClient::new(&self.workstation.collab_server_url, tok)
-                        .with_security(self.workstation.sync_security.clone());
-                    match client.sync_bidirectional(log) {
-                        Ok((push, pull)) => {
-                            let proj = log.project();
-                            let mut applied = 0usize;
-                            for (addr, label) in &proj.symbols {
-                                self.annotations.entry(*addr).or_default().label = label.clone();
-                                applied += 1;
-                            }
-                            for (addr, note) in &proj.comments {
-                                self.annotations.entry(*addr).or_default().note = note.clone();
-                                applied += 1;
-                            }
-                            if applied > 0 {
-                                self.dirty = true;
-                            }
-                            self.workstation.collab_status = Some(format!(
-                                "Pushed {}, pulled {} (total ops={}, conflicts={}).",
-                                push.accepted,
-                                pull.accepted,
-                                proj.conflicts.len() + log.ops.len() - proj.conflicts.len(),
-                                proj.conflicts.len()
-                            ));
-                        }
-                        Err(err) => {
-                            self.workstation.collab_status = Some(format!("Sync error: {err}"));
-                        }
-                    }
+                let sync_busy = self.workstation.sync_job.is_some();
+                if ui
+                    .add_enabled_ui(!sync_busy, |ui| primary(ui, "Sync Bidirectional"))
+                    .inner
+                    .clicked()
+                {
+                    self.begin_async_sync(&ctx);
                 }
-                if ui.button("Refresh Peers").clicked() {
-                    let tok = (!self.workstation.collab_token.trim().is_empty())
-                        .then(|| self.workstation.collab_token.trim().to_owned());
-                    let client = SyncClient::new(&self.workstation.collab_server_url, tok)
-                        .with_security(self.workstation.sync_security.clone());
-                    let peer = self.workstation.collab_peer_id.trim().to_owned();
-                    let _ = client.update_presence(
-                        &sample_sha,
-                        &peer,
-                        self.address,
-                        self.document
-                            .analysis
-                            .function(self.address)
-                            .map_or("entry", |f| f.name.as_str()),
-                        "active",
-                    );
-                    match client.get_presence(&sample_sha) {
-                        Ok(peers) => {
-                            self.workstation.collab_peers = peers;
-                        }
-                        Err(err) => {
-                            self.workstation.collab_status = Some(format!("Presence error: {err}"));
-                        }
-                    }
+                if ui
+                    .add_enabled(!sync_busy, egui::Button::new("Refresh Peers"))
+                    .clicked()
+                {
+                    self.begin_async_refresh_peers(&ctx);
+                }
+                if sync_busy {
+                    ui.spinner();
                 }
                 if ui.button("Open Visual Conflict Diff").clicked() {
                     if self.workstation.dock.enabled {
@@ -609,18 +637,36 @@ impl Zeus {
                         self.dirty = true;
                     }
                 }
-                if ui.button("Scan & Apply Symbols").clicked() {
-                    match self.scan_symbol_server_dirs() {
-                        Ok(n) => {
-                            self.workstation.symbol_server_status =
-                                Some(format!("Applied {n} debug symbol(s)/type(s)."));
-                        }
-                        Err(e) => {
-                            self.workstation.symbol_server_status = Some(e);
-                        }
+                let sym_busy = self.workstation.symbol_scan_job.is_some();
+                if ui
+                    .add_enabled(!sym_busy, egui::Button::new("Fetch & Apply Symbols"))
+                    .clicked()
+                {
+                    self.begin_async_symbol_fetch(&ctx);
+                }
+                if sym_busy {
+                    ui.spinner();
+                }
+            });
+            ui.horizontal(|ui| {
+                small(ui, "HTTP Server / debuginfod:");
+                ui.add(
+                    TextEdit::singleline(&mut self.workstation.new_symbol_url_input)
+                        .hint_text("http://127.0.0.1:8080/symbols.json or debuginfod base")
+                        .desired_width(240.0),
+                );
+                if ui.button("Add URL").clicked() {
+                    let url = self.workstation.new_symbol_url_input.trim().to_owned();
+                    if !url.is_empty() && !self.workstation.symbol_server_urls.contains(&url) {
+                        self.workstation.symbol_server_urls.push(url);
+                        self.workstation.new_symbol_url_input.clear();
+                        self.dirty = true;
                     }
                 }
             });
+            for url in &self.workstation.symbol_server_urls {
+                mono(ui, format!("URL: {url}"), palette().blue);
+            }
             let mut remove_sym_dir: Option<usize> = None;
             for (idx, dir) in self.workstation.symbol_server_dirs.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -754,6 +800,170 @@ pub(crate) fn format_registry_plugin_badge(info: &InstalledPluginInfo) -> String
         info.signer_id,
         &info.sha256[..info.sha256.len().min(10)]
     )
+}
+
+fn collect_symbols_worker(
+    mut dirs: Vec<String>,
+    urls: Vec<String>,
+    cache_dir: PathBuf,
+    build_id: String,
+) -> SymbolFetchOutcome {
+    let mut pdbs = Vec::new();
+    let mut dwarfs = Vec::new();
+    let mut json_symbols = Vec::new();
+    let mut downloaded = 0usize;
+    let mut errors = Vec::new();
+
+    if !urls.is_empty() {
+        let _ = std::fs::create_dir_all(&cache_dir);
+        dirs.push(cache_dir.to_string_lossy().into_owned());
+    }
+
+    for url in &urls {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let target_url = if trimmed.ends_with('/') {
+            format!("{trimmed}buildid/{build_id}/debuginfo")
+        } else {
+            trimmed.to_owned()
+        };
+        match fetch_http_symbol(&target_url) {
+            Ok(bytes) => {
+                downloaded += 1;
+                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(arr) = parsed.get("symbols").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Ok(entry) =
+                                serde_json::from_value::<HttpJsonSymbolEntry>(item.clone())
+                            {
+                                json_symbols.push(entry);
+                            }
+                        }
+                    } else if let Ok(arr) =
+                        serde_json::from_slice::<Vec<HttpJsonSymbolEntry>>(&bytes)
+                    {
+                        json_symbols.extend(arr);
+                    }
+                } else if target_url.to_ascii_lowercase().ends_with(".pdb") {
+                    let out = cache_dir.join(format!("{build_id}.pdb"));
+                    if std::fs::write(&out, &bytes).is_ok() {
+                        pdbs.push(out);
+                    }
+                } else {
+                    let out = cache_dir.join(format!("{build_id}.debuginfo"));
+                    if std::fs::write(&out, &bytes).is_ok() {
+                        dwarfs.push(out);
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("{target_url}: {e}")),
+        }
+    }
+
+    for dir in dirs {
+        let root = std::path::Path::new(dir.trim());
+        if !root.exists() {
+            continue;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let is_pdb = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdb"));
+                let is_dsym_dwarf = p
+                    .components()
+                    .any(|c| c.as_os_str().to_string_lossy().ends_with(".dSYM"))
+                    && p.parent()
+                        .and_then(|par| par.file_name())
+                        .is_some_and(|n| n == "DWARF");
+                let is_json = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                if is_pdb {
+                    if !pdbs.contains(&p) {
+                        pdbs.push(p);
+                    }
+                } else if is_dsym_dwarf {
+                    if !dwarfs.contains(&p) {
+                        dwarfs.push(p);
+                    }
+                } else if is_json
+                    && let Ok(raw) = std::fs::read(&p)
+                    && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
+                    && let Some(arr) = parsed.get("symbols").and_then(|v| v.as_array())
+                {
+                    for item in arr {
+                        if let Ok(sym) = serde_json::from_value::<HttpJsonSymbolEntry>(item.clone())
+                        {
+                            json_symbols.push(sym);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SymbolFetchOutcome {
+        pdbs,
+        dwarfs,
+        json_symbols,
+        downloaded,
+        errors,
+    }
+}
+
+pub(crate) fn fetch_http_symbol(url: &str) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "Only http:// symbol server URLs are supported directly".to_owned())?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let mut stream = std::net::TcpStream::connect(host_port)
+        .map_err(|e| format!("TCP connect to {host_port} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUser-Agent: HandOfZeus/0.2\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("HTTP request write failed: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("HTTP read failed: {e}"))?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "Malformed HTTP response (missing header terminator)".to_owned())?;
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let status_line = head.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&code) {
+        return Err(format!("HTTP {code}: {status_line}"));
+    }
+    Ok(raw[sep + 4..].to_vec())
 }
 
 #[cfg(test)]

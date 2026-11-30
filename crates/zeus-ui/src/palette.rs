@@ -7,6 +7,181 @@ use crate::dock::{LayoutPreset, PaneKind};
 use eframe::egui::{
     Align2, Button, FontId, Modal, RichText, ScrollArea, Stroke, TextEdit, pos2, vec2,
 };
+use std::collections::HashMap;
+
+#[derive(Clone, Debug)]
+pub struct IndexedItem {
+    pub label: String,
+    pub lower: String,
+    pub detail: &'static str,
+    pub kind: &'static str,
+    pub address: u64,
+    pub view: Option<View>,
+    pub base_bonus: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PaletteIndex {
+    pub doc_hash: String,
+    pub fn_count: usize,
+    pub ann_count: usize,
+    pub entries: Vec<IndexedItem>,
+    pub trigrams: HashMap<[u8; 3], Vec<u32>>,
+}
+
+impl PaletteIndex {
+    pub fn build_from_items(doc_hash: &str, entries: Vec<IndexedItem>) -> Self {
+        let mut trigrams: HashMap<[u8; 3], Vec<u32>> = HashMap::new();
+        for (idx, item) in entries.iter().enumerate() {
+            let bytes = item.lower.as_bytes();
+            if bytes.len() < 3 {
+                continue;
+            }
+            let id = idx as u32;
+            for w in bytes.windows(3) {
+                let key = [w[0], w[1], w[2]];
+                let list = trigrams.entry(key).or_default();
+                if list.last().copied() != Some(id) {
+                    list.push(id);
+                }
+            }
+        }
+        Self {
+            doc_hash: doc_hash.to_owned(),
+            fn_count: entries.len(),
+            ann_count: 0,
+            entries,
+            trigrams,
+        }
+    }
+
+    pub fn ensure_for_document(
+        &mut self,
+        analysis: &Analysis,
+        annotations: &BTreeMap<u64, Annotation>,
+    ) {
+        if self.doc_hash == analysis.hash
+            && self.fn_count == analysis.functions.len()
+            && self.ann_count == annotations.len()
+        {
+            return;
+        }
+        let mut entries = Vec::with_capacity(
+            analysis.functions.len() + analysis.strings.len() + annotations.len() + 64,
+        );
+        for f in &analysis.functions {
+            let label = annotations
+                .get(&f.start)
+                .map(|a| a.label.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| analysis.display_name(f.start))
+                .unwrap_or(&f.name);
+            entries.push(IndexedItem {
+                label: label.to_owned(),
+                lower: label.to_ascii_lowercase(),
+                detail: f.source,
+                kind: "Function",
+                address: f.start,
+                view: None,
+                base_bonus: 400,
+            });
+        }
+        for (address, original) in analysis.named_addresses() {
+            if analysis.layout.section(address).is_some()
+                && analysis
+                    .function(address)
+                    .is_none_or(|function| function.start != address)
+            {
+                let label = annotations
+                    .get(&address)
+                    .map(|a| a.label.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| analysis.display_name(address))
+                    .unwrap_or(original);
+                entries.push(IndexedItem {
+                    label: label.to_owned(),
+                    lower: label.to_ascii_lowercase(),
+                    detail: "",
+                    kind: "Symbol",
+                    address,
+                    view: None,
+                    base_bonus: 250,
+                });
+            }
+        }
+        for s in &analysis.strings {
+            entries.push(IndexedItem {
+                label: s.text.clone(),
+                lower: s.text.to_ascii_lowercase(),
+                detail: s.encoding,
+                kind: "String",
+                address: s.address,
+                view: Some(View::Hex),
+                base_bonus: 100,
+            });
+        }
+        *self = Self::build_from_items(&analysis.hash, entries);
+        self.fn_count = analysis.functions.len();
+        self.ann_count = annotations.len();
+    }
+
+    pub fn query_top(&self, query: &str, per_kind: usize) -> Vec<(&IndexedItem, i32)> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let q_bytes = q.as_bytes();
+        let candidates: Vec<u32> = if q_bytes.len() >= 3 {
+            let mut lists: Vec<&[u32]> = q_bytes
+                .windows(3)
+                .filter_map(|w| self.trigrams.get(&[w[0], w[1], w[2]]).map(Vec::as_slice))
+                .collect();
+            lists.sort_by_key(|l| l.len());
+            if lists.len() == q_bytes.len() - 2 && !lists.is_empty() {
+                let mut acc: Vec<u32> = lists[0].to_vec();
+                for list in &lists[1..] {
+                    acc.retain(|id| list.binary_search(id).is_ok());
+                    if acc.is_empty() {
+                        break;
+                    }
+                }
+                acc
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut per_kind_counts: HashMap<&'static str, usize> = HashMap::new();
+        let mut scored: Vec<(&IndexedItem, i32)> = Vec::new();
+        if !candidates.is_empty() {
+            for id in candidates {
+                let item = &self.entries[id as usize];
+                if let Some(s) = fuzzy_score(&q, &item.label) {
+                    scored.push((item, s + item.base_bonus));
+                }
+            }
+        } else {
+            let cap = if q_bytes.len() >= 3 { 8_000 } else { 4_000 };
+            for item in self.entries.iter().take(cap) {
+                if let Some(s) = fuzzy_score(&q, &item.label) {
+                    scored.push((item, s + item.base_bonus));
+                }
+            }
+        }
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.label.cmp(&b.0.label)));
+        let mut out = Vec::new();
+        for (item, score) in scored {
+            let c = per_kind_counts.entry(item.kind).or_default();
+            if *c < per_kind {
+                *c += 1;
+                out.push((item, score));
+            }
+        }
+        out
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Scope {
@@ -111,6 +286,8 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
 
 impl Zeus {
     pub(super) fn open_search(&mut self) {
+        self.palette_index
+            .ensure_for_document(&self.document.analysis, &self.annotations);
         self.search = Some(CommandPalette::default());
     }
 
@@ -118,6 +295,8 @@ impl Zeus {
         let Some(mut search) = self.search.take() else {
             return;
         };
+        self.palette_index
+            .ensure_for_document(&self.document.analysis, &self.annotations);
         let up = shortcut(ctx, Modifiers::NONE, Key::ArrowUp);
         let down = shortcut(ctx, Modifiers::NONE, Key::ArrowDown);
         let enter = shortcut(ctx, Modifiers::NONE, Key::Enter);
@@ -285,46 +464,16 @@ impl Zeus {
             results.push(m);
         }
 
-        let mut fn_matches: Vec<Match> = analysis
-            .functions
-            .iter()
-            .filter_map(|function| {
-                let label = self
-                    .name_at(analysis, function.start)
-                    .unwrap_or(&function.name);
-                let s1 = fuzzy_score(query, label);
-                let s2 = fuzzy_score(query, &function.name);
-                let best = s1.into_iter().chain(s2).max()?;
-                Some(location_match(
-                    label,
-                    function.source,
-                    "Function",
-                    function.start,
-                    None,
-                    best + 400,
-                ))
-            })
-            .collect();
-        fn_matches.sort_by_key(|a| std::cmp::Reverse(a.score));
-        results.extend(fn_matches.into_iter().take(PER_KIND));
-
-        let mut sym_matches: Vec<Match> = analysis
-            .named_addresses()
-            .filter_map(|(address, original)| {
-                let label = self.name_at(analysis, address).unwrap_or(original);
-                let best = fuzzy_score(query, label)
-                    .into_iter()
-                    .chain(fuzzy_score(query, original))
-                    .max()?;
-                (analysis.layout.section(address).is_some()
-                    && analysis
-                        .function(address)
-                        .is_none_or(|function| function.start != address))
-                .then(|| location_match(label, "", "Symbol", address, None, best + 250))
-            })
-            .collect();
-        sym_matches.sort_by_key(|a| std::cmp::Reverse(a.score));
-        results.extend(sym_matches.into_iter().take(PER_KIND));
+        for (item, score) in self.palette_index.query_top(query, PER_KIND) {
+            results.push(location_match(
+                &item.label,
+                item.detail,
+                item.kind,
+                item.address,
+                item.view,
+                score,
+            ));
+        }
 
         let mut note_matches: Vec<Match> = self
             .annotations
@@ -348,24 +497,6 @@ impl Zeus {
             .collect();
         note_matches.sort_by_key(|a| std::cmp::Reverse(a.score));
         results.extend(note_matches.into_iter().take(PER_KIND));
-
-        let mut str_matches: Vec<Match> = analysis
-            .strings
-            .iter()
-            .filter_map(|string| {
-                let score = fuzzy_score(query, &string.text)?;
-                Some(location_match(
-                    &string.text,
-                    string.encoding,
-                    "String",
-                    string.address,
-                    Some(View::Hex),
-                    score + 100,
-                ))
-            })
-            .collect();
-        str_matches.sort_by_key(|a| std::cmp::Reverse(a.score));
-        results.extend(str_matches.into_iter().take(PER_KIND));
     }
 
     fn plugin_matches(&self, query: &str) -> Vec<Match> {
@@ -734,5 +865,36 @@ mod tests {
         assert!(prefix > substr);
         assert!(substr > subseq);
         assert!(fuzzy_score("zzz", "parse_packet").is_none());
+    }
+
+    #[test]
+    fn palette_index_queries_100k_functions_rapidly() {
+        let mut entries = Vec::with_capacity(100_000);
+        for i in 0..100_000usize {
+            let label = if i == 77_777 {
+                "_calc_precedence_eval_token".to_owned()
+            } else {
+                format!("sub_{:06x}_handler", 0x10_0000 + i * 16)
+            };
+            entries.push(IndexedItem {
+                lower: label.to_ascii_lowercase(),
+                label,
+                detail: "synthetic",
+                kind: "Function",
+                address: 0x10_0000 + (i as u64) * 16,
+                view: None,
+                base_bonus: 400,
+            });
+        }
+        let index = PaletteIndex::build_from_items("bench100k", entries);
+        let t0 = Instant::now();
+        let hits = index.query_top("precedence_eval", 12);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].0.label, "_calc_precedence_eval_token");
+        assert!(
+            elapsed_ms < 25.0,
+            "100k palette trigram query took {elapsed_ms:.2} ms"
+        );
     }
 }

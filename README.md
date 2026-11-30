@@ -8,9 +8,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Workspace Crates](https://img.shields.io/badge/workspace-16%20crates-2ea44f.svg)](Cargo.toml)
 [![MCP Server](https://img.shields.io/badge/MCP%20tools-38%20agent--ready-6f42c1.svg)](docs/wiki/MCP-and-AI-Agents.md)
-[![Host Suites](https://img.shields.io/badge/verified%20suites-73%20%2F%2073-brightgreen.svg)](docs/N8_COMPARISON.md)
+[![Host Suites](https://img.shields.io/badge/verified%20suites-77%20%2F%2077-brightgreen.svg)](docs/N9_COMPARISON.md)
 
-[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N8 Benchmarks](docs/N8_COMPARISON.md)
+[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N9 Benchmarks](docs/N9_COMPARISON.md)
 
 </div>
 
@@ -136,9 +136,9 @@ YRX_REGENERATE_MODULES_RS=false cargo build --release -p zeus \
 
 ## Verification & Engineering Reports
 
-Hand of Zeus is verified across **73 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, the live macOS `dyld_shared_cache`, signed first-party + IDAPython/Binary Ninja plugins, and deterministic headless `egui` UI workstation flows:
+Hand of Zeus is verified across **77 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, the live macOS `dyld_shared_cache` & `/System/Applications/Calculator.app`, signed first-party + IDAPython/Binary Ninja plugins, and deterministic headless `egui` UI workstation flows:
 
-- Latest Milestone: **[Phase N8 Pro-Grade Interactive Desktop Workstation (`zeus-ui`)](docs/N8_COMPARISON.md)** — `73` cumulative host suites (`4 / 4` Phase N8 headless `egui` desktop suites passing at `26.06–29.34 MiB < 200 MiB` Peak RSS: span-tagged AST pseudocode tokens + multi-pane sync, `N`/`Y`/`;`/`X`/`G`/`Tab`/`Space`/`Shift+E` + `Ctrl/Cmd+K` fuzzy palette, dockable split-tree presets + Inline Struct/Enum Editor + 3-way CRDT Conflict Diff + Structural BinDiff + `.zeusdb` layout/CRDT persistence).
+- Latest Milestone: **[Phase N9 `zeus-ui` 9.0+ Pro Workstation & Stripped `-O2` Calculator Round-Trip Proof](docs/N9_COMPARISON.md)** — `77` cumulative host suites (`4 / 4` Phase N9 suites passing at `19.17–109.94 MiB < 200 MiB` Peak RSS: AST `expr_id`/`stmt_id` provenance + right-click context menu + `H`/`R`/`M`/`T`/`\` + 5-stage Multi-IL switcher `Disasm|ZIR|SSA|HIR|Pseudo-C`, structural 2-pass CFG matcher + Patience/Hirschberg pseudocode diff + synchronized CFG Graph Diff, bitfields/fn-ptrs/nested-struct/sparse `@0xOff`/Vtables, real drag-and-drop 5-zone docking + `SyncGroup`s + async HTTP Symbol Server/CRDT + `0.929 ms` 100k trigram palette, Apple `Calculator.app` `4,719`-fn audit, and `60/60` `--eval` + `4/4` stateful session equivalence on stripped `-O2` ARM64 decompile→recompile).
 - Full Milestone History:
-  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md) · [N7](docs/N7_COMPARISON.md) · [N7.5](docs/N7_5_COMPARISON.md) · [N8](docs/N8_COMPARISON.md)
+  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md) · [N7](docs/N7_COMPARISON.md) · [N7.5](docs/N7_5_COMPARISON.md) · [N8](docs/N8_COMPARISON.md) · [N9](docs/N9_COMPARISON.md)
 - Dependencies & Attribution: [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) (`MIT`)

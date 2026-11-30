@@ -3,10 +3,12 @@
 
 use super::*;
 use crate::dialogs::{ExportFormat, WorkspaceDialog, format_exported_bytes};
-use crate::dock::{LayoutPreset, PaneKind, SplitAxis};
+use crate::dock::{DropZone, LayoutPreset, PaneKind, SplitAxis, SyncGroup};
+use crate::palette::{IndexedItem, PaletteIndex};
 use crate::struct_editor::{EditableField, EditorKind, build_offset_ruler};
 use crate::tokens::count_highlighted_occurrences;
-use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+use crate::workstation::CodeIlLevel;
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -54,6 +56,68 @@ pub enum UiStep {
         symbol_id: Option<String>,
         #[serde(default)]
         double_click: bool,
+    },
+    HoverToken {
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        var_id: Option<String>,
+        #[serde(default)]
+        symbol_id: Option<String>,
+    },
+    RightClickToken {
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        var_id: Option<String>,
+        #[serde(default)]
+        symbol_id: Option<String>,
+    },
+    ClickWidget {
+        id: String,
+    },
+    DragSplitter {
+        id: String,
+        dx: f32,
+        dy: f32,
+    },
+    DragTab {
+        pane: String,
+        target_pane: String,
+        zone: String,
+    },
+    SetSyncGroup {
+        pane: String,
+        group: String,
+    },
+    SelectIlLevel {
+        level: String,
+    },
+    LoadCHeader {
+        source: String,
+        #[serde(default)]
+        open_type: Option<String>,
+    },
+    AsyncSymbolFetch {
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        dir: Option<String>,
+        #[serde(default = "default_wait_frames")]
+        max_frames: usize,
+    },
+    AsyncSync {
+        server_url: String,
+        #[serde(default = "default_wait_frames")]
+        max_frames: usize,
+    },
+    StressPalette {
+        synthetic_functions: usize,
+        queries: Vec<String>,
     },
     SetLayoutPreset {
         preset: String,
@@ -119,6 +183,10 @@ pub struct StructFieldSpec {
     pub ty: String,
     #[serde(default = "default_one")]
     pub array_len: usize,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub bit_width: Option<u16>,
 }
 
 fn default_one() -> usize {
@@ -137,6 +205,9 @@ fn default_true() -> bool {
 struct DriverReport {
     ok: bool,
     frames_executed: usize,
+    avg_frame_ms: f64,
+    max_frame_ms: f64,
+    stress_results: Vec<Value>,
     snapshots: Vec<Value>,
 }
 
@@ -164,41 +235,102 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
     let mut app = Zeus::new(&ctx, opened, None);
     let mut time_sec = 0.0_f64;
     let mut frames_executed = 0usize;
+    let mut total_frame_ms = 0.0_f64;
+    let mut max_frame_ms = 0.0_f64;
     let mut snapshots = Vec::new();
+    let mut stress_results = Vec::new();
 
-    let step_frame =
-        |app: &mut Zeus, events: Vec<Event>, time_sec: &mut f64, frames: &mut usize| {
-            *time_sec += 0.016;
-            *frames += 1;
-            app.poll_jobs();
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1350.0, 820.0))),
-                time: Some(*time_sec),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |c| {
-                app.keyboard(c);
-                app.draw_desktop(c);
-            });
-            if let Some((offset, bytes)) = app.workstation.pending_hex_patch.take() {
-                app.apply_hex_patch_at(offset, bytes);
-            }
+    let step_frame = |app: &mut Zeus,
+                      events: Vec<Event>,
+                      time_sec: &mut f64,
+                      frames: &mut usize,
+                      total_ms: &mut f64,
+                      max_ms: &mut f64| {
+        let t0 = std::time::Instant::now();
+        *time_sec += 0.016;
+        *frames += 1;
+        app.poll_jobs();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1350.0, 820.0))),
+            time: Some(*time_sec),
+            events,
+            ..Default::default()
         };
+        let _ = ctx.run(input, |c| {
+            app.keyboard(c);
+            app.draw_desktop(c);
+        });
+        if let Some((offset, bytes)) = app.workstation.pending_hex_patch.take() {
+            app.apply_hex_patch_at(offset, bytes);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        *total_ms += elapsed_ms;
+        if elapsed_ms > *max_ms {
+            *max_ms = elapsed_ms;
+        }
+    };
+
+    let find_token_center = |app: &Zeus,
+                             kind: &Option<String>,
+                             text: &Option<String>,
+                             var_id: &Option<String>,
+                             symbol_id: &Option<String>|
+     -> Result<Pos2, String> {
+        let wanted_kind = kind.as_deref().and_then(parse_token_kind);
+        let tr = app
+            .last_token_rects
+            .iter()
+            .find(|tr| {
+                wanted_kind.is_none_or(|wk| tr.token.kind == wk)
+                    && text.as_deref().is_none_or(|t| tr.token.text == t)
+                    && var_id
+                        .as_deref()
+                        .is_none_or(|v| tr.token.var_id.as_deref() == Some(v))
+                    && symbol_id.is_deref_match(&tr.token.symbol_id)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Token lookup failed (kind={kind:?}, text={text:?}, var_id={var_id:?}, rects={})",
+                    app.last_token_rects.len()
+                )
+            })?;
+        Ok(tr.rect.center())
+    };
 
     // Initial warmup frame
-    step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+    step_frame(
+        &mut app,
+        Vec::new(),
+        &mut time_sec,
+        &mut frames_executed,
+        &mut total_frame_ms,
+        &mut max_frame_ms,
+    );
 
     for step in &script.steps {
         match step {
             UiStep::Frame { count } => {
                 for _ in 0..(*count).max(1) {
-                    step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                    step_frame(
+                        &mut app,
+                        Vec::new(),
+                        &mut time_sec,
+                        &mut frames_executed,
+                        &mut total_frame_ms,
+                        &mut max_frame_ms,
+                    );
                 }
             }
             UiStep::WaitDecompile { max_frames } => {
                 for _ in 0..(*max_frames).max(1) {
-                    step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                    step_frame(
+                        &mut app,
+                        Vec::new(),
+                        &mut time_sec,
+                        &mut frames_executed,
+                        &mut total_frame_ms,
+                        &mut max_frame_ms,
+                    );
                     let ready = app.decompile_job.is_none()
                         && app
                             .document
@@ -237,6 +369,8 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                     }],
                     &mut time_sec,
                     &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
                 );
             }
             UiStep::Text { value } => {
@@ -245,6 +379,8 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                     vec![Event::Text(value.clone())],
                     &mut time_sec,
                     &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
                 );
             }
             UiStep::ClickToken {
@@ -258,30 +394,17 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                     if !app.last_token_rects.is_empty() && app.decompile_job.is_none() {
                         break;
                     }
-                    step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                    step_frame(
+                        &mut app,
+                        Vec::new(),
+                        &mut time_sec,
+                        &mut frames_executed,
+                        &mut total_frame_ms,
+                        &mut max_frame_ms,
+                    );
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                let wanted_kind = kind.as_deref().and_then(parse_token_kind);
-                let target_rect = app
-                    .last_token_rects
-                    .iter()
-                    .find(|tr| {
-                        wanted_kind.is_none_or(|wk| tr.token.kind == wk)
-                            && text.as_deref().is_none_or(|t| tr.token.text == t)
-                            && var_id
-                                .as_deref()
-                                .is_none_or(|v| tr.token.var_id.as_deref() == Some(v))
-                            && symbol_id
-                                .is_deref_match(&tr.token.symbol_id)
-                    })
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!(
-                            "ClickToken could not find matching token (kind={kind:?}, text={text:?}, var_id={var_id:?}, rects={})",
-                            app.last_token_rects.len()
-                        )
-                    })?;
-                let pos = target_rect.rect.center();
+                let pos = find_token_center(&app, kind, text, var_id, symbol_id)?;
                 let clicks = if *double_click { 2 } else { 1 };
                 for _ in 0..clicks {
                     step_frame(
@@ -297,6 +420,8 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                         ],
                         &mut time_sec,
                         &mut frames_executed,
+                        &mut total_frame_ms,
+                        &mut max_frame_ms,
                     );
                     step_frame(
                         &mut app,
@@ -311,16 +436,425 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                         ],
                         &mut time_sec,
                         &mut frames_executed,
+                        &mut total_frame_ms,
+                        &mut max_frame_ms,
                     );
                 }
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+            }
+            UiStep::HoverToken {
+                kind,
+                text,
+                var_id,
+                symbol_id,
+            } => {
+                let pos = find_token_center(&app, kind, text, var_id, symbol_id)?;
+                step_frame(
+                    &mut app,
+                    vec![Event::PointerMoved(pos)],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+                step_frame(
+                    &mut app,
+                    vec![Event::PointerMoved(pos)],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+            }
+            UiStep::RightClickToken {
+                kind,
+                text,
+                var_id,
+                symbol_id,
+            } => {
+                let pos = find_token_center(&app, kind, text, var_id, symbol_id)?;
+                step_frame(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Secondary,
+                            pressed: true,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+                step_frame(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Secondary,
+                            pressed: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+            }
+            UiStep::ClickWidget { id } => {
+                let rect = app
+                    .widget_rects
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| format!("Widget rect '{id}' not registered"))?;
+                let pos = rect.center();
+                step_frame(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+                step_frame(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+            }
+            UiStep::DragSplitter { id, dx, dy } => {
+                let rect = app
+                    .widget_rects
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| format!("Splitter rect '{id}' not registered"))?;
+                let start = rect.center();
+                let mid = pos2(start.x + dx * 0.5, start.y + dy * 0.5);
+                let end = pos2(start.x + dx, start.y + dy);
+                for events in [
+                    vec![
+                        Event::PointerMoved(start),
+                        Event::PointerButton {
+                            pos: start,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    vec![Event::PointerMoved(mid)],
+                    vec![Event::PointerMoved(end)],
+                    vec![
+                        Event::PointerMoved(end),
+                        Event::PointerButton {
+                            pos: end,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                ] {
+                    step_frame(
+                        &mut app,
+                        events,
+                        &mut time_sec,
+                        &mut frames_executed,
+                        &mut total_frame_ms,
+                        &mut max_frame_ms,
+                    );
+                }
+            }
+            UiStep::DragTab {
+                pane,
+                target_pane,
+                zone,
+            } => {
+                let src_key = format!(
+                    "dock:tab:{}",
+                    PaneKind::parse(pane).ok_or("bad pane")?.key()
+                );
+                let tgt_pk = PaneKind::parse(target_pane).ok_or("bad target pane")?;
+                let dz = DropZone::parse(zone).ok_or("bad drop zone")?;
+                let tgt_key = format!("dock:pane:{}:zone:{}", tgt_pk.key(), dz.key());
+                let src_pos = app
+                    .widget_rects
+                    .get(&src_key)
+                    .copied()
+                    .ok_or_else(|| format!("Tab rect '{src_key}' not found"))?
+                    .center();
+                // Start drag so drop zone rects register on active drag
+                step_frame(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(src_pos),
+                        Event::PointerButton {
+                            pos: src_pos,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+                let drag_start = pos2(src_pos.x + 12.0, src_pos.y + 8.0);
+                step_frame(
+                    &mut app,
+                    vec![Event::PointerMoved(drag_start)],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+                let dst_pos = app
+                    .widget_rects
+                    .get(&tgt_key)
+                    .copied()
+                    .ok_or_else(|| format!("Drop zone rect '{tgt_key}' not found"))?
+                    .center();
+                step_frame(
+                    &mut app,
+                    vec![Event::PointerMoved(dst_pos)],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+                step_frame(
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(dst_pos),
+                        Event::PointerButton {
+                            pos: dst_pos,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+            }
+            UiStep::SetSyncGroup { pane, group } => {
+                let pk = PaneKind::parse(pane).ok_or("Unknown pane")?;
+                let grp = SyncGroup::parse(group).ok_or("Unknown sync group")?;
+                let leaf_id = app
+                    .workstation
+                    .dock
+                    .find_leaf_for_pane(pk)
+                    .ok_or_else(|| format!("Pane '{}' not in dock tree", pk.label()))?;
+                app.workstation.dock.set_leaf_sync_group(leaf_id, grp);
+                app.workstation
+                    .dock
+                    .group_locations
+                    .entry(grp)
+                    .or_insert((app.address, app.hex_offset));
+                app.workstation.dock.focused_leaf = leaf_id;
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+            }
+            UiStep::SelectIlLevel { level } => {
+                app.workstation.code_il_level =
+                    CodeIlLevel::parse(level).ok_or("Unknown IL level")?;
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+            }
+            UiStep::LoadCHeader { source, open_type } => {
+                app.workstation
+                    .type_library
+                    .load_c_header(source)
+                    .map_err(|e| format!("C header error: {e}"))?;
+                if let Some(tname) = open_type
+                    && let Some(ty) = app.workstation.type_library.definitions.get(tname).cloned()
+                {
+                    app.workstation.struct_editor.load_from_library(tname, &ty);
+                }
+                app.dirty = true;
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
+            }
+            UiStep::AsyncSymbolFetch {
+                url,
+                dir,
+                max_frames,
+            } => {
+                if let Some(u) = url {
+                    app.workstation.symbol_server_urls.push(u.clone());
+                }
+                if let Some(d) = dir {
+                    app.workstation.symbol_server_dirs.push(d.clone());
+                }
+                app.begin_async_symbol_fetch(&ctx);
+                for _ in 0..(*max_frames).max(1) {
+                    step_frame(
+                        &mut app,
+                        Vec::new(),
+                        &mut time_sec,
+                        &mut frames_executed,
+                        &mut total_frame_ms,
+                        &mut max_frame_ms,
+                    );
+                    if app.workstation.symbol_scan_job.is_none() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            UiStep::AsyncSync {
+                server_url,
+                max_frames,
+            } => {
+                app.workstation.collab_server_url = server_url.clone();
+                app.begin_async_sync(&ctx);
+                for _ in 0..(*max_frames).max(1) {
+                    step_frame(
+                        &mut app,
+                        Vec::new(),
+                        &mut time_sec,
+                        &mut frames_executed,
+                        &mut total_frame_ms,
+                        &mut max_frame_ms,
+                    );
+                    if app.workstation.sync_job.is_none() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            UiStep::StressPalette {
+                synthetic_functions,
+                queries,
+            } => {
+                let mut entries = Vec::with_capacity(*synthetic_functions);
+                for i in 0..*synthetic_functions {
+                    let label = if i == synthetic_functions / 2 {
+                        "_target_calc_dispatch_handler".to_owned()
+                    } else {
+                        format!("sub_{:06x}_handler", 0x10_0000 + i * 16)
+                    };
+                    entries.push(IndexedItem {
+                        lower: label.to_ascii_lowercase(),
+                        label,
+                        detail: "synthetic",
+                        kind: "Function",
+                        address: 0x10_0000 + (i as u64) * 16,
+                        view: None,
+                        base_bonus: 400,
+                    });
+                }
+                let t_build = std::time::Instant::now();
+                let index = PaletteIndex::build_from_items("stress", entries);
+                let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+                app.palette_index = index;
+                for q in queries {
+                    let t_q = std::time::Instant::now();
+                    let hits = app.palette_index.query_top(q, 12);
+                    let q_ms = t_q.elapsed().as_secs_f64() * 1000.0;
+                    stress_results.push(json!({
+                        "query": q,
+                        "build_ms": build_ms,
+                        "query_ms": q_ms,
+                        "hits": hits.iter().map(|(it, s)| json!({"label": it.label, "score": s})).collect::<Vec<_>>(),
+                    }));
+                }
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
             }
             UiStep::SetLayoutPreset { preset } => {
                 let p = LayoutPreset::parse(preset)
                     .ok_or_else(|| format!("Unknown layout preset '{preset}'"))?;
                 app.workstation.dock.apply_preset(p);
                 app.dirty = true;
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
             }
             UiStep::DockSplit { axis, pane } => {
                 let ax = match axis.trim().to_ascii_lowercase().as_str() {
@@ -334,12 +868,26 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                 app.workstation.dock.split_leaf(leaf, ax, pk);
                 app.workstation.dock.enabled = true;
                 app.dirty = true;
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
             }
             UiStep::DockResize { ratio } => {
                 app.workstation.dock.resize_first_split(*ratio);
                 app.dirty = true;
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
             }
             UiStep::StructEditor {
                 name,
@@ -358,6 +906,8 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                         name: f.name.clone(),
                         type_str: f.ty.clone(),
                         array_len: f.array_len.max(1),
+                        explicit_offset: f.offset,
+                        bit_width: f.bit_width,
                     })
                     .collect();
                 if let Some(idx) = split_index {
@@ -374,7 +924,14 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                 } else {
                     app.workstation.struct_editor.show_window = true;
                 }
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
             }
             UiStep::CrdtConflictDemo {
                 target_addr,
@@ -420,10 +977,24 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                 } else {
                     app.workstation.diff_view.show_crdt_window = true;
                 }
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
                 if let Some(strat) = strategy {
                     app.resolve_crdt_card(0, strat, merged_text.as_deref())?;
-                    step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                    step_frame(
+                        &mut app,
+                        Vec::new(),
+                        &mut time_sec,
+                        &mut frames_executed,
+                        &mut total_frame_ms,
+                        &mut max_frame_ms,
+                    );
                 }
             }
             UiStep::BinDiff {
@@ -449,7 +1020,14 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                 } else {
                     app.workstation.show_bindiff_panel = true;
                 }
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
             }
             UiStep::ExportBytes {
                 format,
@@ -506,19 +1084,40 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
                         .unwrap_or_else(|| "000102030405060708090a0b0c0d0e0f".into()),
                     status: None,
                 });
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
             }
             UiStep::SaveProject { path } => {
                 app.project_path = Some(PathBuf::from(path));
                 if !app.save_project(false) {
                     return Err(format!("Failed saving project to '{path}'"));
                 }
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
             }
             UiStep::ReopenProject { path } => {
                 let opened = open_project(PathBuf::from(path), &mut |_| {})?;
                 app = Zeus::new(&ctx, opened, None);
-                step_frame(&mut app, Vec::new(), &mut time_sec, &mut frames_executed);
+                step_frame(
+                    &mut app,
+                    Vec::new(),
+                    &mut time_sec,
+                    &mut frames_executed,
+                    &mut total_frame_ms,
+                    &mut max_frame_ms,
+                );
             }
             UiStep::Snapshot { label } => {
                 snapshots.push(capture_snapshot(label, &app));
@@ -526,9 +1125,17 @@ pub fn run_script(script: &UiScript, opened: Opened) -> Result<Value, String> {
         }
     }
 
+    let avg_frame_ms = if frames_executed > 0 {
+        total_frame_ms / frames_executed as f64
+    } else {
+        0.0
+    };
     serde_json::to_value(DriverReport {
         ok: true,
         frames_executed,
+        avg_frame_ms,
+        max_frame_ms,
+        stress_results,
         snapshots,
     })
     .map_err(|e| e.to_string())
@@ -587,12 +1194,15 @@ fn capture_snapshot(label: &str, app: &Zeus) -> Value {
             "size": layout.size,
             "align": layout.align,
             "entries": entries.iter().map(|e| match e {
-                crate::struct_editor::RulerEntry::Field { name, type_str, offset, size, .. } => json!({
+                crate::struct_editor::RulerEntry::Field { name, type_str, offset, size, bit_offset, bit_width, nested_summary, .. } => json!({
                     "kind": "field",
                     "name": name,
                     "type": type_str,
                     "offset": offset,
                     "size": size,
+                    "bit_offset": bit_offset,
+                    "bit_width": bit_width,
+                    "nested_summary": nested_summary,
                 }),
                 crate::struct_editor::RulerEntry::Padding { offset, size } => json!({
                     "kind": "padding",
@@ -609,13 +1219,22 @@ fn capture_snapshot(label: &str, app: &Zeus) -> Value {
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .map(|d| {
+            let matched_blocks = app
+                .workstation
+                .diff_view
+                .cached_block_diff
+                .iter()
+                .filter(|b| b.status == crate::diff_view::BlockDiffStatus::Matched)
+                .count();
             json!({
                 "identical": d.identical,
                 "modified": d.modified,
                 "added": d.added,
                 "removed": d.removed,
                 "block_diff_count": app.workstation.diff_view.cached_block_diff.len(),
+                "matched_blocks": matched_blocks,
                 "block_statuses": app.workstation.diff_view.cached_block_diff.iter().map(|b| format!("{:?}", b.status)).collect::<Vec<_>>(),
+                "graph_diff_pairs": app.workstation.diff_view.cached_graph_diff.before_to_after.len(),
                 "pseudocode_diff": app.workstation.diff_view.cached_pseudocode_diff.iter().map(|p| json!({
                     "op": p.op.to_string(),
                     "left": p.left,
@@ -636,6 +1255,20 @@ fn capture_snapshot(label: &str, app: &Zeus) -> Value {
         })
     });
 
+    let il_line_counts = fn_addr
+        .and_then(|a| app.workstation.il_stage_cache.get(&a))
+        .map(|s| {
+            json!({
+                "zir": s.zir.len(),
+                "ssa": s.ssa.len(),
+                "hir": s.hir.len(),
+            })
+        });
+
+    let hide_casts = fn_addr
+        .and_then(|a| app.workstation.display_overrides.get(&a))
+        .is_some_and(|o| o.hide_casts);
+
     let annotations_map: std::collections::BTreeMap<String, Value> = app
         .annotations
         .iter()
@@ -651,6 +1284,19 @@ fn capture_snapshot(label: &str, app: &Zeus) -> Value {
         })
         .collect();
 
+    let sync_groups: std::collections::BTreeMap<String, Value> = app
+        .workstation
+        .dock
+        .group_locations
+        .iter()
+        .map(|(grp, (a, off))| {
+            (
+                format!("{grp:?}"),
+                json!({"address": format!("0x{a:X}"), "hex_offset": off}),
+            )
+        })
+        .collect();
+
     json!({
         "label": label,
         "view": format!("{:?}", app.view),
@@ -661,8 +1307,15 @@ fn capture_snapshot(label: &str, app: &Zeus) -> Value {
         "dock_enabled": app.workstation.dock.enabled,
         "dock_preset": format!("{:?}", app.workstation.dock.preset),
         "dock_active_panes": app.workstation.dock.active_panes().iter().map(|p| p.label()).collect::<Vec<_>>(),
+        "dock_floating_panes": app.workstation.dock.floating_panes.iter().map(|p| p.label()).collect::<Vec<_>>(),
         "dock_json": app.workstation.dock.to_json().ok(),
+        "sync_groups": sync_groups,
         "active_token": app.active_token,
+        "hover_tooltip": app.last_hover_tooltip,
+        "context_menu_open": app.workstation.token_context_menu.is_some(),
+        "il_level": app.workstation.code_il_level.label(),
+        "il_line_counts": il_line_counts,
+        "hide_casts": hide_casts,
         "highlighted_occurrences": highlighted_occurrences,
         "token_kinds_present": token_kinds_present,
         "rendered_token_count": app.last_token_rects.len(),
@@ -672,6 +1325,9 @@ fn capture_snapshot(label: &str, app: &Zeus) -> Value {
         "struct_ruler": struct_ruler,
         "crdt": crdt_summary,
         "bindiff": bindiff_summary,
+        "symbol_server_status": app.workstation.symbol_server_status,
+        "collab_status": app.workstation.collab_status,
+        "widget_keys": app.widget_rects.keys().cloned().collect::<Vec<_>>(),
         "export_preview": app.workstation.last_export_preview,
         "can_undo": app.undo_stack.can_undo(),
         "can_redo": app.undo_stack.can_redo(),
@@ -724,6 +1380,7 @@ fn parse_key(raw: &str) -> Result<Key, String> {
         "x" => Ok(Key::X),
         "y" => Ok(Key::Y),
         "z" => Ok(Key::Z),
+        "\\" | "backslash" => Ok(Key::Backslash),
         "enter" | "return" => Ok(Key::Enter),
         "escape" | "esc" => Ok(Key::Escape),
         "tab" => Ok(Key::Tab),

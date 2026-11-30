@@ -29,7 +29,14 @@ const KV: TableDefinition<&str, &str> = TableDefinition::new("kv");
 const ZSLA_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("zsla_cache");
 const CODE_BODIES: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("code_bodies");
 
+mod dsc_index;
 mod index;
+pub use dsc_index::{
+    DSC_INDEX_SCHEMA_VERSION, DscCrossIndex, DscCrossIndexWriter, DscEdgeDir, DscEdgeKind,
+    DscEdgeRow, DscIndexEdge, DscIndexMeta, DscIndexedImage, DscProtocolQueryResult,
+    DscSelectorEntry, DscSelectorQueryResult, DscSelectorRole, DscSelectorRow, DscSymbolMatch,
+    DscSymbolQueryResult, DscSymbolRole, DscSymbolRow,
+};
 pub use index::{IndexCounts, IndexEntry, IndexKind, IndexMetadata, IndexReference, ProjectIndex};
 
 fn project_builder() -> Builder {

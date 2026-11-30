@@ -35,6 +35,7 @@ pub(crate) struct Evidence {
 pub(crate) struct Tables<'a> {
     analysis: &'a Analysis,
     points: BTreeMap<u64, Option<(&'a str, &'a CppVtable)>>,
+    swift_slots: BTreeMap<u64, (String, u64, u64, u64)>, // slot_va -> (label, table_base, slot_off, impl_va)
 }
 
 impl<'a> Tables<'a> {
@@ -48,10 +49,63 @@ impl<'a> Tables<'a> {
                     .or_insert(Some((class.name.as_str(), table)));
             }
         }
-        Self { analysis, points }
+        let ptr_bytes = u64::from(analysis.layout.bits / 8).max(4);
+        let mut swift_slots = BTreeMap::new();
+        for conf in &analysis.metadata.swift_conformances {
+            if let Some(wt_va) = conf.witness_table_pattern {
+                let label = conf
+                    .protocol_name
+                    .as_deref()
+                    .or(conf.type_name.as_deref())
+                    .unwrap_or("SwiftWitness")
+                    .to_owned();
+                for entry in &conf.witness_entries {
+                    let off = (entry.slot as u64) * ptr_bytes;
+                    let slot_va = wt_va.saturating_add(off);
+                    let full_label = match entry.requirement_name.as_deref() {
+                        Some(req) => format!("{label}::{req}"),
+                        None => format!("{label}::slot_{}", entry.slot),
+                    };
+                    swift_slots.insert(slot_va, (full_label, wt_va, off, entry.implementation_va));
+                }
+            }
+        }
+        for vwt in &analysis.metadata.swift_value_witness_tables {
+            const VWT_NAMES: &[(&str, u64)] = &[
+                ("initializeBufferWithCopyOfBuffer", 0x00),
+                ("destroy", 0x08),
+                ("initializeWithCopy", 0x10),
+                ("assignWithCopy", 0x18),
+                ("initializeWithTake", 0x20),
+                ("assignWithTake", 0x28),
+                ("getEnumTagSinglePayload", 0x30),
+                ("storeEnumTagSinglePayload", 0x38),
+                ("getEnumTag", 0x58),
+                ("destructiveProjectEnumData", 0x60),
+                ("destructiveInjectEnumTag", 0x68),
+            ];
+            for (name, target_va) in &vwt.slots {
+                if let Some(&(_, off)) = VWT_NAMES.iter().find(|(n, _)| *n == name.as_str()) {
+                    let slot_va = vwt.address.saturating_add(off);
+                    let label = format!(
+                        "{}::vwt.{name}",
+                        vwt.type_name.as_deref().unwrap_or("Value")
+                    );
+                    swift_slots.insert(slot_va, (label, vwt.address, off, *target_va));
+                }
+            }
+        }
+        Self {
+            analysis,
+            points,
+            swift_slots,
+        }
     }
 
     fn method(&self, address: u64) -> Option<(&str, u64, u64)> {
+        if let Some((label, table_base, _, impl_va)) = self.swift_slots.get(&address) {
+            return Some((label.as_str(), *table_base, *impl_va));
+        }
         let (&point, table) = self.points.range(..=address).next_back()?;
         let (class, table) = table.as_ref()?;
         let section = self.analysis.layout.section(address)?;
@@ -128,6 +182,7 @@ pub(crate) fn resolve(
     }
     let incoming = if code.blocks.len() > 1
         && (!tables.points.is_empty()
+            || !tables.swift_slots.is_empty()
             || code
                 .blocks
                 .iter()

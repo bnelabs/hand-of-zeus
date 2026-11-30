@@ -296,6 +296,49 @@ pub fn synthesize_objc_stub_signature_from_selector(
     }
 }
 
+/// Parse an Objective-C block signature encoding (e.g. `q24@?0q8q16`) into a `FunctionSignature`.
+/// Parameter 0 is the block literal pointer (`block: BlockLiteral_* *`) with NO hidden `_cmd`.
+pub fn parse_objc_block_signature(
+    encoding: &str,
+    block_struct_name: Option<&str>,
+    conv: CallingConvention,
+    ptr_bits: u16,
+) -> Option<FunctionSignature> {
+    let mut cur = encoding.trim();
+    let (return_type, next) = parse_one_type(cur, ptr_bits)?;
+    cur = next;
+
+    let mut raw_params = Vec::new();
+    while !cur.is_empty() && raw_params.len() < 16 {
+        cur = cur.trim_start_matches(|c: char| c.is_ascii_digit() || c == '+' || c == '-');
+        if cur.is_empty() {
+            break;
+        }
+        let Some((ty, rem)) = parse_one_type(cur, ptr_bits) else {
+            break;
+        };
+        raw_params.push(ty);
+        cur = rem;
+    }
+
+    let block_ty = block_struct_name
+        .filter(|n| !n.is_empty())
+        .map(|n| TypeKind::Pointer(Box::new(TypeKind::Named(n.to_owned()))))
+        .unwrap_or_else(|| TypeKind::Pointer(Box::new(TypeKind::Void)));
+
+    let mut params = vec![("block".to_owned(), block_ty)];
+    for (idx, ty) in raw_params.into_iter().skip(1).enumerate() {
+        params.push((format!("arg{idx}"), ty));
+    }
+
+    Some(FunctionSignature {
+        convention: conv,
+        return_type: Box::new(return_type),
+        params,
+        variadic: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +397,17 @@ mod tests {
         assert_eq!(abi.arguments[0].location, AbiLocation::Register("x0"));
         assert_eq!(abi.arguments[1].location, AbiLocation::Register("x2"));
         assert_eq!(abi.arguments[2].location, AbiLocation::Register("v0"));
+
+        let blk = parse_objc_block_signature(
+            "q24@?0q8q16",
+            Some("BlockLiteral_1000"),
+            CallingConvention::Aapcs64,
+            64,
+        )
+        .unwrap();
+        assert_eq!(blk.params.len(), 3);
+        assert_eq!(blk.params[0].0, "block");
+        assert_eq!(blk.params[1].0, "arg0");
+        assert_eq!(blk.params[2].0, "arg1");
     }
 }

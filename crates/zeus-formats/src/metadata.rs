@@ -1,15 +1,23 @@
 //! Pure-Rust runtime metadata extraction for Objective-C, Go (`gopclntab`),
 //! Swift (`swift5_types`), and C++ vtables/RTTI.
 
-use crate::{demangle, swift_demangle};
+use crate::demangle;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap};
 use zeus_core::arch::{Architecture, Endian, Layout};
 
 mod cpp;
+pub mod objc_blocks;
+pub mod swift;
 pub(crate) use cpp::macho_got_import;
 pub use cpp::{
     CppAbi, CppBase, CppBaseLocation, CppClass, CppVirtualSlot, CppVtable, macho_got_entries,
+};
+pub use objc_blocks::{ObjcBlockCapture, ObjcBlockInfo};
+pub use swift::{
+    SwiftAssociatedTypeInfo, SwiftAsyncInfo, SwiftConformanceInfo, SwiftFieldDescriptorInfo,
+    SwiftFieldInfo, SwiftMetadataAccessor, SwiftNominalType, SwiftProtocolInfo,
+    SwiftProtocolRequirement, SwiftValueWitnessTable, SwiftWitnessEntry,
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -62,56 +70,6 @@ pub struct ObjcCategoryInfo {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ObjcBlockInfo {
-    pub literal_address: u64,
-    pub descriptor_address: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invoke_address: Option<u64>,
-    pub size: u64,
-    pub kind: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SwiftNominalType {
-    pub name: String,
-    pub kind: String,
-    pub address: u64,
-    #[serde(default)]
-    pub is_generic: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field_descriptor: Option<u64>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SwiftProtocolInfo {
-    pub name: String,
-    pub address: u64,
-    pub requirement_count: usize,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SwiftConformanceInfo {
-    pub descriptor_address: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol_address: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub type_address: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub witness_table_pattern: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub witnesses: Vec<u64>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SwiftAsyncInfo {
-    pub function_address: u64,
-    pub resume_address: u64,
-    pub kind: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeMetadata {
     pub objc_classes: Vec<ObjcClassInfo>,
     pub go_functions: Vec<(u64, String)>,
@@ -137,6 +95,16 @@ pub struct RuntimeMetadata {
     pub swift_conformances: Vec<SwiftConformanceInfo>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub swift_async_functions: Vec<SwiftAsyncInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swift_field_descriptors: Vec<SwiftFieldDescriptorInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swift_associated_types: Vec<SwiftAssociatedTypeInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swift_value_witness_tables: Vec<SwiftValueWitnessTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swift_metadata_accessors: Vec<SwiftMetadataAccessor>,
+    #[serde(default)]
+    pub swift_reflection_strings_count: usize,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub objc_method_types: BTreeMap<u64, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -162,6 +130,10 @@ impl RuntimeMetadata {
             && self.swift_protocols.is_empty()
             && self.swift_conformances.is_empty()
             && self.swift_async_functions.is_empty()
+            && self.swift_field_descriptors.is_empty()
+            && self.swift_associated_types.is_empty()
+            && self.swift_value_witness_tables.is_empty()
+            && self.swift_metadata_accessors.is_empty()
     }
 }
 
@@ -250,6 +222,17 @@ pub fn extract_runtime_metadata(bytes: &[u8], layout: &Layout) -> RuntimeMetadat
     extract_runtime_metadata_with_memory(&mem, bytes, layout)
 }
 
+/// Parse an Objective-C `Block_descriptor_1` strictly from bounded slice bytes.
+pub fn parse_objc_block_descriptor_slice(
+    bytes: &[u8],
+    layout: &Layout,
+    desc_va: u64,
+    flags_hint: Option<u32>,
+) -> Option<objc_blocks::ParsedBlockDescriptor> {
+    let mem = SliceMemory { bytes, layout };
+    objc_blocks::parse_block_descriptor(&mem, layout, desc_va, flags_hint)
+}
+
 /// Extract ObjC, Go, Swift, and C++ runtime metadata across a cross-image `MetadataMemory`.
 pub fn extract_runtime_metadata_with_memory(
     mem: &dyn MetadataMemory,
@@ -259,13 +242,13 @@ pub fn extract_runtime_metadata_with_memory(
     let mut meta = RuntimeMetadata::default();
     extract_objc_with_memory(mem, layout, &mut meta);
     extract_go_pclntab(base_bytes, layout, &mut meta.go_functions);
-    extract_swift_with_memory(mem, layout, &mut meta);
+    swift::extract_swift_with_memory(mem, layout, &mut meta);
     extract_cpp_vtables(layout, &mut meta.cpp_vtables);
     meta.cpp_classes = cpp::recover(base_bytes, layout);
     meta
 }
 
-fn read_u32_at(bytes: &[u8], off: usize, endian: Endian) -> Option<u32> {
+pub(super) fn read_u32_at(bytes: &[u8], off: usize, endian: Endian) -> Option<u32> {
     let raw: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
     Some(match endian {
         Endian::Little => u32::from_le_bytes(raw),
@@ -277,7 +260,12 @@ fn read_i32_at(bytes: &[u8], off: usize, endian: Endian) -> Option<i32> {
     read_u32_at(bytes, off, endian).map(|v| v as i32)
 }
 
-fn read_word_at(bytes: &[u8], off: usize, ptr_size: usize, endian: Endian) -> Option<u64> {
+pub(super) fn read_word_at(
+    bytes: &[u8],
+    off: usize,
+    ptr_size: usize,
+    endian: Endian,
+) -> Option<u64> {
     match ptr_size {
         8 => {
             let raw: [u8; 8] = bytes.get(off..off.checked_add(8)?)?.try_into().ok()?;
@@ -303,16 +291,16 @@ fn read_cstr(bytes: &[u8], off: usize, max_len: usize) -> Option<String> {
         .then(|| text.to_owned())
 }
 
-fn read_u32_mem(mem: &dyn MetadataMemory, va: u64, endian: Endian) -> Option<u32> {
+pub(super) fn read_u32_mem(mem: &dyn MetadataMemory, va: u64, endian: Endian) -> Option<u32> {
     let bytes = mem.read_va(va, 4)?;
     read_u32_at(&bytes, 0, endian)
 }
 
-fn read_i32_mem(mem: &dyn MetadataMemory, va: u64, endian: Endian) -> Option<i32> {
+pub(super) fn read_i32_mem(mem: &dyn MetadataMemory, va: u64, endian: Endian) -> Option<i32> {
     read_u32_mem(mem, va, endian).map(|v| v as i32)
 }
 
-fn read_word_mem(
+pub(super) fn read_word_mem(
     mem: &dyn MetadataMemory,
     va: u64,
     ptr_size: usize,
@@ -322,7 +310,7 @@ fn read_word_mem(
     read_word_at(&bytes, 0, ptr_size, endian)
 }
 
-fn read_cstr_mem(mem: &dyn MetadataMemory, va: u64, max_len: usize) -> Option<String> {
+pub(super) fn read_cstr_mem(mem: &dyn MetadataMemory, va: u64, max_len: usize) -> Option<String> {
     let bytes = mem.read_va_up_to(va, max_len)?;
     if let Some(s) = read_cstr(&bytes, 0, bytes.len()) {
         return Some(s);
@@ -878,64 +866,7 @@ fn extract_objc_with_memory(mem: &dyn MetadataMemory, layout: &Layout, meta: &mu
     }
 
     // Global ObjC block literal scanner on 64-bit Mach-O __DATA/__DATA_CONST sections.
-    if ptr_size == 8 && layout.format == "Mach-O" {
-        for sec in layout
-            .sections
-            .iter()
-            .filter(|s| (s.group == "__DATA" || s.group == "__DATA_CONST") && !s.executable)
-        {
-            let scan_len = sec.backed_size().min(64 * 1024);
-            if scan_len < 32 {
-                continue;
-            }
-            let Some(sec_bytes) = mem.read_va(sec.address, scan_len) else {
-                continue;
-            };
-            for off in (0..=scan_len - 32).step_by(8) {
-                let lit_va = sec.address + off as u64;
-                let flags = read_u32_at(&sec_bytes, off + 8, layout.endian).unwrap_or(0);
-                let reserved = read_u32_at(&sec_bytes, off + 12, layout.endian).unwrap_or(1);
-                // BLOCK_IS_GLOBAL = 1 << 28 (0x1000_0000)
-                if reserved != 0 || (flags & 0x1000_0000) == 0 {
-                    continue;
-                }
-                let Some(invoke_raw) = read_word_at(&sec_bytes, off + 16, 8, layout.endian) else {
-                    continue;
-                };
-                let Some(invoke_va) = mem.decode_pointer(invoke_raw, lit_va + 16) else {
-                    continue;
-                };
-                if !mem.is_executable(invoke_va) {
-                    continue;
-                }
-                let Some(desc_raw) = read_word_at(&sec_bytes, off + 24, 8, layout.endian) else {
-                    continue;
-                };
-                let Some(desc_va) = mem.decode_pointer(desc_raw, lit_va + 24) else {
-                    continue;
-                };
-                if let Some(desc_reserved) = read_word_mem(mem, desc_va, 8, layout.endian)
-                    && let Some(block_size) = read_word_mem(mem, desc_va + 8, 8, layout.endian)
-                    && desc_reserved == 0
-                    && (32..=4096).contains(&block_size)
-                {
-                    meta.objc_blocks.push(ObjcBlockInfo {
-                        literal_address: lit_va,
-                        descriptor_address: desc_va,
-                        invoke_address: Some(invoke_va),
-                        size: block_size,
-                        kind: "global_block".into(),
-                    });
-                    if meta.objc_blocks.len() >= 256 {
-                        break;
-                    }
-                }
-            }
-            if meta.objc_blocks.len() >= 256 {
-                break;
-            }
-        }
-    }
+    objc_blocks::extract_global_blocks(mem, layout, meta);
 }
 
 fn extract_go_pclntab(bytes: &[u8], layout: &Layout, out: &mut Vec<(u64, String)>) {
@@ -1058,7 +989,7 @@ fn extract_go_pclntab(bytes: &[u8], layout: &Layout, out: &mut Vec<(u64, String)
     }
 }
 
-fn resolve_relative_indirectable_mem(
+pub(super) fn resolve_relative_indirectable_mem(
     mem: &dyn MetadataMemory,
     slot_va: u64,
     rel: i32,
@@ -1074,258 +1005,6 @@ fn resolve_relative_indirectable_mem(
         read_word_mem(mem, target, ptr_size, endian).and_then(|raw| mem.decode_pointer(raw, target))
     } else {
         Some(target)
-    }
-}
-
-fn extract_swift_with_memory(
-    mem: &dyn MetadataMemory,
-    layout: &Layout,
-    meta: &mut RuntimeMetadata,
-) {
-    let ptr_size = if layout.bits >= 64 { 8 } else { 4 };
-    // 1. Nominal type descriptors (`__swift5_types`, `__swift5_types2`, `.swift5_types`)
-    for section in layout.sections.iter().filter(|s| {
-        matches!(
-            s.name.as_str(),
-            "__swift5_types"
-                | ".swift5_types"
-                | "swift5_types"
-                | "__swift5_types2"
-                | ".swift5_types2"
-        )
-    }) {
-        let count = (section.backed_size() / 4).min(8_192);
-        for i in 0..count {
-            let entry_va = section.address.saturating_add((i * 4) as u64);
-            let Some(rel) = read_i32_mem(mem, entry_va, layout.endian) else {
-                break;
-            };
-            let desc_va = entry_va.wrapping_add_signed(i64::from(rel));
-            let Some(flags) = read_u32_mem(mem, desc_va, layout.endian) else {
-                continue;
-            };
-            let Some(name_rel) = read_i32_mem(mem, desc_va + 8, layout.endian) else {
-                continue;
-            };
-            let name_va = desc_va
-                .saturating_add(8)
-                .wrapping_add_signed(i64::from(name_rel));
-            if let Some(name) = read_cstr_mem(mem, name_va, 256) {
-                if !meta.swift_types.contains(&name) {
-                    meta.swift_types.push(name.clone());
-                }
-                let kind = match flags & 0x1F {
-                    16 => "Class",
-                    17 => "Struct",
-                    18 => "Enum",
-                    _ => "Type",
-                }
-                .to_owned();
-                let is_generic = (flags & 0x80) != 0;
-                let field_descriptor = read_i32_mem(mem, desc_va + 16, layout.endian)
-                    .filter(|&r| r != 0)
-                    .map(|r| desc_va.saturating_add(16).wrapping_add_signed(i64::from(r)));
-                meta.swift_nominal_types.push(SwiftNominalType {
-                    name,
-                    kind,
-                    address: desc_va,
-                    is_generic,
-                    field_descriptor,
-                });
-            }
-        }
-    }
-
-    // 2. Swift protocols (`__swift5_protos` / `.swift5_protos`)
-    for section in layout
-        .sections
-        .iter()
-        .filter(|s| matches!(s.name.as_str(), "__swift5_protos" | ".swift5_protos"))
-    {
-        let count = (section.backed_size() / 4).min(4_096);
-        for i in 0..count {
-            let entry_va = section.address.saturating_add((i * 4) as u64);
-            let Some(rel) = read_i32_mem(mem, entry_va, layout.endian) else {
-                break;
-            };
-            let proto_va = entry_va.wrapping_add_signed(i64::from(rel));
-            let Some(name_rel) = read_i32_mem(mem, proto_va + 8, layout.endian) else {
-                continue;
-            };
-            let name_va = proto_va
-                .saturating_add(8)
-                .wrapping_add_signed(i64::from(name_rel));
-            if let Some(name) = read_cstr_mem(mem, name_va, 256) {
-                let req_cnt = read_u32_mem(mem, proto_va + 16, layout.endian).unwrap_or(0) as usize;
-                meta.swift_protocols.push(SwiftProtocolInfo {
-                    name,
-                    address: proto_va,
-                    requirement_count: req_cnt.min(4096),
-                });
-            }
-        }
-    }
-
-    // 3. Swift protocol conformances & witness tables (`__swift5_proto` / `.swift5_proto`)
-    for section in layout
-        .sections
-        .iter()
-        .filter(|s| matches!(s.name.as_str(), "__swift5_proto" | ".swift5_proto"))
-    {
-        let count = (section.backed_size() / 4).min(8_192);
-        for i in 0..count {
-            let entry_va = section.address.saturating_add((i * 4) as u64);
-            let Some(rel) = read_i32_mem(mem, entry_va, layout.endian) else {
-                break;
-            };
-            let conf_va = entry_va.wrapping_add_signed(i64::from(rel));
-            let proto_rel = read_i32_mem(mem, conf_va, layout.endian).unwrap_or(0);
-            let proto_va =
-                resolve_relative_indirectable_mem(mem, conf_va, proto_rel, ptr_size, layout.endian);
-            let protocol_name = proto_va.and_then(|p| {
-                let nrel = read_i32_mem(mem, p + 8, layout.endian)?;
-                read_cstr_mem(
-                    mem,
-                    p.saturating_add(8).wrapping_add_signed(i64::from(nrel)),
-                    256,
-                )
-            });
-            let type_rel = read_i32_mem(mem, conf_va + 4, layout.endian).unwrap_or(0);
-            let type_address = resolve_relative_indirectable_mem(
-                mem,
-                conf_va + 4,
-                type_rel,
-                ptr_size,
-                layout.endian,
-            );
-            let wt_rel = read_i32_mem(mem, conf_va + 8, layout.endian).unwrap_or(0);
-            let witness_table_pattern = if wt_rel != 0 {
-                Some(
-                    conf_va
-                        .saturating_add(8)
-                        .wrapping_add_signed(i64::from(wt_rel)),
-                )
-            } else {
-                None
-            };
-            let mut witnesses = Vec::new();
-            if let Some(wt_va) = witness_table_pattern {
-                for w in 0..16u64 {
-                    let slot = wt_va + w * ptr_size as u64;
-                    if let Some(raw) = read_word_mem(mem, slot, ptr_size, layout.endian)
-                        && let Some(target) = mem.decode_pointer(raw, slot)
-                        && mem.is_executable(target)
-                    {
-                        witnesses.push(target);
-                    }
-                }
-            }
-            if protocol_name.is_some() || witness_table_pattern.is_some() {
-                meta.swift_conformances.push(SwiftConformanceInfo {
-                    descriptor_address: conf_va,
-                    protocol_name,
-                    protocol_address: proto_va,
-                    type_address,
-                    witness_table_pattern,
-                    witnesses,
-                });
-            }
-        }
-    }
-
-    // 4. Swift async functions & resume continuations (`__swift5_async` / `.swift5_async` + symbol pairing)
-    for section in layout
-        .sections
-        .iter()
-        .filter(|s| matches!(s.name.as_str(), "__swift5_async" | ".swift5_async"))
-    {
-        let count = (section.size / 8).min(4_096);
-        for idx in 0..count {
-            let slot = section.address + idx * 8;
-            let Some(fn_rel) = read_i32_mem(mem, slot, layout.endian) else {
-                continue;
-            };
-            let Some(res_rel) = read_i32_mem(mem, slot + 4, layout.endian) else {
-                continue;
-            };
-            if fn_rel == 0 || res_rel == 0 {
-                continue;
-            }
-            let function_address = slot.wrapping_add_signed(i64::from(fn_rel));
-            let resume_address = slot
-                .saturating_add(4)
-                .wrapping_add_signed(i64::from(res_rel));
-            if !meta.swift_async_functions.iter().any(|a| {
-                a.function_address == function_address && a.resume_address == resume_address
-            }) {
-                meta.swift_async_functions.push(SwiftAsyncInfo {
-                    function_address,
-                    resume_address,
-                    kind: "section_async".into(),
-                });
-            }
-        }
-    }
-    let mut base_async_syms: Vec<(String, u64)> = Vec::new();
-    let mut resume_syms: Vec<(String, u64)> = Vec::new();
-    for sym in &layout.symbols {
-        let Some(addr) = sym.address.filter(|&a| a != 0) else {
-            continue;
-        };
-        let clean = sym.name.trim_start_matches('_');
-        if clean.ends_with("TQ0_") || clean.ends_with("TQ1_") || clean.contains(".resume.") {
-            let prefix = clean
-                .split("TQ0_")
-                .next()
-                .and_then(|s| s.split("TQ1_").next())
-                .and_then(|s| s.split(".resume.").next())
-                .unwrap_or(clean)
-                .to_owned();
-            resume_syms.push((prefix, addr));
-        } else if (clean.starts_with("$s") && clean.contains("Ya"))
-            || clean.contains("async_func")
-            || clean.ends_with("_async")
-        {
-            base_async_syms.push((clean.to_owned(), addr));
-        }
-    }
-    for (base_name, fn_addr) in base_async_syms {
-        if let Some((_, res_addr)) = resume_syms.iter().find(|(pref, _)| {
-            base_name.starts_with(pref.as_str()) || pref.starts_with(base_name.as_str())
-        }) && !meta
-            .swift_async_functions
-            .iter()
-            .any(|a| a.function_address == fn_addr && a.resume_address == *res_addr)
-        {
-            meta.swift_async_functions.push(SwiftAsyncInfo {
-                function_address: fn_addr,
-                resume_address: *res_addr,
-                kind: "swift_task_resume".into(),
-            });
-        }
-    }
-    // 5. Swift direct field offset globals (`*vpWvd` in __DATA / __DATA_CONST / .rodata)
-    for sym in &layout.symbols {
-        let Some(addr) = sym.address.filter(|&a| a != 0) else {
-            continue;
-        };
-        if !sym.name.ends_with("vpWvd") {
-            continue;
-        }
-        let Some(info) = swift_demangle::parse_swift_symbol(&sym.name) else {
-            continue;
-        };
-        let Some(owner) = info.owner_type else {
-            continue;
-        };
-        if let Some(offset) = read_word_mem(mem, addr, ptr_size, layout.endian)
-            && offset < 0x10_000
-        {
-            let fields = meta.swift_field_offsets.entry(owner).or_default();
-            if !fields.iter().any(|(n, _)| n == &info.member_name) {
-                fields.push((info.member_name, offset));
-            }
-        }
     }
 }
 

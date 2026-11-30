@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod apk;
 pub mod artifact;
 pub mod binary;

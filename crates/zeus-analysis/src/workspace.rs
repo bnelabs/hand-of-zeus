@@ -42,9 +42,33 @@ pub const WORKSPACE_EVIDENCE_CHAIN_KEY: &str = "workspace_m16_evidence_chain_v1"
 pub const WORKSPACE_DEOBF_RULES_KEY: &str = "workspace_m16_deobf_rules_v1";
 pub const WORKSPACE_PLUGIN_LOADERS_KEY: &str = "workspace_m16_plugin_loaders_v1";
 pub const WORKSPACE_IR_TRANSFORMS_KEY: &str = "workspace_m16_ir_transforms_v1";
+pub const WORKSPACE_OBJC_BLOCKS_KEY: &str = "workspace_objc_blocks_v1";
 
 const DEFAULT_REBASE_START: u64 = 0x2_0000_0000;
 const REBASE_ALIGN: u64 = 0x1_0000;
+
+type CrossXrefKey = (u32, u64, u32, u64, CrossXrefKind, u64);
+
+fn xref_key(x: &CrossImageXref) -> CrossXrefKey {
+    let sym_hash = match x.symbol.as_deref() {
+        None => 0,
+        Some(s) => {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in s.as_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+            h | 1
+        }
+    };
+    (
+        x.from_image,
+        x.from_addr,
+        x.to_image,
+        x.to_addr,
+        x.kind,
+        sym_hash,
+    )
+}
 
 #[derive(Clone)]
 pub struct MountedImage {
@@ -79,6 +103,7 @@ pub struct Workspace {
     next_managed_id: u32,
     images: BTreeMap<u32, MountedImage>,
     cross_xrefs: Vec<CrossImageXref>,
+    cross_xref_set: std::collections::BTreeSet<CrossXrefKey>,
     slot_bindings: BTreeMap<u64, u64>,
     stub_redirects: BTreeMap<u64, u64>,
     managed_modules: Vec<ManagedModuleMeta>,
@@ -87,6 +112,7 @@ pub struct Workspace {
     il2cpp_overlays: BTreeMap<u32, (Il2CppMetadata, Il2CppReconstruction)>,
     managed_bridges: Vec<ManagedNativeBridge>,
     pub dsc_cache_path: Option<PathBuf>,
+    pub dsc_index_path: Option<PathBuf>,
     pub apk_path: Option<PathBuf>,
     pub apk_abi: Option<String>,
     pub search_dirs: Vec<PathBuf>,
@@ -156,6 +182,7 @@ impl Workspace {
             next_managed_id: 1,
             images,
             cross_xrefs: Vec::new(),
+            cross_xref_set: std::collections::BTreeSet::new(),
             slot_bindings: BTreeMap::new(),
             stub_redirects: BTreeMap::new(),
             managed_modules: Vec::new(),
@@ -164,6 +191,7 @@ impl Workspace {
             il2cpp_overlays: BTreeMap::new(),
             managed_bridges: Vec::new(),
             dsc_cache_path: None,
+            dsc_index_path: None,
             apk_path: None,
             apk_abi: None,
             search_dirs: Vec::new(),
@@ -269,7 +297,7 @@ impl Workspace {
     }
 
     pub fn add_cross_xref(&mut self, xref: CrossImageXref) {
-        if !self.cross_xrefs.contains(&xref) {
+        if self.cross_xref_set.insert(xref_key(&xref)) {
             self.cross_xrefs.push(xref);
         }
     }
@@ -756,6 +784,8 @@ impl Workspace {
         }
         self.cross_xrefs
             .retain(|x| x.from_image != id && x.to_image != id);
+        self.cross_xref_set
+            .retain(|&(fi, _, ti, _, _, _)| fi != id && ti != id);
         self.slot_bindings.clear();
         self.stub_redirects.clear();
         self.resolve_import_links();
@@ -2032,6 +2062,11 @@ impl Workspace {
                 serde_json::to_string(&self.m16_ir_transforms).map_err(|e| e.to_string())?;
             db.set_kv(WORKSPACE_IR_TRANSFORMS_KEY, Some(&xforms_json))?;
         }
+        if !self.primary().analysis.metadata.objc_blocks.is_empty() {
+            let blocks_json = serde_json::to_string(&self.primary().analysis.metadata.objc_blocks)
+                .map_err(|e| e.to_string())?;
+            db.set_kv(WORKSPACE_OBJC_BLOCKS_KEY, Some(&blocks_json))?;
+        }
         Ok(())
     }
 
@@ -2047,6 +2082,10 @@ impl Workspace {
         let counts = index::build_project_index(doc, project, input_project, output, stage)?;
         let db = ZeusDb::open(output)?;
         self.persist_to_zeusdb(&db)?;
+        drop(db);
+        if let Some(ref idx_path) = self.dsc_index_path {
+            let _ = zeus_core::db::DscCrossIndex::copy_tables(idx_path, output)?;
+        }
         Ok(counts)
     }
 
@@ -2264,6 +2303,28 @@ impl Workspace {
             let xforms: Vec<serde_json::Value> = serde_json::from_str(&raw_xforms)
                 .map_err(|e| format!("Corrupt workspace M16 IR transforms in .zeusdb: {e}"))?;
             self.m16_ir_transforms = xforms;
+        }
+        if let Some(raw_blocks) = db.get_kv(WORKSPACE_OBJC_BLOCKS_KEY)? {
+            let blocks: Vec<zeus_formats::metadata::ObjcBlockInfo> =
+                serde_json::from_str(&raw_blocks)
+                    .map_err(|e| format!("Corrupt workspace ObjC blocks in .zeusdb: {e}"))?;
+            let primary = self.primary_mut();
+            let mut seen: std::collections::BTreeSet<(u64, Option<u64>)> = primary
+                .analysis
+                .metadata
+                .objc_blocks
+                .iter()
+                .map(|b| (b.literal_address, b.invoke_address))
+                .collect();
+            for blk in blocks {
+                if seen.insert((blk.literal_address, blk.invoke_address)) {
+                    primary.analysis.metadata.objc_blocks.push(blk);
+                }
+            }
+        }
+        drop(db);
+        if zeus_core::db::DscCrossIndex::open(db_path)?.is_some() {
+            self.dsc_index_path = Some(db_path.to_path_buf());
         }
         Ok(Some(manifest))
     }

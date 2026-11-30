@@ -1,0 +1,34 @@
+# Hand of Zeus (HoZ) — LLM & Agent Navigation Index
+
+> Self-contained, pure-Rust reverse-engineering workstation, SSA decompiler, firmware analyzer, dynamic VM/debugger, and 38-tool MCP stdio server.
+
+## Primary Entry Points
+- [README.md](README.md): Overview, capabilities matrix, Quick Start (GUI, CLI, MCP), and build instructions.
+- [AGENTS.md](AGENTS.md): Workspace map, mandatory Cargo build/test rules (`YRX_REGENERATE_MODULES_RS=false`, `-j 2`), zero-unsafe policy, and MCP usage contract.
+- [MECHANICS.md](MECHANICS.md): Low-level architecture notes on `ByteSource`, `ZIR`, `redb` indexing, and loaders.
+- [Cargo.toml](Cargo.toml): 16-member Cargo workspace manifest (`edition = "2024"`, resolver `3`).
+
+## Wiki Documentation (`docs/wiki/`)
+- [docs/wiki/Home.md](docs/wiki/Home.md): Wiki landing page and audience index.
+- [docs/wiki/Architecture.md](docs/wiki/Architecture.md): Pipeline diagram, 16-crate breakdown, `.zeusdb` storage, security & Peak RSS design.
+- [docs/wiki/MCP-and-AI-Agents.md](docs/wiki/MCP-and-AI-Agents.md): Complete reference for all 38 MCP tools, stdio config JSON, pagination rules, and agent playbooks.
+- [docs/wiki/Apple-Swift-ObjC-and-DSC.md](docs/wiki/Apple-Swift-ObjC-and-DSC.md): Swift 5/6 reflection & async recovery, ObjC ARC folding & stack/`__block` reconstruction, streaming DSC cross-image redb graph.
+- [docs/wiki/Architectures-and-SLEIGH.md](docs/wiki/Architectures-and-SLEIGH.md): Supported ISAs, AVX-512/SVE/RVV/VSX vectors, ARM/Thumb interworking, Wasm 2.0 SIMD128, and pure-Rust SLEIGH + `.zsla` v2 cache.
+- [docs/wiki/Deobfuscation-Dynamic-and-Debugging.md](docs/wiki/Deobfuscation-Dynamic-and-Debugging.md): MBA/Z3 SMT proofs, OLLVM, VM devirt, W^X unpacker, ZIR VM + taint, TTD, `zeus-stub` GDB RSP, dumps & hypervisor.
+- [docs/wiki/Managed-Mobile-and-Firmware.md](docs/wiki/Managed-Mobile-and-Firmware.md): Android APK/DEX/OAT/JNI, .NET/IL2CPP/R2R, and Binwalk++ pure-Rust firmware forensics.
+- [docs/wiki/Plugins-Collaboration-and-Verification.md](docs/wiki/Plugins-Collaboration-and-Verification.md): Rhai/Wasm/IPC plugins, CRDT `.zeuslog` & `zeus-sync`, closed-loop `zeus_verify` + P-256 attestations, and 48-suite benchmark matrix.
+
+## Benchmark & Evaluation Reports (`docs/`)
+- [docs/UPGRADE_PLAN.md](docs/UPGRADE_PLAN.md): Original architectural upgrade blueprint.
+- [docs/ROADMAP_M9_M16.md](docs/ROADMAP_M9_M16.md): Phases M9–M16 specification and commands.
+- [docs/M10_COMPARISON.md](docs/M10_COMPARISON.md): Semantics, ABI, C++ EH & ZIR benchmark evaluation.
+- [docs/M11_COMPARISON.md](docs/M11_COMPARISON.md): Compiler gauntlet & decompiler fidelity evaluation.
+- [docs/M12_COMPARISON.md](docs/M12_COMPARISON.md): Multi-image workspaces & live `dyld_shared_cache` mounting.
+- [docs/M13_COMPARISON.md](docs/M13_COMPARISON.md): Android DEX/OAT/JNI & .NET/IL2CPP/R2R engine.
+- [docs/M14_COMPARISON.md](docs/M14_COMPARISON.md): MBA/SMT, OLLVM, VM devirtualization & W^X unpacker.
+- [docs/M15_COMPARISON.md](docs/M15_COMPARISON.md): Dynamic probes, TTD, kernel crash dumps, `zeus-stub` & hypervisor.
+- [docs/M16_COMPARISON.md](docs/M16_COMPARISON.md): Plugins, formal `zeus_verify` evidence chains & multiplayer sync.
+- [docs/N1_COMPARISON.md](docs/N1_COMPARISON.md): Compiler idioms, AVX-512/SVE, WARP v2 & stripped footprint (`13.5 MiB` RSS).
+- [docs/N2_COMPARISON.md](docs/N2_COMPARISON.md): Upstream SLEIGH compiler, privileged/vector ISAs & Wasm/WASI.
+- [docs/N2_5_COMPARISON.md](docs/N2_5_COMPARISON.md): Compiled SLEIGH decision trees, ARM/Thumb interworking, RVV/VSX `-O2` & Wasm SIMD128.
+- [docs/N3_COMPARISON.md](docs/N3_COMPARISON.md): Deep Swift 5/6 reflection/async, ObjC ARC folding + `__block` recovery & bounded cross-image DSC graph.

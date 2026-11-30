@@ -27,8 +27,9 @@ use zeus_core::{
     workspace::{CrossImageXref, CrossXrefKind, ImageOrigin},
 };
 use zeus_decompiler::{
-    LocalVarOverride, SsaDecompileResult, VerifiedDeobfOverrides, add_prototype_fingerprints,
-    decompile_ssa, decompile_ssa_with_deobf, decompile_ssa_with_pipeline, decompile_zir_function,
+    DecompileOptions, LocalVarOverride, SsaDecompileResult, VerifiedDeobfOverrides,
+    add_prototype_fingerprints, decompile_ssa_with_deobf, decompile_ssa_with_options,
+    decompile_zir_function,
 };
 use zeus_dynamic::{
     ExecutionTrace, GdbRspClient, Interval, PersistedTraceOverlay, RecoveredJniMethod, TaintSource,
@@ -61,8 +62,8 @@ use zeus_script::{
 use zeus_types::pack::{self, PackTarget};
 use zeus_types::{
     CallingConvention, Field, FunctionSignature, TypeKind, TypeLibrary, compute_layout,
-    default_convention, param_registers, parse_objc_method_signature, parse_objc_type_encoding,
-    synthesize_objc_stub_signature_from_selector,
+    default_convention, param_registers, parse_objc_block_signature, parse_objc_method_signature,
+    parse_objc_type_encoding, synthesize_objc_stub_signature_from_selector,
 };
 
 #[derive(Deserialize)]
@@ -401,6 +402,8 @@ pub(crate) struct DecompileSsaArgs {
     pub deobfuscate: Option<bool>,
     #[serde(default)]
     pub smt_solver: Option<String>,
+    #[serde(default)]
+    pub fold_arc: Option<bool>,
 }
 
 fn swift_param_to_type_kind(ty: &SwiftParamType) -> TypeKind {
@@ -434,6 +437,7 @@ fn has_objc_swift_metadata(ws: &Workspace, analysis: &Analysis) -> bool {
     let img_has = |a: &Analysis| {
         !a.metadata.objc_classes.is_empty()
             || !a.metadata.objc_categories.is_empty()
+            || !a.metadata.objc_blocks.is_empty()
             || !a.metadata.objc_method_types.is_empty()
             || !a.metadata.objc_selector_types.is_empty()
             || !a.metadata.swift_field_offsets.is_empty()
@@ -447,6 +451,76 @@ fn has_objc_swift_metadata(ws: &Workspace, analysis: &Analysis) -> bool {
             })
     };
     img_has(analysis) || ws.images().any(|img| img_has(&img.analysis))
+}
+
+fn swift_type_name_to_type_kind(name: Option<&str>, bits: u16) -> TypeKind {
+    match name.unwrap_or("") {
+        "Bool" => TypeKind::Bool,
+        "Int8" => TypeKind::Int {
+            bits: 8,
+            signed: true,
+        },
+        "UInt8" => TypeKind::Int {
+            bits: 8,
+            signed: false,
+        },
+        "Int16" => TypeKind::Int {
+            bits: 16,
+            signed: true,
+        },
+        "UInt16" => TypeKind::Int {
+            bits: 16,
+            signed: false,
+        },
+        "Int32" => TypeKind::Int {
+            bits: 32,
+            signed: true,
+        },
+        "UInt32" => TypeKind::Int {
+            bits: 32,
+            signed: false,
+        },
+        "Int" | "Int64" => TypeKind::Int {
+            bits: 64,
+            signed: true,
+        },
+        "UInt" | "UInt64" => TypeKind::Int {
+            bits: 64,
+            signed: false,
+        },
+        "Float" => TypeKind::Float { bits: 32 },
+        "Double" => TypeKind::Float { bits: 64 },
+        "UnsafeRawPointer" | "UnsafeMutableRawPointer" | "AnyObject" => {
+            TypeKind::Pointer(Box::new(TypeKind::Void))
+        }
+        _ => TypeKind::Int {
+            bits,
+            signed: false,
+        },
+    }
+}
+
+fn c_type_str_to_type_kind(ty: &str, bits: u16) -> TypeKind {
+    match ty.trim() {
+        "BlockByref *" => TypeKind::Pointer(Box::new(TypeKind::Named("BlockByref".into()))),
+        "void *" => TypeKind::Pointer(Box::new(TypeKind::Void)),
+        "uint32_t" => TypeKind::Int {
+            bits: 32,
+            signed: false,
+        },
+        "int32_t" => TypeKind::Int {
+            bits: 32,
+            signed: true,
+        },
+        "int64_t" => TypeKind::Int {
+            bits: 64,
+            signed: true,
+        },
+        _ => TypeKind::Int {
+            bits,
+            signed: false,
+        },
+    }
 }
 
 fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut TypeLibrary) {
@@ -580,6 +654,233 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
             }
         }
 
+        // Synthesize standard Apple runtime structs (`BlockByref`, `SwiftAsyncContext`, `SwiftExistentialContainer`).
+        if !staged.definitions.contains_key("BlockByref") {
+            let ptr_void = || TypeKind::Pointer(Box::new(TypeKind::Void));
+            let int64 = TypeKind::Int {
+                bits: 64,
+                signed: true,
+            };
+            let uint32 = TypeKind::Int {
+                bits: 32,
+                signed: false,
+            };
+            staged.definitions.insert(
+                "BlockByref".into(),
+                TypeKind::Struct {
+                    fields: vec![
+                        Field {
+                            name: "isa".into(),
+                            ty: ptr_void(),
+                            offset: Some(0),
+                        },
+                        Field {
+                            name: "forwarding".into(),
+                            ty: ptr_void(),
+                            offset: Some(8),
+                        },
+                        Field {
+                            name: "flags".into(),
+                            ty: uint32.clone(),
+                            offset: Some(16),
+                        },
+                        Field {
+                            name: "size".into(),
+                            ty: uint32,
+                            offset: Some(20),
+                        },
+                        Field {
+                            name: "value".into(),
+                            ty: int64,
+                            offset: Some(24),
+                        },
+                    ],
+                    packed: true,
+                },
+            );
+        }
+        if !staged.definitions.contains_key("SwiftAsyncContext") {
+            let ptr_void = || TypeKind::Pointer(Box::new(TypeKind::Void));
+            staged.definitions.insert(
+                "SwiftAsyncContext".into(),
+                TypeKind::Struct {
+                    fields: vec![
+                        Field {
+                            name: "parent".into(),
+                            ty: ptr_void(),
+                            offset: Some(0),
+                        },
+                        Field {
+                            name: "resume_fn".into(),
+                            ty: ptr_void(),
+                            offset: Some(8),
+                        },
+                        Field {
+                            name: "flags".into(),
+                            ty: TypeKind::Int {
+                                bits: 64,
+                                signed: false,
+                            },
+                            offset: Some(16),
+                        },
+                    ],
+                    packed: true,
+                },
+            );
+        }
+        if !staged.definitions.contains_key("SwiftExistentialContainer") {
+            let u64_ty = TypeKind::Int {
+                bits: 64,
+                signed: false,
+            };
+            let ptr_void = || TypeKind::Pointer(Box::new(TypeKind::Void));
+            staged.definitions.insert(
+                "SwiftExistentialContainer".into(),
+                TypeKind::Struct {
+                    fields: vec![
+                        Field {
+                            name: "buf0".into(),
+                            ty: u64_ty.clone(),
+                            offset: Some(0),
+                        },
+                        Field {
+                            name: "buf1".into(),
+                            ty: u64_ty.clone(),
+                            offset: Some(8),
+                        },
+                        Field {
+                            name: "buf2".into(),
+                            ty: u64_ty,
+                            offset: Some(16),
+                        },
+                        Field {
+                            name: "metadata".into(),
+                            ty: ptr_void(),
+                            offset: Some(24),
+                        },
+                        Field {
+                            name: "witness_table".into(),
+                            ty: ptr_void(),
+                            offset: Some(32),
+                        },
+                    ],
+                    packed: true,
+                },
+            );
+        }
+
+        // Synthesize `BlockLiteral_<addr>` structs and register block invoke signatures.
+        for blk in &img_analysis.metadata.objc_blocks {
+            let struct_name = format!("BlockLiteral_{:X}", blk.literal_address);
+            if !staged.definitions.contains_key(&struct_name) {
+                let ptr_void = || TypeKind::Pointer(Box::new(TypeKind::Void));
+                let uint32 = TypeKind::Int {
+                    bits: 32,
+                    signed: false,
+                };
+                let mut fields = vec![
+                    Field {
+                        name: "isa".into(),
+                        ty: ptr_void(),
+                        offset: Some(0),
+                    },
+                    Field {
+                        name: "flags".into(),
+                        ty: uint32.clone(),
+                        offset: Some(8),
+                    },
+                    Field {
+                        name: "reserved".into(),
+                        ty: uint32,
+                        offset: Some(12),
+                    },
+                    Field {
+                        name: "invoke".into(),
+                        ty: ptr_void(),
+                        offset: Some(16),
+                    },
+                    Field {
+                        name: "descriptor".into(),
+                        ty: ptr_void(),
+                        offset: Some(24),
+                    },
+                ];
+                for cap in &blk.captures {
+                    fields.push(Field {
+                        name: cap.name.clone(),
+                        ty: c_type_str_to_type_kind(&cap.c_type, bits),
+                        offset: Some(cap.offset),
+                    });
+                }
+                staged.definitions.insert(
+                    struct_name.clone(),
+                    TypeKind::Struct {
+                        fields,
+                        packed: true,
+                    },
+                );
+            }
+            if let Some(inv_va) = blk.invoke_address {
+                let sig = blk
+                    .signature
+                    .as_deref()
+                    .and_then(|enc| {
+                        parse_objc_block_signature(enc, Some(&struct_name), default_conv, bits)
+                    })
+                    .unwrap_or_else(|| FunctionSignature {
+                        convention: default_conv,
+                        return_type: Box::new(TypeKind::Int {
+                            bits,
+                            signed: false,
+                        }),
+                        params: vec![(
+                            "block".into(),
+                            TypeKind::Pointer(Box::new(TypeKind::Named(struct_name.clone()))),
+                        )],
+                        variadic: false,
+                    });
+                let fn_name = img_analysis.function(inv_va).map(|f| f.name.as_str());
+                let disp = img_analysis.display_name(inv_va);
+                let fallback = format!("__block_invoke_0x{:X}", blk.literal_address);
+                register_sig(staged, &[fn_name, disp, Some(fallback.as_str())], &sig);
+            }
+        }
+
+        // Register Swift nominal type structs with recovered `__swift5_fieldmd` types + offsets.
+        for nt in &img_analysis.metadata.swift_nominal_types {
+            if !nt.fields.is_empty() && !staged.definitions.contains_key(&nt.name) {
+                let mut fields = Vec::new();
+                if nt.kind == "Class" {
+                    fields.push(Field {
+                        name: "metadata".into(),
+                        ty: TypeKind::Pointer(Box::new(TypeKind::Void)),
+                        offset: Some(0),
+                    });
+                }
+                for f in &nt.fields {
+                    if let Some(off) = f.offset {
+                        if nt.kind == "Class" && off == 0 {
+                            continue;
+                        }
+                        fields.push(Field {
+                            name: f.name.clone(),
+                            ty: swift_type_name_to_type_kind(f.type_name.as_deref(), bits),
+                            offset: Some(off),
+                        });
+                    }
+                }
+                if !fields.is_empty() {
+                    staged.definitions.insert(
+                        nt.name.clone(),
+                        TypeKind::Struct {
+                            fields,
+                            packed: true,
+                        },
+                    );
+                }
+            }
+        }
+
         for (owner, raw_fields) in &img_analysis.metadata.swift_field_offsets {
             if !raw_fields.is_empty() && !staged.definitions.contains_key(owner) {
                 let mut fields = vec![Field {
@@ -694,7 +995,7 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
         if info.is_async {
             params.push((
                 "async_ctx".into(),
-                TypeKind::Pointer(Box::new(TypeKind::Void)),
+                TypeKind::Pointer(Box::new(TypeKind::Named("SwiftAsyncContext".into()))),
             ));
         }
         let sig = FunctionSignature {
@@ -863,8 +1164,9 @@ pub(crate) fn compute_decompile_ssa(
     types: &TypeLibrary,
     address: u64,
     type_pack: Option<&str>,
+    fold_arc: bool,
 ) -> Result<SsaDecompileResult, String> {
-    compute_decompile_ssa_with_options(analysis, types, address, type_pack, false, None)
+    compute_decompile_ssa_with_options(analysis, types, address, type_pack, false, None, fold_arc)
 }
 
 pub(crate) fn compute_decompile_ssa_with_options(
@@ -874,6 +1176,7 @@ pub(crate) fn compute_decompile_ssa_with_options(
     type_pack: Option<&str>,
     deobfuscate: bool,
     smt_solver: Option<&str>,
+    fold_arc: bool,
 ) -> Result<SsaDecompileResult, String> {
     let func = analysis
         .function(address)
@@ -888,6 +1191,7 @@ pub(crate) fn compute_decompile_ssa_with_options(
     } else {
         types
     };
+    let opts = DecompileOptions { fold_arc };
     if deobfuscate || smt_solver.is_some() {
         let solver = build_solver_config(smt_solver, None);
         let cfg = DeobfConfig {
@@ -898,9 +1202,17 @@ pub(crate) fn compute_decompile_ssa_with_options(
             solver,
             ..DeobfConfig::default()
         };
-        decompile_ssa_with_deobf(analysis, func.start, Some(types), None, Some(&cfg))
+        decompile_ssa_with_options(
+            analysis,
+            func.start,
+            Some(types),
+            None,
+            Some(&cfg),
+            None,
+            opts,
+        )
     } else {
-        decompile_ssa(analysis, func.start, Some(types))
+        decompile_ssa_with_options(analysis, func.start, Some(types), None, None, None, opts)
     }
 }
 
@@ -929,6 +1241,7 @@ pub(crate) fn workspace_has_decompile_pipeline_overrides(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_decompile_ssa_with_pipeline(
     ws: &Workspace,
     analysis: &Analysis,
@@ -937,6 +1250,7 @@ pub(crate) fn compute_decompile_ssa_with_pipeline(
     type_pack: Option<&str>,
     deobfuscate: bool,
     smt_solver: Option<&str>,
+    fold_arc: bool,
 ) -> Result<SsaDecompileResult, String> {
     let func = analysis
         .function(address)
@@ -1010,13 +1324,14 @@ pub(crate) fn compute_decompile_ssa_with_pipeline(
 
     let verified_opt = (!transforms.is_empty()).then_some(VerifiedDeobfOverrides { transforms });
     let overrides_opt = (!local_overrides.is_empty()).then_some(&local_overrides);
-    decompile_ssa_with_pipeline(
+    decompile_ssa_with_options(
         analysis,
         func.start,
         Some(types),
         overrides_opt,
         cfg_opt.as_ref(),
         verified_opt.as_ref(),
+        DecompileOptions { fold_arc },
     )
 }
 
@@ -1115,8 +1430,24 @@ pub(crate) fn render_decompile_ssa(
     args: DecompileSsaArgs,
     res: &SsaDecompileResult,
 ) -> ToolResult {
+    let fold_arc = args.fold_arc.unwrap_or(true);
     let mut result = serde_json::to_value(decompile_summary(analysis, address, res)?)
         .map_err(|error| error.to_string())?;
+    if let Some(map) = result.as_object_mut() {
+        if res.arc_folded_calls > 0 || args.fold_arc.is_some() {
+            map.insert("fold_arc".into(), json!(fold_arc));
+            map.insert("arc_folded_calls".into(), json!(res.arc_folded_calls));
+        }
+        if res.resolved_witness_calls > 0 {
+            map.insert(
+                "resolved_witness_calls".into(),
+                json!(res.resolved_witness_calls),
+            );
+        }
+        if !res.swift_async_links.is_empty() {
+            map.insert("swift_async_links".into(), json!(res.swift_async_links));
+        }
+    }
     if let Some(page) = args.memory_page {
         let definitions = res.memory.definitions();
         let events = res.memory.blocks.iter().flat_map(|block| {
@@ -1942,6 +2273,62 @@ pub(crate) fn run_metadata_workspace(
                     .collect::<Vec<_>>()
             ),
         );
+        map.insert(
+            "swift_nominal_types".into(),
+            json!(
+                meta.swift_nominal_types
+                    .iter()
+                    .take(100)
+                    .collect::<Vec<_>>()
+            ),
+        );
+        map.insert(
+            "swift_field_descriptors_count".into(),
+            json!(meta.swift_field_descriptors.len()),
+        );
+        map.insert(
+            "swift_associated_types_count".into(),
+            json!(meta.swift_associated_types.len()),
+        );
+        map.insert(
+            "swift_associated_types".into(),
+            json!(
+                meta.swift_associated_types
+                    .iter()
+                    .take(100)
+                    .collect::<Vec<_>>()
+            ),
+        );
+        map.insert(
+            "swift_value_witness_tables_count".into(),
+            json!(meta.swift_value_witness_tables.len()),
+        );
+        map.insert(
+            "swift_value_witness_tables".into(),
+            json!(
+                meta.swift_value_witness_tables
+                    .iter()
+                    .take(100)
+                    .collect::<Vec<_>>()
+            ),
+        );
+        map.insert(
+            "swift_metadata_accessors_count".into(),
+            json!(meta.swift_metadata_accessors.len()),
+        );
+        map.insert(
+            "swift_metadata_accessors".into(),
+            json!(
+                meta.swift_metadata_accessors
+                    .iter()
+                    .take(100)
+                    .collect::<Vec<_>>()
+            ),
+        );
+        map.insert(
+            "swift_reflection_strings_count".into(),
+            json!(meta.swift_reflection_strings_count),
+        );
         map.insert("cross_xrefs_count".into(), json!(ws.cross_xrefs().len()));
     }
     Ok(result)
@@ -2429,6 +2816,14 @@ pub(crate) struct DscArgs {
     pub slot_address: Option<String>,
     #[serde(default)]
     pub raw_value: Option<String>,
+    #[serde(default)]
+    pub images: Option<Vec<String>>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub max_images: Option<usize>,
 }
 
 pub(crate) fn run_emulate_workspace(
@@ -3047,6 +3442,141 @@ pub(crate) fn run_dsc(
                 "symbol": symbol,
                 "owner_image": owner,
             }))
+        }
+        "index_build" => {
+            let queries: Vec<String> =
+                if let Some(imgs) = args.images.clone().filter(|v| !v.is_empty()) {
+                    imgs
+                } else {
+                    ws.images()
+                        .filter_map(|m| m.meta.install_name.clone())
+                        .collect()
+                };
+            if queries.is_empty() {
+                return Err(
+                    "Supply images:[...] or mount frameworks before zeus_dsc index_build.".into(),
+                );
+            }
+            let out_path = if let Some(ref p) = args.output {
+                PathBuf::from(p)
+            } else if let Some(ref existing) = ws.dsc_index_path {
+                existing.clone()
+            } else {
+                std::env::temp_dir().join(format!("hoz-dsc-index-{}.zeusdb", std::process::id()))
+            };
+            let max_images = args.max_images.unwrap_or(32);
+            let meta = zeus_analysis::dsc_index::build_streaming_dsc_index(
+                dsc, &queries, &out_path, max_images,
+            )?;
+            ws.dsc_index_path = Some(out_path.clone());
+            Ok(json!({
+                "index_path": out_path,
+                "images_count": meta.images.len(),
+                "symbols_count": meta.symbols_count,
+                "selectors_count": meta.selectors_count,
+                "edges_count": meta.edges_count,
+                "images": meta.images,
+            }))
+        }
+        "index_open" | "index_stats" | "query_symbol" | "query_selector" | "query_protocol" => {
+            run_dsc_index_action(ws, args)
+        }
+        other => Err(format!("Unknown zeus_dsc action '{other}'.")),
+    }
+}
+
+pub(crate) fn run_dsc_index_action(ws: &mut Workspace, args: DscArgs) -> ToolResult {
+    let limit = args.limit.unwrap_or(100);
+    match args.action.as_str() {
+        "index_open" => {
+            let raw_path = args
+                .path
+                .as_deref()
+                .or(args.output.as_deref())
+                .ok_or("Supply path to a .zeusdb DSC index for zeus_dsc index_open.")?;
+            let path = PathBuf::from(raw_path);
+            let idx = zeus_core::db::DscCrossIndex::open(&path)?
+                .ok_or_else(|| format!("No DSC cross-image index found in {}", path.display()))?;
+            ws.dsc_index_path = Some(path.clone());
+            let meta = idx.meta();
+            Ok(json!({
+                "index_path": path,
+                "schema_version": meta.schema_version,
+                "cache_path": meta.cache_path,
+                "cache_uuid": meta.cache_uuid,
+                "images_count": meta.images.len(),
+                "symbols_count": meta.symbols_count,
+                "selectors_count": meta.selectors_count,
+                "edges_count": meta.edges_count,
+                "images": meta.images,
+            }))
+        }
+        "index_stats" => {
+            let path = args
+                .path
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| ws.dsc_index_path.clone())
+                .ok_or("No DSC cross-image index is open in this session.")?;
+            let idx = zeus_core::db::DscCrossIndex::open(&path)?
+                .ok_or_else(|| format!("No DSC cross-image index found in {}", path.display()))?;
+            let meta = idx.meta();
+            Ok(json!({
+                "index_path": path,
+                "schema_version": meta.schema_version,
+                "cache_path": meta.cache_path,
+                "cache_uuid": meta.cache_uuid,
+                "images_count": meta.images.len(),
+                "symbols_count": meta.symbols_count,
+                "selectors_count": meta.selectors_count,
+                "edges_count": meta.edges_count,
+                "images": meta.images,
+            }))
+        }
+        "query_symbol" => {
+            let query = args
+                .query
+                .as_deref()
+                .ok_or("Supply query (symbol name) for zeus_dsc query_symbol.")?;
+            let path = args
+                .path
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| ws.dsc_index_path.clone())
+                .ok_or("No DSC cross-image index is open in this session.")?;
+            let idx = zeus_core::db::DscCrossIndex::open(&path)?
+                .ok_or_else(|| format!("No DSC cross-image index found in {}", path.display()))?;
+            let res = idx.query_symbol(query, limit)?;
+            Ok(json!(res))
+        }
+        "query_selector" => {
+            let sel = args
+                .query
+                .as_deref()
+                .ok_or("Supply query (ObjC selector name) for zeus_dsc query_selector.")?;
+            let path = args
+                .path
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| ws.dsc_index_path.clone())
+                .ok_or("No DSC cross-image index is open in this session.")?;
+            let idx = zeus_core::db::DscCrossIndex::open(&path)?
+                .ok_or_else(|| format!("No DSC cross-image index found in {}", path.display()))?;
+            let res = idx.query_selector(sel, limit)?;
+            Ok(json!(res))
+        }
+        "query_protocol" => {
+            let proto = args.query.as_deref().unwrap_or("");
+            let path = args
+                .path
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| ws.dsc_index_path.clone())
+                .ok_or("No DSC cross-image index is open in this session.")?;
+            let idx = zeus_core::db::DscCrossIndex::open(&path)?
+                .ok_or_else(|| format!("No DSC cross-image index found in {}", path.display()))?;
+            let res = idx.query_protocol(proto, limit)?;
+            Ok(json!(res))
         }
         other => Err(format!("Unknown zeus_dsc action '{other}'.")),
     }

@@ -1,0 +1,54 @@
+# Plugins, Collaboration, Verification & Benchmark Matrix
+
+---
+
+## 1. Polyglot Plugin & Scripting SDK (`crates/zeus-script`, `sdk/`)
+
+Hand of Zeus supports three capability-gated extensibility tiers (all persisted safely across `.zeusdb`):
+
+| Runtime | Use Case | Capabilities & Sandboxing |
+|---|---|---|
+| **Embedded Rhai** (`zeus_script` / UI Console) | Rapid interactive triage scripts | Stateful `ScriptMutation` (`rename`, `set_comment`, `set_bookmark`, `patch_bytes`, `patch_asm`, `define_types`, `create_function`) + bounded operation count |
+| **WebAssembly (`wasmi` / `.wat` / `.wasm`)** (`zeus_plugin run_wasm`) | Deterministic custom analyzers, decoders & custom binary loaders (`register_loader`) | Fuel-metered + memory-capped (`max_fuel`, `max_memory_bytes`, `max_output_bytes`) with explicit capability ACL (`read_memory`, `read_disasm`, `read_ssa`, `write_annotations`, `write_patches`, `register_loader`, `deobfuscate_ir`, `render_ui_panel`) |
+| **Out-of-Process JSON-RPC IPC** (`zeus_plugin run_ipc`) | External Python/Z3/ML analyzers & declarative UI panels (`sdk/python`, `sdk/rust`) | Subprocess timeout guard + strict JSON-RPC ABI (`abi_version`, `role`, `capabilities`), zero in-process FFI unsafety |
+
+---
+
+## 2. Multiplayer CRDT & Live Collaboration (`zeus-core::collab`, `zeus-sync`, `zeus_collab`)
+
+- **Conflict-Free Replicated Log**: Causal CRDT operations for labels, comments, types, patches, and analysis bookmarks (`#![forbid(unsafe_code)]`).
+- **Git-Friendly `.zeuslog` JSONL & 3-Way Merge**: Export/import line-oriented JSONL logs and run deterministic `git_merge3` + interactive conflict resolution directly inside `.zeusdb`.
+- **`zeus-sync` Realtime Server**: Standalone HTTP/SSE sync daemon (`zeus-sync`) supporting token authentication, conflict `409` guards, delta sync, presence tracking, and audit logs (`sync_push`, `sync_pull`, `sync_bidirectional`, `subscribe_sse`).
+
+---
+
+## 3. Formal Hypothesis Verification & Attestation (`zeus_verify`)
+
+`crates/zeus-agent/src/verify.rs` (`#![forbid(unsafe_code)]`) provides a closed-loop self-verification engine so neither human analysts nor AI agents rely on unverified hallucinations:
+
+- **Hypothesis Kinds**: `decrypt_buffer`, `opaque_predicate`, `mba_equivalence`, `function_prototype`, and `vm_semantic_equivalence`.
+- **Autonomous `auto_analyze`**: Discovers candidate functions, proves properties with ZIR VM / SMT / type checks, commits verified annotations atomically (`auto_commit`), and exports SARIF or Markdown audit reports (`export_report`).
+- **ECDSA P-256 Evidence Chains** (`crates/zeus-core/src/evidence_chain.rs`, `#![forbid(unsafe_code)]`): Generates signing keypairs (`generate_keypair`), attaches tamper-evident SHA-256 + ECDSA P-256 attestations bound to `sample_sha256` and `mapping_revision`, and cryptographically validates chains (`verify_chain`).
+
+---
+
+## 4. Verification Matrix (`48 / 48` Host Suites Passing)
+
+All suites compile real C, C++, Objective-C, Swift, Rust, Android, .NET, WebAssembly, or RISC-V/PowerPC/ARM/Thumb targets or query live OS caches inside isolated temporary directories:
+
+| Phase | Suites | Focus Areas Verified | Detailed Report |
+|---|---:|---|---|
+| **M10** | `4` | ARM64 & x86-64 semantics (`libzstd`/`liblz4`), ABI, C++ EH, POSIX dispatch, Win64 extreme | [M10_COMPARISON.md](../M10_COMPARISON.md) |
+| **M11** | `2` | Compiler gauntlet (`-O0`–`-O3`, clang/rustc/lld), extreme edge cases | [M11_COMPARISON.md](../M11_COMPARISON.md) |
+| **M12** | `4` | Multi-image workspaces, live macOS `dyld_shared_cache` (`4,115` images), hard cases, ObjC/Swift basics | [M12_COMPARISON.md](../M12_COMPARISON.md) |
+| **M13** | `4` | .NET CLR, Android APK/DEX/OAT/JNI, Unity IL2CPP/R2R, SOTA cross-boundary | [M13_COMPARISON.md](../M13_COMPARISON.md) |
+| **M14** | `6` | MBA/SMT (Z3), OLLVM unflattening, VM devirtualization, W^X unpacker, domination | [M14_COMPARISON.md](../M14_COMPARISON.md) |
+| **M15** | `6` | Stealth probes, kernel dumps & TTD (`perf.data`/PT/ETM), `zeus-stub` multi-thread, Win/macOS native | [M15_COMPARISON.md](../M15_COMPARISON.md) |
+| **M16** | `6` | Wasm/IPC plugins, IR transforms, closed-loop `zeus_verify`, CRDT `.zeuslog` & `zeus-sync` | [M16_COMPARISON.md](../M16_COMPARISON.md) |
+| **N1** | `4` | Compiler idioms, AVX-512 & ARM64 SVE (`sve_vl_bytes`), WARP v2 & `.dSYM`, stripped extreme (`13.5 MiB` RSS) | [N1_COMPARISON.md](../N1_COMPARISON.md) |
+| **N2 + N2.5** | `8` | Upstream SLEIGH `.slaspec` + `TableDecisionTree` (`.zsla` v2 `1.18 ms`), ARM/Thumb interworking, RV64GCV/PPC64 VSX `-O2`, Wasm 2.0 SIMD128 + `"linking"` | [N2](../N2_COMPARISON.md) · [N2.5](../N2_5_COMPARISON.md) |
+| **N3** | `4` | Deep Swift 6.4 reflection & async (`__swift5_*`), ObjC ARC folding + stack/`__block`, 10-framework live DSC redb graph (`191.73 MiB` RSS), `< 512 MiB` stress | [N3_COMPARISON.md](../N3_COMPARISON.md) |
+
+---
+
+[← Managed, Mobile & Firmware](Managed-Mobile-and-Firmware.md) · [Wiki Home](Home.md)

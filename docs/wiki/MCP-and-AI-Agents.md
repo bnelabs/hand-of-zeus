@@ -1,0 +1,132 @@
+# MCP Server & AI Agents Guide
+
+Hand of Zeus is built **MCP-native**: AI agents get the exact same typed AST, Value/Memory SSA, emulation, taint, deobfuscation, and cross-framework graph APIs as the desktop UI over newline-delimited JSON-RPC stdio (`zeus-headless --mcp` or `zeus --mcp`).
+
+> [!IMPORTANT]
+> For coding agents modifying this repository or autonomous triage agents running `zeus-headless`, keep [AGENTS.md](../../AGENTS.md) in context for build constraints (`YRX_REGENERATE_MODULES_RS=false`, `-j 2`) and evidence rules.
+
+---
+
+## 1. Launching & Configuring MCP
+
+### MCP Client Stdio Configuration
+
+Add Hand of Zeus to Claude Desktop, Cursor, Antigravity, or any MCP-compatible client:
+
+```json
+{
+  "mcpServers": {
+    "hand-of-zeus": {
+      "command": "/path/to/zeus-headless",
+      "args": ["--mcp", "--output-dir", "/path/to/findings", "--", "/path/to/target-or-project"]
+    }
+  }
+}
+```
+
+### Launch Modes
+
+| Target Type | Command Flags | Notes |
+|---|---|---|
+| **Native binary** (ELF/PE/Mach-O/Wasm/APK) | `zeus-headless --mcp "/path/to/bin"` | Auto-detects format, loads companion `.pdb` if beside PE |
+| **Saved `.zeusdb` / `.zeus.json`** | `zeus-headless --mcp --project "/path/to/proj.zeusdb"` | Also opens standalone DSC cross-index `.zeusdb` databases |
+| **Apple `dyld_shared_cache`** | `zeus-headless --mcp "/System/.../dyld_shared_cache_arm64e"` | Opens 4,000+ image cache in milliseconds; mount frameworks on demand |
+| **Firmware / Raw image** | `zeus-headless --mcp --firmware "/path/to/fw.bin"` | Scans regions, entropy, DTB/UEFI/SquashFS/JFFS2 recursively |
+| **Force binary on `.json`** | `zeus-headless --mcp --file "/path/to/raw.json"` | Prevents treating JSON input as a `.zeus.json` project |
+| **One-shot CLI tool call** | `zeus-headless tool <tool_name> --args '<json>' "<input>"` | Invokes any of the 38 MCP tools directly from shell/scripts |
+
+---
+
+## 2. Core Agent Rules & Pagination
+
+1. **Page limits (`1..=64`)**: `zeus_list`, `zeus_references`, `zeus_call_path`, `zeus_artifact`, and `zeus_decompile_ssa` page fields (`memory_page`, `hir_page`, `expression_page`, `exception_page`, `range_page`, `virtual_page`) use `{"offset": 0, "limit": 64}` and return `next_offset` (`null` when exhausted).
+2. **Exact hex locations**: Pass exact symbols (e.g. `_main`), labels, or `0x`-prefixed virtual addresses. Every listing row returns both virtual `address` and raw `file_offset`.
+3. **Revision-guarded mutations**: Write tools (`zeus_note`, `zeus_remap`) require `"revision"` matching the latest `mapping.mapping_revision` returned by prior calls to prevent stale writes after a remap.
+4. **Structured outputs**: Every MCP tool returns both human-readable text JSON (`content[0].text`) and machine-parsed `structuredContent` with artifact SHA-256 identity.
+5. **Non-destructive by default**: `zeus_patch` operates in memory over copy-on-write overlays; binary exports only happen on explicit save (`zeus_workspace save_project` / `zeus_save_findings`).
+
+---
+
+## 3. Complete MCP Tool Catalog (`38` Tools)
+
+All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools`.
+
+### A. Discovery, Navigation, Remapping & Evidence (`11` Tools)
+
+| Tool | Read-Only | Key Parameters | Purpose |
+|---|---:|---|---|
+| `zeus_overview` | Yes | `{}` | Mapping identity, SHA-256, language/compiler/mitigations, totals |
+| `zeus_status` | Yes | `{}` | Active mapping, recent tool stages, timings, and errors |
+| `zeus_list` | Yes | `kind` (`functions`, `instructions`, `sections`, `symbols`, `strings`, `types`, `regions`, `entropy`, `notes`), `query`, `page` | Paginated search & browsing with raw `file_offset` |
+| `zeus_artifact` | Yes | `query`, `page` | Browse ZIP/APK/AAB/IPA/ASAR/DEX/.NET/Wasm contents |
+| `zeus_function` | Yes | `location`, `view` (`pseudocode`, `review`, `assembly`, `blocks`), `page` | Read function views row-by-row |
+| `zeus_bytes` | Yes | `file_offset` or `address`, `length` (`1..=512`) | Bounded hex/raw byte inspection |
+| `zeus_references` | Yes | `location`, `direction` (`incoming`/`outgoing`), `page` | Static xrefs + live `dsc_index_xrefs` when a DSC index is attached |
+| `zeus_call_path` | Yes | `from`, `to`, `page` | Shortest direct or cross-image DSC call path |
+| `zeus_remap` | No | `revision`, `mapping` (`mode`: `reset`/`image`/`native`/`slice`/`region`/`raw`, ...) | Re-interpret bytes (Mach-O slice, firmware region, raw ISA/base) |
+| `zeus_note` | No | `revision`, `location`, `label`, `note`, `bookmarked` | Annotate symbols, comments, and bookmarks |
+| `zeus_save_findings` | No | `{}` *(only exposed when `--output-dir` is set)* | Persist current mapping & draft notes to `.zeusdb` |
+
+### B. SSA Decompilation, Types, Signatures, Diff & Metadata (`7` Tools)
+
+| Tool | Read-Only | Key Parameters | Purpose |
+|---|---:|---|---|
+| `zeus_decompile_ssa` | Yes | `location`, `fold_arc` (default `true`), `deobfuscate`, `smt_solver`, `type_pack`, `hir_page`, `expression_page`, `memory_page`, `exception_page`, `range_page`, `virtual_page` | Value + Memory SSA decompilation, ARC folding, Swift witness/async views, HIR/expr AST |
+| `zeus_decompile_ssa_batch` | Yes | `locations` (`1..=16`) | Parallel batch decompilation preserving identical summary fields |
+| `zeus_types` | No | `action` (`load`, `list`, `layout`, `save_pack`, `load_pack`, `save_project`, `reload_project`), `header`, `type_name`, `path` | C headers, ABI layouts, versioned `.zeusdb` type packs |
+| `zeus_metadata` | Yes | `image` | ObjC classes/blocks (`__block`), Swift types/protocols/conformances/assocty/VWT/async, Go, C++ RTTI |
+| `zeus_signatures` | No | `action` (`scan`, `warp_build`, `warp_match`, `resolve_symbols`), `flirt`, `pack_path`, `symbol_dirs` | `.zsig`, FLIRT `.pat`, WARP v2 structural matching, offline `.dSYM`/`.debug`/`.pdb` |
+| `zeus_yara` | Yes | `rule` | Built-in or custom YARA-X rules (crypto, PEM, patterns) |
+| `zeus_diff` | Yes | `other_path`, `max_functions` | Structural BinDiff across two binaries |
+
+### C. Apple `dyld_shared_cache`, Multi-Image Workspaces & Managed Code (`3` Tools)
+
+| Tool | Read-Only | Key Parameters | Purpose |
+|---|---:|---|---|
+| `zeus_workspace` | No | `action` (`list`, `mount`, `mount_apk`, `unmount`, `xrefs`, `resolve`, `recover_jni`, `save_project`), ... | Multi-module mounting, dependency linking, cross-image xrefs & save |
+| `zeus_dsc` | No | `action` (`info`, `list`, `mount`, `symbols`, `resolve_pointer`, `resolve_stub`, `index_build`, `index_open`, `index_stats`, `query_symbol`, `query_selector`, `query_protocol`), ... | Selective dylib mount + bounded streaming cross-framework graph |
+| `zeus_managed` | No | `action` (`info`, `manifest`, `resources`, `classes`, `methods`, `disassemble`, `decompile`, `bridges`, `apply_il2cpp`, `mount`, `call_path`, `taint`), ... | Android APK/DEX/OAT/JNI & .NET/R2R/Unity IL2CPP analysis |
+
+### D. Emulation, Taint, Deobfuscation, Debugging & TTD (`8` Tools)
+
+| Tool | Read-Only | Key Parameters | Purpose |
+|---|---:|---|---|
+| `zeus_emulate` | Yes | `location`, `registers`, `memory`, `max_steps`, `sve_vl_bytes`/`vlen_bytes`, `modules`, `load_dependencies`, `write_page`, `exception_page` | Bounded ZIR VM execution + Win64 DLL loader & SEH |
+| `zeus_taint` | Yes | `location`, `sources` (`[{location, label}]`) | Forward taint tracking & interval opaque-predicate detection |
+| `zeus_deobf` | No | `action` (`mba_simplify`, `prove`, `deobfuscate`, `trace_record`, `trace_import`, `trace_list`, `devirt`, `unpack`), `expr`, `smt_solver`, `location`, ... | Z3 bitvector proofs, OLLVM/BCF/CFF deobf, VM devirt, W^X unpacker |
+| `zeus_debug_info` | Yes | `{}` | Host live-debugging capability check (Mach / `ptrace` / GDB RSP) |
+| `zeus_debug_gdb` | No | `host_port`, `endian`, `step`, `memory_address`, `memory_length` | GDB RSP stub inspection, registers, memory & stepping |
+| `zeus_debug_dump` | No | `action` (`inspect`, `mount`, `read_memory`, `threads`, `backtrace`, `peb_teb`, `kdbg_deobfuscate`, `kernel_objects`), `path`, `pdb_path`, `cr3`, ... | Windows Minidump (`.dmp`) & Kernel Dump (`PAGEDU64`) offline forensics |
+| `zeus_probe` | No | `action` (`compile_plan`, `ingest_ring`, `apply_feedback`, `feedback_status`, `live_attach_check`, `stub_query`, `export_runtime_c`), ... | Stealth hooks, `ZEUSPRB1` ring ingest, consent checks & remote `zeus-stub` |
+| `zeus_ttd` | No | `action` (`decode_pt`, `decode_coresight`, `decode_perf_data`, `from_probe_ring`, `hv_run`, `load`, `step`, `reverse_step`, `continue`, `reverse_continue`, `seek`, `watch_history`, `query_state`, `hypervisor_qmp`, `kdnet_probe`), ... | Intel PT / ARM ETMv4 / `perf.data` TTD replay, Hypervisor & KDNet |
+
+### E. Firmware, Banks, SLEIGH, Patching, Scripting, Collab & Proof (`9` Tools)
+
+| Tool | Read-Only | Key Parameters | Purpose |
+|---|---:|---|---|
+| `zeus_firmware_extract` | Yes | `max_depth`, `max_bytes`, `dtb_offset` | Bounded Matryoshka firmware extraction, secret triage & DTB→DTS |
+| `zeus_banks` | Yes | `{}` | Inspect banked/overlay memory regions (e.g. GBA/NES/banked ROMs) |
+| `zeus_map_bank` | No | `action` (`add`, `switch`), `id`, `virtual_base`, `size`, `file_offset`, ... | Register or activate banked memory windows |
+| `zeus_sleigh_compile` | Yes | `path` / `source`, `format`, `include_dirs`, `save_zsla`, `zsla_path`, `db_path`, `hex`, `address`, `endian` | Pure-Rust SLEIGH `.slaspec`/`.sla` compiler, `.zsla` cache & ZIR lift |
+| `zeus_patch` | No | `action` (`list`, `assemble`, `nop`, `hex`, `toggle`, `remove`, `preview`), ... | Copy-on-write inline assembly & hex patching |
+| `zeus_script` | No | `language` (`rhai`/`wat`), `source`, `func`, `max_operations` | Run stateful Rhai scripts or Wasm analysis plugins |
+| `zeus_collab` | No | `action` (`status`, `record`, `apply_ops`, `export_jsonl`, `import_jsonl`, `git_merge3`, `conflicts`, `sync_push`, `sync_pull`, `sync_bidirectional`, ...), ... | CRDT collaboration, `.zeuslog` Git merges, `zeus-sync` live sync |
+| `zeus_plugin` | No | `action` (`run_wasm`, `run_ipc`, `list_panels`), `capabilities`, ... | Capability-gated Wasm (`wasmi`) & out-of-process IPC plugins |
+| `zeus_verify` | No | `action` (`hypothesize`, `auto_analyze`, `generate_keypair`, `verify_chain`, `list_evidence`, `export_report`), `kind`, ... | Closed-loop hypothesis proving, ECDSA P-256 attestation & SARIF/Markdown reports |
+
+---
+
+## 4. Recommended Agent Playbooks
+
+1. **Rapid Stripped Binary Triage**:
+   `zeus_overview` → `zeus_yara` → `zeus_signatures` (`flirt: true` or `action: "warp_match"`) → `zeus_list` (`kind: "strings"`) → `zeus_decompile_ssa_batch` → `zeus_verify` (`action: "hypothesize"`).
+2. **Apple Swift / ObjC Analysis**:
+   `zeus_metadata` (inspect `objc_blocks`, `swift_nominal_types`, `swift_protocols`, `swift_conformances`, `swift_async_functions`) → `zeus_decompile_ssa` (default `fold_arc: true`, toggle `fold_arc: false` if auditing retain/release bugs).
+3. **macOS `dyld_shared_cache` Cross-Framework Investigation (`< 512 MiB` RSS)**:
+   Open DSC → `zeus_dsc` (`action: "index_build"`, `images: [...]`, `output: "idx.zeusdb"`) → query via `query_symbol`, `query_selector`, `query_protocol` → selectively `mount` only the exact framework containing an interesting VA, then inspect with `zeus_decompile_ssa` and cross-image `zeus_call_path`.
+4. **Obfuscated / Packed Sample Recovery**:
+   `zeus_deobf` (`action: "unpack"` if packed/W^X) → `zeus_deobf` (`action: "deobfuscate"` or `zeus_decompile_ssa` with `deobfuscate: true`, optionally `smt_solver: "/opt/homebrew/bin/z3"`) → confirm behavior via `zeus_emulate` + `zeus_verify` (`vm_semantic_equivalence` / `decrypt_buffer`).
+
+---
+
+[← Architecture](Architecture.md) · [Next: Apple Swift, ObjC & DSC →](Apple-Swift-ObjC-and-DSC.md)

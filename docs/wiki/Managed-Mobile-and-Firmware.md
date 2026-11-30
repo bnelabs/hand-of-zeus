@@ -1,0 +1,35 @@
+# Managed Code (Android / .NET / IL2CPP) & Firmware Forensics
+
+Hand of Zeus includes `#![forbid(unsafe_code)]` managed-runtime engines for mobile/Unity/Windows targets alongside a pure-Rust **Binwalk++** recursive firmware forensics pipeline.
+
+---
+
+## 1. Android & .NET / Unity (`zeus_managed`, `#![forbid(unsafe_code)]`)
+
+### Android (`crates/zeus-android`)
+- **Package & Container Parsing**: APK, AAB, multi-DEX, ODEX/VDEX/OAT ELF containers, Binary XML (`AXML` `AndroidManifest.xml`), and `resources.arsc` (`ARSC` string & resource tables).
+- **Disassembly & Decompilation**: Smali method disassembly and structured SSA Java/Kotlin pseudocode (`zeus_managed` actions `disassemble`, `decompile`).
+- **Native-Managed Bridge (`JNI` & `RegisterNatives`)**: Automatically pairs Java `native` methods (`Java_*` exports and dynamically registered `RegisterNatives` tables recovered via `zeus_workspace recover_jni`) with ARM64/ARM/x86-64 ELF `.so` implementations, supporting cross-boundary `call_path` and parameter-to-sink `taint`.
+
+### .NET & Unity IL2CPP (`crates/zeus-dotnet`)
+- **ECMA-335 CLR & CIL**: Parses `.NET` PE metadata streams/tables, disassembles CIL bytecode, and decompiles methods to SSA C# pseudocode.
+- **.NET ReadyToRun (R2R)**: Maps R2R `READYTORUN_HEADER` runtime functions cleanly to managed methods.
+- **Unity IL2CPP Overlay**: Parses `global-metadata.dat` alongside native `libil2cpp.so` / `GameAssembly.dll`, applying recovered class/method names and types onto native stripped functions (`zeus_managed apply_il2cpp` / `zeus_workspace`).
+
+---
+
+## 2. Firmware & Binary Forensics (`crates/zeus-firmware`, `zeus_firmware_extract`)
+
+Built purely in Rust with zero calls to external `binwalk`, `unsquashfs`, `dtc`, or `7z`:
+
+- **Region & Filesystem Signatures**: U-Boot (`uImage`/FIT), UEFI PI Firmware Volumes (`_FVH` & FFS), SquashFS 4.0 (LE & BE over gzip/LZ4/XZ/LZMA/Zstd), CramFS, JFFS2 (zlib & rtime), UBI/UBIFS, RomFS, Android Boot & Sparse images, CPIO `newc`, TAR (`ustar`), FAT12/16/32, EXT2/3/4, GPT/MBR partitions, Flattened Device Tree (DTB v17), gzip, XZ/LZMA, Zstd, BZip2, LZ4, embedded ELF/PE/Mach-O, and Cortex-M Thumb vector hints.
+- **Recursive Matryoshka Extraction (`max_depth` + `max_bytes` guards)**: Unpacks nested containers with SHA-256 cycle detection and zip-bomb budget limits, preserving exact `file_offset` provenance for every child artifact.
+- **Embedded Intelligence**:
+  - **DTB → DTS Decompiler** (`dtb_offset` in `zeus_firmware_extract`).
+  - **ARM CMSIS-SVD** peripheral register XML parser (`roxmltree`).
+  - **Secret & Key Triage**: High-entropy keys, PEM blocks, hardcoded credentials, URLs, and hashes.
+  - **Entropy & Hilbert Maps**: Windowed Shannon entropy, Chi-square uniformity, and 2D Hilbert space-filling curves in the desktop workstation UI.
+
+---
+
+[← Deobfuscation, Dynamic & Debugging](Deobfuscation-Dynamic-and-Debugging.md) · [Next: Plugins, Collaboration & Verification →](Plugins-Collaboration-and-Verification.md)

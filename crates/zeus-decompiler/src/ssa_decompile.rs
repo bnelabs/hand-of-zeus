@@ -1,6 +1,7 @@
 //! Multi-stage SSA + Structured Control-Flow Decompiler built atop `zeus-ir` and `zeus-types`.
 
 use crate::aggregates::{constant_offset, resolve_member, scaled_operand};
+use crate::apple_runtime::{self, SwiftAsyncLink};
 use crate::call_graph::{self, CallGraphCoverage};
 use crate::dispatch::VirtualCall;
 use crate::exceptions;
@@ -46,6 +47,17 @@ pub struct LocalVarInfo {
     pub c_type: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecompileOptions {
+    pub fold_arc: bool,
+}
+
+impl Default for DecompileOptions {
+    fn default() -> Self {
+        Self { fold_arc: true }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SsaDecompileResult {
     pub signature: String,
@@ -63,6 +75,9 @@ pub struct SsaDecompileResult {
     pub hir: HirFunction,
     pub local_vars: Vec<LocalVarInfo>,
     pub deobf_report: Option<zeus_ir::deobf::DeobfReport>,
+    pub arc_folded_calls: usize,
+    pub resolved_witness_calls: usize,
+    pub swift_async_links: Vec<SwiftAsyncLink>,
 }
 
 #[derive(Clone)]
@@ -134,6 +149,27 @@ pub fn decompile_ssa_with_pipeline(
     local_overrides: Option<&BTreeMap<String, LocalVarOverride>>,
     deobf: Option<&zeus_ir::deobf::DeobfConfig>,
     verified: Option<&VerifiedDeobfOverrides>,
+) -> Result<SsaDecompileResult, String> {
+    decompile_ssa_with_options(
+        analysis,
+        address,
+        types,
+        local_overrides,
+        deobf,
+        verified,
+        DecompileOptions::default(),
+    )
+}
+
+/// Decompile a recognized function with full pipeline options including Objective-C / Swift ARC folding toggle.
+pub fn decompile_ssa_with_options(
+    analysis: &Analysis,
+    address: u64,
+    types: Option<&TypeLibrary>,
+    local_overrides: Option<&BTreeMap<String, LocalVarOverride>>,
+    deobf: Option<&zeus_ir::deobf::DeobfConfig>,
+    verified: Option<&VerifiedDeobfOverrides>,
+    options: DecompileOptions,
 ) -> Result<SsaDecompileResult, String> {
     let function = analysis
         .function(address)
@@ -541,6 +577,9 @@ pub fn decompile_ssa_with_pipeline(
         unresolved_call_orders: &unresolved_call_orders,
         unresolved_return: matches!(return_evidence, ReturnEvidence::Unresolved { .. }),
         discarded_return: matches!(return_evidence, ReturnEvidence::CallerDiscard { .. }),
+        fold_arc: options.fold_arc,
+        arc_folded_calls: std::cell::Cell::new(0),
+        resolved_witness_calls: std::cell::Cell::new(0),
     };
     ctx.emit_region(zir.entry, None, None, 1);
 
@@ -590,6 +629,14 @@ pub fn decompile_ssa_with_pipeline(
         exceptions::cpp::structure(&mut ctx.events, analysis, &raw_blocks, sites);
         show_chained_seh_transfers(&mut ctx.events, function.start..function.end, sites);
     }
+    let arc_folded_calls = ctx.arc_folded_calls.get();
+    let resolved_witness_calls = ctx.resolved_witness_calls.get()
+        + calls
+            .virtual_calls
+            .iter()
+            .filter(|vc| vc.class.contains("::"))
+            .count();
+    let swift_async_links = apple_runtime::collect_swift_async_links(analysis, function.start);
     let mut hir = HirFunction::from_events(
         function.name.clone(),
         function.start,
@@ -703,6 +750,9 @@ pub fn decompile_ssa_with_pipeline(
         hir,
         local_vars: active_locals,
         deobf_report,
+        arc_folded_calls,
+        resolved_witness_calls,
+        swift_async_links,
     })
 }
 
@@ -820,6 +870,9 @@ pub fn decompile_zir_function(
         unresolved_call_orders: &unresolved_call_orders,
         unresolved_return: matches!(return_evidence, ReturnEvidence::Unresolved { .. }),
         discarded_return: matches!(return_evidence, ReturnEvidence::CallerDiscard { .. }),
+        fold_arc: true,
+        arc_folded_calls: std::cell::Cell::new(0),
+        resolved_witness_calls: std::cell::Cell::new(0),
     };
     ctx.emit_region(zir.entry, None, None, 1);
     let reachable: BTreeSet<_> = dom
@@ -837,6 +890,8 @@ pub fn decompile_zir_function(
         invert_predicate(&ctx.expressions, address, test)
     });
 
+    let arc_folded_calls = ctx.arc_folded_calls.get();
+    let resolved_witness_calls = ctx.resolved_witness_calls.get();
     let mut hir = HirFunction::from_events(
         zir.name.clone(),
         fn_addr,
@@ -915,6 +970,9 @@ pub fn decompile_zir_function(
         hir,
         local_vars: active_locals,
         deobf_report: None,
+        arc_folded_calls,
+        resolved_witness_calls,
+        swift_async_links: Vec::new(),
     })
 }
 
@@ -1986,6 +2044,9 @@ struct Emitter<'a> {
     unresolved_call_orders: &'a BTreeSet<u64>,
     unresolved_return: bool,
     discarded_return: bool,
+    fold_arc: bool,
+    arc_folded_calls: std::cell::Cell<usize>,
+    resolved_witness_calls: std::cell::Cell<usize>,
 }
 
 impl<'a> Emitter<'a> {
@@ -4312,30 +4373,6 @@ impl<'a> Emitter<'a> {
                             .unwrap_or_else(|| strip_outer_parens(&expr.as_value_str()).to_owned())
                     })
                     .collect();
-                let abi_order = if self.unresolved_call_orders.contains(&target_addr) {
-                    " /* ABI register order */"
-                } else {
-                    ""
-                };
-                let call_expr = if insn.note.as_deref() == Some("resolved virtual call")
-                    && let Some(vc) = self
-                        .virtual_calls
-                        .iter()
-                        .find(|vc| vc.address == insn.address)
-                    && let Some(recv) = args.first()
-                {
-                    let method = raw_name.map(identifier).unwrap_or_else(|| {
-                        format!("slot_{}", vc.slot / self.pointer_bytes().max(1))
-                    });
-                    format!(
-                        "{recv}->vptr->{}::{method}({}) /* +0x{:X} */",
-                        vc.class,
-                        args.join(", "),
-                        vc.slot
-                    )
-                } else {
-                    format!("{callee}({}){abi_order}", args.join(", "))
-                };
                 let keep_lhs = insn.output.as_ref().is_some_and(|v| {
                     v.is_ssa_trackable()
                         && v.version > 0
@@ -4346,6 +4383,58 @@ impl<'a> Emitter<'a> {
                             .unwrap_or(0)
                             > 0
                 });
+                if self.fold_arc
+                    && let Some(action) = raw_name.and_then(apple_runtime::classify_arc_call)
+                {
+                    self.arc_folded_calls.set(self.arc_folded_calls.get() + 1);
+                    return apple_runtime::render_arc_folded_call(
+                        action,
+                        &args,
+                        out.as_deref(),
+                        keep_lhs,
+                    );
+                }
+                if let Some(rendered) = raw_name.and_then(|n| {
+                    apple_runtime::try_render_swift_runtime_call(n, &args, out.as_deref(), keep_lhs)
+                }) {
+                    return Some(rendered);
+                }
+                let abi_order = if self.unresolved_call_orders.contains(&target_addr) {
+                    " /* ABI register order */"
+                } else {
+                    ""
+                };
+                let call_expr = if insn.note.as_deref() == Some("resolved virtual call")
+                    && let Some(vc) = self
+                        .virtual_calls
+                        .iter()
+                        .find(|vc| vc.address == insn.address)
+                {
+                    if vc.class.contains("::") {
+                        self.resolved_witness_calls
+                            .set(self.resolved_witness_calls.get() + 1);
+                        format!(
+                            "{}({}) /* witness +0x{:X} */",
+                            vc.class,
+                            args.join(", "),
+                            vc.slot
+                        )
+                    } else if let Some(recv) = args.first() {
+                        let method = raw_name.map(identifier).unwrap_or_else(|| {
+                            format!("slot_{}", vc.slot / self.pointer_bytes().max(1))
+                        });
+                        format!(
+                            "{recv}->vptr->{}::{method}({}) /* +0x{:X} */",
+                            vc.class,
+                            args.join(", "),
+                            vc.slot
+                        )
+                    } else {
+                        format!("{callee}({}){abi_order}", args.join(", "))
+                    }
+                } else {
+                    format!("{callee}({}){abi_order}", args.join(", "))
+                };
                 let line = match (keep_lhs, out) {
                     (true, Some(dst)) => format!("{dst} = {call_expr};"),
                     _ => format!("{call_expr};"),
@@ -4367,6 +4456,22 @@ impl<'a> Emitter<'a> {
                             .unwrap_or(0)
                             > 0
                 });
+                if let Some((line, kind, resolved_witness)) =
+                    apple_runtime::try_render_apple_indirect_call(
+                        self.analysis,
+                        &target,
+                        &args,
+                        out.as_deref(),
+                        keep_lhs,
+                        self.pointer_bytes(),
+                    )
+                {
+                    if resolved_witness {
+                        self.resolved_witness_calls
+                            .set(self.resolved_witness_calls.get() + 1);
+                    }
+                    return Some((line, kind));
+                }
                 if let Some((recv, slot)) = detect_vtable_call_expr(
                     &target,
                     args.first().map(String::as_str),
@@ -4419,7 +4524,23 @@ impl<'a> Emitter<'a> {
                 let name = self.analysis.display_name(target)?;
                 Some((format!("return {}();", identifier(name)), LineKind::Control))
             }
-            Op::BranchInd => Some((format!("jump_indirect({});", arg(0)), LineKind::Review)),
+            Op::BranchInd => {
+                let target = arg(0);
+                if let Some((line, kind, resolved_witness)) =
+                    apple_runtime::try_render_apple_indirect_tail_call(
+                        self.analysis,
+                        &target,
+                        self.pointer_bytes(),
+                    )
+                {
+                    if resolved_witness {
+                        self.resolved_witness_calls
+                            .set(self.resolved_witness_calls.get() + 1);
+                    }
+                    return Some((line, kind));
+                }
+                Some((format!("jump_indirect({target});"), LineKind::Review))
+            }
             Op::Return => {
                 if insn.inputs.is_empty() {
                     let text = if self.discarded_return {

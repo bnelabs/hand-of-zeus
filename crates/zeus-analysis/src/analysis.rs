@@ -191,7 +191,17 @@ impl Analysis {
         force_on_demand: bool,
         stage: &mut dyn FnMut(&'static str),
     ) -> Self {
-        Self::with_source_inner(bytes, layout, hash, false, force_on_demand, stage)
+        Self::with_source_inner(bytes, layout, hash, false, force_on_demand, false, stage)
+    }
+
+    pub(crate) fn with_source_and_hash_skip_metadata(
+        bytes: ByteSource,
+        layout: Layout,
+        hash: String,
+        force_on_demand: bool,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Self {
+        Self::with_source_inner(bytes, layout, hash, false, force_on_demand, true, stage)
     }
 
     pub(crate) fn with_source(
@@ -201,7 +211,7 @@ impl Analysis {
         indexed: bool,
         stage: &mut dyn FnMut(&'static str),
     ) -> Self {
-        Self::with_source_inner(bytes, layout, hash, indexed, false, stage)
+        Self::with_source_inner(bytes, layout, hash, indexed, false, false, stage)
     }
 
     fn with_source_inner(
@@ -210,6 +220,7 @@ impl Analysis {
         hash: String,
         indexed: bool,
         force_on_demand: bool,
+        skip_metadata: bool,
         stage: &mut dyn FnMut(&'static str),
     ) -> Self {
         let payload = &bytes[layout.slice.clone()];
@@ -343,7 +354,11 @@ impl Analysis {
         }
 
         let mut layout = layout;
-        let metadata = metadata::extract_runtime_metadata(&bytes, &layout);
+        let metadata = if skip_metadata {
+            metadata::RuntimeMetadata::default()
+        } else {
+            metadata::extract_runtime_metadata(&bytes, &layout)
+        };
         for cls in &metadata.objc_classes {
             for (method, imp) in &cls.methods {
                 if let Some(va) = imp
@@ -360,6 +375,16 @@ impl Analysis {
             if layout.section(*va).is_some_and(|s| s.executable) {
                 layout.function_starts.push(*va);
                 names.entry(*va).or_insert_with(|| go_name.clone());
+            }
+        }
+        for blk in &metadata.objc_blocks {
+            if let Some(va) = blk.invoke_address
+                && layout.section(va).is_some_and(|s| s.executable)
+            {
+                layout.function_starts.push(va);
+                names
+                    .entry(va)
+                    .or_insert_with(|| format!("__block_invoke_0x{:X}", blk.literal_address));
             }
         }
         layout.function_starts.sort_unstable();
@@ -457,7 +482,7 @@ impl Analysis {
         };
         let fingerprint = signatures::fingerprint_binary(fingerprint_bytes, &layout);
 
-        Self {
+        let mut instance = Self {
             bytes,
             layout,
             hash,
@@ -478,7 +503,11 @@ impl Analysis {
             demand,
             project_index: None,
             embedded_debug: Arc::new(OnceLock::new()),
+        };
+        if !indexed && instance.layout.format == "Mach-O" {
+            instance.recover_objc_stack_blocks();
         }
+        instance
     }
 
     pub fn project_index(&self) -> Option<&ProjectIndex> {
@@ -720,6 +749,9 @@ impl Analysis {
             }
             self.refresh_references();
         }
+        if self.layout.format == "Mach-O" {
+            self.recover_objc_stack_blocks_for(start);
+        }
         true
     }
 
@@ -902,6 +934,20 @@ impl Analysis {
                 payload,
             ));
         }
+        for blk in &self.metadata.objc_blocks {
+            if let Some(inv) = blk.invoke_address
+                && self.layout.section(inv).is_some_and(|s| s.executable)
+            {
+                let from = blk.caller_site.unwrap_or(blk.literal_address);
+                if from != 0 {
+                    outgoing.push(Reference {
+                        from,
+                        to: inv,
+                        kind: ReferenceKind::Call,
+                    });
+                }
+            }
+        }
         outgoing.sort_unstable();
         outgoing.dedup();
         let mut incoming = BTreeMap::<u64, Vec<_>>::new();
@@ -910,6 +956,111 @@ impl Analysis {
         }
         self.outgoing = outgoing;
         self.incoming = incoming;
+    }
+
+    pub fn recover_objc_stack_blocks(&mut self) {
+        if self.layout.format != "Mach-O" || self.layout.bits != 64 {
+            return;
+        }
+        let fn_starts: Vec<u64> = self.functions.iter().map(|f| f.start).collect();
+        self.recover_objc_stack_blocks_list(&fn_starts);
+    }
+
+    fn recover_objc_stack_blocks_for(&mut self, fn_start: u64) {
+        if self.layout.format != "Mach-O" || self.layout.bits != 64 {
+            return;
+        }
+        self.recover_objc_stack_blocks_list(&[fn_start]);
+    }
+
+    fn recover_objc_stack_blocks_list(&mut self, initial_fns: &[u64]) {
+        let bytes_handle = self.bytes.clone();
+        let payload = bytes_handle
+            .get(self.layout.slice.clone())
+            .unwrap_or(&bytes_handle[..]);
+        let mut to_scan: Vec<u64> = initial_fns.to_vec();
+        let mut scanned: BTreeSet<u64> = BTreeSet::new();
+        let mut added_any = false;
+
+        for _pass in 0..2 {
+            let mut next_invokes = Vec::new();
+            for fn_start in to_scan.drain(..) {
+                if !scanned.insert(fn_start) {
+                    continue;
+                }
+                let Some(func) = self.function(fn_start).cloned() else {
+                    continue;
+                };
+                let start_idx = self
+                    .instructions
+                    .partition_point(|ins| ins.address < func.start);
+                let end_idx = self
+                    .instructions
+                    .partition_point(|ins| ins.address < func.end);
+                if end_idx <= start_idx {
+                    continue;
+                }
+                let outer_block = self
+                    .metadata
+                    .objc_blocks
+                    .iter()
+                    .find(|b| b.invoke_address == Some(func.start));
+                let outer_byref_offsets: BTreeSet<u64> = outer_block
+                    .map(|b| {
+                        b.captures
+                            .iter()
+                            .filter(|c| c.is_byref)
+                            .map(|c| c.offset)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let discovered = crate::objc_blocks::scan_function_stack_blocks(
+                    payload,
+                    &self.layout,
+                    &self.instructions[start_idx..end_idx],
+                    func.start,
+                    outer_block.is_some(),
+                    &outer_byref_offsets,
+                );
+                for blk in discovered {
+                    let already = self.metadata.objc_blocks.iter().any(|existing| {
+                        existing.invoke_address == blk.invoke_address
+                            && existing.descriptor_address == blk.descriptor_address
+                            && existing.caller_function == blk.caller_function
+                    });
+                    if already {
+                        continue;
+                    }
+                    if let Some(inv) = blk.invoke_address
+                        && self.layout.section(inv).is_some_and(|s| s.executable)
+                    {
+                        self.layout.function_starts.push(inv);
+                        self.names
+                            .entry(inv)
+                            .or_insert_with(|| format!("__block_invoke_0x{inv:X}"));
+                        next_invokes.push(inv);
+                    }
+                    if self.metadata.objc_blocks.len() < 512 {
+                        self.metadata.objc_blocks.push(blk);
+                        added_any = true;
+                    }
+                }
+            }
+            if next_invokes.is_empty() {
+                break;
+            }
+            self.layout.function_starts.sort_unstable();
+            self.layout.function_starts.dedup();
+            self.refresh_graph_and_refs();
+            for &inv in &next_invokes {
+                self.ensure_function_decoded(inv);
+            }
+            to_scan = next_invokes;
+        }
+        if added_any || !self.metadata.objc_blocks.is_empty() {
+            self.refresh_references();
+        }
     }
 
     /// Re-decode executable sections overlapping `changed_offsets` against `patched_bytes`

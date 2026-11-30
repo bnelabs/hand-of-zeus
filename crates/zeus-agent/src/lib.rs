@@ -946,6 +946,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "type_pack": {"type": "string", "description": "Local, target-compatible type pack to use for this decompilation."},
                 "deobfuscate": {"type": "boolean", "default": false, "description": "Enable Phase M14 MBA, opaque-predicate, CFF unflattening, and indirect-branch passes."},
                 "smt_solver": {"type": "string", "description": "Optional external SMT-LIB2 solver binary path (e.g. /opt/homebrew/bin/z3)."},
+                "fold_arc": {"type": "boolean", "default": true, "description": "Fold Objective-C & Swift ARC runtime calls (objc_retain/release, swift_retain/release, etc.) into clean assignments/stores. Set false to inspect raw ARC calls."},
             }),
             &["location"],
             true,
@@ -1264,18 +1265,25 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_dsc",
-            "Inspect and selectively mount dylibs/frameworks from an Apple dyld_shared_cache without copying multi-GB files.",
+            "Inspect, selectively mount dylibs/frameworks, and build/query a bounded streaming cross-image redb graph index from an Apple dyld_shared_cache.",
             json!({
-                "action": {"enum": ["info", "list", "mount", "symbols", "resolve_pointer", "resolve_stub"]},
+                "action": {"enum": [
+                    "info", "list", "mount", "symbols", "resolve_pointer", "resolve_stub",
+                    "index_build", "index_open", "index_stats", "query_symbol", "query_selector", "query_protocol"
+                ]},
                 "query": {"type": "string"},
                 "image": {"type": "string"},
+                "images": {"type": "array", "items": {"type": "string"}},
                 "filter": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
                 "transitive_depth": {"type": "integer", "minimum": 0, "maximum": 8},
                 "with_deps": {"type": "boolean", "default": false},
                 "address": {"type": "string"},
                 "slot_address": {"type": "string"},
-                "raw_value": {"type": "string"}
+                "raw_value": {"type": "string"},
+                "output": {"type": "string"},
+                "path": {"type": "string"},
+                "max_images": {"type": "integer", "minimum": 1, "maximum": 64}
             }),
             &["action"],
             false,

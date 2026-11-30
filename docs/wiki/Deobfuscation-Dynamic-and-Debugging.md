@@ -1,0 +1,44 @@
+# Deobfuscation, Dynamic Analysis, Emulation & Live Debugging
+
+Hand of Zeus combines **symbolic SMT deobfuscation**, a **cross-architecture ZIR emulator & taint tracker**, **Time-Travel Debugging (TTD)**, and **consent-gated live debugging** in one toolchain.
+
+---
+
+## 1. Adversarial Deobfuscation (`zeus-ir` / `zeus-dynamic` / `zeus_deobf`)
+
+All core simplification and SMT passes enforce `#![forbid(unsafe_code)]`:
+
+| Pass / Action | Implementation | Purpose |
+|---|---|---|
+| **MBA Simplification** (`mba_simplify`) | `crates/zeus-ir/src/mba.rs` | Algebraic rule engine + truth-table equivalence collapsing Mixed Boolean-Arithmetic expressions (`(x ^ y) + 2*(x & y)` → `x + y`) |
+| **Bitvector SMT Proving** (`prove`) | `crates/zeus-ir/src/smt.rs` | Pure-Rust SMT-LIB2 bridge to external Z3 (`/opt/homebrew/bin/z3` optional) to prove opaque predicates and MBA equivalences |
+| **OLLVM Unflattening & Indirect Branches** (`deobfuscate`) | `crates/zeus-ir/src/deobf.rs` | Recovers original CFGs from Control-Flow Flattening (CFF) dispatcher state variables, bogus control flow (`enable_bcf`), and indirect jump tables |
+| **VM Devirtualization** (`devirt`) | `crates/zeus-dynamic/src/devirt.rs` | Extracts bytecode handler semantics from VM dispatcher loops and reconstructs clean ZIR/pseudocode (`verify_equivalence`) |
+| **Self-Modifying / W^X Unpacker** (`unpack`) | `crates/zeus-dynamic/src/unpack.rs`, `zeus-formats/src/rebuild.rs` | Executes multi-stage W^X unpacking stubs inside `ZirEmulator` (`max_stages`), captures unpacked code/IATs, and rebuilds clean Mach-O/ELF/PE executables |
+
+Pass `"deobfuscate": true` directly to `zeus_decompile_ssa` (plus optional `"smt_solver": "/opt/homebrew/bin/z3"`) to view deobfuscated C pseudocode immediately without modifying the underlying image.
+
+---
+
+## 2. Dynamic Engine: ZIR VM & Forward Taint (`zeus_emulate` & `zeus_taint`)
+
+- **`zeus_emulate`**: Executes inter-procedural ZIR over a copy-on-write memory overlay (with step limits `1..=2,000,000`, concrete register/memory seeds, SVE/RVV `sve_vl_bytes`, built-in libc stubs, Win64 DLL loader with TLS callbacks + Win64 SEH dispatch `exception_page`, and recovered plaintext strings).
+- **`zeus_taint`**: Forward dataflow taint tracking across registers, stack, memory stores, indirect branches, and calls, paired with bitvector interval evaluation for opaque predicates.
+
+---
+
+## 3. Live Debugging, Instrumentation & Time-Travel Debugging (`zeus-dynamic`)
+
+| Subsystem | Tool / Binary | Highlights |
+|---|---|---|
+| **Remote GDB RSP & Target Stub** | `zeus-stub`, `zeus_debug_gdb`, `zeus debug gdb` | Asynchronous TCP GDB RSP client & standalone `zeus-stub` agent (`--spawn ... --consent`, multi-thread `qfThreadInfo`/`Hg`, `vCont?`, `target.xml`, non-blocking `0x03` interrupt, `qZeus.*` extensions) |
+| **Stealth Dynamic Probe** | `zeus_probe` | Relocating ARM64/x86-64 detours, zero-`.text`-patch hardware-breakpoint hooks, Wasm/Rhai filter compilation, `libzeus_probe` export, and lock-free `ZEUSPRB1` shared-memory feedback rings |
+| **Time-Travel Debugging (TTD)** | `zeus_ttd` | Ingests Intel PT, Linux `perf.data` (`PERFILE2` multi-CPU AUX + sideband), ARM CoreSight ETMv4, and `ZEUSPRB1` probe rings; supports forward/reverse step, reverse continue, seek, and memory watch history |
+| **Kernel, Crash Dumps & Hypervisor** | `zeus_debug_dump`, `zeus_ttd` (`hv_run`, `hypervisor_qmp`, `kdnet_probe`) | Pure-Rust Windows Minidump (`.dmp`) & Kernel Crash Dump (`PAGEDU64`/`FDMPDUMP`) with explicit CR3 virtual translation, `PsActiveProcessHead`/`ETHREAD` walks, KDBG deobfuscation; Apple `Hypervisor.framework` native EL2 VM execution; QEMU QMP & KDNet-EXDI |
+
+> [!NOTE]
+> Live OS process attachment (`zeus-stub --spawn` / `zeus_probe`) always requires explicit user consent (`--consent` / `explicit_user_consent: true`).
+
+---
+
+[← Architectures & SLEIGH](Architectures-and-SLEIGH.md) · [Next: Managed, Mobile & Firmware →](Managed-Mobile-and-Firmware.md)

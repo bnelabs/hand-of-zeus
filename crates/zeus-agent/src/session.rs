@@ -87,6 +87,7 @@ impl Serialize for SerializedDecompilation {
 
 struct CachedDecompilation {
     address: u64,
+    fold_arc: bool,
     result: SsaDecompileResult,
     summary: Option<SerializedDecompilation>,
 }
@@ -550,15 +551,29 @@ impl Session {
             "zeus_dsc" => {
                 stage("inspect_dyld_shared_cache");
                 let args: suite_tools::DscArgs = inputs(arguments)?;
-                let dsc = case
-                    .dsc
-                    .as_deref()
-                    .ok_or("No Apple dyld_shared_cache is opened in this session.")?;
-                let result =
-                    suite_tools::run_dsc(dsc, &mut case.workspace, &mut case.document, args)?;
-                case.cached_code = None;
-                case.cached_ssa.clear();
-                Ok(result)
+                if matches!(
+                    args.action.as_str(),
+                    "index_open"
+                        | "index_stats"
+                        | "query_symbol"
+                        | "query_selector"
+                        | "query_protocol"
+                ) {
+                    Ok(suite_tools::run_dsc_index_action(
+                        &mut case.workspace,
+                        args,
+                    )?)
+                } else {
+                    let dsc = case
+                        .dsc
+                        .as_deref()
+                        .ok_or("No Apple dyld_shared_cache is opened in this session.")?;
+                    let result =
+                        suite_tools::run_dsc(dsc, &mut case.workspace, &mut case.document, args)?;
+                    case.cached_code = None;
+                    case.cached_ssa.clear();
+                    Ok(result)
+                }
             }
             "zeus_managed" => {
                 stage("analyze_managed_code");
@@ -677,21 +692,65 @@ impl Case {
         };
         let mut dsc: Option<Arc<DscSession>> = None;
         let mut workspace_opt: Option<Workspace> = None;
+        let mut standalone_dsc_index = false;
 
         let (mut document, draft) = if let Some(path) = launch.project() {
-            let (document, project) = Document::open_project(path, stage)?;
-            let focus = if document.analysis.layout.section(project.address).is_some() {
-                project.address
-            } else {
-                document.start_address()
-            };
-            (
-                document,
-                Draft {
-                    focus,
-                    notes: project.annotations,
-                },
-            )
+            match Document::open_project(path, stage) {
+                Ok((document, project)) => {
+                    let focus = if document.analysis.layout.section(project.address).is_some() {
+                        project.address
+                    } else {
+                        document.start_address()
+                    };
+                    (
+                        document,
+                        Draft {
+                            focus,
+                            notes: project.annotations,
+                        },
+                    )
+                }
+                Err(open_err) => {
+                    if project::is_zeusdb(path)
+                        && let Ok(Some(idx)) = zeus_core::db::DscCrossIndex::open(path)
+                    {
+                        standalone_dsc_index = true;
+                        let placeholder = Analysis::analyze(
+                            Arc::from(&[0xc0, 0x03, 0x5f, 0xd6][..]),
+                            None,
+                            Some(RawOptions {
+                                architecture: Architecture::Arm64,
+                                base: 0,
+                                endian: Some(Endian::Little),
+                            }),
+                        )?;
+                        let document =
+                            Document::from_analysis(file_title(path), None, placeholder.clone());
+                        let mut ws = Workspace::from_analysis(
+                            file_title(path),
+                            None,
+                            ImageOrigin::Memory {
+                                label: "dsc-placeholder".into(),
+                            },
+                            placeholder,
+                        );
+                        ws.dsc_index_path = Some(path.to_path_buf());
+                        if !idx.meta().cache_path.is_empty() {
+                            let cache_p = std::path::PathBuf::from(&idx.meta().cache_path);
+                            ws.dsc_cache_path = Some(cache_p.clone());
+                            dsc = DscSession::open(&cache_p).ok().map(Arc::new);
+                        }
+                        workspace_opt = Some(ws);
+                        let draft = Draft {
+                            focus: document.start_address(),
+                            notes: BTreeMap::new(),
+                        };
+                        (document, draft)
+                    } else {
+                        return Err(open_err);
+                    }
+                }
+            }
         } else if let Some(path) = launch.input.as_deref() {
             let mut head = [0u8; 16];
             let read_len = std::fs::File::open(path)
@@ -772,7 +831,9 @@ impl Case {
         let mut types = TypeLibrary::default();
         let mut saved_types = None;
         let mut loaded_revision = 1u64;
-        if let Some(path) = launch.project().filter(|path| project::is_zeusdb(path)) {
+        if !standalone_dsc_index
+            && let Some(path) = launch.project().filter(|path| project::is_zeusdb(path))
+        {
             let db = ZeusDb::open(path)?;
             if let Ok(meta) = db.read_meta() {
                 loaded_revision = meta.mapping_revision.max(1);
@@ -813,7 +874,8 @@ impl Case {
             }
         }
         let mut workspace = workspace_opt.unwrap_or_else(|| Workspace::from_document(&document));
-        if let Some(path) = launch.project().filter(|path| project::is_zeusdb(path))
+        if !standalone_dsc_index
+            && let Some(path) = launch.project().filter(|path| project::is_zeusdb(path))
             && let Some(manifest) = workspace.restore_from_zeusdb_into(path)?
         {
             if let Some(primary_meta) = manifest
@@ -845,6 +907,20 @@ impl Case {
             }
         }
         suite_tools::sync_workspace_analysis_symbols(&workspace, &mut document.analysis);
+        if !workspace.primary().analysis.metadata.objc_blocks.is_empty() {
+            let mut seen_blocks: std::collections::BTreeSet<(u64, Option<u64>)> = document
+                .analysis
+                .metadata
+                .objc_blocks
+                .iter()
+                .map(|b| (b.literal_address, b.invoke_address))
+                .collect();
+            for blk in &workspace.primary().analysis.metadata.objc_blocks {
+                if seen_blocks.insert((blk.literal_address, blk.invoke_address)) {
+                    document.analysis.metadata.objc_blocks.push(blk.clone());
+                }
+            }
+        }
         let persisted_loaders = workspace.m16_plugin_loaders.clone();
         for raw_loader in persisted_loaders {
             if let Ok(img) = serde_json::from_value::<zeus_script::CustomLoaderImage>(raw_loader)
@@ -986,6 +1062,14 @@ impl Case {
         if let Ok((_, addr)) = self.workspace.resolve_location(location) {
             return Ok(addr);
         }
+        if let Some(ref idx_path) = self.workspace.dsc_index_path
+            && let Ok(Some(idx)) = zeus_core::db::DscCrossIndex::open(idx_path)
+            && let Ok(res) = idx.query_symbol(location, 2)
+            && let Some(first) = res.matches.first()
+            && first.address != 0
+        {
+            return Ok(first.address);
+        }
         Err("Name not found in this mapping. Search the indexed lists for an address.".into())
     }
 
@@ -1050,6 +1134,7 @@ impl Case {
                 args.type_pack.as_deref(),
                 args.deobfuscate.unwrap_or(false),
                 args.smt_solver.as_deref(),
+                args.fold_arc.unwrap_or(true),
             )?;
             let mut rendered =
                 suite_tools::render_decompile_ssa(&img.analysis, address, args, &result)?;
@@ -1091,6 +1176,7 @@ impl Case {
                 args.type_pack.as_deref(),
                 args.deobfuscate.unwrap_or(false),
                 args.smt_solver.as_deref(),
+                args.fold_arc.unwrap_or(true),
             )?;
             let mut rendered =
                 suite_tools::render_decompile_ssa(&self.document.analysis, address, args, &result)?;
@@ -1108,8 +1194,9 @@ impl Case {
             );
             return Ok(rendered);
         }
+        let fold_arc = args.fold_arc.unwrap_or(true);
         let cacheable = args.type_pack.is_none();
-        let entry = self.take_decompilation(address, args.type_pack.as_deref())?;
+        let entry = self.take_decompilation(address, args.type_pack.as_deref(), fold_arc)?;
         let mut rendered = suite_tools::render_decompile_ssa(
             &self.document.analysis,
             address,
@@ -1179,7 +1266,7 @@ impl Case {
                 !self
                     .cached_ssa
                     .iter()
-                    .any(|entry| entry.address == *address)
+                    .any(|entry| entry.address == *address && entry.fold_arc)
             })
             .collect();
         if missing.len() < 4 {
@@ -1200,7 +1287,8 @@ impl Case {
             self.workspace.primary_id(),
         );
         let types = merged.as_ref().unwrap_or(&self.types);
-        let compute = |address| suite_tools::compute_decompile_ssa(analysis, types, address, None);
+        let compute =
+            |address| suite_tools::compute_decompile_ssa(analysis, types, address, None, true);
         // Overlap the largest cold body with the other work without changing output or cache order.
         thread::scope(|scope| {
             let Ok(worker) = thread::Builder::new().spawn_scoped(scope, || compute(largest)) else {
@@ -1228,11 +1316,12 @@ impl Case {
         let mut entry = if let Some(result) = computed {
             CachedDecompilation {
                 address,
+                fold_arc: true,
                 result: result?,
                 summary: None,
             }
         } else {
-            self.take_decompilation(address, None)?
+            self.take_decompilation(address, None, true)?
         };
         let summary = match &entry.summary {
             Some(summary) => summary.clone(),
@@ -1260,13 +1349,14 @@ impl Case {
         &mut self,
         address: u64,
         type_pack: Option<&str>,
+        fold_arc: bool,
     ) -> Result<CachedDecompilation, String> {
         self.prepare_function(address);
         if type_pack.is_none()
             && let Some(index) = self
                 .cached_ssa
                 .iter()
-                .position(|entry| entry.address == address)
+                .position(|entry| entry.address == address && entry.fold_arc == fold_arc)
             && let Some(entry) = self.cached_ssa.remove(index)
         {
             return Ok(entry);
@@ -1280,11 +1370,13 @@ impl Case {
         let types = merged.as_ref().unwrap_or(&self.types);
         Ok(CachedDecompilation {
             address,
+            fold_arc,
             result: suite_tools::compute_decompile_ssa(
                 &self.document.analysis,
                 types,
                 address,
                 type_pack,
+                fold_arc,
             )?,
             summary: None,
         })
@@ -1418,6 +1510,14 @@ impl Case {
         if !cross.is_empty() {
             result["cross_image_xrefs"] = json!(cross);
         }
+        if let Some(ref idx_path) = self.workspace.dsc_index_path
+            && let Ok(Some(idx)) = zeus_core::db::DscCrossIndex::open(idx_path)
+            && let Ok(edges) =
+                idx.edges_for_va(address, matches!(args.direction, Direction::Incoming), 100)
+            && !edges.is_empty()
+        {
+            result["dsc_index_xrefs"] = json!(edges);
+        }
         result["scope"] = json!(if analysis.project_index().is_some() {
             "Static references from the project index"
         } else if analysis.is_on_demand() {
@@ -1430,28 +1530,43 @@ impl Case {
 
     fn call_path(&self, args: CallPathArgs) -> ToolResult {
         let analysis = &self.document.analysis;
-        let from = analysis
-            .function(self.resolve(&args.from)?)
-            .ok_or("Start at a recognized function.")?;
-        let to = analysis
-            .function(self.resolve(&args.to)?)
-            .ok_or("End at a recognized function.")?;
-        let path = analysis.shortest_call_path(from, to);
-        let mut result = args.page.read(path.iter().flatten(), |reference| {
-            evidence::reference(analysis, reference)
-        })?;
-        result["from"] = evidence::function(analysis, from);
-        result["to"] = evidence::function(analysis, to);
-        result["found"] = json!(path.is_some());
-        result["hops"] = json!(path.as_ref().map(Vec::len));
-        result["scope"] = json!(if analysis.project_index().is_some() {
-            "Direct calls from the project index"
-        } else if analysis.is_on_demand() {
-            "Direct calls from decoded code in this mapping"
-        } else {
-            "Recognized direct calls in this mapping"
-        });
-        Ok(result)
+        let from_addr = self.resolve(&args.from)?;
+        let to_addr = self.resolve(&args.to)?;
+        if let (Some(from), Some(to)) = (analysis.function(from_addr), analysis.function(to_addr)) {
+            let path = analysis.shortest_call_path(from, to);
+            if path.is_some() || self.workspace.dsc_index_path.is_none() {
+                let mut result = args.page.read(path.iter().flatten(), |reference| {
+                    evidence::reference(analysis, reference)
+                })?;
+                result["from"] = evidence::function(analysis, from);
+                result["to"] = evidence::function(analysis, to);
+                result["found"] = json!(path.is_some());
+                result["hops"] = json!(path.as_ref().map(Vec::len));
+                result["scope"] = json!(if analysis.project_index().is_some() {
+                    "Direct calls from the project index"
+                } else if analysis.is_on_demand() {
+                    "Direct calls from decoded code in this mapping"
+                } else {
+                    "Recognized direct calls in this mapping"
+                });
+                return Ok(result);
+            }
+        }
+        if let Some(ref idx_path) = self.workspace.dsc_index_path
+            && let Some(idx) = zeus_core::db::DscCrossIndex::open(idx_path)?
+        {
+            let cross_path = idx.shortest_cross_call_path(from_addr, to_addr, 6, 4096)?;
+            let mut result = args
+                .page
+                .read(cross_path.iter().flatten(), |edge| json!(edge))?;
+            result["from"] = json!({"address": format!("0x{from_addr:X}")});
+            result["to"] = json!({"address": format!("0x{to_addr:X}")});
+            result["found"] = json!(cross_path.is_some());
+            result["hops"] = json!(cross_path.as_ref().map(Vec::len));
+            result["scope"] = json!("Cross-image calls from the DSC index");
+            return Ok(result);
+        }
+        Err("Start and end at recognized functions.".into())
     }
 
     fn check_revision(&self, revision: u64) -> Result<(), String> {

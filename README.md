@@ -1,95 +1,142 @@
+<div align="center">
+
 # Hand of Zeus (HoZ)
 
-Hand of Zeus (HoZ) is a **100% self-contained, pure-Rust reverse-engineering suite** (`MIT` license) with zero external C libraries and zero external runtime tools. It combines static disassembly, an SSA decompiler, recursive firmware forensics, copy-on-write patching, structural BinDiff, a ZIR virtual machine & taint analyzer, embedded Rhai/WebAssembly scripting, a desktop workstation (`egui`), CLI reporting, and an autonomous MCP server in a single binary.
+**Self-contained, pure-Rust reverse-engineering workstation, SSA decompiler, firmware forensics suite, dynamic VM, and 38-tool MCP server.**
 
-Select **Open file** or drop a binary, firmware image, package, or saved project (`.zeusdb` or `.zeus.json`) into the window. The **File** menu includes built-in executable and firmware samples.
+[![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Workspace Crates](https://img.shields.io/badge/workspace-16%20crates-2ea44f.svg)](Cargo.toml)
+[![MCP Server](https://img.shields.io/badge/MCP%20tools-38%20agent--ready-6f42c1.svg)](docs/wiki/MCP-and-AI-Agents.md)
+[![Host Suites](https://img.shields.io/badge/verified%20suites-48%20%2F%2048-brightgreen.svg)](docs/N3_COMPARISON.md)
 
-**Overview** shows file identity, language/compiler/packer/mitigation fingerprints, and analysis totals. Use **Search workspace** (`⌘K` or `Ctrl+K`) to jump to a function, symbol, string, note, address, or command (for example `offset 0x40`). Use the top **Navigation Band** to scrub across sections and bookmarks, toggle **Dark/Light** themes or **Split Assembly + Pseudocode** mode from **View**, and switch between **HoZ**, **IDA**, and **Ghidra** keymaps.
+[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N3 Benchmarks](docs/N3_COMPARISON.md)
 
-## Inspect firmware (Binwalk++ Forensics)
+</div>
 
-Choose **Inspect firmware** to scan an image and compute Shannon entropy and Chi-square uniformity:
+---
 
-- **Validated region scanning:** U-Boot, UEFI Firmware Volumes (`_FVH`), SquashFS (gzip, LZ4, XZ, LZMA, Zstd in pure Rust), CramFS, JFFS2, UBI/UBIFS, RomFS, Android Boot/Sparse, Flattened Device Tree (DTB), gzip, XZ/LZMA, Zstd, BZip2, LZ4, CPIO `newc`, embedded ELF/PE/Mach-O, and Cortex-M Thumb vector hints.
-- **Recursive Matryoshka extraction & decompression:** Pure-Rust unpacking of SquashFS 4.0 (BE & LE), CramFS, JFFS2 (zlib & rtime), RomFS, Android Boot Images/Sparse unsparsing, CPIO, TAR, FAT12/16/32, EXT2/3/4, UEFI PI FFS, GPT/MBR, and compressed streams with SHA-256 cycle detection and zip-bomb budget guards.
-- **Embedded metadata & secret triage:** Spec-exact DTB-to-DTS decompilation, ARM CMSIS-SVD peripheral register parsing, secret/credential/key scanning, and **2D Hilbert space-filling curve maps** in **Analysis → Firmware & Forensics**.
+**Hand of Zeus (HoZ)** combines static disassembly, a typed Value + Memory SSA decompiler, a pure-Rust SLEIGH compiler, Swift/ObjC/`dyld_shared_cache` analysis, Android/IL2CPP/Wasm support, recursive firmware extraction, symbolic MBA/SMT deobfuscation, ZIR emulation & time-travel debugging, multiplayer CRDT sync, and an autonomous **38-tool MCP server** in a zero-C-dependency Rust codebase (`#![forbid(unsafe_code)]` across formats, SLEIGH, managed parsers, and safe core engines).
 
-## Disassembly, SSA Decompiler & Types
+## Contents
 
-Open Mach-O (including `arm64e` PAC subtype, `DYLD_CHAINED_PTR_ARM64E` chained Objective-C classes/methods, `__eh_frame`, Swift metadata, and embedded DWARF), ELF (`.plt`/`.rela.plt`, `.eh_frame`, DWARF, and Go `gopclntab`), Windows PE (`.pdata`, exports/imports, TLS callbacks, companion `.pdb` auto-load & **File → Load PDB Symbols…**), or raw machine code across **10 pure-Rust architectures**: **ARM64, ARM, Thumb, x86, x86-64, RISC-V 32/64, MIPS32/64, and AVR**, with C++/Rust/MSVC symbol demangling, on-demand decoding beyond 4M instructions, interactive code/data/struct typing (`C`/`D`/`Shift+D`/`U`), xref-kind filters (`All`/`Calls`/`Branches`/`Data`), and switch jump-table recovery.
+- [Quick Start (GUI, CLI & AI Agents)](#quick-start-gui-cli--ai-agents)
+- [Capabilities Overview](#capabilities-overview)
+- [Documentation & Wiki](#documentation--wiki)
+- [Build & Packaging](#build--packaging)
+- [Verification & Engineering Reports](#verification--engineering-reports)
 
-- Choose **Pseudocode** (`F5`) to decompile functions. The default **ZIR SSA Decompiler** lifts machine instructions (including IEEE-754 floating-point/SIMD, PAC/bitfields, memory-operand instructions, frame-pointer local stack addresses `&local_XX`, and conditional selects) to Zeus IR, builds minimal SSA, runs inter-procedural callee arity inference & Darwin ARM64 variadic argument folding, eliminates $\phi$-nodes into liveness-coalesced C variables with explicit declarations (`local_vars`), propagates constants and globals (`g_ADDR`/derefs), resolves built-in C/POSIX/Apple/Win32/Rust stdlib prototypes and `TypeLibrary` structs/unions/enums (imported from C headers, DWARF, or PDB), and structures `if`/`else`/`for`/`while`/`switch` blocks. Press `Y` to edit the C prototype or `L` (**Variables**) to rename and retype local variables (persisted in `.zeusdb`).
-- Open **Analysis → Types & C Header Editor** to parse C structs, unions, enums, typedefs, and prototypes, compute ABI layouts, overlay structs/arrays onto addresses (`Shift+D`), and apply signatures directly to SSA pseudocode.
-- Open **Analysis → Emulation & Taint**, **Script Console** (with mutable Rhai API: `rename`, `set_comment`, `set_bookmark`, `patch_bytes`, `patch_asm`, `define_types`, `create_function`), **Live Debugger (GDB RSP & OS)**, or background **Binary Diffing** in the workstation UI alongside interactive **CFG Zoom** controls and runtime **Trace Overlays**, or run **Security, YARA-X, FLIRT & Forensics** (`yara-x`, 70+ `.zsig` signatures, IDA FLIRT `.pat` matching with FLAIR CRC16-CCITT, secret triage, 2D Hilbert entropy maps).
+---
 
-## Patching, Structural BinDiff, Emulation & Live Debugging
+## Quick Start (GUI, CLI & AI Agents)
 
-- **Live Patch Overlay, Inline Hex Editor & In-Place Assembler:** Open **Analysis → Patch Manager & Assembler** (or edit hex bytes inline in the **Bytes** tab) to assemble x86/x86-64 (`push`/`pop`/`add`/`sub`/`and`/`or`/`xor`/`shl`/`shr`/`sar`/`lea`/`cmp`/`test`/`mov`/`jcc`/`int3`/`ud2`), ARM64 (`mov`/`movz`/`movk`/`ldr`/`str`/`and`/`orr`/`eor`/`lsl`/`lsr`/`add`/`sub`/`cmp`/`b`/`bl`/`b.<cond>`/`cbz`/`cbnz`/`ret`/`brk`), ARM/Thumb/RISC-V (`addi`/`jal`/`ret`) instructions or record NOP/hex patches into a copy-on-write `PatchLayer`. Changes immediately re-decode disassembly (using localized patch-window re-decoding on large sections `> 64 KiB`), mark patched rows (`[PATCHED]`), highlight patched hex bytes, invalidate CFG/pseudocode caches, persist transactionally in `.zeusdb` with full Undo/Redo history (`⌘Z`/`⌘⇧Z`), and export with Windows PE `CheckSum` and Mach-O SHA-256 `CS_CodeDirectory` ad-hoc re-signing.
-- **Structural Binary Diffing (`zeus-analysis::bindiff` / `zeus_diff`):** Match functions across two binary revisions by symbol name, mnemonic hashes, CFG topology, and callee fingerprints with instruction-level diffing, alongside non-blocking background UI comparison and raw byte-range comparison (**Analysis → Compare files**).
-- **Pure-Rust Dynamic Engine & Live Debugging (`zeus-dynamic`):** Execute inter-procedural ZIR functions (including IEEE-754 float ops) across any ISA inside `ZirEmulator` (with CoW RAM overlay, snapshots & time-travel rewind, built-in libc stubs, and automated decrypted-string recovery), track source-to-sink dataflow via forward ZIR taint propagation and interval opaque-predicate detection, connect to QEMU/OpenOCD/`gdbserver` over an asynchronous background **GDB RSP** worker (thread switching, stack unwind backtrace, watch expressions, non-blocking `0x03` interrupt, memory read/write, UI panel, `zeus debug gdb`, and `zeus_debug_gdb`), or attach/spawn local processes with explicit user consent (`mach2` task/exception ports, software breakpoints & single-step on macOS, `nix` ptrace on Linux).
+### 1. Connect an AI Agent via MCP (`zeus-headless --mcp`)
 
-## Packages and bytecode
+Every capability in Hand of Zeus is exposed over newline-delimited JSON-RPC stdio (`37` core tools + `zeus_save_findings` when `--output-dir` is set). Drop this into Claude Desktop, Cursor, or any MCP client, or copy it directly from the GUI under **Help → AI access settings… → Copy MCP settings**:
 
-Open packages or bytecode in **Contents** to inspect ZIP, APK, AAB, IPA, Electron ASAR, Android DEX (classes & methods), .NET CLI metadata/tables, and WebAssembly sections/imports/exports with original file offsets.
+```json
+{
+  "mcpServers": {
+    "hand-of-zeus": {
+      "command": "/path/to/zeus-headless",
+      "args": ["--mcp", "--output-dir", "/path/to/findings", "--", "/path/to/target-or-project"]
+    }
+  }
+}
+```
 
-## Terminal, Scripting, Reports & MCP Server
+> [!TIP]
+> **Agents:** Start with [AGENTS.md](AGENTS.md), [llms.txt](llms.txt), and [Wiki → MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) for exact schemas, `limit <= 64` cursor pagination, revision-guarded mutations, and playbooks.
 
-The `zeus` executable exposes the entire engine from the command line, scripts, and MCP:
+### 2. Run from the Command Line
 
 ```sh
-# Inspect, inspect runtime metadata, compare revisions, or export automated triage reports
-zeus inspect "/path/to/file"
-zeus metadata "/path/to/binary"
-zeus compare "/path/to/before" "/path/to/after"
-zeus report --format sarif "/path/to/file"
-zeus report --format markdown "/path/to/firmware.bin" --firmware
-zeus debug info
-zeus debug gdb 127.0.0.1:1234 --regs --mem 0x1000:64
+# Overview, runtime metadata (Swift/ObjC/Go/C++), binary diffing & SARIF/Markdown reports
+zeus inspect "/path/to/binary"
+zeus metadata "/path/to/macho"
+zeus compare "/path/to/v1" "/path/to/v2"
+zeus report --format sarif "/path/to/firmware.bin" --firmware
 
-# Build an indexed project, then reopen and query it
-zeus index --output "/path/to/new.zeusdb" "/path/to/binary"
-zeus inspect --project "/path/to/new.zeusdb"
-zeus tool zeus_list --args '{"kind":"types"}' --project "/path/to/new.zeusdb"
+# Build an ACID redb project index (.zeusdb), then reopen and query
+zeus index --output "/path/to/project.zeusdb" "/path/to/binary"
+zeus inspect --project "/path/to/project.zeusdb"
 
-# Run embedded Rhai automation scripts or sandboxed Wasm/WAT plugins (zero external runtime)
+# Call any of the 38 MCP tools directly as JSON from shell scripts
+zeus-headless tools
+zeus-headless tool zeus_decompile_ssa --args '{"location":"_main","fold_arc":true}' "/path/to/binary"
+zeus-headless tool zeus_dsc --args '{"action":"index_build","images":["CoreFoundation","Foundation"],"output":"/tmp/dsc.zeusdb"}' "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"
+
+# Execute sandboxed Rhai scripts or metered Wasm/WAT analysis plugins
 zeus run script.rhai "/path/to/binary"
 zeus run plugin.wat --func count_nops "/path/to/binary"
-
-# Discover and invoke any of the built-in analysis tools as JSON
-zeus tools
-zeus tool zeus_decompile_ssa --args '{"location":"_main","memory_page":{"limit":16}}' "/path/to/binary"
-zeus tool zeus_decompile_ssa --args '{"location":"_main","hir_page":{"limit":16},"expression_page":{"limit":16}}' "/path/to/binary"
-zeus tool zeus_decompile_ssa_batch --args '{"locations":["_main","_helper"]}' "/path/to/binary"
-zeus tool zeus_emulate --args '{"location":"decrypt_fn","registers":{"rdi":"0x500000"}}' "/path/to/binary"
 ```
 
-Use `zeus_types` with `save_pack` to write a local, versioned type and prototype pack. Pass the pack path as `type_pack` to `zeus_decompile_ssa` or use `load_pack` in an MCP session. Exact code fingerprints can transfer an eligible prototype after a function is renamed or stripped. [Pack commands and target checks](docs/ROADMAP_M9_M16.md#versioned-type-packs)
+### 3. Desktop Workstation (`zeus`)
 
-`zeus_decompile_ssa` accepts `exception_page` for source-mapped Mach-O and Windows x64 C and C++ exception scopes. The same option on `zeus_emulate` shows modeled Win64 software-exception dispatch. Use `zeus_decompile_ssa_batch` to request pseudocode for up to 16 named or addressed functions in one call. [M10 comparison and verification](docs/M10_COMPARISON.md)
+Launch `zeus` and drop any native binary, `dyld_shared_cache`, firmware dump, APK/DEX/.NET/Wasm package, or `.zeusdb` project into the window:
 
-To connect an AI assistant via MCP over stdio (`zeus --mcp`), open **Help → AI access settings…** and select **Copy MCP settings**, or launch directly:
+- `⌘K` / `Ctrl+K` global fuzzy workspace search (functions, symbols, strings, notes, `offset 0x...`)
+- `F5` split Assembly + SSA Pseudocode, `Y` C prototype editor, `L` local variable retyping, `C`/`D`/`Shift+D`/`U` interactive data & struct overlays
+- **HoZ**, **IDA**, and **Ghidra** keymaps + Dark/Light themes, CFG zoom, 2D Hilbert entropy maps, inline hex/asm CoW patch manager (`⌘Z`/`⌘⇧Z`), and Live Debugger panel
+
+---
+
+## Capabilities Overview
+
+| Domain | Highlights | Wiki Deep Dive |
+|---|---|---|
+| **Static & Typed SSA Decompiler** | Parallel + on-demand decoding (`redb` working set), Value + Memory SSA, HIR typed expressions, inter-procedural arity & range inference, C++ RTTI/vtable dispatch, WARP v2 & FLIRT `.pat`, offline `.pdb`/`.dSYM`/`.debug`, **YARA-X**, structural **BinDiff** | [Architecture](docs/wiki/Architecture.md) |
+| **Apple Swift 5/6, ObjC & DSC** | `__swift5_types`/`_fieldmd`/`_protos`/`_proto`/`_assocty`/`_async`, `*WP`/`*WV`/`*Ma`/`*Tu`/`TY0_`/`TQ0_` recovery, VWT & witness-table call/tail resolution, `x20`/`x21`/`x22` ABI, `fold_arc` toggle, global/stack/`__block` reconstruction, **bounded streaming cross-image DSC `redb` graph (`191.73 MiB` RSS for 10 frameworks / `604,872` edges)** | [Apple Swift, ObjC & DSC](docs/wiki/Apple-Swift-ObjC-and-DSC.md) |
+| **Multi-ISA & SLEIGH Engine** | Native decoders & ZIR lifters for **x86/x64** (AVX-512/FMA), **ARM64/`arm64e`/SVE**, **ARM/Thumb-2** (`$a`/`$t`/`$d` + `blx`), **RISC-V 32/64 + RVV 1.0**, **PPC32/PPC64 VSX/AltiVec**, **MIPS32/64**, **AVR**, **eBPF**, **SH4/TriCore/Xtensa**, **Wasm 2.0** (all 236 `0xFD` SIMD128 + `"linking"`), plus `#![forbid(unsafe_code)]` `.slaspec` compiler & `.zsla` v2 bitmask decision tree (`1.180 ms` warm) | [Architectures & SLEIGH](docs/wiki/Architectures-and-SLEIGH.md) |
+| **Deobfuscation, VM & Debugging** | Algebraic + truth-table **MBA**, optional **Z3 SMT** bitvector proofs, **OLLVM** CFF/BCF unflattening, **VM devirtualizer**, **W^X unpacker** + clean Mach-O/ELF/PE rebuilder, **ZIR VM**, forward taint, **TTD** (Intel PT, `perf.data`, CoreSight ETMv4, probe rings), **`zeus-stub`** GDB RSP, Windows `.dmp`/`PAGEDU64` kernel dumps, Apple Hypervisor (`EL2`) | [Deobfuscation & Debugging](docs/wiki/Deobfuscation-Dynamic-and-Debugging.md) |
+| **Android, .NET/IL2CPP & Firmware** | `#![forbid(unsafe_code)]` **Android** APK/DEX/ODEX/VDEX/OAT/AXML/ARSC + Smali + SSA Java/Kotlin + JNI `RegisterNatives`, **.NET** CLR/R2R/Unity **IL2CPP**, and **Binwalk++** recursive pure-Rust extraction (SquashFS, CramFS, JFFS2, U-Boot, UEFI, EXT/FAT/CPIO/TAR), DTB→DTS, SVD, secrets & Hilbert maps | [Managed, Mobile & Firmware](docs/wiki/Managed-Mobile-and-Firmware.md) |
+| **Plugins, Collab & Proof Chains** | Sandboxed **Rhai**, **Wasm (`wasmi`)**, and **IPC JSON-RPC** (`sdk/python`, `sdk/rust`) plugins; CRDT `.zeuslog` Git 3-way merges + **`zeus-sync`** server; closed-loop `zeus_verify` hypotheses + **ECDSA P-256** evidence chains | [Plugins, Collab & Verify](docs/wiki/Plugins-Collaboration-and-Verification.md) |
+
+---
+
+## Documentation & Wiki
+
+| Document | Purpose |
+|---|---|
+| **[Wiki Home](docs/wiki/Home.md)** | Top-level Wiki index organized by persona (Analyst, AI Agent, Contributor) |
+| **[MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md)** | All **38 MCP tools**, stdio JSON configs, pagination rules, and playbooks |
+| **[AGENTS.md](AGENTS.md)** | Contributor & autonomous agent rules (workspace crates, Cargo env/flags, safety invariants) |
+| **[llms.txt](llms.txt)** | Standard LLM index of all Markdown entry points, Wiki pages, and benchmarks |
+| **[Architecture](docs/wiki/Architecture.md)** & **[MECHANICS.md](MECHANICS.md)** | 16-crate workspace diagram, `.zeusdb` `redb` tables, zero-`unsafe` boundaries |
+
+---
+
+## Build & Packaging
+
+Requires only a modern **Rust** toolchain — **zero external C disassembly libraries or runtime dependencies**:
 
 ```sh
-zeus --mcp --output-dir "/path/to/findings" -- "/path/to/file-or-project"
+# Check formatting, lint (0 warnings), and run full workspace tests
+cargo fmt --check
+YRX_REGENERATE_MODULES_RS=false cargo clippy --workspace --all-targets -j 2 -- -D warnings
+YRX_REGENERATE_MODULES_RS=false cargo test --workspace -j 2
+
+# Build release desktop app (with GUI)
+YRX_REGENERATE_MODULES_RS=false cargo build --release -p zeus --bin zeus -j 2
+
+# Build lightweight headless MCP / CLI / stub / sync binaries (no GUI deps)
+YRX_REGENERATE_MODULES_RS=false cargo build --release -p zeus \
+  --bin zeus-headless --bin zeus-stub --bin zeus-sync --no-default-features -j 2
+
+# Optional macOS Finder .app bundle (includes bundled headless binary)
+./package-macos.sh
 ```
 
-Use `--project` for projects (`.zeusdb` or `.zeus.json`), `--file` to force binary mode on `.json`, or `--firmware` to scan as firmware. The MCP server exposes 24 tools (`zeus_overview`, `zeus_status`, `zeus_list`, `zeus_artifact`, `zeus_function`, `zeus_bytes`, `zeus_references`, `zeus_call_path`, `zeus_remap`, `zeus_note`, `zeus_yara`, `zeus_signatures`, `zeus_types`, `zeus_decompile_ssa`, `zeus_decompile_ssa_batch`, `zeus_diff`, `zeus_firmware_extract`, `zeus_emulate`, `zeus_taint`, `zeus_patch`, `zeus_script`, `zeus_metadata`, `zeus_debug_info`, `zeus_debug_gdb`, plus `zeus_save_findings` when `--output-dir` is configured). Live process attachment requires explicit consent and binary exports stay non-destructive unless explicitly saved.
+> [!NOTE]
+> Prefix Cargo commands with `YRX_REGENERATE_MODULES_RS=false` so `yara-x` skips build-time module regeneration, and use `-j 2` on memory-constrained (`16 GiB`) hosts.
 
-## Build
+---
 
-Requires only a modern **Rust** toolchain (`cargo build --release`) — **no external C libraries (`capstone` is no longer needed), Python, or runtime binaries** are required:
+## Verification & Engineering Reports
 
-```sh
-cargo test --workspace
-cargo build --release -p zeus --bin zeus
-```
+Hand of Zeus is continuously verified across **48 host end-to-end verification suites** (`benchmarks/`) against real Clang, Swift 6.4, Rust, .NET, Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, and the live macOS `dyld_shared_cache`:
 
-For MCP or command-line use on a machine without desktop libraries, build
-`cargo build --release -p zeus --bin zeus-headless --no-default-features`.
-`zeus-headless --mcp` serves the same tools and evidence as `zeus --mcp`.
-
-On macOS, run `./package-macos.sh` to build the Finder bundle at
-`target/Hand of Zeus (HoZ).app`. The bundle includes the headless executable
-for the MCP configuration copied from the desktop.
-
-See the [M9–M16 roadmap](docs/ROADMAP_M9_M16.md), [initial upgrade plan](docs/UPGRADE_PLAN.md), [architecture](MECHANICS.md), and [dependency credits](CREDITS.md).
+- Latest Milestone: **[Phase N3 Evaluation (Deep Swift 5/6, ObjC ARC/Blocks & Cross-Image DSC Graph)](docs/N3_COMPARISON.md)** — `48 / 48` host suites passing, `191.73 MiB` Peak RSS on 10-framework host DSC cross-indexing.
+- Full Milestone History:
+  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md)
+- Dependencies & Attribution: [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) (`MIT`)

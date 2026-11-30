@@ -1,4 +1,5 @@
 pub mod aggregates;
+pub mod apple_runtime;
 mod call_graph;
 mod dispatch;
 mod exceptions;
@@ -15,9 +16,9 @@ mod switches;
 mod value_flow;
 
 pub use ssa_decompile::{
-    LocalVarInfo, LocalVarOverride, SsaDecompileResult, VerifiedDeobfOverrides, decompile_ssa,
-    decompile_ssa_with_deobf, decompile_ssa_with_overrides, decompile_ssa_with_pipeline,
-    decompile_zir_function,
+    DecompileOptions, LocalVarInfo, LocalVarOverride, SsaDecompileResult, VerifiedDeobfOverrides,
+    decompile_ssa, decompile_ssa_with_deobf, decompile_ssa_with_options,
+    decompile_ssa_with_overrides, decompile_ssa_with_pipeline, decompile_zir_function,
 };
 
 use lift::{condition, lower};

@@ -4,7 +4,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 use zeus_arch::decode::Flow;
 use zeus_core::{
@@ -33,7 +36,9 @@ pub struct DscSession {
     pub subcache_entries: Vec<DscSubcacheEntry>,
     pub images: Vec<DscImageEntry>,
     subcache_spans: Vec<(u64, u64, usize)>,
-    loaded: Mutex<BTreeMap<usize, Arc<LoadedSubcache>>>,
+    loaded: Mutex<BTreeMap<usize, (u64, Arc<LoadedSubcache>)>>,
+    load_tick: AtomicU64,
+    max_loaded: AtomicUsize,
     symbols_file: OnceLock<Option<ByteSource>>,
     rel_sel_base: OnceLock<Option<u64>>,
     sorted_image_addrs: Vec<(u64, usize)>,
@@ -74,10 +79,13 @@ impl DscSession {
         let mut loaded = BTreeMap::new();
         loaded.insert(
             0,
-            Arc::new(LoadedSubcache {
-                bytes: primary_bytes,
-                mappings: primary_mappings,
-            }),
+            (
+                0,
+                Arc::new(LoadedSubcache {
+                    bytes: primary_bytes,
+                    mappings: primary_mappings,
+                }),
+            ),
         );
 
         let mut sorted_image_addrs: Vec<(u64, usize)> = images
@@ -94,6 +102,8 @@ impl DscSession {
             images,
             subcache_spans,
             loaded: Mutex::new(loaded),
+            load_tick: AtomicU64::new(1),
+            max_loaded: AtomicUsize::new(6),
             symbols_file: OnceLock::new(),
             rel_sel_base: OnceLock::new(),
             sorted_image_addrs,
@@ -160,24 +170,43 @@ impl DscSession {
 
     fn load_subcache(&self, sub_idx: usize) -> Option<Arc<LoadedSubcache>> {
         {
-            let guard = self.loaded.lock().ok()?;
-            if let Some(existing) = guard.get(&sub_idx) {
+            let mut guard = self.loaded.lock().ok()?;
+            if let Some((tick, existing)) = guard.get_mut(&sub_idx) {
+                *tick = self.load_tick.fetch_add(1, Ordering::Relaxed);
                 return Some(Arc::clone(existing));
             }
         }
-        let entry = self.subcache_entries.get(sub_idx.checked_sub(1)?)?;
-        let mut os_name = self.cache_path.as_os_str().to_os_string();
-        os_name.push(&entry.suffix);
-        let sub_path = PathBuf::from(os_name);
+        let sub_path = if sub_idx == 0 {
+            self.cache_path.clone()
+        } else {
+            let entry = self.subcache_entries.get(sub_idx.checked_sub(1)?)?;
+            let mut os_name = self.cache_path.as_os_str().to_os_string();
+            os_name.push(&entry.suffix);
+            PathBuf::from(os_name)
+        };
         let bytes = ByteSource::open_read_only_direct(&sub_path).ok()?;
         let sub_hdr = dsc::parse_dsc_header(&bytes).ok()?;
-        if entry.uuid != [0u8; 16] && sub_hdr.uuid != entry.uuid {
+        if sub_idx > 0
+            && let Some(entry) = self.subcache_entries.get(sub_idx - 1)
+            && entry.uuid != [0u8; 16]
+            && sub_hdr.uuid != entry.uuid
+        {
             return None;
         }
         let mappings = dsc::parse_dsc_mappings(&bytes, &sub_hdr);
         let arc = Arc::new(LoadedSubcache { bytes, mappings });
         let mut guard = self.loaded.lock().ok()?;
-        Some(Arc::clone(guard.entry(sub_idx).or_insert(arc)))
+        let cap = self.max_loaded.load(Ordering::Relaxed).max(1);
+        while guard.len() >= cap {
+            let Some((&victim, _)) = guard.iter().min_by_key(|(_, (tick, _))| *tick) else {
+                break;
+            };
+            guard.remove(&victim);
+        }
+        let tick = self.load_tick.fetch_add(1, Ordering::Relaxed);
+        let entry_ref = guard.entry(sub_idx).or_insert((tick, arc));
+        entry_ref.0 = tick;
+        Some(Arc::clone(&entry_ref.1))
     }
 
     fn resolve_va_mapping(&self, va: u64) -> Option<(Arc<LoadedSubcache>, DscMapping, usize)> {
@@ -279,8 +308,7 @@ impl DscSession {
             .get_or_init(|| {
                 if self.header.local_symbols_offset != 0
                     && self.header.local_symbols_size >= 24
-                    && let Ok(guard) = self.loaded.lock()
-                    && let Some(primary) = guard.get(&0)
+                    && let Some(primary) = self.load_subcache(0)
                 {
                     return Some(primary.bytes.clone());
                 }
@@ -323,6 +351,28 @@ impl DscSession {
             );
         }
         Vec::new()
+    }
+
+    pub fn set_max_loaded_subcaches(&self, limit: usize) -> usize {
+        self.max_loaded.swap(limit.clamp(1, 16), Ordering::Relaxed)
+    }
+
+    /// Evict transient symbol/export caches and optionally unmap non-primary subcaches
+    /// to keep RSS strictly bounded during streaming multi-framework indexing.
+    pub fn evict_caches(&self, drop_all_subcaches: bool) {
+        if let Ok(mut guard) = self.export_cache.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.local_sym_cache.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.loaded.lock() {
+            if drop_all_subcaches {
+                guard.clear();
+            } else if guard.len() > 3 {
+                guard.retain(|&idx, _| idx == 0);
+            }
+        }
     }
 
     /// Lazily load and cache exported VA -> symbol names for the DSC dylib at `entry.address`
@@ -400,6 +450,9 @@ impl DscSession {
         }
         let arc = Arc::new(by_addr);
         if let Ok(mut guard) = self.export_cache.lock() {
+            if guard.len() >= 32 {
+                guard.clear();
+            }
             guard.insert(entry.address, Arc::clone(&arc));
         }
         arc
@@ -562,6 +615,7 @@ impl DscSession {
         for &id in &mounted_ids {
             self.record_stub_and_metadata_xrefs(ws, id);
         }
+        self.evict_caches(true);
         Ok(mounted_ids)
     }
 
@@ -979,8 +1033,13 @@ impl DscSession {
             entry.address
         );
         let dylib_hash = zeus_core::sha256_hex(id_input.as_bytes());
-        let mut analysis =
-            Analysis::with_source_and_hash(text_src.clone(), layout, dylib_hash, true, &mut |_| {});
+        let mut analysis = Analysis::with_source_and_hash_skip_metadata(
+            text_src.clone(),
+            layout,
+            dylib_hash,
+            true,
+            &mut |_| {},
+        );
 
         // Cross-subcache ObjC & Swift extraction (resolves shared `.26.dyldreadonly` selectors & classnames).
         let meta =

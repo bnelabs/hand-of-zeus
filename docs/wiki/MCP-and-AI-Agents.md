@@ -33,7 +33,8 @@ Add Hand of Zeus to Claude Desktop, Cursor, Antigravity, or any MCP-compatible c
 | **Apple `dyld_shared_cache`** | `zeus-headless --mcp "/System/.../dyld_shared_cache_arm64e"` | Opens 4,000+ image cache in milliseconds; mount frameworks on demand |
 | **Firmware / Raw image** | `zeus-headless --mcp --firmware "/path/to/fw.bin"` | Scans regions, entropy, DTB/UEFI/SquashFS/JFFS2 recursively |
 | **Force binary on `.json`** | `zeus-headless --mcp --file "/path/to/raw.json"` | Prevents treating JSON input as a `.zeus.json` project |
-| **One-shot CLI tool call** | `zeus-headless tool <tool_name> --args '<json>' "<input>"` | Invokes any of the 38 MCP tools directly from shell/scripts |
+| **One-shot CLI tool call** | `zeus-headless tool <tool_name> --args '<json>' "<input>"` | Invokes any of the 39 MCP tools directly from shell/scripts |
+| **Compilable-C11 project export** | `zeus export-c "<input>" --out "<dir>" [--verify-compile]` | Exports standalone buildable C11 project + `Makefile` + `manifest.json` |
 
 ---
 
@@ -47,7 +48,7 @@ Add Hand of Zeus to Claude Desktop, Cursor, Antigravity, or any MCP-compatible c
 
 ---
 
-## 3. Complete MCP Tool Catalog (`38` Tools)
+## 3. Complete MCP Tool Catalog (`39` Tools)
 
 All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools`.
 
@@ -113,6 +114,7 @@ All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools
 | `zeus_collab` | No | `action` (`status`, `record`, `apply_ops`, `export_jsonl`, `import_jsonl`, `git_merge3`, `conflicts`, `sync_push`, `sync_pull`, `sync_bidirectional`, ...), ... | CRDT collaboration, `.zeuslog` Git merges, `zeus-sync` live sync |
 | `zeus_plugin` | No | `action` (`run_wasm`, `run_ipc`, `list_panels`, `registry_list`, `registry_install`, `registry_enable`, `registry_disable`, `registry_verify`, `registry_sign`, `registry_run`), `capabilities`, ... | Capability-gated Wasm (`wasmi`), IPC JSON-RPC (`ida_compat.py`/`binja_compat.py`) & P-256-signed registry plugins |
 | `zeus_verify` | No | `action` (`hypothesize`, `auto_analyze`, `generate_keypair`, `verify_chain`, `list_evidence`, `export_report`), `kind`, ... | Closed-loop hypothesis proving, ECDSA P-256 attestation & SARIF/Markdown reports |
+| `zeus_export_c` | Yes | `out_dir`, `verify_compile`, `binary_name` | Export opened binary or `.zeusdb` project into buildable C11 project (`Makefile`, globals/relocs, `funcs.c`, `main.c`, `manifest.json`) |
 
 ---
 

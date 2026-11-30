@@ -116,6 +116,219 @@ pub(crate) fn macho_got_import(file: &[u8], layout: &Layout, address: u64) -> Op
     image.import(word).map(str::to_owned)
 }
 
+/// Target decoded from a Mach-O `LC_DYLD_CHAINED_FIXUPS` pointer chain slot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MachoFixupTarget {
+    Rebase(u64),
+    Bind { symbol: String, addend: i64 },
+}
+
+/// Relocated pointer slot recovered from Mach-O `LC_DYLD_CHAINED_FIXUPS`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MachoFixupEntry {
+    pub slot_va: u64,
+    pub target: MachoFixupTarget,
+}
+
+fn read_u16_at(bytes: &[u8], off: usize, endian: Endian) -> Option<u16> {
+    let raw: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+    Some(match endian {
+        Endian::Big => u16::from_be_bytes(raw),
+        Endian::Little => u16::from_le_bytes(raw),
+    })
+}
+
+/// Enumerate all Mach-O chained fixup pointer relocations (`Rebase` and `Bind`).
+pub fn macho_chained_fixup_entries(file: &[u8], layout: &Layout) -> Vec<MachoFixupEntry> {
+    const MAX_FIXUP_ENTRIES: usize = 262_144;
+    if layout.format != "Mach-O" || layout.bits != 64 {
+        return Vec::new();
+    }
+    let Some(slice_bytes) = file.get(layout.slice.clone()) else {
+        return Vec::new();
+    };
+    let Some(fixups_range) = layout.macho_chained_fixups.clone() else {
+        return Vec::new();
+    };
+    let Some(fixups) = slice_bytes.get(fixups_range) else {
+        return Vec::new();
+    };
+    let Some(imports) = ChainedImports::new(file, layout) else {
+        return Vec::new();
+    };
+    let Some(starts_off) = read_u32_at(fixups, 4, layout.endian).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let Some(seg_count) = read_u32_at(fixups, starts_off, layout.endian).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let image_base = layout.image_base.unwrap_or(0);
+    let mut entries = Vec::new();
+
+    for seg_idx in 0..seg_count.min(128) {
+        let Some(seg_rel) =
+            read_u32_at(fixups, starts_off + 4 + seg_idx * 4, layout.endian).map(|v| v as usize)
+        else {
+            break;
+        };
+        if seg_rel == 0 {
+            continue;
+        }
+        let seg_off = starts_off + seg_rel;
+        let Some(page_size) = read_u16_at(fixups, seg_off + 4, layout.endian).map(usize::from)
+        else {
+            continue;
+        };
+        let Some(pointer_format) = read_u16_at(fixups, seg_off + 6, layout.endian) else {
+            continue;
+        };
+        let Some(segment_offset) =
+            read_word_at(fixups, seg_off + 8, 8, layout.endian).map(|v| v as usize)
+        else {
+            continue;
+        };
+        let Some(page_count) = read_u16_at(fixups, seg_off + 20, layout.endian).map(usize::from)
+        else {
+            continue;
+        };
+        if page_size == 0 {
+            continue;
+        }
+        let page_starts_off = seg_off + 22;
+
+        for page_idx in 0..page_count.min(65_536) {
+            let Some(page_start) =
+                read_u16_at(fixups, page_starts_off + page_idx * 2, layout.endian)
+            else {
+                break;
+            };
+            if page_start == 0xFFFF {
+                continue;
+            }
+            let mut starts_in_page = Vec::new();
+            if (page_start & 0x8000) != 0 {
+                let mut overflow_idx = usize::from(page_start & 0x7FFF);
+                while overflow_idx < 65_536 {
+                    let Some(entry) =
+                        read_u16_at(fixups, page_starts_off + overflow_idx * 2, layout.endian)
+                    else {
+                        break;
+                    };
+                    starts_in_page.push(usize::from(entry & 0x7FFF));
+                    if (entry & 0x8000) != 0 {
+                        break;
+                    }
+                    overflow_idx += 1;
+                }
+            } else {
+                starts_in_page.push(usize::from(page_start));
+            }
+
+            for start_in_page in starts_in_page {
+                let mut cur_file_off = match segment_offset
+                    .checked_add(page_idx.saturating_mul(page_size))
+                    .and_then(|v| v.checked_add(start_in_page))
+                {
+                    Some(v) => v,
+                    None => continue,
+                };
+                for _ in 0..MAX_FIXUP_ENTRIES {
+                    if entries.len() >= MAX_FIXUP_ENTRIES {
+                        return entries;
+                    }
+                    let Some(raw) = read_word_at(slice_bytes, cur_file_off, 8, layout.endian)
+                    else {
+                        break;
+                    };
+                    let Some(slot_va) = layout.address_at(layout.slice.start + cur_file_off) else {
+                        break;
+                    };
+                    let (target, next_bytes) = match pointer_format {
+                        // DYLD_CHAINED_PTR_64_OFFSET (6) | DYLD_CHAINED_PTR_64 (2)
+                        6 | 2 => {
+                            let next = (((raw >> 51) & 0xFFF) as usize) * 4;
+                            let bind = (raw >> 63) != 0;
+                            if bind {
+                                let ordinal = (raw & 0x00FF_FFFF) as usize;
+                                let addend = ((raw >> 24) & 0xFF) as i64;
+                                let target =
+                                    imports.name(ordinal).map(|sym| MachoFixupTarget::Bind {
+                                        symbol: sym.to_owned(),
+                                        addend,
+                                    });
+                                (target, next)
+                            } else {
+                                let target_off = raw & ((1u64 << 36) - 1);
+                                let high8 = (raw >> 36) & 0xFF;
+                                let va = if pointer_format == 6 {
+                                    image_base.wrapping_add(target_off)
+                                } else {
+                                    target_off
+                                } | (high8 << 56);
+                                (Some(MachoFixupTarget::Rebase(va)), next)
+                            }
+                        }
+                        // DYLD_CHAINED_PTR_ARM64E (1) | _OFFSET (7) | _USERLAND24 (12)
+                        1 | 7 | 12 => {
+                            let next = (((raw >> 51) & 0x7FF) as usize) * 8;
+                            let auth = (raw >> 63) != 0;
+                            let bind = ((raw >> 62) & 1) != 0;
+                            if bind {
+                                let ordinal = if pointer_format == 12 {
+                                    (raw & 0x00FF_FFFF) as usize
+                                } else {
+                                    (raw & 0xFFFF) as usize
+                                };
+                                let addend = if !auth && pointer_format != 12 {
+                                    let raw19 = ((raw >> 32) & 0x7FFFF) as i64;
+                                    if (raw19 & 0x40000) != 0 {
+                                        raw19 | !0x7FFFF
+                                    } else {
+                                        raw19
+                                    }
+                                } else {
+                                    0
+                                };
+                                let target =
+                                    imports.name(ordinal).map(|sym| MachoFixupTarget::Bind {
+                                        symbol: sym.to_owned(),
+                                        addend,
+                                    });
+                                (target, next)
+                            } else if auth {
+                                let target_off = raw & 0xFFFF_FFFF;
+                                let va = image_base.wrapping_add(target_off);
+                                (Some(MachoFixupTarget::Rebase(va)), next)
+                            } else {
+                                let target_off = raw & ((1u64 << 43) - 1);
+                                let high8 = (raw >> 43) & 0xFF;
+                                let va = if pointer_format == 1 {
+                                    target_off
+                                } else {
+                                    image_base.wrapping_add(target_off)
+                                } | (high8 << 56);
+                                (Some(MachoFixupTarget::Rebase(va)), next)
+                            }
+                        }
+                        _ => break,
+                    };
+                    if let Some(target) = target {
+                        entries.push(MachoFixupEntry { slot_va, target });
+                    }
+                    if next_bytes == 0 {
+                        break;
+                    }
+                    cur_file_off = match cur_file_off.checked_add(next_bytes) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                }
+            }
+        }
+    }
+    entries
+}
+
 /// Enumerate 64-bit Mach-O GOT slots with resolved chained import names or local rebased targets.
 pub fn macho_got_entries(file: &[u8], layout: &Layout) -> Vec<(u64, Option<String>, Option<u64>)> {
     if layout.format != "Mach-O" || layout.bits != 64 {

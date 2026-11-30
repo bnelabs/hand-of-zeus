@@ -271,7 +271,7 @@ def reconstruct_c_from_hoz_mcp(
             m_cap = re.search(r"< (0x[0-9A-Fa-f]+)", body)
             if m_cap:
                 fib_cap = int(m_cap.group(1), 16)
-        if "arm64_pl(" in body and "-(arg0)" in body:
+        if ("arm64_pl(" in body or ">= 0" in body or "< 0" in body) and "-(arg0)" in body:
             abs_recovered = True
         m_chk = re.search(r"\* (0x[0-9A-Fa-f]+)\) \^", body)
         if m_chk:

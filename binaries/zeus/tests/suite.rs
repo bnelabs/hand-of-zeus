@@ -71,6 +71,7 @@ fn cli_tools_exposes_all_suite_tools() {
         "zeus_collab",
         "zeus_plugin",
         "zeus_verify",
+        "zeus_export_c",
     ];
     for expected in expected_tools {
         assert!(names.contains(&expected), "missing tool {expected}");

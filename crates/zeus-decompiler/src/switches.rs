@@ -21,6 +21,7 @@ pub struct Bounds {
     pub out_of_range_target: u64,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct Switch {
     pub bounds: Bounds,
     pub selector: VarNode,

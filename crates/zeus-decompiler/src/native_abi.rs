@@ -85,13 +85,161 @@ pub(crate) fn return_evidence(code: &ZirFunction) -> ReturnEvidence {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VarargKind {
+    Int32,
+    UInt32,
+    Int64,
+    UInt64,
+    Double,
+    CStr,
+    Ptr,
+}
+
+pub(crate) fn format_arg_index_for_import(norm_name: &str) -> Option<(usize, bool)> {
+    match norm_name {
+        "printf" | "vprintf" => Some((0, false)),
+        "fprintf" | "sprintf" | "dprintf" => Some((1, false)),
+        "snprintf" => Some((2, false)),
+        "__printf_chk" => Some((1, false)),
+        "__fprintf_chk" => Some((2, false)),
+        "__sprintf_chk" => Some((3, false)),
+        "__snprintf_chk" => Some((4, false)),
+        "sscanf" | "fscanf" => Some((1, true)),
+        "scanf" => Some((0, true)),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_format_specifiers(fmt: &str, is_scanf: bool) -> Vec<VarargKind> {
+    let mut specs = Vec::new();
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        let mut suppressed = false;
+        if is_scanf && bytes[i] == b'*' {
+            suppressed = true;
+            i += 1;
+        }
+        // Flags
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0' | b'\'') {
+            i += 1;
+        }
+        // Width
+        if i < bytes.len() && bytes[i] == b'*' {
+            if !is_scanf {
+                specs.push(VarargKind::Int32);
+            }
+            i += 1;
+        } else {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        // Precision
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'*' {
+                if !is_scanf {
+                    specs.push(VarargKind::Int32);
+                }
+                i += 1;
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+        }
+        // Length modifier
+        let mut is_long = 0u8;
+        let mut is_size_t = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'l' => {
+                    is_long = is_long.saturating_add(1);
+                    i += 1;
+                }
+                b'h' => {
+                    i += 1;
+                }
+                b'z' | b'j' | b't' => {
+                    is_size_t = true;
+                    i += 1;
+                }
+                b'L' => {
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let conv = bytes[i];
+        i += 1;
+        if is_scanf {
+            if !suppressed && conv != b'%' {
+                if conv == b'[' {
+                    while i < bytes.len() && bytes[i] != b']' {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                specs.push(VarargKind::Ptr);
+            }
+            continue;
+        }
+        let kind = match conv {
+            b'd' | b'i' => {
+                if is_long >= 2 || is_long == 1 || is_size_t {
+                    VarargKind::Int64
+                } else {
+                    VarargKind::Int32
+                }
+            }
+            b'u' | b'o' | b'x' | b'X' => {
+                if is_long >= 2 || is_long == 1 || is_size_t {
+                    VarargKind::UInt64
+                } else {
+                    VarargKind::UInt32
+                }
+            }
+            b'c' => VarargKind::Int32,
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => VarargKind::Double,
+            b's' => VarargKind::CStr,
+            b'p' | b'n' => VarargKind::Ptr,
+            _ => continue,
+        };
+        specs.push(kind);
+    }
+    specs
+}
+
 pub(crate) struct CallBindings<'a> {
     pub convention: CallingConvention,
+    pub is_darwin: bool,
     pub layouts: &'a BTreeMap<u64, ScalarAbi>,
     pub stack_arguments: &'a BTreeMap<u64, Vec<(i64, u16)>>,
     pub arities: &'a BTreeMap<u64, usize>,
     pub variadic: &'a BTreeSet<u64>,
+    pub fixed_vararg_arities: &'a BTreeMap<u64, usize>,
+    pub sret_x8: &'a BTreeSet<u64>,
     pub debug_void: &'a BTreeSet<u64>,
+    pub vararg_hints: &'a BTreeMap<u64, Vec<VarargKind>>,
 }
 
 impl CallBindings<'_> {
@@ -143,10 +291,11 @@ impl CallBindings<'_> {
             return false;
         }
         let has_stack = self.layouts.values().any(|layout| {
-            layout
-                .arguments
-                .iter()
-                .any(|slot| slot.location.stack_offset().is_some())
+            layout.variadic
+                || layout
+                    .arguments
+                    .iter()
+                    .any(|slot| slot.location.stack_offset().is_some())
         });
         let mut temporaries = BTreeSet::new();
         if has_stack {
@@ -224,26 +373,148 @@ impl CallBindings<'_> {
                             insn.inputs.push(value);
                         }
                         if layout.variadic {
-                            let mut stacked = Vec::new();
-                            if let Some(sp) = sp {
-                                for index in layout.arguments.len().max(4)..16 {
-                                    let offset = sp.saturating_add((index as i64) * 8);
-                                    let Some(value) = outgoing_stack_value(&prepared, offset, 8)
-                                        .or_else(|| outgoing_stack_value(&prepared, offset, 4))
-                                    else {
-                                        break;
-                                    };
-                                    stacked.push(value);
+                            let expected_specs = self.vararg_hints.get(&insn.address);
+                            if self.convention == CallingConvention::Win64 {
+                                let mut stacked = Vec::new();
+                                if let Some(sp) = sp {
+                                    for index in layout.arguments.len().max(4)..16 {
+                                        let offset = sp.saturating_add((index as i64) * 8);
+                                        let Some(value) = outgoing_stack_value(
+                                            &prepared, offset, 8,
+                                        )
+                                        .or_else(|| outgoing_stack_value(&prepared, offset, 4)) else {
+                                            break;
+                                        };
+                                        stacked.push(value);
+                                    }
                                 }
+                                let mut varargs = win64_variadic_slots(
+                                    &prepared,
+                                    layout.arguments.len(),
+                                    !stacked.is_empty(),
+                                );
+                                varargs.extend(stacked);
+                                if let Some(specs) = expected_specs {
+                                    varargs.truncate(specs.len());
+                                }
+                                insn.inputs.extend(varargs);
+                            } else if self.convention == CallingConvention::Aapcs64
+                                && self.is_darwin
+                            {
+                                let max_args = expected_specs.map_or(16, Vec::len);
+                                if max_args > 0 {
+                                    let mut stack_args: Vec<(i64, usize, VarNode)> = Vec::new();
+                                    let min_j = prepared.len().saturating_sub(32);
+                                    for j in (min_j..prepared.len()).rev() {
+                                        let prev = &prepared[j];
+                                        if matches!(
+                                            prev.op,
+                                            Op::Call
+                                                | Op::CallInd
+                                                | Op::Branch
+                                                | Op::CBranch
+                                                | Op::BranchInd
+                                                | Op::Return
+                                        ) {
+                                            break;
+                                        }
+                                        if prev.op == Op::Store
+                                            && prev.inputs.len() >= 2
+                                            && prev.inputs[1].size <= 8
+                                            && let Some(off) = prev
+                                                .note
+                                                .as_deref()
+                                                .and_then(|n| n.strip_prefix("sp_arg:"))
+                                                .and_then(|s| s.parse::<i64>().ok())
+                                            && !stack_args.iter().any(|(o, _, _)| *o == off)
+                                        {
+                                            stack_args.push((off, j, prev.inputs[1].clone()));
+                                        }
+                                    }
+                                    stack_args.sort_by_key(|a| a.0);
+                                    let mut expected = 0i64;
+                                    for (captured_count, (off, store_idx, val_var)) in
+                                        stack_args.into_iter().enumerate()
+                                    {
+                                        if off != expected || captured_count >= max_args {
+                                            break;
+                                        }
+                                        while !temporaries.insert(next_temp) {
+                                            next_temp -= 1;
+                                        }
+                                        let captured = VarNode::temp(next_temp, val_var.size);
+                                        next_temp -= 1;
+                                        let store = &mut prepared[store_idx];
+                                        store.op = Op::Copy;
+                                        store.output = Some(captured.clone());
+                                        store.inputs = vec![val_var];
+                                        store.note = None;
+                                        insn.inputs.push(captured);
+                                        expected += 8;
+                                    }
+                                }
+                            } else if matches!(
+                                self.convention,
+                                CallingConvention::SysVAmd64 | CallingConvention::Aapcs64
+                            ) {
+                                let fixed_gp = layout
+                                    .arguments
+                                    .iter()
+                                    .filter(|slot| {
+                                        slot.location.register().is_some_and(|r| gp.contains(&r))
+                                    })
+                                    .count();
+                                let fixed_fp = layout
+                                    .arguments
+                                    .iter()
+                                    .filter(|slot| {
+                                        slot.location
+                                            .register()
+                                            .is_some_and(|r| floating.contains(&r))
+                                    })
+                                    .count();
+                                apply_sysv_varargs(
+                                    (fixed_gp, fixed_fp),
+                                    expected_specs,
+                                    sp,
+                                    gp,
+                                    floating,
+                                    &prepared,
+                                    &mut insn,
+                                );
                             }
-                            insn.inputs.extend(win64_variadic_slots(
-                                &prepared,
-                                layout.arguments.len(),
-                                !stacked.is_empty(),
-                            ));
-                            insn.inputs.extend(stacked);
                         }
                     }
+                } else if insn.op == Op::Call
+                    && matches!(
+                        self.convention,
+                        CallingConvention::SysVAmd64 | CallingConvention::Aapcs64
+                    )
+                    && !(self.convention == CallingConvention::Aapcs64 && self.is_darwin)
+                    && let Some(target) = insn
+                        .inputs
+                        .first()
+                        .filter(|v| v.space == Space::Constant)
+                        .map(|v| v.offset)
+                    && self.variadic.contains(&target)
+                {
+                    let fixed_gp = self.fixed_vararg_arities.get(&target).copied().unwrap_or(1);
+                    let expected_specs = self.vararg_hints.get(&insn.address);
+                    if expected_specs.is_some() {
+                        insn.inputs.truncate(1);
+                        for &greg in gp.iter().take(fixed_gp) {
+                            insn.inputs.push(VarNode::reg(greg, 8));
+                        }
+                    }
+                    apply_sysv_varargs(
+                        (fixed_gp, 0),
+                        expected_specs,
+                        sp,
+                        gp,
+                        floating,
+                        &prepared,
+                        &mut insn,
+                    );
                 } else if let Some(sp) = sp
                     && insn.op == Op::Call
                     && insn.inputs.len() == gp.len() + 1
@@ -253,6 +524,16 @@ impl CallBindings<'_> {
                         .extend(slots.iter().map_while(|&(offset, bytes)| {
                             outgoing_stack_value(&prepared, sp.saturating_add(offset - 8), bytes)
                         }));
+                }
+                if insn.op == Op::Call
+                    && let Some(target) = insn
+                        .inputs
+                        .first()
+                        .filter(|v| v.space == Space::Constant)
+                        .map(|v| v.offset)
+                    && self.sret_x8.contains(&target)
+                {
+                    insn.inputs.push(VarNode::reg("x8", 8));
                 }
                 if matches!(insn.op, Op::Call | Op::CallInd) {
                     let mut discarded = Vec::new();
@@ -305,6 +586,83 @@ impl CallBindings<'_> {
             block.insns = prepared;
         }
         trial
+    }
+}
+
+fn apply_sysv_varargs(
+    (fixed_gp, fixed_fp): (usize, usize),
+    expected_specs: Option<&Vec<VarargKind>>,
+    sp: Option<i64>,
+    gp: &[&'static str],
+    floating: &[&'static str],
+    prepared: &[ZirInsn],
+    insn: &mut ZirInsn,
+) {
+    if let Some(specs) = expected_specs {
+        let mut gp_idx = fixed_gp;
+        let mut fp_idx = fixed_fp;
+        let mut stack_idx = 0i64;
+        for spec in specs {
+            if *spec == VarargKind::Double {
+                if let Some(&freg) = floating.get(fp_idx) {
+                    fp_idx += 1;
+                    insn.inputs.push(VarNode::reg(freg, 8));
+                } else if let Some(sp_off) = sp
+                    && let Some(val) =
+                        outgoing_stack_value(prepared, sp_off.saturating_add(stack_idx * 8), 8)
+                {
+                    stack_idx += 1;
+                    insn.inputs.push(val);
+                }
+            } else if let Some(&greg) = gp.get(gp_idx) {
+                gp_idx += 1;
+                let sz = if matches!(spec, VarargKind::Int32 | VarargKind::UInt32) {
+                    4
+                } else {
+                    8
+                };
+                insn.inputs.push(VarNode::reg(greg, sz));
+            } else if let Some(sp_off) = sp
+                && let Some(val) =
+                    outgoing_stack_value(prepared, sp_off.saturating_add(stack_idx * 8), 8).or_else(
+                        || outgoing_stack_value(prepared, sp_off.saturating_add(stack_idx * 8), 4),
+                    )
+            {
+                stack_idx += 1;
+                insn.inputs.push(val);
+            }
+        }
+    } else {
+        let writes: Vec<_> = prepared
+            .iter()
+            .rev()
+            .take(24)
+            .take_while(|prev| {
+                !matches!(
+                    prev.op,
+                    Op::Call | Op::CallInd | Op::Branch | Op::CBranch | Op::BranchInd | Op::Return
+                )
+            })
+            .collect();
+        let mut last_written = None;
+        for (i, &greg) in gp.iter().enumerate().skip(fixed_gp) {
+            if writes.iter().any(|prev| {
+                prev.output
+                    .as_ref()
+                    .is_some_and(|v| v.name.as_deref() == Some(greg))
+            }) {
+                last_written = Some(i);
+            }
+        }
+        let already_gp = insn.inputs.len().saturating_sub(1);
+        let start = fixed_gp.max(already_gp);
+        if let Some(last) = last_written
+            && last >= start
+        {
+            for &greg in &gp[start..=last] {
+                insn.inputs.push(VarNode::reg(greg, 8));
+            }
+        }
     }
 }
 

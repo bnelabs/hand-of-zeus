@@ -2760,15 +2760,43 @@ fn lift_instruction(
         }
         "extr" if ops.len() >= 4 => {
             let dst = parse_atom(arch, ops[0]);
+            let rn = parse_atom(arch, ops[1]);
             let rm = parse_atom(arch, ops[2]);
-            let lsb = immediate(ops[3]).unwrap_or(0);
-            out.push(ZirInsn {
-                address: addr,
-                op: Op::LShr,
-                output: Some(dst),
-                inputs: vec![rm, VarNode::constant(lsb, w)],
-                note: None,
-            });
+            let bits = u64::from(dst.size) * 8;
+            let lsb = immediate(ops[3]).unwrap_or(0) & (bits - 1);
+            if lsb == 0 {
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(dst),
+                    inputs: vec![rm],
+                    note: None,
+                });
+            } else {
+                let low = next_temp(addr, &mut seq, dst.size);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::LShr,
+                    output: Some(low.clone()),
+                    inputs: vec![rm, VarNode::constant(lsb, dst.size)],
+                    note: None,
+                });
+                let high = next_temp(addr, &mut seq, dst.size);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Shl,
+                    output: Some(high.clone()),
+                    inputs: vec![rn, VarNode::constant(bits - lsb, dst.size)],
+                    note: None,
+                });
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Or,
+                    output: Some(dst),
+                    inputs: vec![low, high],
+                    note: None,
+                });
+            }
         }
         "sbfm" | "ubfm" if ops.len() >= 4 => {
             let dst = parse_atom(arch, ops[0]);

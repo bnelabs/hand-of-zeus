@@ -23,6 +23,16 @@ pub(crate) struct FunctionTypes {
 }
 
 impl FunctionTypes {
+    pub fn empty(pointer_bytes: u64) -> Self {
+        Self {
+            facts: BTreeMap::new(),
+            pointer_bytes,
+            parameters: Vec::new(),
+            return_type: TypeFact::Unknown,
+            aggregates: Vec::new(),
+        }
+    }
+
     pub fn for_value(&self, value: &VarNode) -> TypeFact {
         if value.space == Space::Stack {
             return pointer(TypeKind::Void);

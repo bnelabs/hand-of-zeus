@@ -33,7 +33,7 @@ Hand of Zeus supports three capability-gated extensibility tiers (all persisted 
 
 ---
 
-## 4. Verification Matrix (`77` Host Suites Across `M10`–`N9`)
+## 4. Verification Matrix (`81` Host Suites Across `M10`–`N10`)
 
 All suites compile real C, C++, Objective-C, Swift, Rust, Android, .NET, NativeAOT, WebAssembly, or RISC-V/PowerPC/ARM/Thumb targets or query live OS caches inside isolated temporary directories:
 
@@ -57,6 +57,7 @@ All suites compile real C, C++, Objective-C, Swift, Rust, Android, .NET, NativeA
 | **N7.5** | `1` | `zeus-plugin-v2` full-package tree + `[limits]`/`interpreter` P-256 signing, persisted `.zeusdb` `get_comment` + `EvidenceChain` integration, `ida_hexrays`/`patch_bytes` & `BinaryView.hlil`/`write` shims, `zeus_ttd action="register_history"`, `zeus-stub` `mode: "native"`, Desktop UI Signed Plugin Registry panel (`16.5 MiB` Peak RSS) | [N7_5_COMPARISON.md](../N7_5_COMPARISON.md) |
 | **N8** | `4` | Pro-grade `zeus-ui` workstation: span-tagged AST pseudocode tokens + multi-pane sync, `N`/`Y`/`;`/`X`/`G`/`Tab`/`Space`/`Shift+E` + `Ctrl/Cmd+K` fuzzy palette, dockable split-tree presets + Inline Struct/Enum Editor + 3-way CRDT Conflict Diff + Structural BinDiff + `--ui-script` headless `egui` driver (`26.06–29.34 MiB < 200 MiB` Peak RSS) | [N8_COMPARISON.md](../N8_COMPARISON.md) |
 | **N9** | `4` | `zeus-ui` 9.0+ Pro Workstation: AST provenance + hover/context-menu + `H`/`R`/`M`/`T`/`\` + 5-stage Multi-IL, structural CFG block matcher + Patience/Hirschberg + CFG Graph Diff, bitfields/fn-ptrs/nested-structs/`@0xOff`/Vtables, drag-drop 5-zone docking + `SyncGroup`s + async HTTP Symbol Server/CRDT + 100k trigram palette (`0.929 ms`), Apple `Calculator.app` audit & stripped `-O2` calculator decompile→recompile equivalence (`60/60` + `4/4`, `19.17–109.94 MiB < 200 MiB` Peak RSS) | [N9_COMPARISON.md](../N9_COMPARISON.md) |
+| **N10** | `4` | 1-click compilable-C11 recompilation engine (`zeus export-c` / `zeus_export_c`): zero-pseudo-intrinsic C11 lowering, Darwin ARM64 & SysV x86-64 ABI-exact variadic recovery, AAPCS64 `sret` (`x8`), ARM64 NEON & `extr`/`ror` lifting, Mach-O chained fixup / ELF `.rela` / Wasm globals export, 100%-untouched `make` builds across Calculator (`60/60 + 4/4`), 3-binary C gauntlet (`60/60`), Rust `#![no_std]` (`20/20`) + Wasm (`18/18`), and cross-ISA `x86_64` (`26/26`) + `.zeusdb` MCP (`10/10`) (`42.3–45.38 MiB < 200 MiB` Peak RSS) | [N10_COMPARISON.md](../N10_COMPARISON.md) |
 
 ---
 

@@ -360,6 +360,42 @@ impl Session {
                 let addr = case.resolve(&args.location)?;
                 case.decompile_ssa(addr, args)
             }
+            "zeus_export_c" => {
+                stage("export_compilable_c");
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ExportCArgs {
+                    out_dir: String,
+                    #[serde(default)]
+                    verify_compile: bool,
+                    #[serde(default)]
+                    binary_name: Option<String>,
+                }
+                let args: ExportCArgs = inputs(arguments)?;
+                if case.document.analysis.is_on_demand() {
+                    let addrs: Vec<u64> = case
+                        .document
+                        .analysis
+                        .functions
+                        .iter()
+                        .map(|f| f.start)
+                        .collect();
+                    let doc_mut = Arc::make_mut(&mut case.document);
+                    for addr in addrs {
+                        doc_mut.analysis.ensure_function_decoded(addr);
+                    }
+                }
+                let report = zeus_decompiler::export_compilable_c_project(
+                    &case.document.analysis,
+                    Some(&case.types),
+                    Path::new(&args.out_dir),
+                    &zeus_decompiler::ExportCOptions {
+                        verify_compile: args.verify_compile,
+                        binary_name: args.binary_name,
+                    },
+                )?;
+                serde_json::to_value(report).map_err(|e| e.to_string())
+            }
             "zeus_diff" => {
                 stage("diff_binaries");
                 suite_tools::run_diff(&case.document, inputs(arguments)?)

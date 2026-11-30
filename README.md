@@ -2,21 +2,21 @@
 
 # Hand of Zeus (HoZ)
 
-**Self-contained, pure-Rust reverse-engineering workstation, SSA decompiler, firmware forensics suite, dynamic VM, and 38-tool MCP server.**
+**Self-contained, pure-Rust reverse-engineering workstation, SSA decompiler, firmware forensics suite, dynamic VM, and 39-tool MCP server.**
 
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Workspace Crates](https://img.shields.io/badge/workspace-16%20crates-2ea44f.svg)](Cargo.toml)
-[![MCP Server](https://img.shields.io/badge/MCP%20tools-38%20agent--ready-6f42c1.svg)](docs/wiki/MCP-and-AI-Agents.md)
-[![Host Suites](https://img.shields.io/badge/verified%20suites-77%20%2F%2077-brightgreen.svg)](docs/N9_COMPARISON.md)
+[![MCP Server](https://img.shields.io/badge/MCP%20tools-39%20agent--ready-6f42c1.svg)](docs/wiki/MCP-and-AI-Agents.md)
+[![Host Suites](https://img.shields.io/badge/verified%20suites-81%20%2F%2081-brightgreen.svg)](docs/N10_COMPARISON.md)
 
-[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N9 Benchmarks](docs/N9_COMPARISON.md)
+[Wiki](docs/wiki/Home.md) · [MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md) · [AGENTS.md](AGENTS.md) · [llms.txt](llms.txt) · [Architecture](docs/wiki/Architecture.md) · [Phase N10 Benchmarks](docs/N10_COMPARISON.md)
 
 </div>
 
 ---
 
-**Hand of Zeus (HoZ)** combines static disassembly, a typed Value + Memory SSA decompiler, a pure-Rust SLEIGH compiler, Swift/ObjC/`dyld_shared_cache` analysis, Android/IL2CPP/Wasm support, recursive firmware extraction, symbolic MBA/SMT deobfuscation, ZIR emulation & time-travel debugging, multiplayer CRDT sync, and an autonomous **38-tool MCP server** in a zero-C-dependency Rust codebase (`#![forbid(unsafe_code)]` across formats, SLEIGH, managed parsers, and safe core engines).
+**Hand of Zeus (HoZ)** combines static disassembly, a typed Value + Memory SSA decompiler, a pure-Rust SLEIGH compiler, Swift/ObjC/`dyld_shared_cache` analysis, Android/IL2CPP/Wasm support, recursive firmware extraction, symbolic MBA/SMT deobfuscation, ZIR emulation & time-travel debugging, multiplayer CRDT sync, 1-click compilable-C11 project recompilation (`zeus export-c`), and an autonomous **39-tool MCP server** in a zero-C-dependency Rust codebase (`#![forbid(unsafe_code)]` across formats, SLEIGH, managed parsers, and safe core engines).
 
 ## Contents
 
@@ -32,7 +32,7 @@
 
 ### 1. Connect an AI Agent via MCP (`zeus-headless --mcp`)
 
-Every capability in Hand of Zeus is exposed over newline-delimited JSON-RPC stdio (`37` core tools + `zeus_save_findings` when `--output-dir` is set). Drop this into Claude Desktop, Cursor, or any MCP client, or copy it directly from the GUI under **Help → AI access settings… → Copy MCP settings**:
+Every capability in Hand of Zeus is exposed over newline-delimited JSON-RPC stdio (`38` core tools + `zeus_save_findings` when `--output-dir` is set). Drop this into Claude Desktop, Cursor, or any MCP client, or copy it directly from the GUI under **Help → AI access settings… → Copy MCP settings**:
 
 ```json
 {
@@ -61,7 +61,10 @@ zeus report --format sarif "/path/to/firmware.bin" --firmware
 zeus index --output "/path/to/project.zeusdb" "/path/to/binary"
 zeus inspect --project "/path/to/project.zeusdb"
 
-# Call any of the 38 MCP tools directly as JSON from shell scripts
+# Export an entire binary or .zeusdb project into a standalone compilable C11 project
+zeus export-c "/path/to/binary" --out "/tmp/rebuilt-c" --verify-compile
+
+# Call any of the 39 MCP tools directly as JSON from shell scripts
 zeus-headless tools
 zeus-headless tool zeus_decompile_ssa --args '{"location":"_main","fold_arc":true}' "/path/to/binary"
 zeus-headless tool zeus_dsc --args '{"action":"index_build","images":["CoreFoundation","Foundation"],"output":"/tmp/dsc.zeusdb"}' "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"
@@ -101,7 +104,7 @@ Launch `zeus` and drop any native binary, `dyld_shared_cache`, firmware dump, AP
 | Document | Purpose |
 |---|---|
 | **[Wiki Home](docs/wiki/Home.md)** | Top-level Wiki index organized by persona (Analyst, AI Agent, Contributor) |
-| **[MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md)** | All **38 MCP tools**, stdio JSON configs, pagination rules, and playbooks |
+| **[MCP & AI Agents](docs/wiki/MCP-and-AI-Agents.md)** | All **39 MCP tools**, stdio JSON configs, pagination rules, and playbooks |
 | **[AGENTS.md](AGENTS.md)** | Contributor & autonomous agent rules (workspace crates, Cargo env/flags, safety invariants) |
 | **[llms.txt](llms.txt)** | Standard LLM index of all Markdown entry points, Wiki pages, and benchmarks |
 | **[Architecture](docs/wiki/Architecture.md)** & **[MECHANICS.md](MECHANICS.md)** | 16-crate workspace diagram, `.zeusdb` `redb` tables, zero-`unsafe` boundaries |
@@ -136,9 +139,9 @@ YRX_REGENERATE_MODULES_RS=false cargo build --release -p zeus \
 
 ## Verification & Engineering Reports
 
-Hand of Zeus is verified across **77 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, the live macOS `dyld_shared_cache` & `/System/Applications/Calculator.app`, signed first-party + IDAPython/Binary Ninja plugins, and deterministic headless `egui` UI workstation flows:
+Hand of Zeus is verified across **81 host end-to-end verification suites** (`benchmarks/`) against real Clang (`-O0`–`-O3`), Swift 6.4, Rust, .NET 10 (managed & NativeAOT), Android, WebAssembly, RISC-V, PowerPC, ARM/Thumb binaries, Rosetta 2 `x86_64`, the live macOS `dyld_shared_cache` & `/System/Applications/Calculator.app`, signed first-party + IDAPython/Binary Ninja plugins, 1-click compilable-C11 recompilation, and deterministic headless `egui` UI workstation flows:
 
-- Latest Milestone: **[Phase N9 `zeus-ui` 9.0+ Pro Workstation & Stripped `-O2` Calculator Round-Trip Proof](docs/N9_COMPARISON.md)** — `77` cumulative host suites (`4 / 4` Phase N9 suites passing at `19.17–109.94 MiB < 200 MiB` Peak RSS: AST `expr_id`/`stmt_id` provenance + right-click context menu + `H`/`R`/`M`/`T`/`\` + 5-stage Multi-IL switcher `Disasm|ZIR|SSA|HIR|Pseudo-C`, structural 2-pass CFG matcher + Patience/Hirschberg pseudocode diff + synchronized CFG Graph Diff, bitfields/fn-ptrs/nested-struct/sparse `@0xOff`/Vtables, real drag-and-drop 5-zone docking + `SyncGroup`s + async HTTP Symbol Server/CRDT + `0.929 ms` 100k trigram palette, Apple `Calculator.app` `4,719`-fn audit, and `60/60` `--eval` + `4/4` stateful session equivalence on stripped `-O2` ARM64 decompile→recompile).
+- Latest Milestone: **[Phase N10 1-Click Compilable-C11 Recompilation Engine (`zeus export-c` / `zeus_export_c`)](docs/N10_COMPARISON.md)** — `81` cumulative host suites (`4 / 4` Phase N10 suites passing at `42.3–45.38 MiB < 200 MiB` Peak RSS: zero-pseudo-intrinsic C11 lowering across ARM64/x86-64/Wasm, Darwin ARM64 & SysV x86-64 ABI-exact variadic recovery, Mach-O chained fixup & ELF relocation table synthesis, 100%-untouched `make` builds across the stripped `-O2` Scientific Calculator `60/60 + 4/4`, 3-binary algorithmic C gauntlet `60/60`, Rust `#![no_std]` `20/20` + Wasm `18/18`, and cross-ISA `x86_64` `26/26` + `.zeusdb` MCP `zeus_export_c` `10/10`).
 - Full Milestone History:
-  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md) · [N7](docs/N7_COMPARISON.md) · [N7.5](docs/N7_5_COMPARISON.md) · [N8](docs/N8_COMPARISON.md) · [N9](docs/N9_COMPARISON.md)
+  [ROADMAP](docs/ROADMAP_M9_M16.md) · [M10](docs/M10_COMPARISON.md) · [M11](docs/M11_COMPARISON.md) · [M12](docs/M12_COMPARISON.md) · [M13](docs/M13_COMPARISON.md) · [M14](docs/M14_COMPARISON.md) · [M15](docs/M15_COMPARISON.md) · [M16](docs/M16_COMPARISON.md) · [N1](docs/N1_COMPARISON.md) · [N2](docs/N2_COMPARISON.md) · [N2.5](docs/N2_5_COMPARISON.md) · [N3](docs/N3_COMPARISON.md) · [N4](docs/N4_COMPARISON.md) · [N5](docs/N5_COMPARISON.md) · [N5.5](docs/N5_5_COMPARISON.md) · [N6](docs/N6_COMPARISON.md) · [N7](docs/N7_COMPARISON.md) · [N7.5](docs/N7_5_COMPARISON.md) · [N8](docs/N8_COMPARISON.md) · [N9](docs/N9_COMPARISON.md) · [N10](docs/N10_COMPARISON.md)
 - Dependencies & Attribution: [CREDITS.md](CREDITS.md) · [LICENSE](LICENSE) (`MIT`)

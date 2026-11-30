@@ -1118,6 +1118,102 @@ pub(super) fn arm(
             vec![source],
         );
     }
+    let lhs = vector_register(second, width);
+    let op2 = *operands.get(2)?;
+    if matches!(name, "ushr" | "sshr" | "shl")
+        && let Some(lhs) = lhs.clone()
+    {
+        let shift_op = match name {
+            "ushr" => VectorOp::LShr(bytes),
+            "sshr" => VectorOp::AShr(bytes),
+            _ => VectorOp::Shl(bytes),
+        };
+        if let Some(imm) = immediate(op2) {
+            let splat = next_temp(address, seq, width);
+            emit(
+                Op::Vector(VectorOp::Splat(bytes)),
+                splat.clone(),
+                vec![VarNode::constant(imm, u16::from(bytes))],
+            );
+            return emit(Op::Vector(shift_op), destination, vec![lhs, splat]);
+        }
+        if let Some(rhs) = vector_register(op2, width) {
+            return emit(Op::Vector(shift_op), destination, vec![lhs, rhs]);
+        }
+        return Some(false);
+    }
+    if matches!(name, "cmeq" | "cmgt")
+        && let Some(lhs) = lhs.clone()
+    {
+        let cmp_op = if name == "cmeq" {
+            VectorOp::Equal(bytes)
+        } else {
+            VectorOp::SignedGreater(bytes)
+        };
+        if immediate(op2) == Some(0) {
+            let zero = next_temp(address, seq, width);
+            emit(
+                Op::Vector(VectorOp::Splat(bytes)),
+                zero.clone(),
+                vec![VarNode::constant(0, u16::from(bytes))],
+            );
+            return emit(Op::Vector(cmp_op), destination, vec![lhs, zero]);
+        }
+        if let Some(rhs) = vector_register(op2, width) {
+            return emit(Op::Vector(cmp_op), destination, vec![lhs, rhs]);
+        }
+        return Some(false);
+    }
+    let rhs = vector_register(op2, width);
+    if matches!(name, "bsl" | "bif" | "bit")
+        && let (Some(lhs), Some(rhs)) = (lhs.clone(), rhs.clone())
+    {
+        let t1 = next_temp(address, seq, width);
+        let t2 = next_temp(address, seq, width);
+        match name {
+            "bsl" => {
+                // Vd = (Vd & Vn) | (~Vd & Vm)
+                emit(
+                    Op::Vector(VectorOp::And),
+                    t1.clone(),
+                    vec![destination.clone(), lhs],
+                );
+                emit(
+                    Op::Vector(VectorOp::AndNot),
+                    t2.clone(),
+                    vec![destination.clone(), rhs],
+                );
+            }
+            "bif" => {
+                // Vd = (Vd & Vm) | (~Vm & Vn)
+                emit(
+                    Op::Vector(VectorOp::And),
+                    t1.clone(),
+                    vec![destination.clone(), rhs.clone()],
+                );
+                emit(Op::Vector(VectorOp::AndNot), t2.clone(), vec![rhs, lhs]);
+            }
+            _ => {
+                // bit: Vd = (Vn & Vm) | (~Vm & Vd)
+                emit(
+                    Op::Vector(VectorOp::And),
+                    t1.clone(),
+                    vec![lhs, rhs.clone()],
+                );
+                emit(
+                    Op::Vector(VectorOp::AndNot),
+                    t2.clone(),
+                    vec![rhs, destination.clone()],
+                );
+            }
+        }
+        return emit(Op::Vector(VectorOp::Or), destination, vec![t1, t2]);
+    }
+    if name == "bic"
+        && let (Some(lhs), Some(rhs)) = (lhs.clone(), rhs.clone())
+    {
+        return emit(Op::Vector(VectorOp::AndNot), destination, vec![rhs, lhs]);
+    }
     let operation = match name {
         "add" => VectorOp::Add(bytes),
         "sub" => VectorOp::Subtract(bytes),
@@ -1127,8 +1223,6 @@ pub(super) fn arm(
         "eor" => VectorOp::Xor,
         _ => return Some(false),
     };
-    let lhs = vector_register(second, width);
-    let rhs = operands.get(2).and_then(|reg| vector_register(reg, width));
     if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
         if width == 16 && operation == VectorOp::Or && lhs == rhs {
             emit(Op::Copy, destination, vec![lhs])

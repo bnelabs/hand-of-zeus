@@ -27,6 +27,7 @@ pub const CLI_USAGE: &str = "\
        zeus tool TOOL [--args JSON] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
        zeus run SCRIPT [--func NAME] [--file | --project | --firmware] [--] [INPUT]
        zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]
+       zeus export-c --out DIR [--verify-compile] [--file | --project] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
        zeus metadata [--file | --project | --firmware] [--] [INPUT]
        zeus siggen INPUT... --output PACK.zsigpack [--header HEADER.h]
        zeus siggen --match PACK.zsigpack [--apply] [--min-confidence F] [--save-project NEW.zeusdb] [--] INPUT
@@ -245,8 +246,8 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
 pub fn dispatch(command: &str, args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
     match command {
         "--mcp" => Some(run(args)),
-        "inspect" | "index" | "compare" | "tools" | "tool" | "run" | "report" | "metadata"
-        | "siggen" | "debug" | "sync" | "plugin" => Some(cli(command, args)),
+        "inspect" | "index" | "compare" | "tools" | "tool" | "run" | "report" | "export-c"
+        | "metadata" | "siggen" | "debug" | "sync" | "plugin" => Some(cli(command, args)),
         _ => None,
     }
 }
@@ -556,9 +557,50 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
             }
         }
         "siggen" => run_siggen_cli(args),
+        "export-c" => run_export_c_cli(args),
         "plugin" => run_plugin_cli(args),
         _ => Err(CLI_USAGE.into()),
     }
+}
+
+fn run_export_c_cli(args: impl Iterator<Item = OsString>) -> Result<CliOutput, String> {
+    let (out_opt, rest) = extract_flag_value(args, "--out")?;
+    let out_dir = PathBuf::from(out_opt.ok_or("Supply --out DIR for export-c.")?);
+    let mut verify_compile = false;
+    let mut launch_args = Vec::new();
+    let mut options = true;
+    for arg in rest {
+        if options && arg == "--" {
+            options = false;
+            launch_args.push(arg);
+        } else if options && arg == "--verify-compile" {
+            verify_compile = true;
+        } else {
+            launch_args.push(arg);
+        }
+    }
+    let launch = Launch::parse(launch_args.into_iter())?;
+    let mut doc = session::Session::new(launch).open_document(&mut |_| {})?;
+    if doc.analysis.is_on_demand() {
+        let addrs: Vec<u64> = doc.analysis.functions.iter().map(|f| f.start).collect();
+        let doc_mut = std::sync::Arc::make_mut(&mut doc);
+        for addr in addrs {
+            doc_mut.analysis.ensure_function_decoded(addr);
+        }
+    }
+    let binary_name = Some("rebuilt".to_owned());
+    let report = zeus_decompiler::export_compilable_c_project(
+        &doc.analysis,
+        None,
+        &out_dir,
+        &zeus_decompiler::ExportCOptions {
+            verify_compile,
+            binary_name,
+        },
+    )?;
+    serde_json::to_value(report)
+        .map(CliOutput::Json)
+        .map_err(|e| e.to_string())
 }
 
 fn run_plugin_cli(mut args: impl Iterator<Item = OsString>) -> Result<CliOutput, String> {
@@ -933,6 +975,7 @@ const TOOLS: &[&str] = &[
     "zeus_collab",
     "zeus_plugin",
     "zeus_verify",
+    "zeus_export_c",
 ];
 
 fn tools_list(can_save: bool) -> Vec<Value> {
@@ -1777,6 +1820,17 @@ fn tools_list(can_save: bool) -> Vec<Value> {
             &["action"],
             false,
         ),
+        tool(
+            "zeus_export_c",
+            "Export the entire opened binary or .zeusdb project into a standalone, buildable C11 project directory (hoz_runtime.h, hoz_globals.h/.c, hoz_imports.h, funcs.c, main.c, Makefile, manifest.json) with optional cc -std=c11 -O2 compile verification.",
+            json!({
+                "out_dir": {"type": "string", "description": "Destination directory for the generated C11 project."},
+                "verify_compile": {"type": "boolean", "default": false, "description": "Invoke cc -std=c11 -O2 inside out_dir to verify clean compilation."},
+                "binary_name": {"type": "string", "description": "Optional Makefile target binary name (defaults to 'rebuilt')."}
+            }),
+            &["out_dir"],
+            false,
+        ),
     ];
     if can_save {
         tools.push(tool("zeus_save_findings", "Save a new project in the configured findings folder. The project holds this mapping and its draft notes.", json!({}), &[], false));
@@ -2324,5 +2378,55 @@ define token op(8) opc=(0,7);
                 "missing zeus_deobf property '{key}'"
             );
         }
+    }
+
+    #[test]
+    fn n10_export_c_tool_schema_and_cli_roundtrip() {
+        let defs = tools_list(true);
+        let export_tool = defs
+            .iter()
+            .find(|t| t["name"] == "zeus_export_c")
+            .expect("zeus_export_c tool definition");
+        assert!(
+            export_tool["inputSchema"]["properties"]
+                .get("out_dir")
+                .is_some()
+        );
+        assert!(
+            export_tool["inputSchema"]["properties"]
+                .get("verify_compile")
+                .is_some()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "zeus_agent_export_c_test_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bin_path = dir.join("raw_arm64.bin");
+        let out_path = dir.join("out_c");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        // ARM64: add x0, x0, x1; ret
+        std::fs::write(&bin_path, [0x00, 0x00, 0x01, 0x8b, 0xc0, 0x03, 0x5f, 0xd6]).unwrap();
+
+        let res = run_export_c_cli(
+            [
+                OsString::from("--out"),
+                OsString::from(&out_path),
+                OsString::from("--verify-compile"),
+                OsString::from("--raw"),
+                OsString::from("arm64:0x1000:little"),
+                OsString::from(&bin_path),
+            ]
+            .into_iter(),
+        )
+        .expect("run_export_c_cli");
+        let CliOutput::Json(val) = res else {
+            panic!("expected JSON output");
+        };
+        assert_eq!(val["compile_ok"], true, "{val}");
+        assert!(out_path.join("Makefile").exists());
+        assert!(out_path.join("manifest.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

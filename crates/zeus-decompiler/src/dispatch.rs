@@ -163,7 +163,7 @@ pub(crate) fn resolve(
             .is_some_and(|f| f.start == address)
     };
     let is_tail_target = |source, target| {
-        is_entry(target)
+        (is_entry(target) || tables.analysis.display_name(target).is_some())
             && (tables.analysis.layout.format != "PE"
                 || !pe_shared_runtime_frame(
                     &tables.analysis.bytes,
@@ -263,23 +263,40 @@ pub(crate) fn resolve(
         }
         if block.successors.is_empty()
             && let Some(last) = block.insns.last_mut()
-            && last.op == Op::Branch
-            && let Some(address) = last.inputs.first().map(|input| input.offset)
-            && !(function.start..function.end).contains(&address)
-            && is_tail_target(last.address, address)
         {
-            let result = return_reg(code.architecture);
-            last.op = Op::Call;
-            last.output = Some(result.clone());
-            last.note = Some("tail call".into());
-            let address = last.address;
-            block.insns.push(ZirInsn {
-                address,
-                op: Op::Return,
-                output: None,
-                inputs: vec![result],
-                note: None,
-            });
+            if last.op == Op::Branch
+                && let Some(address) = last.inputs.first().map(|input| input.offset)
+                && !(function.start..function.end).contains(&address)
+                && is_tail_target(last.address, address)
+            {
+                let result = return_reg(code.architecture);
+                last.op = Op::Call;
+                last.output = Some(result.clone());
+                last.note = Some("tail call".into());
+                let address = last.address;
+                block.insns.push(ZirInsn {
+                    address,
+                    op: Op::Return,
+                    output: None,
+                    inputs: vec![result],
+                    note: None,
+                });
+            } else if last.op == Op::BranchInd
+                && code.architecture != zeus_core::arch::Architecture::Wasm
+            {
+                let result = return_reg(code.architecture);
+                last.op = Op::CallInd;
+                last.output = Some(result.clone());
+                last.note = Some("tail call".into());
+                let address = last.address;
+                block.insns.push(ZirInsn {
+                    address,
+                    op: Op::Return,
+                    output: None,
+                    inputs: vec![result],
+                    note: None,
+                });
+            }
         }
     }
     evidence

@@ -3,9 +3,13 @@ pub mod apple_runtime;
 mod call_graph;
 mod dispatch;
 mod exceptions;
+pub mod export_c;
 mod fingerprints;
 pub mod hir;
 pub use call_graph::CallGraphCoverage;
+pub use export_c::{
+    ExportCOptions, ExportCReport, ExportedFunctionInfo, export_compilable_c_project,
+};
 pub use fingerprints::{MatchedPrototype, add_prototype_fingerprints};
 mod lift;
 mod native_abi;

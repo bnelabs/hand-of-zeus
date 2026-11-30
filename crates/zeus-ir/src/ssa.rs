@@ -191,8 +191,94 @@ pub fn to_ssa(func: &mut ZirFunction) -> DomTree {
         insert_phis(func, &dom);
     }
     rename_block(func.entry, func, &dom, &mut BTreeMap::new());
+    normalize_phi_widths(func);
     func.is_ssa = true;
     dom
+}
+
+/// Widen `Op::Phi` prototypes whose SSA inputs/uses include a wider (e.g. 64-bit) register view
+/// after an earlier narrow (e.g. 32-bit) write to the same architectural register.
+fn normalize_phi_widths(func: &mut ZirFunction) {
+    let mut max_var_size: BTreeMap<(Space, u64), u16> = BTreeMap::new();
+    let mut def_sizes: BTreeMap<(Space, u64, u32), u16> = BTreeMap::new();
+    let mut max_use_size: BTreeMap<(Space, u64, u32), u16> = BTreeMap::new();
+
+    for block in &func.blocks {
+        for insn in &block.insns {
+            for inp in &insn.inputs {
+                if inp.is_ssa_trackable() {
+                    max_var_size
+                        .entry((inp.space, inp.offset))
+                        .and_modify(|w| *w = (*w).max(inp.size))
+                        .or_insert(inp.size);
+                    max_use_size
+                        .entry((inp.space, inp.offset, inp.version))
+                        .and_modify(|w| *w = (*w).max(inp.size))
+                        .or_insert(inp.size);
+                }
+            }
+            if let Some(out) = &insn.output
+                && out.is_ssa_trackable()
+            {
+                max_var_size
+                    .entry((out.space, out.offset))
+                    .and_modify(|w| *w = (*w).max(out.size))
+                    .or_insert(out.size);
+                if insn.op != Op::Phi && out.version > 0 {
+                    def_sizes.insert((out.space, out.offset, out.version), out.size);
+                }
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for block in &mut func.blocks {
+            for insn in &mut block.insns {
+                if insn.op != Op::Phi {
+                    continue;
+                }
+                let Some(out) = &mut insn.output else {
+                    continue;
+                };
+                if out.space != Space::Register {
+                    continue;
+                }
+                let mut max_w = out.size.max(
+                    max_use_size
+                        .get(&(out.space, out.offset, out.version))
+                        .copied()
+                        .unwrap_or(0),
+                );
+                for inp in &insn.inputs {
+                    let w = if inp.version == 0 {
+                        max_var_size
+                            .get(&(inp.space, inp.offset))
+                            .copied()
+                            .unwrap_or(inp.size)
+                            .max(inp.size)
+                    } else {
+                        def_sizes
+                            .get(&(inp.space, inp.offset, inp.version))
+                            .copied()
+                            .unwrap_or(inp.size)
+                    };
+                    max_w = max_w.max(w);
+                }
+                if max_w > out.size || insn.inputs.iter().any(|inp| inp.size != max_w) {
+                    out.size = max_w;
+                    for inp in &mut insn.inputs {
+                        inp.size = max_w;
+                    }
+                    def_sizes.insert((out.space, out.offset, out.version), max_w);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 fn insert_phis(func: &mut ZirFunction, dom: &DomTree) {
@@ -632,5 +718,76 @@ mod tests {
         assert_eq!(func.blocks[3].insns[0].inputs.len(), 2);
         let phi_ver = func.blocks[3].insns[0].output.as_ref().unwrap().version;
         assert_eq!(func.blocks[3].insns[1].inputs[0].version, phi_ver);
+    }
+
+    #[test]
+    fn normalize_phi_widths_widens_narrow_prototype_when_64bit_arm_reaches_phi() {
+        let w8 = VarNode::reg("x8", 4);
+        let x8 = VarNode::reg("x8", 8);
+        let cond = VarNode::temp(1, 1);
+
+        let mut func = ZirFunction {
+            name: "phi_width_test".into(),
+            entry: 0,
+            architecture: Architecture::Arm64,
+            is_ssa: false,
+            blocks: vec![
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x1000,
+                    insns: vec![
+                        // Earlier 4-byte write causes `insert_phis` prototype to start at size=4
+                        ZirInsn {
+                            address: 0x1000,
+                            op: Op::Copy,
+                            output: Some(w8.clone()),
+                            inputs: vec![VarNode::constant(0, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1004,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![cond, VarNode::constant(0x1010, 8)],
+                            note: None,
+                        },
+                    ],
+                    predecessors: vec![],
+                    successors: vec![1, 2],
+                },
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x1008,
+                    insns: vec![ZirInsn {
+                        address: 0x1008,
+                        op: Op::Copy,
+                        output: Some(x8.clone()),
+                        inputs: vec![VarNode::constant(0x1_0000_1234, 8)],
+                        note: None,
+                    }],
+                    predecessors: vec![0],
+                    successors: vec![2],
+                },
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x1010,
+                    insns: vec![ZirInsn {
+                        address: 0x1010,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![x8.clone()],
+                        note: None,
+                    }],
+                    predecessors: vec![0, 1],
+                    successors: vec![],
+                },
+            ],
+        };
+
+        let _dom = to_ssa(&mut func);
+        let phi = &func.blocks[2].insns[0];
+        assert_eq!(phi.op, Op::Phi);
+        assert_eq!(phi.output.as_ref().unwrap().size, 8);
+        assert!(phi.inputs.iter().all(|inp| inp.size == 8));
     }
 }

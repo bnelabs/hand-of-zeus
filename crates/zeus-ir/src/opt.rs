@@ -43,6 +43,25 @@ pub fn optimize(func: &mut ZirFunction) -> OptStats {
     stats
 }
 
+fn alloc_fresh_temp_id(func: &ZirFunction, used: &mut std::collections::BTreeSet<u64>) -> u64 {
+    if used.is_empty() {
+        for block in &func.blocks {
+            for insn in &block.insns {
+                for node in insn.inputs.iter().chain(insn.output.iter()) {
+                    if node.space == Space::Temp {
+                        used.insert(node.offset);
+                    }
+                }
+            }
+        }
+    }
+    let mut cand = 0x7000_0000_0000_0000_u64;
+    while !used.insert(cand) {
+        cand = cand.wrapping_add(1);
+    }
+    cand
+}
+
 fn simplify_x86_conditions(func: &mut ZirFunction) -> usize {
     if !func.is_ssa
         || !matches!(
@@ -79,65 +98,126 @@ fn simplify_x86_conditions(func: &mut ZirFunction) -> usize {
                 })
         })
         .collect();
+    let mut used_temps = std::collections::BTreeSet::new();
     let mut changed = 0;
     for block in 0..func.blocks.len() {
-        for index in 0..func.blocks[block].insns.len() {
+        let mut index = 0;
+        while index < func.blocks[block].insns.len() {
             let insn = &func.blocks[block].insns[index];
             let (Op::X86Condition(condition), [flags]) = (insn.op, insn.inputs.as_slice()) else {
+                index += 1;
                 continue;
             };
             let Some(&(producer_block, producer_index)) = producers.get(&ssa_key(flags)) else {
+                index += 1;
                 continue;
             };
             let producer = &func.blocks[producer_block].insns[producer_index];
             let (Op::X86Flags(kind), [lhs, rhs, tail @ ..]) =
                 (producer.op, producer.inputs.as_slice())
             else {
+                index += 1;
                 continue;
             };
+            let lhs = lhs.clone();
+            let rhs = rhs.clone();
+            let tail_first = tail.first().cloned();
             let (operation, swap, note) = match (kind, condition) {
+                (F::Subtract, C::Sign) if rhs.space == Space::Constant && rhs.offset == 0 => {
+                    (Op::SLt, false, None)
+                }
+                (F::Subtract, C::NotSign) if rhs.space == Space::Constant && rhs.offset == 0 => {
+                    (Op::SLe, true, None)
+                }
                 (F::Subtract, condition) => {
                     let Some((operation, swap)) = condition.subtraction_comparison() else {
+                        index += 1;
                         continue;
                     };
                     (operation, swap, None)
                 }
                 (F::Add, C::Below) => (Op::UAddCarry, false, None),
-                (F::Increment | F::Decrement, C::Below | C::AboveOrEqual) if !tail.is_empty() => {
-                    let previous = tail[0].clone();
-                    func.blocks[block].insns[index].inputs = vec![previous];
+                (F::Add, C::Equal | C::NotEqual)
+                    if rhs.space == Space::Constant && rhs.offset == 0 =>
+                {
+                    let op = if condition == C::Equal {
+                        Op::Eq
+                    } else {
+                        Op::Ne
+                    };
+                    (op, false, None)
+                }
+                (F::Increment | F::Decrement, C::Below | C::AboveOrEqual)
+                    if tail_first.is_some() =>
+                {
+                    func.blocks[block].insns[index].inputs = vec![tail_first.unwrap()];
                     changed += 1;
+                    index += 1;
                     continue;
                 }
                 (F::FloatCompare, C::Parity) => (Op::FCmp, false, Some("unordered")),
                 (F::FloatCompare, C::NotParity) => (Op::FCmp, false, Some("ordered")),
                 (F::FloatCompare, C::Above) => (Op::FCmp, false, Some(">")),
                 (F::FloatCompare, C::AboveOrEqual) => (Op::FCmp, false, Some(">=")),
-                (F::And | F::Or, C::Equal | C::NotEqual) if lhs == rhs => {
-                    let op = if condition == C::Equal {
-                        Op::Eq
-                    } else {
-                        Op::Ne
+                (F::And | F::Or | F::Xor, C::Equal | C::NotEqual | C::Sign | C::NotSign) => {
+                    let (cmp_op, swap_zero) = match condition {
+                        C::Equal => (Op::Eq, false),
+                        C::NotEqual => (Op::Ne, false),
+                        C::Sign => (Op::SLt, false),
+                        C::NotSign => (Op::SLe, true),
+                        _ => unreachable!(),
                     };
-                    let inputs = vec![lhs.clone(), VarNode::constant(0, lhs.size)];
+                    let tested = if lhs == rhs && matches!(kind, F::And | F::Or) {
+                        lhs.clone()
+                    } else {
+                        let bit_op = match kind {
+                            F::And => Op::And,
+                            F::Or => Op::Or,
+                            F::Xor => Op::Xor,
+                            _ => unreachable!(),
+                        };
+                        let addr = func.blocks[block].insns[index].address;
+                        let tid = alloc_fresh_temp_id(func, &mut used_temps);
+                        let t = VarNode::temp(tid, lhs.size).with_version(1);
+                        func.blocks[block].insns.insert(
+                            index,
+                            ZirInsn {
+                                address: addr,
+                                op: bit_op,
+                                output: Some(t.clone()),
+                                inputs: vec![lhs, rhs],
+                                note: None,
+                            },
+                        );
+                        index += 1;
+                        t
+                    };
+                    let zero = VarNode::constant(0, tested.size);
+                    let inputs = if swap_zero {
+                        vec![zero, tested]
+                    } else {
+                        vec![tested, zero]
+                    };
                     let insn = &mut func.blocks[block].insns[index];
-                    insn.op = op;
+                    insn.op = cmp_op;
                     insn.inputs = inputs;
+                    insn.note = None;
                     changed += 1;
+                    index += 1;
                     continue;
                 }
-                _ => continue,
+                _ => {
+                    index += 1;
+                    continue;
+                }
             };
-            let inputs = if swap {
-                vec![rhs.clone(), lhs.clone()]
-            } else {
-                vec![lhs.clone(), rhs.clone()]
-            };
+            let inputs = if swap { vec![rhs, lhs] } else { vec![lhs, rhs] };
             let insn = &mut func.blocks[block].insns[index];
             insn.op = operation;
             insn.inputs = inputs;
             insn.note = note.map(str::to_owned);
             changed += 1;
+            index += 1;
         }
     }
     changed
@@ -396,20 +476,88 @@ fn simplify_arm64_conditions(func: &mut ZirFunction) -> usize {
             ))
         })
         .collect();
+    let select_producers: BTreeMap<_, _> = func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insns)
+        .filter_map(|insn| {
+            let Op::Select = insn.op else {
+                return None;
+            };
+            let [cond_outer, calc_flags, fallback] = insn.inputs.as_slice() else {
+                return None;
+            };
+            let out = insn.output.as_ref().filter(|out| out.version != 0)?;
+            (fallback.space == Space::Constant && fallback.offset <= 0xf).then(|| {
+                (
+                    (out.space, out.offset, out.version),
+                    (cond_outer.clone(), calc_flags.clone(), fallback.offset),
+                )
+            })
+        })
+        .collect();
+    let mut used_temps = std::collections::BTreeSet::new();
     let mut changed = 0;
-    for insn in func.blocks.iter_mut().flat_map(|block| &mut block.insns) {
-        let (Op::Arm64Condition(cond), [flags]) = (insn.op, insn.inputs.as_slice()) else {
-            continue;
-        };
-        if cond == Condition::Always {
-            insn.op = Op::Copy;
-            insn.inputs = vec![VarNode::constant(1, 1)];
-        } else if let Some((kind, lhs, rhs, result)) =
-            producers.get(&(flags.space, flags.offset, flags.version))
-        {
+    for block_idx in 0..func.blocks.len() {
+        let mut idx = 0;
+        while idx < func.blocks[block_idx].insns.len() {
+            let (cond, flags) = {
+                let insn = &func.blocks[block_idx].insns[idx];
+                let (Op::Arm64Condition(cond), [flags]) = (insn.op, insn.inputs.as_slice()) else {
+                    idx += 1;
+                    continue;
+                };
+                (cond, flags.clone())
+            };
+            if cond == Condition::Always {
+                let insn = &mut func.blocks[block_idx].insns[idx];
+                insn.op = Op::Copy;
+                insn.inputs = vec![VarNode::constant(1, 1)];
+                changed += 1;
+                idx += 1;
+                continue;
+            }
+            if let Some((cond_outer, calc_flags, fallback_imm)) =
+                select_producers.get(&(flags.space, flags.offset, flags.version))
+                && let Some(fallback_holds) = cond.evaluate(*fallback_imm)
+            {
+                let addr = func.blocks[block_idx].insns[idx].address;
+                let tid = alloc_fresh_temp_id(func, &mut used_temps);
+                let inner = VarNode::temp(tid, 1).with_version(1);
+                func.blocks[block_idx].insns.insert(
+                    idx,
+                    ZirInsn {
+                        address: addr,
+                        op: Op::Arm64Condition(cond),
+                        output: Some(inner.clone()),
+                        inputs: vec![calc_flags.clone()],
+                        note: None,
+                    },
+                );
+                idx += 1;
+                let insn = &mut func.blocks[block_idx].insns[idx];
+                if !fallback_holds {
+                    insn.op = Op::And;
+                    insn.inputs = vec![cond_outer.clone(), inner];
+                } else {
+                    insn.op = Op::Select;
+                    insn.inputs = vec![cond_outer.clone(), inner, VarNode::constant(1, 1)];
+                }
+                insn.note = None;
+                changed += 1;
+                idx += 1;
+                continue;
+            }
+            let Some((kind, lhs, rhs, result)) =
+                producers.get(&(flags.space, flags.offset, flags.version))
+            else {
+                idx += 1;
+                continue;
+            };
             if matches!(cond, Condition::Eq | Condition::Ne)
                 && let Some(result) = result
             {
+                let insn = &mut func.blocks[block_idx].insns[idx];
                 insn.op = if cond == Condition::Eq {
                     Op::Eq
                 } else {
@@ -418,15 +566,83 @@ fn simplify_arm64_conditions(func: &mut ZirFunction) -> usize {
                 insn.inputs = vec![result.clone(), VarNode::constant(0, result.size)];
                 insn.note = None;
                 changed += 1;
+                idx += 1;
                 continue;
             }
             if *kind == FlagOperation::Add
                 && let Some((op, inputs)) = add_immediate_condition(cond, lhs, rhs)
             {
+                let insn = &mut func.blocks[block_idx].insns[idx];
                 insn.op = op;
                 insn.inputs = inputs;
                 insn.note = None;
                 changed += 1;
+                idx += 1;
+                continue;
+            }
+            if matches!(kind, FlagOperation::And | FlagOperation::AndNot)
+                && matches!(
+                    cond,
+                    Condition::Eq | Condition::Ne | Condition::Mi | Condition::Pl
+                )
+            {
+                let (cmp_op, swap_zero) = match cond {
+                    Condition::Eq => (Op::Eq, false),
+                    Condition::Ne => (Op::Ne, false),
+                    Condition::Mi => (Op::SLt, false),
+                    Condition::Pl => (Op::SLe, true),
+                    _ => unreachable!(),
+                };
+                let tested = if *kind == FlagOperation::And && lhs == rhs {
+                    lhs.clone()
+                } else {
+                    let addr = func.blocks[block_idx].insns[idx].address;
+                    let lhs_v = lhs.clone();
+                    let rhs_v = rhs.clone();
+                    let rhs_eff = if *kind == FlagOperation::AndNot {
+                        let not_id = alloc_fresh_temp_id(func, &mut used_temps);
+                        let not_v = VarNode::temp(not_id, rhs_v.size).with_version(1);
+                        func.blocks[block_idx].insns.insert(
+                            idx,
+                            ZirInsn {
+                                address: addr,
+                                op: Op::Not,
+                                output: Some(not_v.clone()),
+                                inputs: vec![rhs_v],
+                                note: None,
+                            },
+                        );
+                        idx += 1;
+                        not_v
+                    } else {
+                        rhs_v
+                    };
+                    let tid = alloc_fresh_temp_id(func, &mut used_temps);
+                    let t = VarNode::temp(tid, lhs_v.size).with_version(1);
+                    func.blocks[block_idx].insns.insert(
+                        idx,
+                        ZirInsn {
+                            address: addr,
+                            op: Op::And,
+                            output: Some(t.clone()),
+                            inputs: vec![lhs_v, rhs_eff],
+                            note: None,
+                        },
+                    );
+                    idx += 1;
+                    t
+                };
+                let zero = VarNode::constant(0, tested.size);
+                let insn = &mut func.blocks[block_idx].insns[idx];
+                insn.op = cmp_op;
+                insn.inputs = if swap_zero {
+                    vec![zero, tested]
+                } else {
+                    vec![tested, zero]
+                };
+                insn.note = None;
+                changed += 1;
+                idx += 1;
                 continue;
             }
             let (op, swap, note) = match (kind, cond) {
@@ -440,6 +656,16 @@ fn simplify_arm64_conditions(func: &mut ZirFunction) -> usize {
                 (FlagOperation::Subtract, Condition::Lt) => (Op::SLt, false, None),
                 (FlagOperation::Subtract, Condition::Gt) => (Op::SLt, true, None),
                 (FlagOperation::Subtract, Condition::Le) => (Op::SLe, false, None),
+                (FlagOperation::Subtract, Condition::Pl)
+                    if rhs.space == Space::Constant && rhs.offset == 0 =>
+                {
+                    (Op::SLe, true, None)
+                }
+                (FlagOperation::Subtract, Condition::Mi)
+                    if rhs.space == Space::Constant && rhs.offset == 0 =>
+                {
+                    (Op::SLt, false, None)
+                }
                 (FlagOperation::FloatCompare, Condition::Eq) => (Op::FCmp, false, Some("==")),
                 (FlagOperation::FloatCompare, Condition::Ne) => (Op::FCmp, false, Some("!=")),
                 (FlagOperation::FloatCompare, Condition::Lo | Condition::Mi) => {
@@ -448,19 +674,24 @@ fn simplify_arm64_conditions(func: &mut ZirFunction) -> usize {
                 (FlagOperation::FloatCompare, Condition::Ls) => (Op::FCmp, false, Some("<=")),
                 (FlagOperation::FloatCompare, Condition::Ge) => (Op::FCmp, false, Some(">=")),
                 (FlagOperation::FloatCompare, Condition::Gt) => (Op::FCmp, false, Some(">")),
-                _ => continue,
+                _ => {
+                    idx += 1;
+                    continue;
+                }
             };
+            let lhs_v = lhs.clone();
+            let rhs_v = rhs.clone();
+            let insn = &mut func.blocks[block_idx].insns[idx];
             insn.op = op;
             insn.inputs = if swap {
-                vec![rhs.clone(), lhs.clone()]
+                vec![rhs_v, lhs_v]
             } else {
-                vec![lhs.clone(), rhs.clone()]
+                vec![lhs_v, rhs_v]
             };
             insn.note = note.map(str::to_owned);
-        } else {
-            continue;
+            changed += 1;
+            idx += 1;
         }
-        changed += 1;
     }
     changed
 }
@@ -506,6 +737,17 @@ fn constant_fold_and_simplify(func: &mut ZirFunction) -> usize {
             {
                 insn.op = Op::Copy;
                 insn.inputs = vec![VarNode::constant(0, lhs.size)];
+                changes += 1;
+                continue;
+            }
+            if matches!(insn.op, Op::Vector(crate::simd::VectorOp::Splat(_)))
+                && let [src] = insn.inputs.as_slice()
+                && src.space == Space::Constant
+                && src.offset == 0
+            {
+                let out_size = insn.output.as_ref().map_or(16, |o| o.size);
+                insn.op = Op::Copy;
+                insn.inputs = vec![VarNode::constant(0, out_size)];
                 changes += 1;
                 continue;
             }
@@ -1068,5 +1310,157 @@ mod tests {
         assert_eq!(func.blocks[0].insns.len(), 1);
         assert_eq!(func.blocks[0].insns[0].op, Op::Return);
         assert_eq!(func.blocks[0].insns[0].inputs[0].offset, 1);
+    }
+
+    #[test]
+    fn arm64_pl_mi_tst_ccmp_and_zero_splat_fold_cleanly() {
+        let x0 = VarNode::reg("x0", 8);
+        let nzcv = VarNode::reg("nzcv", 1);
+        let c1 = VarNode::temp(1, 1);
+        let c2 = VarNode::temp(2, 1);
+        let c3 = VarNode::temp(3, 1);
+        let c4 = VarNode::temp(4, 1);
+        let calc = VarNode::temp(5, 1);
+        let v0 = VarNode::reg("v0", 16);
+
+        let mut func = ZirFunction {
+            name: "arm64_flags_fold".into(),
+            architecture: Architecture::Arm64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x3000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    // cmp x0, #0 -> pl / mi
+                    ZirInsn {
+                        address: 0x3000,
+                        op: Op::Arm64Flags(FlagOperation::Subtract),
+                        output: Some(nzcv.clone()),
+                        inputs: vec![x0.clone(), VarNode::constant(0, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x3004,
+                        op: Op::Arm64Condition(Condition::Pl),
+                        output: Some(c1.clone()),
+                        inputs: vec![nzcv.clone()],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x3008,
+                        op: Op::Arm64Condition(Condition::Mi),
+                        output: Some(c2.clone()),
+                        inputs: vec![nzcv.clone()],
+                        note: None,
+                    },
+                    // tst x0, #0x3 -> ne
+                    ZirInsn {
+                        address: 0x300c,
+                        op: Op::Arm64Flags(FlagOperation::And),
+                        output: Some(nzcv.clone()),
+                        inputs: vec![x0.clone(), VarNode::constant(3, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x3010,
+                        op: Op::Arm64Condition(Condition::Ne),
+                        output: Some(c3.clone()),
+                        inputs: vec![nzcv.clone()],
+                        note: None,
+                    },
+                    // cmp w0, #0x20; ccmp w0, #9, #4, ne; b.eq
+                    ZirInsn {
+                        address: 0x3014,
+                        op: Op::Arm64Flags(FlagOperation::Subtract),
+                        output: Some(nzcv.clone()),
+                        inputs: vec![VarNode::reg("x0", 4), VarNode::constant(0x20, 4)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x3018,
+                        op: Op::Arm64Condition(Condition::Ne),
+                        output: Some(c4.clone()),
+                        inputs: vec![nzcv.clone()],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x3018,
+                        op: Op::Arm64Flags(FlagOperation::Subtract),
+                        output: Some(calc.clone()),
+                        inputs: vec![VarNode::reg("x0", 4), VarNode::constant(9, 4)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x3018,
+                        op: Op::Select,
+                        output: Some(nzcv.clone()),
+                        inputs: vec![c4, calc, VarNode::constant(4, 1)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x301c,
+                        op: Op::Arm64Condition(Condition::Eq),
+                        output: Some(VarNode::temp(6, 1)),
+                        inputs: vec![nzcv],
+                        note: None,
+                    },
+                    // vector_splat_u64(0)
+                    ZirInsn {
+                        address: 0x3020,
+                        op: Op::Vector(crate::simd::VectorOp::Splat(8)),
+                        output: Some(v0.clone()),
+                        inputs: vec![VarNode::constant(0, 8)],
+                        note: None,
+                    },
+                    // Keep results live
+                    ZirInsn {
+                        address: 0x3024,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![c1, c2, c3, VarNode::temp(6, 1), v0],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+
+        to_ssa(&mut func);
+        optimize(&mut func);
+
+        let insns = &func.blocks[0].insns;
+        assert!(
+            insns.iter().all(|i| !matches!(
+                i.op,
+                Op::Arm64Flags(_) | Op::Arm64Condition(_) | Op::Vector(_)
+            )),
+            "unexpected residual flag/vector ops: {insns:?}"
+        );
+        assert!(
+            insns
+                .iter()
+                .any(|i| i.op == Op::SLe && i.inputs[0].space == Space::Constant)
+        );
+        assert!(
+            insns
+                .iter()
+                .any(|i| i.op == Op::SLt && i.inputs[1].space == Space::Constant)
+        );
+        assert!(
+            insns
+                .iter()
+                .any(|i| i.op == Op::And && i.inputs[1].offset == 3)
+        );
+        assert!(
+            insns
+                .iter()
+                .any(|i| i.op == Op::Select && i.inputs[2].offset == 1)
+        );
+        let ret = insns.last().unwrap();
+        assert_eq!(ret.op, Op::Return);
+        assert_eq!(ret.inputs[4].space, Space::Constant);
+        assert_eq!(ret.inputs[4].offset, 0);
     }
 }

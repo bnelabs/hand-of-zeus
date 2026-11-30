@@ -83,6 +83,10 @@ impl Frame {
         }
     }
 
+    pub fn sp_offset(self) -> Option<i64> {
+        self.sp
+    }
+
     pub fn relative_offset(self, arch: Architecture, register: &str, offset: i64) -> Option<i64> {
         self.value(arch, register)?.checked_add(offset)
     }

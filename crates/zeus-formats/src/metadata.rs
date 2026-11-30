@@ -11,7 +11,8 @@ pub mod objc_blocks;
 pub mod swift;
 pub(crate) use cpp::macho_got_import;
 pub use cpp::{
-    CppAbi, CppBase, CppBaseLocation, CppClass, CppVirtualSlot, CppVtable, macho_got_entries,
+    CppAbi, CppBase, CppBaseLocation, CppClass, CppVirtualSlot, CppVtable, MachoFixupEntry,
+    MachoFixupTarget, macho_chained_fixup_entries, macho_got_entries,
 };
 pub use objc_blocks::{ObjcBlockCapture, ObjcBlockInfo};
 pub use swift::{
@@ -1190,6 +1191,89 @@ mod tests {
         assert_eq!(
             meta.objc_classes[0].methods,
             vec![("calculate:".into(), Some(0x1_0000_2040))]
+        );
+    }
+
+    #[test]
+    fn decodes_macho_chained_fixups_rebase_and_bind_chains() {
+        let mut blob = vec![0u8; 0x5000];
+        let mut layout = Layout::new("Mach-O", Architecture::Arm64, Endian::Little, 64);
+        layout.slice = 0..blob.len();
+        layout.image_base = Some(0x1_0000_0000);
+        layout.sections = vec![
+            Section {
+                group: "__TEXT".into(),
+                name: "__text".into(),
+                address: 0x1_0000_0000,
+                size: 0x4000,
+                offset: 0x0,
+                file_size: 0x4000,
+                executable: true,
+                writable: false,
+                data: None,
+            },
+            Section {
+                group: "__DATA_CONST".into(),
+                name: "__const".into(),
+                address: 0x1_0000_4000,
+                size: 0x100,
+                offset: 0x4000,
+                file_size: 0x100,
+                executable: false,
+                writable: false,
+                data: None,
+            },
+        ];
+        // Build LC_DYLD_CHAINED_FIXUPS table at offset 0x4800..0x4900
+        let f = 0x4800usize;
+        layout.macho_chained_fixups = Some(f..0x4900);
+        // Header: version=0, starts_off=28, imports_off=80, symbols_off=96, imports_count=1, imports_fmt=1, syms_fmt=0
+        blob[f..f + 4].copy_from_slice(&0u32.to_le_bytes());
+        blob[f + 4..f + 8].copy_from_slice(&28u32.to_le_bytes());
+        blob[f + 8..f + 12].copy_from_slice(&80u32.to_le_bytes());
+        blob[f + 12..f + 16].copy_from_slice(&96u32.to_le_bytes());
+        blob[f + 16..f + 20].copy_from_slice(&1u32.to_le_bytes());
+        blob[f + 20..f + 24].copy_from_slice(&1u32.to_le_bytes());
+        blob[f + 24..f + 28].copy_from_slice(&0u32.to_le_bytes());
+        // dyld_chained_starts_in_image at f+28: seg_count=2, seg_info_offset=[0, 12]
+        blob[f + 28..f + 32].copy_from_slice(&2u32.to_le_bytes());
+        blob[f + 32..f + 36].copy_from_slice(&0u32.to_le_bytes());
+        blob[f + 36..f + 40].copy_from_slice(&12u32.to_le_bytes());
+        // dyld_chained_starts_in_segment at f+40: size=24, page_size=0x4000, fmt=6 (PTR_64_OFFSET), seg_off=0x4000, page_count=1, page_start[0]=0
+        let s = f + 40;
+        blob[s..s + 4].copy_from_slice(&24u32.to_le_bytes());
+        blob[s + 4..s + 6].copy_from_slice(&0x4000u16.to_le_bytes());
+        blob[s + 6..s + 8].copy_from_slice(&6u16.to_le_bytes());
+        blob[s + 8..s + 16].copy_from_slice(&0x4000u64.to_le_bytes());
+        blob[s + 20..s + 22].copy_from_slice(&1u16.to_le_bytes());
+        blob[s + 22..s + 24].copy_from_slice(&0u16.to_le_bytes());
+        // Import[0]: name_offset = 1 -> "_printf\0" at symbols+1
+        blob[f + 80..f + 84].copy_from_slice(&(1u32 << 9).to_le_bytes());
+        blob[f + 96..f + 105].copy_from_slice(b"\0_printf\0");
+        // Chain in __const at 0x4000:
+        // slot 0x4000 -> Rebase target offset 0x1200, next = 2*4 = 8 bytes
+        let rebase_word = 0x1200u64 | (2u64 << 51);
+        blob[0x4000..0x4008].copy_from_slice(&rebase_word.to_le_bytes());
+        // slot 0x4008 -> Bind ordinal 0, next = 0
+        let bind_word = 1u64 << 63;
+        blob[0x4008..0x4010].copy_from_slice(&bind_word.to_le_bytes());
+
+        let entries = macho_chained_fixup_entries(&blob, &layout);
+        assert_eq!(
+            entries,
+            vec![
+                MachoFixupEntry {
+                    slot_va: 0x1_0000_4000,
+                    target: MachoFixupTarget::Rebase(0x1_0000_1200),
+                },
+                MachoFixupEntry {
+                    slot_va: 0x1_0000_4008,
+                    target: MachoFixupTarget::Bind {
+                        symbol: "_printf".into(),
+                        addend: 0,
+                    },
+                },
+            ]
         );
     }
 

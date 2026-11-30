@@ -11,7 +11,9 @@ use crate::hir::{
     Instruction as HirInstruction, Jump, ParameterOrder, Predicate, Region, ReturnEvidence,
     StatementKind, cleanup_control_flow,
 };
-use crate::native_abi::{self, CallBindings};
+use crate::native_abi::{
+    self, CallBindings, VarargKind, format_arg_index_for_import, parse_format_specifiers,
+};
 use crate::native_types::{self, FunctionTypes};
 use crate::return_flow;
 use crate::switches;
@@ -283,27 +285,264 @@ pub fn decompile_ssa_with_pipeline(
     )
 }
 
-/// Decompile a recognized function with full pipeline options including Objective-C / Swift ARC folding toggle.
-pub fn decompile_ssa_with_options(
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedSsaFunction {
+    pub address: u64,
+    pub name: String,
+    pub zir: ZirFunction,
+    pub switches: BTreeMap<u64, switches::Switch>,
+    pub param_regs: Vec<String>,
+    pub float_param_regs: Vec<String>,
+    pub frame_alloc_bytes: u64,
+    pub vararg_hints: BTreeMap<u64, Vec<VarargKind>>,
+    pub has_sret_x8: bool,
+}
+
+struct PreparedSsaPipeline<'a> {
+    function: &'a zeus_analysis::analysis::Function,
+    graph: Graph,
+    raw_blocks: Vec<(u64, &'a [zeus_arch::decode::Instruction], Vec<usize>)>,
+    zir: ZirFunction,
+    memory: MemorySsa,
+    stats: zeus_ir::OptStats,
+    before: usize,
+    after: usize,
+    zir_lines: Vec<(u64, String)>,
+    ssa_lines: Vec<(u64, String)>,
+    deobf_report: Option<zeus_ir::deobf::DeobfReport>,
+    switches: BTreeMap<u64, switches::Switch>,
+    decision_switches: BTreeMap<usize, switches::DecisionTreeSwitch>,
+    inferred_types: FunctionTypes,
+    calls: call_graph::CallGraph<'a>,
+    known_signature: Option<&'a FunctionSignature>,
+    parameter_order: ParameterOrder,
+    unresolved_call_orders: BTreeSet<u64>,
+    return_evidence: ReturnEvidence,
+    no_scalar_range: bool,
+    value_flow: Option<ValueFlow>,
+    catch_scopes: Vec<exceptions::CatchScope<'a>>,
+    protected_calls: BTreeMap<u64, exceptions::CatchEdge>,
+    native_block_count: usize,
+    dom: DomTree,
+    ptr_bytes: u64,
+    conv: CallingConvention,
+    abi_regs: &'static [&'static str],
+    matches: BTreeMap<u64, (String, &'a zeus_types::FingerprintedPrototype)>,
+    frame_alloc_bytes: u64,
+    vararg_hints: BTreeMap<u64, Vec<VarargKind>>,
+}
+
+fn normalize_import_name_for_vararg(raw: &str) -> &str {
+    let s = raw
+        .trim()
+        .trim_end_matches("@plt")
+        .trim_end_matches("$stub")
+        .trim_start_matches("__imp_");
+    let s = s.strip_prefix('_').unwrap_or(s);
+    s.split('$').next().unwrap_or(s)
+}
+
+fn collect_vararg_format_hints(
+    analysis: &Analysis,
+    lifted: &ZirFunction,
+    conv: CallingConvention,
+    abi_regs: &[&str],
+) -> BTreeMap<u64, Vec<VarargKind>> {
+    let mut hints = BTreeMap::new();
+    if lifted.blocks.is_empty() || abi_regs.is_empty() {
+        return hints;
+    }
+    let canon_reg = |name: &str| -> String {
+        match lifted.architecture {
+            zeus_core::arch::Architecture::Arm64 => zeus_ir::arm64::canonical_register(name),
+            zeus_core::arch::Architecture::X86_64 => match name {
+                "eax" | "ax" | "al" => "rax".into(),
+                "ebx" | "bx" | "bl" => "rbx".into(),
+                "ecx" | "cx" | "cl" => "rcx".into(),
+                "edx" | "dx" | "dl" => "rdx".into(),
+                "esi" | "si" | "sil" => "rsi".into(),
+                "edi" | "di" | "dil" => "rdi".into(),
+                "ebp" | "bp" | "bpl" => "rbp".into(),
+                "esp" | "sp" | "spl" => "rsp".into(),
+                "r8d" | "r8w" | "r8b" => "r8".into(),
+                "r9d" | "r9w" | "r9b" => "r9".into(),
+                other => other.to_owned(),
+            },
+            _ => name.to_owned(),
+        }
+    };
+    let _ = conv;
+    let canon_abi: Vec<String> = abi_regs.iter().map(|r| canon_reg(r)).collect();
+
+    let mut visited = vec![false; lifted.blocks.len()];
+    let mut order = Vec::with_capacity(lifted.blocks.len());
+    let mut dfs = vec![lifted.entry];
+    while let Some(bid) = dfs.pop() {
+        if bid >= lifted.blocks.len() || visited[bid] {
+            continue;
+        }
+        visited[bid] = true;
+        order.push(bid);
+        for &succ in lifted.blocks[bid].successors.iter().rev() {
+            if !visited.get(succ).copied().unwrap_or(true) {
+                dfs.push(succ);
+            }
+        }
+    }
+
+    let mut out_vals: Vec<BTreeMap<String, Vec<u64>>> = vec![BTreeMap::new(); lifted.blocks.len()];
+    for &bid in &order {
+        let block = &lifted.blocks[bid];
+        let mut reg_vals = if block.predecessors.len() == 1 {
+            out_vals
+                .get(block.predecessors[0])
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        for insn in &block.insns {
+            match insn.op {
+                Op::Call => {
+                    if let Some(target) = insn.inputs.first().filter(|v| v.space == Space::Constant)
+                        && let Some(name) = analysis.display_name(target.offset)
+                        && let Some((fmt_idx, is_scanf)) =
+                            format_arg_index_for_import(normalize_import_name_for_vararg(name))
+                        && let Some(fmt_reg) = canon_abi.get(fmt_idx)
+                        && let Some(vas) = reg_vals.get(fmt_reg)
+                        && !vas.is_empty()
+                    {
+                        let mut agreed: Option<Vec<VarargKind>> = None;
+                        let mut valid = true;
+                        for &va in vas {
+                            let s = analysis
+                                .string_at(va)
+                                .map(str::to_owned)
+                                .or_else(|| lookup_short_rodata_cstring(analysis, va));
+                            let Some(fmt_str) = s else {
+                                valid = false;
+                                break;
+                            };
+                            let specs = parse_format_specifiers(&fmt_str, is_scanf);
+                            match &agreed {
+                                None => agreed = Some(specs),
+                                Some(prev) if prev == &specs => {}
+                                Some(_) => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if valid && let Some(specs) = agreed {
+                            hints.insert(insn.address, specs);
+                        }
+                    }
+                    reg_vals.clear();
+                }
+                Op::CallInd => {
+                    reg_vals.clear();
+                }
+                _ => {
+                    if let Some(out) = &insn.output
+                        && out.space == Space::Register
+                        && let Some(out_name) = out.name.as_deref()
+                    {
+                        let key = canon_reg(out_name);
+                        let resolved: Option<Vec<u64>> = match (insn.op, insn.inputs.as_slice()) {
+                            (Op::Copy, [src]) if src.space == Space::Constant => {
+                                Some(vec![src.offset])
+                            }
+                            (Op::Copy, [src]) if src.space == Space::Register => src
+                                .name
+                                .as_deref()
+                                .and_then(|n| reg_vals.get(&canon_reg(n)).cloned()),
+                            (Op::Add, [lhs, rhs])
+                                if lhs.space == Space::Register && rhs.space == Space::Constant =>
+                            {
+                                lhs.name.as_deref().and_then(|n| {
+                                    reg_vals.get(&canon_reg(n)).map(|vals| {
+                                        vals.iter().map(|v| v.wrapping_add(rhs.offset)).collect()
+                                    })
+                                })
+                            }
+                            (Op::Sub, [lhs, rhs])
+                                if lhs.space == Space::Register && rhs.space == Space::Constant =>
+                            {
+                                lhs.name.as_deref().and_then(|n| {
+                                    reg_vals.get(&canon_reg(n)).map(|vals| {
+                                        vals.iter().map(|v| v.wrapping_sub(rhs.offset)).collect()
+                                    })
+                                })
+                            }
+                            (Op::Select, [_, a, b]) => {
+                                let eval_side = |v: &VarNode| -> Option<Vec<u64>> {
+                                    if v.space == Space::Constant {
+                                        Some(vec![v.offset])
+                                    } else if v.space == Space::Register {
+                                        v.name
+                                            .as_deref()
+                                            .and_then(|n| reg_vals.get(&canon_reg(n)).cloned())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                match (eval_side(a), eval_side(b)) {
+                                    (Some(mut va), Some(vb)) if va.len() + vb.len() <= 4 => {
+                                        va.extend(vb);
+                                        Some(va)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(vals) = resolved {
+                            reg_vals.insert(key, vals);
+                        } else {
+                            reg_vals.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+        out_vals[bid] = reg_vals;
+    }
+    hints
+}
+
+fn estimate_frame_alloc_bytes(
+    arch: zeus_core::arch::Architecture,
+    raw_blocks: &[(u64, &[zeus_arch::decode::Instruction], Vec<usize>)],
+) -> u64 {
+    if arch == zeus_core::arch::Architecture::Wasm {
+        return 0;
+    }
+    let frames = zeus_ir::frame::Frame::at_blocks(arch, raw_blocks);
+    let mut min_sp = 0i64;
+    for (idx, &(_, rows, _)) in raw_blocks.iter().enumerate() {
+        let mut frame = frames.get(idx).copied().unwrap_or_default();
+        if let Some(sp) = frame.sp_offset() {
+            min_sp = min_sp.min(sp);
+        }
+        for row in rows {
+            frame = frame.after(arch, row);
+            if let Some(sp) = frame.sp_offset() {
+                min_sp = min_sp.min(sp);
+            }
+        }
+    }
+    if min_sp < 0 {
+        min_sp.unsigned_abs().min(4 * 1024 * 1024)
+    } else {
+        0
+    }
+}
+
+pub(crate) fn prepare_ssa_function(
     analysis: &Analysis,
     address: u64,
     types: Option<&TypeLibrary>,
-    local_overrides: Option<&BTreeMap<String, LocalVarOverride>>,
-    deobf: Option<&zeus_ir::deobf::DeobfConfig>,
-    verified: Option<&VerifiedDeobfOverrides>,
-    options: DecompileOptions,
-) -> Result<SsaDecompileResult, String> {
-    let function = analysis
-        .function(address)
-        .ok_or("Select a recognized function.")?;
-    let exception_sites = analysis.exception_sites(function);
-    let graph = Graph::for_pseudocode(analysis, function).map_err(str::to_owned)?;
-    let arch = analysis.layout.architecture_at(function.start);
-
-    let raw_blocks = graph.native_blocks(&analysis.instructions);
-
-    let conv = default_convention(arch, analysis.layout.format);
-    let ptr_bytes = u64::from(arch.bits() / 8).max(2);
+) -> Result<PreparedSsaFunction, String> {
     let default_types = TypeLibrary::default();
     let debug = analysis.embedded_debug();
     let embedded_types = debug.zip(types).and_then(|(debug, configured)| {
@@ -324,8 +563,61 @@ pub fn decompile_ssa_with_options(
         .or_else(|| debug.map(|debug| &debug.types))
         .or(types)
         .unwrap_or(&default_types);
+    let function = analysis
+        .function(address)
+        .ok_or("Select a recognized function.")?;
+    let exception_sites = analysis.exception_sites(function);
+    let pipe = prepare_ssa_pipeline(
+        analysis,
+        function,
+        exception_sites.as_deref(),
+        library,
+        debug,
+        None,
+        None,
+        true,
+    )?;
+    let float_regs = floating_registers(pipe.conv);
+    let has_sret_x8 = pipe.calls.sret_x8.contains(&pipe.function.start)
+        || call_graph::function_reads_live_in_x8(&pipe.zir);
+    Ok(PreparedSsaFunction {
+        address: pipe.function.start,
+        name: pipe.function.name.clone(),
+        zir: pipe.zir,
+        switches: pipe.switches,
+        param_regs: pipe.abi_regs.iter().map(|&s| s.to_owned()).collect(),
+        float_param_regs: float_regs.iter().map(|&s| s.to_owned()).collect(),
+        frame_alloc_bytes: pipe.frame_alloc_bytes,
+        vararg_hints: pipe.vararg_hints,
+        has_sret_x8,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_ssa_pipeline<'a>(
+    analysis: &'a Analysis,
+    function: &'a zeus_analysis::analysis::Function,
+    exception_sites: Option<&'a [ExceptionSite]>,
+    library: &'a TypeLibrary,
+    debug: Option<&'a zeus_analysis::analysis::EmbeddedDwarf>,
+    deobf: Option<&zeus_ir::deobf::DeobfConfig>,
+    verified: Option<&VerifiedDeobfOverrides>,
+    for_export: bool,
+) -> Result<PreparedSsaPipeline<'a>, String> {
+    let graph = Graph::for_pseudocode(analysis, function).map_err(str::to_owned)?;
+    let arch = analysis.layout.architecture_at(function.start);
+
+    let raw_blocks = graph.native_blocks(&analysis.instructions);
+    let frame_alloc_bytes = estimate_frame_alloc_bytes(arch, &raw_blocks);
+
+    let conv = default_convention(arch, analysis.layout.format);
+    let ptr_bytes = u64::from(arch.bits() / 8).max(2);
     let debug_sig = |address| debug?.prototypes.get(&address);
-    let matches = fingerprints::resolve(analysis, library);
+    let matches = if for_export {
+        BTreeMap::new()
+    } else {
+        fingerprints::resolve(analysis, library)
+    };
     let configured_sig = |address| {
         let name = if address == function.start {
             Some(function.name.as_str())
@@ -345,7 +637,7 @@ pub fn decompile_ssa_with_options(
         .filter(|&c| c != CallingConvention::Unknown)
         .unwrap_or(conv);
     let abi_regs = param_registers(conv);
-    let catch_scopes = exceptions::catch_scopes(exception_sites.as_deref().unwrap_or(&[]));
+    let catch_scopes = exceptions::catch_scopes(exception_sites.unwrap_or(&[]));
     let transfers = exceptions::frame_transfers(&catch_scopes, &raw_blocks);
     let mut lifted = if arch == zeus_core::arch::Architecture::Wasm
         && raw_blocks
@@ -406,18 +698,30 @@ pub fn decompile_ssa_with_options(
         calls.layouts.remove(address);
     }
     let root_debug_void = debug_void.contains(&function.start);
-    let value_flow = if !protected_calls.is_empty() || root_debug_void {
+    let value_flow = if for_export || !protected_calls.is_empty() || root_debug_void {
         None
     } else {
         value_flow::analyze(function.start, &lifted, conv, &calls)
     };
+    let fixed_vararg_arities: BTreeMap<u64, usize> = calls
+        .signatures
+        .iter()
+        .filter(|(_, s)| s.variadic)
+        .map(|(&addr, sig)| (addr, sig.params.len()))
+        .collect();
+    let vararg_hints = collect_vararg_format_hints(analysis, &lifted, conv, abi_regs);
+    let is_darwin = analysis.layout.format == "Mach-O";
     let bindings = CallBindings {
         convention: conv,
+        is_darwin,
         layouts: &calls.layouts,
         stack_arguments: &calls.stack_arguments,
         arities: &calls.arities,
         variadic: &calls.variadic,
+        fixed_vararg_arities: &fixed_vararg_arities,
+        sret_x8: &calls.sret_x8,
         debug_void: &debug_void,
+        vararg_hints: &vararg_hints,
     };
     for (&address, body) in &mut calls.bodies {
         bindings.prepare(address, body, false);
@@ -425,7 +729,11 @@ pub fn decompile_ssa_with_options(
         optimize(body);
     }
     let before = lifted.instruction_count();
-    let zir_lines = format_zir_stage_lines(&lifted);
+    let zir_lines = if for_export {
+        Vec::new()
+    } else {
+        format_zir_stage_lines(&lifted)
+    };
     let mut trial = false;
     let MiddleIr {
         values: mut zir,
@@ -524,8 +832,11 @@ pub fn decompile_ssa_with_options(
         }
     }
     zeus_ir::frame::split_stack_slot_webs(&mut zir);
-    let inferred_types =
-        native_types::infer(function.start, &zir, conv, known_signature, &calls, library);
+    let inferred_types = if for_export {
+        FunctionTypes::empty(ptr_bytes)
+    } else {
+        native_types::infer(function.start, &zir, conv, known_signature, &calls, library)
+    };
     let floating = floating_registers(conv);
     let bank_order_ambiguous = |names: &[&str]| {
         conv != CallingConvention::Win64
@@ -545,26 +856,149 @@ pub fn decompile_ssa_with_options(
     } else {
         ParameterOrder::RegisterOrder
     };
-    let unresolved_call_orders: BTreeSet<_> = calls
-        .inferred_layouts
-        .iter()
-        .copied()
-        .filter(|target| {
-            bank_order_ambiguous(
-                &calls.layouts[target]
-                    .arguments
-                    .iter()
-                    .filter_map(|arg| arg.location.register())
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
+    let unresolved_call_orders: BTreeSet<_> = if for_export {
+        BTreeSet::new()
+    } else {
+        calls
+            .inferred_layouts
+            .iter()
+            .copied()
+            .filter(|target| {
+                bank_order_ambiguous(
+                    &calls.layouts[target]
+                        .arguments
+                        .iter()
+                        .filter_map(|arg| arg.location.register())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    };
     let native_block_count = zir.blocks.len();
-    let ssa_lines = format_zir_stage_lines(&zir);
+    let ssa_lines = if for_export {
+        Vec::new()
+    } else {
+        format_zir_stage_lines(&zir)
+    };
     eliminate_phis(&mut zir);
     let after = zir.instruction_count();
     let dom = DomTree::compute(&zir);
-    let decision_switches = switches::recover_decision_trees(&zir, &dom, &switches);
+    let decision_switches = if for_export {
+        BTreeMap::new()
+    } else {
+        switches::recover_decision_trees(&zir, &dom, &switches)
+    };
+    Ok(PreparedSsaPipeline {
+        function,
+        graph,
+        raw_blocks,
+        zir,
+        memory,
+        stats,
+        before,
+        after,
+        zir_lines,
+        ssa_lines,
+        deobf_report,
+        switches,
+        decision_switches,
+        inferred_types,
+        calls,
+        known_signature,
+        parameter_order,
+        unresolved_call_orders,
+        return_evidence,
+        no_scalar_range,
+        value_flow,
+        catch_scopes,
+        protected_calls,
+        native_block_count,
+        dom,
+        ptr_bytes,
+        conv,
+        abi_regs,
+        matches,
+        frame_alloc_bytes,
+        vararg_hints,
+    })
+}
+
+/// Decompile a recognized function with full pipeline options including Objective-C / Swift ARC folding toggle.
+pub fn decompile_ssa_with_options(
+    analysis: &Analysis,
+    address: u64,
+    types: Option<&TypeLibrary>,
+    local_overrides: Option<&BTreeMap<String, LocalVarOverride>>,
+    deobf: Option<&zeus_ir::deobf::DeobfConfig>,
+    verified: Option<&VerifiedDeobfOverrides>,
+    options: DecompileOptions,
+) -> Result<SsaDecompileResult, String> {
+    let default_types = TypeLibrary::default();
+    let debug = analysis.embedded_debug();
+    let embedded_types = debug.zip(types).and_then(|(debug, configured)| {
+        if configured.definitions.is_empty()
+            && configured.functions.is_empty()
+            && configured.fingerprints.is_empty()
+        {
+            return None;
+        }
+        let mut library = debug.types.clone();
+        library.definitions.extend(configured.definitions.clone());
+        library.functions.clone_from(&configured.functions);
+        library.fingerprints.clone_from(&configured.fingerprints);
+        Some(library)
+    });
+    let library = embedded_types
+        .as_ref()
+        .or_else(|| debug.map(|debug| &debug.types))
+        .or(types)
+        .unwrap_or(&default_types);
+    let function = analysis
+        .function(address)
+        .ok_or("Select a recognized function.")?;
+    let exception_sites = analysis.exception_sites(function);
+    let PreparedSsaPipeline {
+        function,
+        graph,
+        raw_blocks,
+        zir,
+        memory,
+        stats,
+        before,
+        after,
+        zir_lines,
+        ssa_lines,
+        deobf_report,
+        switches,
+        decision_switches,
+        inferred_types,
+        calls,
+        known_signature,
+        parameter_order,
+        unresolved_call_orders,
+        return_evidence,
+        no_scalar_range,
+        value_flow,
+        catch_scopes,
+        protected_calls,
+        native_block_count,
+        dom,
+        ptr_bytes,
+        conv: _,
+        abi_regs,
+        matches,
+        frame_alloc_bytes: _,
+        vararg_hints: _,
+    } = prepare_ssa_pipeline(
+        analysis,
+        function,
+        exception_sites.as_deref(),
+        library,
+        debug,
+        deobf,
+        verified,
+        false,
+    )?;
 
     let mut param_map: BTreeMap<String, String> = BTreeMap::new();
     let mut param_structs: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
@@ -4249,7 +4683,7 @@ impl<'a> Emitter<'a> {
         let extract_ptr = |idx: usize, slot: usize| -> Option<(String, i64)> {
             let var = insns.get(idx)?.inputs.get(slot)?;
             if var.space == Space::Stack {
-                return None;
+                return Some(("__stack_frame".to_owned(), var.offset as i64));
             }
             if let Some(val) = folded.get(&(idx, slot)) {
                 match &val.display {
@@ -4342,7 +4776,13 @@ impl<'a> Emitter<'a> {
             }
             let total = end_off - dst_start;
             if count >= 2 && total >= 16 {
-                let dst_expr = format_base_plus_offset(&dst_base, dst_start);
+                let dst_expr = if dst_base == "__stack_frame" {
+                    let sname =
+                        self.resolve_stack_name(stack_node_name(insns[start].inputs.first()?));
+                    format!("&{sname}")
+                } else {
+                    format_base_plus_offset(&dst_base, dst_start)
+                };
                 return Some((
                     count,
                     format!("memset({dst_expr}, 0x{fill_byte:02X}, {total});"),
@@ -4351,7 +4791,8 @@ impl<'a> Emitter<'a> {
         }
 
         // 2. Try memcpy fold (consecutive stores from contiguous loads >= 16 bytes)
-        if let Some((src_base, src_start)) = extract_load_src(start)
+        if dst_base != "__stack_frame"
+            && let Some((src_base, src_start)) = extract_load_src(start)
             && src_base != dst_base
         {
             let mut end_dst = dst_start + first_size;

@@ -33,6 +33,7 @@ pub(crate) struct CallGraph<'a> {
     pub bodies: BTreeMap<u64, ZirFunction>,
     pub arities: BTreeMap<u64, usize>,
     pub variadic: BTreeSet<u64>,
+    pub sret_x8: BTreeSet<u64>,
     pub coverage: CallGraphCoverage,
     pub virtual_calls: Vec<VirtualCall>,
     pub noreturn: BTreeSet<u64>,
@@ -104,6 +105,7 @@ pub(crate) fn collect<'a>(
         bodies: BTreeMap::new(),
         arities: BTreeMap::new(),
         variadic: BTreeSet::new(),
+        sret_x8: BTreeSet::new(),
         coverage: CallGraphCoverage::default(),
         virtual_calls: Vec::new(),
         noreturn: BTreeSet::new(),
@@ -186,6 +188,9 @@ pub(crate) fn collect<'a>(
             let evidence = dispatch::resolve(&tables, function, &mut code, receiver, None);
             graph.virtual_calls.extend(evidence.virtual_calls);
             receivers.extend(evidence.receivers);
+            if function_reads_live_in_x8(&code) {
+                graph.sret_x8.insert(address);
+            }
             let reads = AbiReads::collect(&code, registers);
             graph.coverage.add(&reads);
             pending.extend(reads.forwarded.keys().copied());
@@ -219,6 +224,9 @@ pub(crate) fn collect<'a>(
             .or_insert(signature.params.len());
     }
     solve_arities(&abi, &graph.signatures, &mut graph.arities, registers.len());
+    if function_reads_live_in_x8(lifted) {
+        graph.sret_x8.insert(root.start);
+    }
     graph.coverage.resolved_virtual_calls = graph.virtual_calls.len();
     let mut receivers: VecDeque<_> = receivers.into();
     let mut contexts = BTreeSet::new();
@@ -280,6 +288,99 @@ pub(crate) fn collect<'a>(
     }
 
     graph
+}
+
+pub(crate) fn function_reads_live_in_x8(code: &ZirFunction) -> bool {
+    if code.architecture != zeus_core::arch::Architecture::Arm64 || code.blocks.is_empty() {
+        return false;
+    }
+    let is_x8 = |v: &zeus_ir::VarNode| {
+        v.space == zeus_ir::Space::Register
+            && v.name
+                .as_deref()
+                .is_some_and(|n| zeus_ir::arm64::canonical_register(n) == "x8")
+    };
+    let n = code.blocks.len();
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut stack = vec![code.entry];
+    while let Some(bid) = stack.pop() {
+        if bid >= n || visited[bid] {
+            continue;
+        }
+        visited[bid] = true;
+        order.push(bid);
+        for &s in code.blocks[bid].successors.iter().rev() {
+            if !visited.get(s).copied().unwrap_or(true) {
+                stack.push(s);
+            }
+        }
+    }
+    if code.is_ssa {
+        return order.iter().any(|&bid| {
+            code.blocks[bid]
+                .insns
+                .iter()
+                .any(|insn| insn.inputs.iter().any(|v| is_x8(v) && v.version == 0))
+        });
+    }
+    let mut def_in = vec![true; n];
+    let mut def_out = vec![true; n];
+    if code.entry < n {
+        def_in[code.entry] = false;
+    }
+    for _ in 0..8 {
+        let mut changed = false;
+        for &bid in &order {
+            let preds = &code.blocks[bid].predecessors;
+            let incoming = if bid == code.entry {
+                false
+            } else {
+                let mut any_reach = false;
+                let mut all_def = true;
+                for &p in preds {
+                    if visited.get(p).copied().unwrap_or(false) {
+                        any_reach = true;
+                        if !def_out[p] {
+                            all_def = false;
+                            break;
+                        }
+                    }
+                }
+                any_reach && all_def
+            };
+            def_in[bid] = incoming;
+            let mut cur = incoming;
+            for insn in &code.blocks[bid].insns {
+                if insn.output.as_ref().is_some_and(is_x8)
+                    || matches!(insn.op, zeus_ir::Op::Call | zeus_ir::Op::CallInd)
+                {
+                    cur = true;
+                }
+            }
+            if cur != def_out[bid] {
+                def_out[bid] = cur;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for &bid in &order {
+        let mut cur = def_in[bid];
+        for insn in &code.blocks[bid].insns {
+            if insn.inputs.iter().any(is_x8) && !cur {
+                return true;
+            }
+            if insn.output.as_ref().is_some_and(is_x8)
+                || matches!(insn.op, zeus_ir::Op::Call | zeus_ir::Op::CallInd)
+            {
+                cur = true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn is_known_noreturn_name(raw: &str) -> bool {

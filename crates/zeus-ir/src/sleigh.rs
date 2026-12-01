@@ -1,4 +1,4 @@
-use crate::ir::{Op, VarNode, ZirInsn};
+use crate::ir::{Op, Space, VarNode, ZirInsn};
 use crate::lift::{canonical_reg_name, return_reg, word_bytes};
 use std::collections::BTreeMap;
 use zeus_arch::decode::Instruction;
@@ -27,6 +27,16 @@ pub fn lift_sleigh_instruction(
     };
     let mut seq = 0u64;
     let mut temps = BTreeMap::new();
+    if lifted.ops.is_empty() {
+        out.push(ZirInsn {
+            address: insn.address,
+            op: Op::Nop,
+            output: None,
+            inputs: Vec::new(),
+            note: None,
+        });
+        return true;
+    }
     lower_sleigh_ops(arch, insn.address, &lifted.ops, &mut seq, &mut temps, out);
     true
 }
@@ -114,16 +124,33 @@ pub fn lower_sleigh_ops(
     temps: &mut BTreeMap<u64, VarNode>,
     out: &mut Vec<ZirInsn>,
 ) {
-    let w = word_bytes(arch);
-    let mut emit = |op: Op, output: Option<VarNode>, inputs: Vec<VarNode>, note: Option<String>| {
-        out.push(ZirInsn {
-            address: addr,
-            op,
-            output,
-            inputs,
-            note,
-        });
+    // Near registers are 16 bits, while these two ISAs can transfer control
+    // to a far address in their 24-bit code space.
+    let w = if matches!(arch, Architecture::Hcs12 | Architecture::C166) {
+        4
+    } else {
+        word_bytes(arch)
     };
+    let mut emit =
+        |op: Op, output: Option<VarNode>, mut inputs: Vec<VarNode>, note: Option<String>| {
+            let is_zero = |v: &VarNode| {
+                arch == Architecture::Rh850
+                    && v.space == Space::Register
+                    && v.name.as_deref() == Some("r0")
+            };
+            for input in &mut inputs {
+                if is_zero(input) {
+                    *input = VarNode::constant(0, input.size);
+                }
+            }
+            out.push(ZirInsn {
+                address: addr,
+                op,
+                output: output.filter(|v| !is_zero(v)),
+                inputs,
+                note,
+            });
+        };
 
     for pcode in ops {
         match pcode {
@@ -555,20 +582,58 @@ pub fn lower_sleigh_ops(
                 let t = map_var(arch, addr, target, seq, temps);
                 emit(Op::BranchInd, None, vec![t], None);
             }
-            SleighPcodeOp::Call { target } => {
-                emit(
-                    Op::Call,
-                    Some(return_reg(arch)),
-                    vec![VarNode::constant(*target, w)],
-                    None,
-                );
-            }
-            SleighPcodeOp::CallInd { target } => {
-                let t = map_var(arch, addr, target, seq, temps);
-                emit(Op::CallInd, Some(return_reg(arch)), vec![t], None);
+            SleighPcodeOp::Call { .. } | SleighPcodeOp::CallInd { .. } => {
+                let (op, target) = match pcode {
+                    SleighPcodeOp::Call { target } => (Op::Call, VarNode::constant(*target, w)),
+                    SleighPcodeOp::CallInd { target } => {
+                        (Op::CallInd, map_var(arch, addr, target, seq, temps))
+                    }
+                    _ => unreachable!(),
+                };
+                let result = return_reg(arch);
+                emit(op, Some(result.clone()), vec![target], None);
+                if arch == Architecture::Hcs12 {
+                    let high = alloc_zir_temp(addr, seq, 2);
+                    emit(
+                        Op::LShr,
+                        Some(high.clone()),
+                        vec![result.clone(), VarNode::constant(8, 2)],
+                        None,
+                    );
+                    emit(Op::Trunc, Some(VarNode::reg("a", 1)), vec![high], None);
+                    emit(Op::Trunc, Some(VarNode::reg("b", 1)), vec![result], None);
+                }
             }
             SleighPcodeOp::Return => {
-                emit(Op::Return, None, vec![return_reg(arch)], None);
+                let result = if arch == Architecture::Hcs12 {
+                    let high = alloc_zir_temp(addr, seq, 2);
+                    let low = alloc_zir_temp(addr, seq, 2);
+                    let shifted = alloc_zir_temp(addr, seq, 2);
+                    let result = alloc_zir_temp(addr, seq, 2);
+                    emit(
+                        Op::ZExt,
+                        Some(high.clone()),
+                        vec![VarNode::reg("a", 1)],
+                        None,
+                    );
+                    emit(
+                        Op::ZExt,
+                        Some(low.clone()),
+                        vec![VarNode::reg("b", 1)],
+                        None,
+                    );
+                    emit(
+                        Op::Shl,
+                        Some(shifted.clone()),
+                        vec![high, VarNode::constant(8, 2)],
+                        None,
+                    );
+                    emit(Op::Or, Some(result.clone()), vec![shifted, low], None);
+                    result
+                } else {
+                    return_reg(arch)
+                };
+                emit(Op::Return, None, vec![result], None);
             }
             SleighPcodeOp::DelaySlot(_) | SleighPcodeOp::Nop => {
                 emit(Op::Nop, None, Vec::new(), None);

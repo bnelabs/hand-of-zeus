@@ -6,16 +6,17 @@ define space register type=register_space size=4;
 define register offset=0x00 size=4 [
     r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
     r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
-    psw eipc eipsw
+    psw eipc eipsw fpsr
 ];
-define register offset=0x90 size=1 [ Z S OV CY ];
-
-define pcodeop [ rh850_prepare rh850_dispose rh850_switch ];
+define bitrange Z=psw[0,1] S=psw[1,1] OV=psw[2,1] CY=psw[3,1] SAT=psw[4,1];
+define pcodeop [ rh850_fma rh850_float_to_word ];
 
 define token op16(16)
     w16 = (0,15) hex
     op6 = (5,10)
     op4 = (7,10)
+    op5_high = (6,10)
+    op11 = (5,15)
     r1 = (0,4)
     r2 = (11,15)
     imm5 = (0,4) hex
@@ -27,6 +28,21 @@ define token op16(16)
     disp6 = (1,6) hex
     st_b0 = (0,0)
     disp22_hi = (0,5) signed hex
+    disp16_low = (5,5)
+    rh_bit4 = (4,4)
+    bit_mode = (14,15)
+    bit_index = (11,13)
+    frame_opcode = (6,15)
+    frame_imm = (1,5) hex
+    frame_list_bit = (0,0)
+    ra_even = (0,0)
+    ra_name = (1,4)
+    ra_lo = (1,4)
+    ra_hi = (1,4)
+    rb_even = (11,11)
+    rb_name = (12,15)
+    rb_lo = (12,15)
+    rb_hi = (12,15)
 ;
 
 define token ext16(16)
@@ -36,14 +52,81 @@ define token ext16(16)
     ext_b0 = (0,0)
     ext_hi15 = (1,15) signed hex
     ext_hi15_u = (1,15) hex
-    prep_imm5 = (1,5) hex
-    prep_list = (6,15) hex
+    frame_list = (5,15)
+    frame_form = (0,4)
+    frame_link = (0,4)
+    rd = (11,15)
+    ext_opcode = (0,10)
+    ext_high6 = (5,10)
+    ext_low5 = (0,4)
+    ext_low2 = (0,1)
+    cond_ext = (1,4)
+    imm9_high = (2,5)
+    imm9_signed_high = (2,5) signed
+    imm9_opcode = (6,10)
+    fcond = (11,14)
+    fcond_reserved = (15,15)
+    fcbit = (1,3)
+    cmp_single = (4,4)
+    fma_opcode = (8,10)
+    fma_variant = (5,6)
+    fma_dst_lo = (1,4)
+    fma_dst_upper = (1,4)
+    fma_dst_hi = (7,7)
+    rp_even = (0,0)
+    rp_name = (1,4)
+    rp_lo = (1,4)
+    rp_hi = (1,4)
+    rc_even = (11,11)
+    rc_name = (12,15)
+    rc_lo = (12,15)
+    rc_hi = (12,15)
 ;
 
-attach variables [ r1 r2 ] [
+define token imm_hi16(16)
+    imm_hi = (0,15)
+    simm_hi = (0,15) signed hex
+;
+define token imm_top16(16)
+    imm_top = (0,15)
+;
+
+attach variables [ r1 r2 rd frame_link ] [
     r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
     r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
 ];
+
+
+attach names [ ra_name rb_name rc_name rp_name ] [ "r0" "r2" "r4" "r6" "r8" "r10" "r12" "r14" "r16" "r18" "r20" "r22" "r24" "r26" "r28" "r30" ];
+attach variables [ ra_lo rb_lo rc_lo rp_lo ] [ r0 r2 r4 r6 r8 r10 r12 r14 r16 r18 r20 r22 r24 r26 r28 r30 ];
+attach variables [ ra_hi rb_hi rc_hi rp_hi ] [ r1 r3 r5 r7 r9 r11 r13 r15 r17 r19 r21 r23 r25 r27 r29 r31 ];
+
+macro rh_split(low, high, value) {
+    local pair_bits:8 = value;
+    low = pair_bits:4;
+    high = (pair_bits >> 32):4;
+}
+
+rh_ra: ra_name is ra_even=0 & ra_name & ra_lo & ra_hi {
+    local pair_bits:8 = zext(ra_lo) | (zext(ra_hi) << 32);
+    export pair_bits;
+}
+
+rh_rb: rb_name is rb_even=0 & rb_name & rb_lo & rb_hi {
+    local pair_bits:8 = zext(rb_lo) | (zext(rb_hi) << 32);
+    export pair_bits;
+}
+
+rh_rc: rc_name is rc_even=0 & rc_name & rc_lo & rc_hi {
+    local pair_bits:8 = zext(rc_lo) | (zext(rc_hi) << 32);
+    export pair_bits;
+}
+
+
+attach variables [ fma_dst_lo ] [ r0 r2 r4 r6 r8 r10 r12 r14 r16 r18 r20 r22 r24 r26 r28 r30 ];
+attach variables [ fma_dst_upper ] [ r1 r3 r5 r7 r9 r11 r13 r15 r17 r19 r21 r23 r25 r27 r29 r31 ];
+rf: fma_dst_lo is fma_dst_hi=0 & fma_dst_lo { export fma_dst_lo; }
+rf: fma_dst_upper is fma_dst_hi=1 & fma_dst_upper { export fma_dst_upper; }
 
 macro update_flags_sub(a, b) {
     local res:4 = a - b;
@@ -71,7 +154,11 @@ macro update_flags_logic(res) {
 :nop is w16=0x0000 { }
 :mov r1, r2 is op6=0x00 & r1 & r2!=0 { r2 = r1; }
 :not r1, r2 is op6=0x01 & r1 & r2 { r2 = ~r1; update_flags_logic(r2); }
-:switch r1  is op6=0x02 & r2=0 & r1 { rh850_switch(r1); goto [r1]; }
+:switch r1 is op11=0x02 & r1 {
+    local entry:4 = inst_next + (r1 * 2);
+    local dest:4 = inst_next + (sext(*:2 entry) * 2);
+    goto [dest];
+}
 :jmp "["r1"]" is op6=0x03 & r2=0 & r1=31 { return [r10]; }
 :jmp "["r1"]" is op6=0x03 & r2=0 & r1!=31 & r1 { goto [r1]; }
 :mulh r1, r2 is op6=0x07 & r1 & r2 { r2 = sext(r2:2) * sext(r1:2); }
@@ -85,6 +172,7 @@ macro update_flags_logic(res) {
 :cmp r1, r2  is op6=0x0F & r1 & r2 { update_flags_sub(r2, r1); }
 
 :mov simm5, r2 is op6=0x10 & simm5 & r2 { r2 = sext(simm5:1); }
+:mov value, r1 is op11=0x31 & r1 ; uimm16 ; imm_hi [ value = uimm16 | (imm_hi << 16); ] { r1 = value; }
 :add simm5, r2 is op6=0x12 & simm5 & r2 { local s:4 = sext(simm5:1); update_flags_add(r2, s); r2 = r2 + s; }
 :cmp simm5, r2 is op6=0x13 & simm5 & r2 { local s:4 = sext(simm5:1); update_flags_sub(r2, s); }
 :shr imm5, r2  is op6=0x14 & imm5 & r2  { CY = ((r2 >> (imm5 - 1)) & 1):1; r2 = r2 >> imm5; update_flags_logic(r2); }
@@ -94,17 +182,17 @@ macro update_flags_logic(res) {
 # Short ep (r30) loads/stores
 :sld.b disp7"[ep],"r2 is op4=0x6 & disp7 & r2 { r2 = sext(*:1 (r30 + disp7)); }
 :sst.b r2","disp7"[ep]" is op4=0x7 & disp7 & r2 { *:1 (r30 + disp7) = r2:1; }
-:sld.h disp7"[ep],"r2 is op4=0x8 & disp7 & r2 { r2 = sext(*:2 (r30 + (disp7 * 2))); }
-:sst.h r2","disp7"[ep]" is op4=0x9 & disp7 & r2 { *:2 (r30 + (disp7 * 2)) = r2:2; }
-:sld.w disp6"[ep],"r2 is op4=0xA & st_b0=0 & disp6 & r2 { r2 = *:4 (r30 + (disp6 * 4)); }
-:sst.w r2","disp6"[ep]" is op4=0xA & st_b0=1 & disp6 & r2 { *:4 (r30 + (disp6 * 4)) = r2; }
+:sld.h offset"[ep],"r2 is op4=0x8 & disp7 & r2 [ offset = disp7 * 2; ] { r2 = sext(*:2 (r30 + offset)); }
+:sst.h r2","offset"[ep]" is op4=0x9 & disp7 & r2 [ offset = disp7 * 2; ] { *:2 (r30 + offset) = r2:2; }
+:sld.w offset"[ep],"r2 is op4=0xA & st_b0=0 & disp6 & r2 [ offset = disp6 * 4; ] { r2 = *:4 (r30 + offset); }
+:sst.w r2","offset"[ep]" is op4=0xA & st_b0=1 & disp6 & r2 [ offset = disp6 * 4; ] { *:4 (r30 + offset) = r2; }
 
 # Conditional branches (op4 = 0xB)
 rh_b9: tgt is disp_mid & disp_hi [
     tgt = inst_start + (((disp_mid << 3) | disp_hi) * 2);
 ] { export tgt; }
 :bv  rh_b9 is op4=0xB & cond4=0x0 & rh_b9 { if (OV != 0) goto rh_b9; }
-:bl  rh_b9 is op4=0xB & cond4=0x1 & rh_b9 { if (CY != 0) goto rh_b9; }
+:bc  rh_b9 is op4=0xB & cond4=0x1 & rh_b9 { if (CY != 0) goto rh_b9; }
 :be  rh_b9 is op4=0xB & cond4=0x2 & rh_b9 { if (Z != 0) goto rh_b9; }
 :bnh rh_b9 is op4=0xB & cond4=0x3 & rh_b9 { if ((CY | Z) != 0) goto rh_b9; }
 :bn  rh_b9 is op4=0xB & cond4=0x4 & rh_b9 { if (S != 0) goto rh_b9; }
@@ -112,10 +200,11 @@ rh_b9: tgt is disp_mid & disp_hi [
 :blt rh_b9 is op4=0xB & cond4=0x6 & rh_b9 { if ((S ^ OV) != 0) goto rh_b9; }
 :ble rh_b9 is op4=0xB & cond4=0x7 & rh_b9 { if (((S ^ OV) | Z) != 0) goto rh_b9; }
 :bnv rh_b9 is op4=0xB & cond4=0x8 & rh_b9 { if (OV == 0) goto rh_b9; }
-:bnl rh_b9 is op4=0xB & cond4=0x9 & rh_b9 { if (CY == 0) goto rh_b9; }
+:bnc rh_b9 is op4=0xB & cond4=0x9 & rh_b9 { if (CY == 0) goto rh_b9; }
 :bne rh_b9 is op4=0xB & cond4=0xA & rh_b9 { if (Z == 0) goto rh_b9; }
 :bh  rh_b9 is op4=0xB & cond4=0xB & rh_b9 { if ((CY | Z) == 0) goto rh_b9; }
 :bp  rh_b9 is op4=0xB & cond4=0xC & rh_b9 { if (S == 0) goto rh_b9; }
+:bsa rh_b9 is op4=0xB & cond4=0xD & rh_b9 { if (SAT != 0) goto rh_b9; }
 :bge rh_b9 is op4=0xB & cond4=0xE & rh_b9 { if ((S ^ OV) == 0) goto rh_b9; }
 :bgt rh_b9 is op4=0xB & cond4=0xF & rh_b9 { if (((S ^ OV) | Z) == 0) goto rh_b9; }
 
@@ -133,34 +222,415 @@ rh_b9: tgt is disp_mid & disp_hi [
 :mulhi simm16, r1, r2 is op6=0x37 & r1 & r2 ; simm16 { r2 = r1 * sext(simm16:2); }
 
 :ld.b simm16"["r1"],"r2 is op6=0x38 & r1 & r2 ; simm16 { r2 = sext(*:1 (r1 + sext(simm16:2))); }
-:ld.h ext_hi15"["r1"],"r2 is op6=0x39 & r1 & r2 ; ext_b0=0 & ext_hi15 {
-    r2 = sext(*:2 (r1 + (sext(ext_hi15:2) * 2)));
+:ld.h offset"["r1"],"r2 is op6=0x39 & r1 & r2 ; ext_b0=0 & ext_hi15 [ offset = ext_hi15 * 2; ] {
+    r2 = sext(*:2 (r1 + offset));
 }
-:ld.w ext_hi15"["r1"],"r2 is op6=0x39 & r1 & r2 ; ext_b0=1 & ext_hi15 {
-    r2 = *:4 (r1 + (sext(ext_hi15:2) * 2));
+:ld.w offset"["r1"],"r2 is op6=0x39 & r1 & r2 ; ext_b0=1 & ext_hi15 [ offset = ext_hi15 * 2; ] {
+    r2 = *:4 (r1 + offset);
 }
 :st.b r2","simm16"["r1"]" is op6=0x3A & r1 & r2 ; simm16 { *:1 (r1 + sext(simm16:2)) = r2:1; }
-:st.h r2","ext_hi15"["r1"]" is op6=0x3B & r1 & r2 ; ext_b0=0 & ext_hi15 {
-    *:2 (r1 + (sext(ext_hi15:2) * 2)) = r2:2;
+:st.h r2","offset"["r1"]" is op6=0x3B & r1 & r2 ; ext_b0=0 & ext_hi15 [ offset = ext_hi15 * 2; ] {
+    *:2 (r1 + offset) = r2:2;
 }
-:st.w r2","ext_hi15"["r1"]" is op6=0x3B & r1 & r2 ; ext_b0=1 & ext_hi15 {
-    *:4 (r1 + (sext(ext_hi15:2) * 2)) = r2;
+:st.w r2","offset"["r1"]" is op6=0x3B & r1 & r2 ; ext_b0=1 & ext_hi15 [ offset = ext_hi15 * 2; ] {
+    *:4 (r1 + offset) = r2;
 }
-:ld.bu simm16"["r1"],"r2 is op6=0x3D & r1 & r2 ; simm16 { r2 = zext(*:1 (r1 + sext(simm16:2))); }
-:ld.hu ext_hi15"["r1"],"r2 is op6=0x3F & r1 & r2 ; ext_b0=1 & ext_hi15 {
-    r2 = zext(*:2 (r1 + (sext(ext_hi15:2) * 2)));
+:ld.bu offset"["r1"],"r2 is op5_high=0x1E & disp16_low & r1 & r2 & r2!=0 ; ext_b0=1 & ext_hi15 [
+    offset = (ext_hi15 << 1) | disp16_low;
+] { r2 = zext(*:1 (r1 + offset)); }
+:ld.hu offset"["r1"],"r2 is op6=0x3F & r1 & r2 ; ext_b0=1 & ext_hi15 [ offset = ext_hi15 * 2; ] {
+    r2 = zext(*:2 (r1 + offset));
 }
 
-rh_j22: tgt is disp22_hi ; ext_hi15_u [
+rh_j22: tgt is disp22_hi ; ext_b0=0 & ext_hi15_u [
     tgt = inst_start + ((disp22_hi << 16) | (ext_hi15_u * 2));
 ] { export tgt; }
-:jr rh_j22       is op6=0x3C & r2=0 & rh_j22 { goto rh_j22; }
-:jarl rh_j22, r2 is op6=0x3C & r2!=0 & r2 & rh_j22 { r2 = inst_next; call rh_j22; }
+:jr rh_j22       is op5_high=0x1E & r2=0 & rh_j22 { goto rh_j22; }
+:jarl rh_j22, r2 is op5_high=0x1E & r2!=0 & r2 & rh_j22 { r2 = inst_next; call rh_j22; }
 
-:prepare prep_list, prep_imm5 is op6=0x3E & r1=0 ; ext_b0=0 & prep_imm5 & prep_list {
-    rh850_prepare(prep_list, prep_imm5);
+rh_j32: tgt is ext_b0=0 & uimm16 ; simm_hi [ tgt = inst_start + ((simm_hi << 16) | uimm16); ] { export tgt; }
+:jarl rh_j32, r1 is op11=0x17 & r1 ; rh_j32 { r1 = inst_next; call rh_j32; }
+
+
+# PREPARE/DISPOSE store or restore GRs in register order. The list bits are
+# physically distributed across both halfwords, including bit 0 of the opcode.
+macro rh_push(mask, bit, reg) {
+    if ((mask & bit) == 0) goto <skip>;
+    r3 = r3 - 4;
+    *:4 (r3 & 0xfffffffc) = reg;
+    <skip>
 }
-:dispose prep_imm5, prep_list, "["r1"]" is op6=0x3E & r1 ; ext_b0=1 & prep_imm5 & prep_list {
-    rh850_dispose(prep_imm5, prep_list, r1);
+macro rh_pop(mask, bit, reg) {
+    if ((mask & bit) == 0) goto <skip>;
+    reg = *:4 (r3 & 0xfffffffc);
+    r3 = r3 + 4;
+    <skip>
+}
+
+macro rh_push_frame(mask) {
+    rh_push(mask, 0x80, r20);
+    rh_push(mask, 0x40, r21);
+    rh_push(mask, 0x20, r22);
+    rh_push(mask, 0x10, r23);
+    rh_push(mask, 0x800, r24);
+    rh_push(mask, 0x400, r25);
+    rh_push(mask, 0x200, r26);
+    rh_push(mask, 0x100, r27);
+    rh_push(mask, 0x8, r28);
+    rh_push(mask, 0x4, r29);
+    rh_push(mask, 0x1, r30);
+    rh_push(mask, 0x2, r31);
+}
+macro rh_pop_frame(mask) {
+    rh_pop(mask, 0x2, r31);
+    rh_pop(mask, 0x1, r30);
+    rh_pop(mask, 0x4, r29);
+    rh_pop(mask, 0x8, r28);
+    rh_pop(mask, 0x100, r27);
+    rh_pop(mask, 0x200, r26);
+    rh_pop(mask, 0x400, r25);
+    rh_pop(mask, 0x800, r24);
+    rh_pop(mask, 0x10, r23);
+    rh_pop(mask, 0x20, r22);
+    rh_pop(mask, 0x40, r21);
+    rh_pop(mask, 0x80, r20);
+}
+:prepare mask, frame_imm is frame_opcode=0x1E & frame_imm & frame_list_bit ; frame_form=1 & frame_list [ mask = (frame_list << 1) | frame_list_bit; ] {
+    rh_push_frame(mask);
+    r3 = r3 - (frame_imm * 4);
+}
+:prepare mask, frame_imm, "sp" is frame_opcode=0x1E & frame_imm & frame_list_bit ; frame_form=3 & frame_list [ mask = (frame_list << 1) | frame_list_bit; ] {
+    rh_push_frame(mask);
+    r3 = r3 - (frame_imm * 4);
+    r30 = r3;
+}
+:prepare mask, frame_imm, simm_hi is frame_opcode=0x1E & frame_imm & frame_list_bit ; frame_form=11 & frame_list ; simm_hi [ mask = (frame_list << 1) | frame_list_bit; ] {
+    rh_push_frame(mask);
+    r3 = r3 - (frame_imm * 4);
+    r30 = sext(simm_hi:2);
+}
+:prepare mask, frame_imm, simm_hi is frame_opcode=0x1E & frame_imm & frame_list_bit ; frame_form=19 & frame_list ; simm_hi [ mask = (frame_list << 1) | frame_list_bit; ] {
+    rh_push_frame(mask);
+    r3 = r3 - (frame_imm * 4);
+    r30 = simm_hi << 16;
+}
+:prepare mask, frame_imm, value is frame_opcode=0x1E & frame_imm & frame_list_bit ; frame_form=27 & frame_list ; imm_hi ; imm_top [ mask = (frame_list << 1) | frame_list_bit; value = imm_hi | (imm_top << 16); ] {
+    rh_push_frame(mask);
+    r3 = r3 - (frame_imm * 4);
+    r30 = value;
+}
+:dispose frame_imm, mask is frame_opcode=0x19 & frame_imm & frame_list_bit ; frame_form=0 & frame_list [ mask = (frame_list << 1) | frame_list_bit; ] {
+    r3 = r3 + (frame_imm * 4);
+    rh_pop_frame(mask);
+}
+:dispose frame_imm, mask, "["frame_link"]" is frame_opcode=0x19 & frame_imm & frame_list_bit ; frame_link=31 & frame_list [ mask = (frame_list << 1) | frame_list_bit; ] {
+    r3 = r3 + (frame_imm * 4);
+    rh_pop_frame(mask);
     return [r10];
+}
+:dispose frame_imm, mask, "["frame_link"]" is frame_opcode=0x19 & frame_imm & frame_list_bit ; frame_link!=0 & frame_link!=31 & frame_link & frame_list [ mask = (frame_list << 1) | frame_list_bit; ] {
+    r3 = r3 + (frame_imm * 4);
+    rh_pop_frame(mask);
+    local dest:4 = frame_link & 0xfffffffe;
+    goto [dest];
+}
+
+# Integer products, quotients, remainders and accumulator pairs.
+:mul r1, r2, rd is op6=0x3F & r1 & r2 ; ext_opcode=0x220 & rd {
+    local product:8 = sext(r1) * sext(r2);
+    rh_split(r2, rd, product);
+}
+:mul immediate, r2, rd is op6=0x3F & imm5 & r2 ; imm9_opcode=9 & ext_low2=0 & imm9_signed_high & rd [
+    immediate = (imm9_signed_high << 5) | imm5;
+] {
+    local factor:4 = immediate;
+    local product:8 = sext(factor) * sext(r2);
+    rh_split(r2, rd, product);
+}
+:mulu r1, r2, rd is op6=0x3F & r1 & r2 ; ext_opcode=0x222 & rd {
+    local product:8 = zext(r1) * zext(r2);
+    rh_split(r2, rd, product);
+}
+:mulu immediate, r2, rd is op6=0x3F & imm5 & r2 ; imm9_opcode=9 & ext_low2=2 & imm9_high & rd [
+    immediate = (imm9_high << 5) | imm5;
+] {
+    local factor:4 = immediate;
+    local product:8 = zext(factor) * zext(r2);
+    rh_split(r2, rd, product);
+}
+:mac r1, r2, rh_rc, rp_name is op6=0x3F & r1 & r2 ; ext_high6=0x1E & rp_even=0 & rp_name & rp_lo & rp_hi & rh_rc {
+    local result:8 = rh_rc + (sext(r1) * sext(r2));
+    rh_split(rp_lo, rp_hi, result);
+}
+:macu r1, r2, rh_rc, rp_name is op6=0x3F & r1 & r2 ; ext_high6=0x1F & rp_even=0 & rp_name & rp_lo & rp_hi & rh_rc {
+    local result:8 = rh_rc + (zext(r1) * zext(r2));
+    rh_split(rp_lo, rp_hi, result);
+}
+
+macro rh_divide(quotient, remainder, divisor, signed_mode) {
+    local divisor_bits:4 = divisor;
+    local dividend:4 = quotient;
+    OV = (divisor_bits == 0) || (signed_mode && (dividend == 0x80000000) && (divisor_bits == 0xffffffff));
+    if (divisor_bits == 0) goto <done>;
+    local q:4 = 0;
+    local r:4 = 0;
+    if (signed_mode) goto <signed>;
+    q = dividend / divisor_bits;
+    r = dividend % divisor_bits;
+    goto <write>;
+    <signed>
+    q = dividend s/ divisor_bits;
+    r = dividend s% divisor_bits;
+    <write>
+    S = (q s< 0);
+    Z = (q == 0);
+    quotient = q;
+    remainder = r;
+    <done>
+}
+
+:div r1, r2, rd is op6=0x3F & r1 & r2 ; ext_opcode=0x2C0 & rd {
+    rh_divide(r2, rd, r1, 1);
+}
+:divu r1, r2, rd is op6=0x3F & r1 & r2 ; ext_opcode=0x2C2 & rd {
+    rh_divide(r2, rd, r1, 0);
+}
+:divq r1, r2, rd is op6=0x3F & r1 & r2 ; ext_opcode=0x2FC & rd {
+    rh_divide(r2, rd, r1, 1);
+}
+:divqu r1, r2, rd is op6=0x3F & r1 & r2 ; ext_opcode=0x2FE & rd {
+    rh_divide(r2, rd, r1, 0);
+}
+
+# Conditional moves and shifts use the architectural PSW bits.
+rh_cond4: "v" is cond4=0x0 { local take:1 = OV != 0; export take; }
+rh_cond_ext: "v" is cond_ext=0x0 { local take:1 = OV != 0; export take; }
+rh_cond4: "c" is cond4=0x1 { local take:1 = CY != 0; export take; }
+rh_cond_ext: "c" is cond_ext=0x1 { local take:1 = CY != 0; export take; }
+rh_cond4: "e" is cond4=0x2 { local take:1 = Z != 0; export take; }
+rh_cond_ext: "e" is cond_ext=0x2 { local take:1 = Z != 0; export take; }
+rh_cond4: "nh" is cond4=0x3 { local take:1 = (CY | Z) != 0; export take; }
+rh_cond_ext: "nh" is cond_ext=0x3 { local take:1 = (CY | Z) != 0; export take; }
+rh_cond4: "n" is cond4=0x4 { local take:1 = S != 0; export take; }
+rh_cond_ext: "n" is cond_ext=0x4 { local take:1 = S != 0; export take; }
+rh_cond4: "t" is cond4=0x5 { local take:1 = 1; export take; }
+rh_cond_ext: "t" is cond_ext=0x5 { local take:1 = 1; export take; }
+rh_cond4: "lt" is cond4=0x6 { local take:1 = (S ^ OV) != 0; export take; }
+rh_cond_ext: "lt" is cond_ext=0x6 { local take:1 = (S ^ OV) != 0; export take; }
+rh_cond4: "le" is cond4=0x7 { local take:1 = ((S ^ OV) | Z) != 0; export take; }
+rh_cond_ext: "le" is cond_ext=0x7 { local take:1 = ((S ^ OV) | Z) != 0; export take; }
+rh_cond4: "nv" is cond4=0x8 { local take:1 = OV == 0; export take; }
+rh_cond_ext: "nv" is cond_ext=0x8 { local take:1 = OV == 0; export take; }
+rh_cond4: "nc" is cond4=0x9 { local take:1 = CY == 0; export take; }
+rh_cond_ext: "nc" is cond_ext=0x9 { local take:1 = CY == 0; export take; }
+rh_cond4: "ne" is cond4=0xA { local take:1 = Z == 0; export take; }
+rh_cond_ext: "ne" is cond_ext=0xA { local take:1 = Z == 0; export take; }
+rh_cond4: "h" is cond4=0xB { local take:1 = (CY | Z) == 0; export take; }
+rh_cond_ext: "h" is cond_ext=0xB { local take:1 = (CY | Z) == 0; export take; }
+rh_cond4: "p" is cond4=0xC { local take:1 = S == 0; export take; }
+rh_cond_ext: "p" is cond_ext=0xC { local take:1 = S == 0; export take; }
+rh_cond4: "sa" is cond4=0xD { local take:1 = SAT != 0; export take; }
+rh_cond_ext: "sa" is cond_ext=0xD { local take:1 = SAT != 0; export take; }
+rh_cond4: "ge" is cond4=0xE { local take:1 = (S ^ OV) == 0; export take; }
+rh_cond_ext: "ge" is cond_ext=0xE { local take:1 = (S ^ OV) == 0; export take; }
+rh_cond4: "gt" is cond4=0xF { local take:1 = ((S ^ OV) | Z) == 0; export take; }
+rh_cond_ext: "gt" is cond_ext=0xF { local take:1 = ((S ^ OV) | Z) == 0; export take; }
+
+:cmov^rh_cond_ext r1, r2, rd is op6=0x3F & r1 & r2 ; ext_high6=0x19 & ext_b0=0 & rd & rh_cond_ext {
+    local select:4 = zext(rh_cond_ext);
+    rd = (r1 * select) | (r2 * (1 - select));
+}
+:cmov^rh_cond_ext simm5, r2, rd is op6=0x3F & simm5 & r2 ; ext_high6=0x18 & ext_b0=0 & rd & rh_cond_ext {
+    local select:4 = zext(rh_cond_ext);
+    local value:4 = sext(simm5:1);
+    rd = (value * select) | (r2 * (1 - select));
+}
+:sasf^rh_cond4 r2 is op6=0x3F & rh_bit4=0 & r2 & rh_cond4 ; ew16=0x200 {
+    r2 = (r2 << 1) | zext(rh_cond4);
+}
+
+
+:sxb r1 is op11=5 & r1 { r1 = sext(r1:1); }
+:sxh r1 is op11=7 & r1 { r1 = sext(r1:2); }
+:zxb r1 is op11=4 & r1 { r1 = zext(r1:1); }
+:zxh r1 is op11=6 & r1 { r1 = zext(r1:2); }
+
+macro rh_swap_bytes(dst, src, shift) {
+    local v:4 = src;
+    local adjacent:4 = ((v & 0x00ff00ff) << 8) | ((v & 0xff00ff00) >> 8);
+    local result:4 = (adjacent << shift) | (adjacent >> (32 - shift));
+    dst = result;
+    S = (result s< 0);
+    OV = 0;
+}
+:bsh r2, rd is op6=0x3F & r1=0 & r2 ; ext_opcode=0x342 & rd {
+    local lo:2 = r2:2;
+    rh_swap_bytes(rd, r2, 0);
+    Z = (lo == 0);
+    CY = (lo:1 == 0) || ((lo >> 8) == 0);
+}
+:bsw r2, rd is op6=0x3F & r1=0 & r2 ; ext_opcode=0x340 & rd {
+    local v:4 = r2;
+    rh_swap_bytes(rd, v, 16);
+    Z = (v == 0);
+    CY = ((v & 0xff) == 0) || ((v & 0xff00) == 0) || ((v & 0xff0000) == 0) || ((v >> 24) == 0);
+}
+:hsh r2, rd is op6=0x3F & r1=0 & r2 ; ext_opcode=0x346 & rd {
+    local v:4 = r2;
+    rd = v;
+    S = (v s< 0);
+    OV = 0;
+    Z = (v:2 == 0);
+    CY = Z;
+}
+:hsw r2, rd is op6=0x3F & r1=0 & r2 ; ext_opcode=0x344 & rd {
+    local v:4 = r2;
+    local result:4 = (v << 16) | (v >> 16);
+    rd = result;
+    update_flags_logic(result);
+    CY = ((v >> 16) == 0) || (v:2 == 0);
+}
+
+
+# The Z bit describes the old byte, including for read-modify-write operations.
+macro rh_bit_test(addr, bit) {
+    local bit_value:1 = *:1 addr;
+    Z = ((bit_value & (1 << bit)) == 0);
+}
+macro rh_bit_set(addr, bit) {
+    local bit_value:1 = *:1 addr;
+    local bit_mask:1 = 1 << bit;
+    Z = ((bit_value & bit_mask) == 0);
+    *:1 addr = bit_value | bit_mask;
+}
+macro rh_bit_clear(addr, bit) {
+    local bit_value:1 = *:1 addr;
+    local bit_mask:1 = 1 << bit;
+    Z = ((bit_value & bit_mask) == 0);
+    *:1 addr = bit_value & ~bit_mask;
+}
+macro rh_bit_flip(addr, bit) {
+    local bit_value:1 = *:1 addr;
+    local bit_mask:1 = 1 << bit;
+    Z = ((bit_value & bit_mask) == 0);
+    *:1 addr = bit_value ^ bit_mask;
+}
+
+:set1 bit_index, simm16"["r1"]" is op6=0x3E & bit_mode=0 & bit_index & r1 ; simm16 {
+    local addr:4 = r1 + sext(simm16:2);
+    rh_bit_set(addr, bit_index);
+}
+:set1 r2, "["r1"]" is op6=0x3F & r1 & r2 ; ew16=0xE0 {
+    rh_bit_set(r1, r2 & 7);
+}
+:not1 bit_index, simm16"["r1"]" is op6=0x3E & bit_mode=1 & bit_index & r1 ; simm16 {
+    local addr:4 = r1 + sext(simm16:2);
+    rh_bit_flip(addr, bit_index);
+}
+:not1 r2, "["r1"]" is op6=0x3F & r1 & r2 ; ew16=0xE2 {
+    rh_bit_flip(r1, r2 & 7);
+}
+:clr1 bit_index, simm16"["r1"]" is op6=0x3E & bit_mode=2 & bit_index & r1 ; simm16 {
+    local addr:4 = r1 + sext(simm16:2);
+    rh_bit_clear(addr, bit_index);
+}
+:clr1 r2, "["r1"]" is op6=0x3F & r1 & r2 ; ew16=0xE4 {
+    rh_bit_clear(r1, r2 & 7);
+}
+:tst1 bit_index, simm16"["r1"]" is op6=0x3E & bit_mode=3 & bit_index & r1 ; simm16 {
+    local addr:4 = r1 + sext(simm16:2);
+    rh_bit_test(addr, bit_index);
+}
+:tst1 r2, "["r1"]" is op6=0x3F & r1 & r2 ; ew16=0xE6 {
+    rh_bit_test(r1, r2 & 7);
+}
+
+# V850E3V5 floating-point operations. Even pair operands name two 32-bit registers.
+:addf.s r1, r2, rd is op6=0x3F & r1 & r2 ; ext_high6=0x23 & ext_low5=0x0 & rd {
+    rd = r2 f+ r1;
+}
+:addf.d rh_ra, rh_rb, rc_name is op6=0x3F & rh_ra & rh_rb ; ext_high6=0x23 & ext_low5=0x10 & rc_even=0 & rc_name & rc_lo & rc_hi {
+    local result:8 = rh_rb f+ rh_ra;
+    rh_split(rc_lo, rc_hi, result);
+}
+:subf.s r1, r2, rd is op6=0x3F & r1 & r2 ; ext_high6=0x23 & ext_low5=0x2 & rd {
+    rd = r2 f- r1;
+}
+:subf.d rh_ra, rh_rb, rc_name is op6=0x3F & rh_ra & rh_rb ; ext_high6=0x23 & ext_low5=0x12 & rc_even=0 & rc_name & rc_lo & rc_hi {
+    local result:8 = rh_rb f- rh_ra;
+    rh_split(rc_lo, rc_hi, result);
+}
+:mulf.s r1, r2, rd is op6=0x3F & r1 & r2 ; ext_high6=0x23 & ext_low5=0x4 & rd {
+    rd = r2 f* r1;
+}
+:mulf.d rh_ra, rh_rb, rc_name is op6=0x3F & rh_ra & rh_rb ; ext_high6=0x23 & ext_low5=0x14 & rc_even=0 & rc_name & rc_lo & rc_hi {
+    local result:8 = rh_rb f* rh_ra;
+    rh_split(rc_lo, rc_hi, result);
+}
+:divf.s r1, r2, rd is op6=0x3F & r1 & r2 ; ext_high6=0x23 & ext_low5=0xe & rd {
+    rd = r2 f/ r1;
+}
+:divf.d rh_ra, rh_rb, rc_name is op6=0x3F & rh_ra & rh_rb ; ext_high6=0x23 & ext_low5=0x1e & rc_even=0 & rc_name & rc_lo & rc_hi {
+    local result:8 = rh_rb f/ rh_ra;
+    rh_split(rc_lo, rc_hi, result);
+}
+:maddf.s r1, r2, rd, rf is op6=0x3F & r1 & r2 ; fma_opcode=5 & fma_variant=0 & ext_b0=0 & rd & rf {
+    rf = rh850_fma(r2, r1, rd);
+}
+:msubf.s r1, r2, rd, rf is op6=0x3F & r1 & r2 ; fma_opcode=5 & fma_variant=1 & ext_b0=0 & rd & rf {
+    rf = rh850_fma(r2, r1, rd ^ 0x80000000);
+}
+
+:cmpf.s fcond, r2, r1, fcbit is op6=0x3F & r1 & r2 ; ext_high6=0x21 & ext_b0=0 & cmp_single=0 & fcond_reserved=0 & fcond & fcbit {
+    local nan1:1 = nan(r1);
+    local nan2:1 = nan(r2);
+    local unordered:1 = nan1 || nan2;
+    local equal:1 = r2 f== r1;
+    local less:1 = r2 f< r1;
+    local cond:4 = fcond;
+    local match_bits:4 = zext(unordered) | (zext(equal) << 1) | (zext(less) << 2);
+    local match_flag:4 = zext((match_bits & cond) != 0);
+    local bit_pos:4 = fcbit + 24;
+    local invalid:1 = ((cond & 8) != 0 && unordered != 0)
+        || (nan1 != 0 && r1[22,1] == 0) || (nan2 != 0 && r2[22,1] == 0);
+    fpsr = (fpsr & ~(1 << bit_pos)) | (match_flag << bit_pos) | (zext(invalid) << 4);
+}
+:cvtf.sw r2, rd is op6=0x3F & r1=4 & r2 ; ext_high6=0x22 & ext_low5=0 & rd {
+    local rounded:4 = round(r2);
+    local result:8 = rh850_float_to_word(rounded, fpsr, r2);
+    rd = result:4;
+    fpsr = (result >> 32):4;
+}
+:trncf.sw r2, rd is op6=0x3F & r1=1 & r2 ; ext_high6=0x22 & ext_low5=0 & rd {
+    local result:8 = rh850_float_to_word(r2, fpsr, r2);
+    rd = result:4;
+    fpsr = (result >> 32):4;
+}
+:cvtf.ws r2, rd is op6=0x3F & r1=0 & r2 ; ext_high6=0x22 & ext_low5=2 & rd {
+    rd = int2float(r2);
+}
+:cvtf.sd r2, rc_name is op6=0x3F & r1=2 & r2 ; ext_high6=0x22 & ext_low5=0x12 & rc_even=0 & rc_name & rc_lo & rc_hi {
+    local wide:8 = float2float(r2);
+    rh_split(rc_lo, rc_hi, wide);
+}
+:cvtf.ds rh_rb, rd is op6=0x3F & r1=3 & rh_rb ; ext_high6=0x22 & ext_low5=0x12 & rd {
+    rd = float2float(rh_rb);
+}
+:trncf.dw rh_rb, rd is op6=0x3F & r1=1 & rh_rb ; ext_high6=0x22 & ext_low5=0x10 & rd {
+    local result:8 = rh850_float_to_word(rh_rb, fpsr, rh_rb);
+    rd = result:4;
+    fpsr = (result >> 32):4;
+}
+:cvtf.wd r2, rc_name is op6=0x3F & r1=0 & r2 ; ext_high6=0x22 & ext_low5=0x12 & rc_even=0 & rc_name & rc_lo & rc_hi {
+    local wide:8 = int2float(r2);
+    rh_split(rc_lo, rc_hi, wide);
+}
+:absf.s r2, rd is op6=0x3F & r1=0 & r2 ; ext_high6=0x22 & ext_low5=8 & rd {
+    rd = abs(r2);
+}
+:negf.s r2, rd is op6=0x3F & r1=1 & r2 ; ext_high6=0x22 & ext_low5=8 & rd {
+    rd = r2 ^ 0x80000000;
+}
+:sqrtf.s r2, rd is op6=0x3F & r1=0 & r2 ; ext_high6=0x22 & ext_low5=0xE & rd {
+    rd = sqrt(r2);
 }

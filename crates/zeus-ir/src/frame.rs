@@ -291,6 +291,8 @@ pub(crate) fn registers(arch: Architecture) -> (&'static str, Option<&'static st
         Architecture::Xtensa => ("a1", Some("a15")),
         Architecture::TriCore => ("a10", None),
         Architecture::Rh850 => ("r3", Some("r29")),
+        Architecture::Hcs12 => ("sp", None),
+        Architecture::C166 | Architecture::Rx => ("r0", None),
         Architecture::Sparc32 | Architecture::Sparc64 => ("o6", Some("i6")),
         Architecture::S390x => ("r15", Some("r11")),
         Architecture::Hexagon => ("r29", Some("r30")),

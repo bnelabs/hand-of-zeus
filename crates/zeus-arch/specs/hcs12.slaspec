@@ -1,0 +1,634 @@
+# Freescale CPU12/S12 instruction encodings. The CPU has a 16-bit PC and
+# banked code/data use a 24-bit logical view: PPAGE in bits 23:16 and the
+# CPU address in bits 15:0 when the address is in the $8000-$bfff window.
+define endian=big;
+define alignment=1;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=2;
+define register offset=0x00 size=1 [ a b ccr ppage ];
+define register offset=0x04 size=2 [ x y sp pc ];
+define bitrange H=ccr[5,1] N=ccr[3,1] Z=ccr[2,1] V=ccr[1,1] C=ccr[0,1];
+
+define token opcode(8)
+    op = (0,7)
+    op_class = (6,7)
+    addr_mode = (4,5)
+    op_func = (0,3)
+;
+define token page_two(8)
+    p2 = (0,7)
+;
+define token index_byte(8)
+    ix5_reg = (6,7)
+    ix5_kind = (5,5)
+    ix5_off = (0,4) signed
+    ix_kind = (5,7)
+    ix_reg = (3,4)
+    ix_mode = (0,2)
+    ix_sign = (0,0) signed
+    ix_post = (4,4)
+    ix_decrement = (3,3)
+    ix_auto = (0,3)
+;
+define token data_byte(8)
+    byte = (0,7) hex
+    rel8 = (0,7) signed
+;
+define token word_operand(16)
+    word = (0,15) hex
+    rel16 = (0,15) signed
+    window = (14,15)
+;
+define token page_operand(8)
+    page = (0,7) hex
+;
+attach variables [ ix5_reg ix_reg ] [ x y sp pc ];
+attach values [ ix_auto ] [ 1 2 3 4 5 6 7 8 -8 -7 -6 -5 -4 -3 -2 -1 ];
+
+macro hcs_d(dst) {
+    dst = (zext(a) << 8) | zext(b);
+}
+macro hcs_write_d(value) {
+    local ab:2 = value;
+    a = (ab >> 8):1;
+    b = ab:1;
+}
+macro hcs_addr(dst, source, bank) {
+    local offset:2 = source;
+    local upper:4 = zext(bank) << 16;
+    dst = zext(offset) | (upper * zext((offset & 0xc000) == 0x8000));
+}
+macro hcs_load8(dst, address) {
+    local ea:4 = 0;
+    hcs_addr(ea, address, ppage);
+    if (ea == 0x30) goto <page>;
+    dst = *:1 ea;
+    goto <done>;
+    <page>
+    dst = ppage;
+    <done>
+}
+macro hcs_store8(address, value) {
+    local ea:4 = 0;
+    local data:1 = value;
+    hcs_addr(ea, address, ppage);
+    *:1 ea = data;
+    if (ea != 0x30) goto <done>;
+    ppage = data;
+    <done>
+}
+macro hcs_load16(dst, address) {
+    local ea:4 = 0;
+    hcs_addr(ea, address, ppage);
+    dst = *:2 ea;
+}
+macro hcs_store16(address, value) {
+    local ea:4 = 0;
+    local data:2 = value;
+    hcs_addr(ea, address, ppage);
+    *:2 ea = data;
+}
+macro hcs_nz(result) {
+    N = (result s< 0);
+    Z = (result == 0);
+}
+macro hcs_logic(result) {
+    hcs_nz(result);
+    V = 0;
+}
+macro hcs_add8(dst, rhs) {
+    local left:1 = dst;
+    local right:1 = rhs;
+    local sum:1 = left + right;
+    H = (((left & 0xf) + (right & 0xf)) > 0xf);
+    hcs_nz(sum);
+    V = scarry(left, right);
+    C = carry(left, right);
+    dst = sum;
+}
+macro hcs_sub_flags(left, right, result) {
+    hcs_nz(result);
+    V = sborrow(left, right);
+    C = left < right;
+}
+macro hcs_push8(value) {
+    sp = sp - 1;
+    hcs_store8(sp, value);
+}
+macro hcs_push16(value) {
+    sp = sp - 2;
+    hcs_store16(sp, value);
+}
+macro hcs_pop8(dst) {
+    hcs_load8(dst, sp);
+    sp = sp + 1;
+}
+macro hcs_pop16(dst) {
+    hcs_load16(dst, sp);
+    sp = sp + 2;
+}
+
+# Indexed addressing. For forms that allow PC, the base is the next instruction.
+hcs_base5: ix5_reg is ix5_reg & ix5_reg!=3 { export ix5_reg; }
+hcs_base5: "pc" is ix5_reg=3 { local next:2 = inst_next; export next; }
+hcs_base: ix_reg is ix_reg & ix_reg!=3 { export ix_reg; }
+hcs_base: "pc" is ix_reg=3 { local next:2 = inst_next; export next; }
+
+hcs_idx: ix5_off","hcs_base5 is ix5_kind=0 & ix5_off & hcs_base5 {
+    local ea:2 = hcs_base5 + ix5_off;
+    export ea;
+}
+hcs_idx: ix_auto",+"ix5_reg is ix5_kind=1 & ix5_reg!=3 & ix5_reg & ix_post=0 & ix_decrement=0 & ix_auto {
+    ix5_reg = ix5_reg + ix_auto;
+    export ix5_reg;
+}
+hcs_idx: ix_auto",-"ix5_reg is ix5_kind=1 & ix5_reg!=3 & ix5_reg & ix_post=0 & ix_decrement=1 & ix_auto {
+    ix5_reg = ix5_reg + ix_auto;
+    export ix5_reg;
+}
+hcs_idx: ix_auto","ix5_reg"+" is ix5_kind=1 & ix5_reg!=3 & ix5_reg & ix_post=1 & ix_decrement=0 & ix_auto {
+    local ea:2 = ix5_reg;
+    ix5_reg = ea + ix_auto;
+    export ea;
+}
+hcs_idx: ix_auto","ix5_reg"-" is ix5_kind=1 & ix5_reg!=3 & ix5_reg & ix_post=1 & ix_decrement=1 & ix_auto {
+    local ea:2 = ix5_reg;
+    ix5_reg = ea + ix_auto;
+    export ea;
+}
+hcs_idx: offset","hcs_base is ix_kind=7 & (ix_mode=0 | ix_mode=1) & ix_sign & hcs_base ; byte [
+    offset = (ix_sign << 8) | byte;
+] { local ea:2 = hcs_base + offset; export ea; }
+hcs_idx: rel16","hcs_base is ix_kind=7 & ix_mode=2 & hcs_base ; rel16 {
+    local ea:2 = hcs_base + rel16;
+    export ea;
+}
+hcs_idx: "a,"hcs_base is ix_kind=7 & ix_mode=4 & hcs_base {
+    local ea:2 = hcs_base + zext(a);
+    export ea;
+}
+hcs_idx: "b,"hcs_base is ix_kind=7 & ix_mode=5 & hcs_base {
+    local ea:2 = hcs_base + zext(b);
+    export ea;
+}
+hcs_idx: "d,"hcs_base is ix_kind=7 & ix_mode=6 & hcs_base {
+    local ab:2 = 0;
+    hcs_d(ab);
+    local ea:2 = hcs_base + ab;
+    export ea;
+}
+hcs_indirect: "["rel16","hcs_base"]" is ix_kind=7 & ix_mode=3 & hcs_base ; rel16 {
+    local ea:2 = hcs_base + rel16;
+    export ea;
+}
+hcs_indirect: "[d,"hcs_base"]" is ix_kind=7 & ix_mode=7 & hcs_base {
+    local ab:2 = 0;
+    hcs_d(ab);
+    local ea:2 = hcs_base + ab;
+    export ea;
+}
+hcs_full_idx: hcs_idx is hcs_idx { export hcs_idx; }
+hcs_full_idx: hcs_indirect is hcs_indirect {
+    local ea:2 = 0;
+    hcs_load16(ea, hcs_indirect);
+    export ea;
+}
+
+hcs_rel8: target is rel8 [ target = (inst_start & 0xff0000) | ((inst_next + rel8) & 0xffff); ] { export target; }
+hcs_rel16: target is rel16 [ target = (inst_start & 0xff0000) | ((inst_next + rel16) & 0xffff); ] { export target; }
+hcs_near: target is window=2 & word [ target = (inst_start & 0xff0000) | word; ] { export target; }
+hcs_near: word is word { export word; }
+hcs_far: word","page is window=2 & word ; page [ target = (page << 16) | word; ] {
+    ppage = page;
+    export target;
+}
+hcs_far: word","page is word ; page { ppage = page; export word; }
+
+:nop is op=0xa7 { }
+
+
+# Source/destination modes share the same bits across the load and ALU opcodes.
+hcs_dst: byte is addr_mode=1 ; byte { export byte; }
+hcs_dst: hcs_full_idx is addr_mode=2 ; hcs_full_idx { export hcs_full_idx; }
+hcs_dst: word is addr_mode=3 ; word { export word; }
+hcs_value8: "#"byte is addr_mode=0 ; byte { local value:1 = byte; export value; }
+hcs_value8: hcs_dst is hcs_dst { local value:1 = 0; hcs_load8(value, hcs_dst); export value; }
+hcs_value16: "#"word is addr_mode=0 ; word { local value:2 = word; export value; }
+hcs_value16: hcs_dst is hcs_dst { local value:2 = 0; hcs_load16(value, hcs_dst); export value; }
+
+# Loads and stores on the architectural registers.
+:ldaa hcs_value8 is op_class=2 & op_func=6 & hcs_value8 { a = hcs_value8; hcs_logic(a); }
+:ldab hcs_value8 is op_class=3 & op_func=6 & hcs_value8 { b = hcs_value8; hcs_logic(b); }
+:ldd hcs_value16 is op_class=3 & op_func=0xc & hcs_value16 { hcs_write_d(hcs_value16); hcs_logic(hcs_value16); }
+:ldy hcs_value16 is op_class=3 & op_func=0xd & hcs_value16 { y = hcs_value16; hcs_logic(y); }
+:ldx hcs_value16 is op_class=3 & op_func=0xe & hcs_value16 { x = hcs_value16; hcs_logic(x); }
+:lds hcs_value16 is op_class=3 & op_func=0xf & hcs_value16 { sp = hcs_value16; hcs_logic(sp); }
+:staa hcs_dst is op_class=1 & op_func=0xa & hcs_dst { hcs_store8(hcs_dst, a); hcs_logic(a); }
+:stab hcs_dst is op_class=1 & op_func=0xb & hcs_dst { hcs_store8(hcs_dst, b); hcs_logic(b); }
+:std hcs_dst is op_class=1 & op_func=0xc & hcs_dst { local value:2 = 0; hcs_d(value); hcs_store16(hcs_dst, value); hcs_logic(value); }
+:sty hcs_dst is op_class=1 & op_func=0xd & hcs_dst { hcs_store16(hcs_dst, y); hcs_logic(y); }
+:stx hcs_dst is op_class=1 & op_func=0xe & hcs_dst { hcs_store16(hcs_dst, x); hcs_logic(x); }
+:sts hcs_dst is op_class=1 & op_func=0xf & hcs_dst { hcs_store16(hcs_dst, sp); hcs_logic(sp); }
+
+# Arithmetic and compare operations.
+:adda hcs_value8 is op_class=2 & op_func=0xb & hcs_value8 { hcs_add8(a, hcs_value8); }
+:suba hcs_value8 is op_class=2 & op_func=0x0 & hcs_value8 { local value:1 = a - hcs_value8; hcs_sub_flags(a, hcs_value8, value); a = value; }
+:cmpa hcs_value8 is op_class=2 & op_func=0x1 & hcs_value8 { local value:1 = a - hcs_value8; hcs_sub_flags(a, hcs_value8, value); }
+:anda hcs_value8 is op_class=2 & op_func=0x4 & hcs_value8 { a = a & hcs_value8; hcs_logic(a); }
+:eora hcs_value8 is op_class=2 & op_func=0x8 & hcs_value8 { a = a ^ hcs_value8; hcs_logic(a); }
+:oraa hcs_value8 is op_class=2 & op_func=0xa & hcs_value8 { a = a | hcs_value8; hcs_logic(a); }
+:addb hcs_value8 is op_class=3 & op_func=0xb & hcs_value8 { hcs_add8(b, hcs_value8); }
+:subb hcs_value8 is op_class=3 & op_func=0x0 & hcs_value8 { local value:1 = b - hcs_value8; hcs_sub_flags(b, hcs_value8, value); b = value; }
+:cmpb hcs_value8 is op_class=3 & op_func=0x1 & hcs_value8 { local value:1 = b - hcs_value8; hcs_sub_flags(b, hcs_value8, value); }
+:andb hcs_value8 is op_class=3 & op_func=0x4 & hcs_value8 { b = b & hcs_value8; hcs_logic(b); }
+:eorb hcs_value8 is op_class=3 & op_func=0x8 & hcs_value8 { b = b ^ hcs_value8; hcs_logic(b); }
+:orab hcs_value8 is op_class=3 & op_func=0xa & hcs_value8 { b = b | hcs_value8; hcs_logic(b); }
+:addd hcs_value16 is op_class=3 & op_func=0x3 & hcs_value16 {
+    local left:2 = 0;
+    hcs_d(left);
+    local value:2 = left + hcs_value16;
+    hcs_nz(value);
+    V = scarry(left, hcs_value16);
+    C = carry(left, hcs_value16);
+    hcs_write_d(value);
+}
+:subd hcs_value16 is op_class=2 & op_func=0x3 & hcs_value16 {
+    local left:2 = 0;
+    hcs_d(left);
+    local value:2 = left - hcs_value16;
+    hcs_sub_flags(left, hcs_value16, value);
+    hcs_write_d(value);
+}
+:cpd hcs_value16 is op_class=2 & op_func=0xc & hcs_value16 {
+    local left:2 = 0;
+    hcs_d(left);
+    local value:2 = left - hcs_value16;
+    hcs_sub_flags(left, hcs_value16, value);
+}
+
+# Transfer, stack and control-flow instructions.
+:leax hcs_idx is op=0x1a ; hcs_idx {
+    x = hcs_idx;
+}
+:leay hcs_idx is op=0x19 ; hcs_idx {
+    y = hcs_idx;
+}
+:leas hcs_idx is op=0x1b ; hcs_idx {
+    sp = hcs_idx;
+}
+:inx  is op=0x8 {
+    x = x + 1;
+    Z = (x == 0);
+}
+:dex  is op=0x9 {
+    x = x - 1;
+    Z = (x == 0);
+}
+:iny  is op=0x2 {
+    y = y + 1;
+    Z = (y == 0);
+}
+:dey  is op=0x3 {
+    y = y - 1;
+    Z = (y == 0);
+}
+:clra  is op=0x87 {
+    a = 0;
+    hcs_logic(0:1);
+    C = 0;
+}
+:clrb  is op=0xc7 {
+    b = 0;
+    hcs_logic(0:1);
+    C = 0;
+}
+:inca  is op=0x42 {
+    V = (a == 127);
+    a = a + 1;
+    hcs_nz(a);
+}
+:deca  is op=0x43 {
+    V = (a == 128);
+    a = a - 1;
+    hcs_nz(a);
+}
+:incb  is op=0x52 {
+    V = (b == 127);
+    b = b + 1;
+    hcs_nz(b);
+}
+:decb  is op=0x53 {
+    V = (b == 128);
+    b = b - 1;
+    hcs_nz(b);
+}
+:aba  is op=0x18 ; p2=0x6 {
+    hcs_add8(a, b);
+}
+:tab  is op=0x18 ; p2=0xe {
+    b = a; hcs_logic(b);
+}
+:tba  is op=0x18 ; p2=0xf {
+    a = b; hcs_logic(a);
+}
+:sba  is op=0x18 ; p2=0x16 {
+    local value:1 = a - b; hcs_sub_flags(a, b, value); a = value;
+}
+:psha  is op=0x36 {
+    hcs_push8(a);
+}
+:pula  is op=0x32 {
+    hcs_pop8(a);
+}
+:pshb  is op=0x37 {
+    hcs_push8(b);
+}
+:pulb  is op=0x33 {
+    hcs_pop8(b);
+}
+:pshc  is op=0x39 {
+    hcs_push8(ccr);
+}
+:pulc  is op=0x38 {
+    hcs_pop8(ccr);
+}
+:pshx  is op=0x34 {
+    hcs_push16(x);
+}
+:pulx  is op=0x30 {
+    hcs_pop16(x);
+}
+:pshy  is op=0x35 {
+    hcs_push16(y);
+}
+:puly  is op=0x31 {
+    hcs_pop16(y);
+}
+
+:pshd is op=0x3b { local value:2 = 0; hcs_d(value); hcs_push16(value); }
+:puld is op=0x3a { local value:2 = 0; hcs_pop16(value); hcs_write_d(value); }
+:jsr hcs_near is op=0x16 ; hcs_near { hcs_push16(inst_next); call hcs_near; }
+:jsr byte is op=0x17 ; byte { hcs_push16(inst_next); call byte; }
+:jsr hcs_full_idx is op=0x15 ; hcs_full_idx {
+    local dest:4 = 0;
+    hcs_addr(dest, hcs_full_idx, ppage);
+    hcs_push16(inst_next);
+    call [dest];
+}
+:bsr hcs_rel8 is op=0x07 ; hcs_rel8 { hcs_push16(inst_next); call hcs_rel8; }
+:jmp hcs_near is op=0x06 ; hcs_near { goto hcs_near; }
+:jmp hcs_full_idx is op=0x05 ; hcs_full_idx {
+    local dest:4 = 0;
+    hcs_addr(dest, hcs_full_idx, ppage);
+    goto [dest];
+}
+:call hcs_far is op=0x4a ; hcs_far {
+    hcs_push16(inst_next);
+    hcs_push8(ppage);
+    build hcs_far;
+    call hcs_far;
+}
+:call hcs_idx, page is op=0x4b ; hcs_idx ; page {
+    local dest:4 = 0;
+    hcs_addr(dest, hcs_idx, page);
+    hcs_push16(inst_next);
+    hcs_push8(ppage);
+    ppage = page;
+    call [dest];
+}
+:call hcs_indirect is op=0x4b ; hcs_indirect {
+    local address:2 = 0;
+    local bank:1 = 0;
+    hcs_load16(address, hcs_indirect);
+    hcs_load8(bank, hcs_indirect + 2);
+    local dest:4 = 0;
+    hcs_addr(dest, address, bank);
+    hcs_push16(inst_next);
+    hcs_push8(ppage);
+    ppage = bank;
+    call [dest];
+}
+:rts is op=0x3d { hcs_pop16(pc); return [pc]; }
+:rtc is op=0x0a { hcs_pop8(ppage); hcs_pop16(pc); return [pc]; }
+:rti is op=0x0b {
+    hcs_pop8(ccr);
+    hcs_pop8(b);
+    hcs_pop8(a);
+    hcs_pop16(x);
+    hcs_pop16(y);
+    hcs_pop16(pc);
+    return [pc];
+}
+
+:bra hcs_rel8 is op=0x20 ; hcs_rel8 {
+    goto hcs_rel8;
+}
+:lbra hcs_rel16 is op=0x18 ; p2=0x20 ; hcs_rel16 {
+    goto hcs_rel16;
+}
+:brn hcs_rel8 is op=0x21 ; hcs_rel8 {
+    
+}
+:lbrn hcs_rel16 is op=0x18 ; p2=0x21 ; hcs_rel16 {
+    
+}
+:bhi hcs_rel8 is op=0x22 ; hcs_rel8 {
+    if ((C | Z) == 0) goto hcs_rel8;
+}
+:lbhi hcs_rel16 is op=0x18 ; p2=0x22 ; hcs_rel16 {
+    if ((C | Z) == 0) goto hcs_rel16;
+}
+:bls hcs_rel8 is op=0x23 ; hcs_rel8 {
+    if ((C | Z) != 0) goto hcs_rel8;
+}
+:lbls hcs_rel16 is op=0x18 ; p2=0x23 ; hcs_rel16 {
+    if ((C | Z) != 0) goto hcs_rel16;
+}
+:bcc hcs_rel8 is op=0x24 ; hcs_rel8 {
+    if (C == 0) goto hcs_rel8;
+}
+:lbcc hcs_rel16 is op=0x18 ; p2=0x24 ; hcs_rel16 {
+    if (C == 0) goto hcs_rel16;
+}
+:bcs hcs_rel8 is op=0x25 ; hcs_rel8 {
+    if (C != 0) goto hcs_rel8;
+}
+:lbcs hcs_rel16 is op=0x18 ; p2=0x25 ; hcs_rel16 {
+    if (C != 0) goto hcs_rel16;
+}
+:bne hcs_rel8 is op=0x26 ; hcs_rel8 {
+    if (Z == 0) goto hcs_rel8;
+}
+:lbne hcs_rel16 is op=0x18 ; p2=0x26 ; hcs_rel16 {
+    if (Z == 0) goto hcs_rel16;
+}
+:beq hcs_rel8 is op=0x27 ; hcs_rel8 {
+    if (Z != 0) goto hcs_rel8;
+}
+:lbeq hcs_rel16 is op=0x18 ; p2=0x27 ; hcs_rel16 {
+    if (Z != 0) goto hcs_rel16;
+}
+:bvc hcs_rel8 is op=0x28 ; hcs_rel8 {
+    if (V == 0) goto hcs_rel8;
+}
+:lbvc hcs_rel16 is op=0x18 ; p2=0x28 ; hcs_rel16 {
+    if (V == 0) goto hcs_rel16;
+}
+:bvs hcs_rel8 is op=0x29 ; hcs_rel8 {
+    if (V != 0) goto hcs_rel8;
+}
+:lbvs hcs_rel16 is op=0x18 ; p2=0x29 ; hcs_rel16 {
+    if (V != 0) goto hcs_rel16;
+}
+:bpl hcs_rel8 is op=0x2a ; hcs_rel8 {
+    if (N == 0) goto hcs_rel8;
+}
+:lbpl hcs_rel16 is op=0x18 ; p2=0x2a ; hcs_rel16 {
+    if (N == 0) goto hcs_rel16;
+}
+:bmi hcs_rel8 is op=0x2b ; hcs_rel8 {
+    if (N != 0) goto hcs_rel8;
+}
+:lbmi hcs_rel16 is op=0x18 ; p2=0x2b ; hcs_rel16 {
+    if (N != 0) goto hcs_rel16;
+}
+:bge hcs_rel8 is op=0x2c ; hcs_rel8 {
+    if ((N ^ V) == 0) goto hcs_rel8;
+}
+:lbge hcs_rel16 is op=0x18 ; p2=0x2c ; hcs_rel16 {
+    if ((N ^ V) == 0) goto hcs_rel16;
+}
+:blt hcs_rel8 is op=0x2d ; hcs_rel8 {
+    if ((N ^ V) != 0) goto hcs_rel8;
+}
+:lblt hcs_rel16 is op=0x18 ; p2=0x2d ; hcs_rel16 {
+    if ((N ^ V) != 0) goto hcs_rel16;
+}
+:bgt hcs_rel8 is op=0x2e ; hcs_rel8 {
+    if (((N ^ V) | Z) == 0) goto hcs_rel8;
+}
+:lbgt hcs_rel16 is op=0x18 ; p2=0x2e ; hcs_rel16 {
+    if (((N ^ V) | Z) == 0) goto hcs_rel16;
+}
+:ble hcs_rel8 is op=0x2f ; hcs_rel8 {
+    if (((N ^ V) | Z) != 0) goto hcs_rel8;
+}
+:lble hcs_rel16 is op=0x18 ; p2=0x2f ; hcs_rel16 {
+    if (((N ^ V) | Z) != 0) goto hcs_rel16;
+}
+
+# 16x16 and 32/16 arithmetic, including the page-two signed forms.
+:mul is op=0x12 {
+    local result:2 = zext(a) * zext(b);
+    hcs_write_d(result);
+    C = result[7,1];
+}
+:emul is op=0x13 {
+    local ab:2 = 0;
+    hcs_d(ab);
+    local p:4 = zext(ab) * zext(y);
+    y = (p >> 16):2;
+    hcs_write_d(p:2);
+    hcs_nz(p);
+    C = p[15,1];
+}
+:emuls is op=0x18 ; p2=0x13 {
+    local ab:2 = 0;
+    hcs_d(ab);
+    local p:4 = sext(ab) * sext(y);
+    y = (p >> 16):2;
+    hcs_write_d(p:2);
+    hcs_nz(p);
+    C = p[15,1];
+}
+:idiv is op=0x18 ; p2=0x10 {
+    C = (x == 0);
+    if (x != 0) goto <divide>;
+    x = 0xffff;
+    V = 0;
+    Z = 0;
+    goto <done>;
+    <divide>
+    local ab:2 = 0;
+    hcs_d(ab);
+    local q:2 = ab / x;
+    local r:2 = ab % x;
+    x = q;
+    hcs_write_d(r);
+    Z = (q == 0);
+    V = 0;
+    <done>
+}
+:idivs is op=0x18 ; p2=0x15 {
+    C = (x == 0);
+    if (x == 0) goto <done>;
+    local ab:2 = 0;
+    hcs_d(ab);
+    local dividend:4 = sext(ab);
+    local divisor:4 = sext(x);
+    local q:4 = dividend s/ divisor;
+    local r:4 = dividend s% divisor;
+    x = q:2;
+    hcs_write_d(r:2);
+    hcs_nz(x);
+    V = (q s< -32768) || (q s> 32767);
+    <done>
+}
+:ediv is op=0x11 {
+    C = (x == 0);
+    if (x == 0) goto <done>;
+    local ab:2 = 0;
+    hcs_d(ab);
+    local dividend:4 = (zext(y) << 16) | zext(ab);
+    local divisor:4 = zext(x);
+    local q:4 = dividend / divisor;
+    local r:4 = dividend % divisor;
+    y = q:2;
+    hcs_write_d(r:2);
+    hcs_nz(y);
+    V = (q > 0xffff);
+    <done>
+}
+:edivs is op=0x18 ; p2=0x14 {
+    C = (x == 0);
+    if (x == 0) goto <done>;
+    local ab:2 = 0;
+    hcs_d(ab);
+    local dividend:4 = (zext(y) << 16) | zext(ab);
+    local divisor:4 = sext(x);
+    local q:4 = dividend s/ divisor;
+    local r:4 = dividend s% divisor;
+    y = q:2;
+    hcs_write_d(r:2);
+    hcs_nz(y);
+    V = (q s< -32768) || (q s> 32767);
+    <done>
+}
+
+# B is an unsigned 8-bit fraction. The table delta is signed at the table
+# entry width, and the carry reports the first discarded fractional bit.
+:tbl hcs_idx is op=0x18 ; p2=0x3d ; hcs_idx {
+    local low:1 = 0;
+    local high:1 = 0;
+    hcs_load8(low, hcs_idx);
+    hcs_load8(high, hcs_idx + 1);
+    local delta:1 = high - low;
+    local fraction:2 = zext(b);
+    local scaled:2 = sext(delta) * fraction;
+    C = scaled[7,1];
+    a = low + (scaled >> 8):1;
+    hcs_nz(a);
+}
+:etbl hcs_idx is op=0x18 ; p2=0x3f ; hcs_idx {
+    local low:2 = 0;
+    local high:2 = 0;
+    hcs_load16(low, hcs_idx);
+    hcs_load16(high, hcs_idx + 2);
+    local delta:2 = high - low;
+    local fraction:4 = zext(b);
+    local scaled:4 = sext(delta) * fraction;
+    local value:2 = low + (scaled >> 8):2;
+    C = scaled[7,1];
+    hcs_write_d(value);
+    hcs_nz(value);
+}

@@ -3,7 +3,7 @@
 use crate::Analysis;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use zeus_arch::decode::Decoder;
+use zeus_arch::decode::{Decoder, Flow};
 use zeus_core::arch::{Architecture, Endian};
 use zeus_firmware::automotive::{
     A2lDatabase, BusCapture, BusDatabase, DiagDatabase, FrameReReport,
@@ -233,13 +233,166 @@ fn parse_paren_disp_reg(ops: &str) -> Option<(&str, i64)> {
     Some((reg, disp))
 }
 
-/// Recover Small Data Area (SDA) base registers (`a0/a1/a8/a9` on TriCore, `r2/r13` on PPC/VLE,
-/// `r4/r5/r30` on RH850) and resolve base-relative memory accesses into concrete virtual addresses.
+fn rh850_memory_operand(ops: &str) -> Option<(&str, i64)> {
+    let (before, rest) = ops.split_once('[')?;
+    let (register, _) = rest.split_once(']')?;
+    let displacement = before.rsplit(',').next()?.trim();
+    let offset = if displacement.is_empty() {
+        0
+    } else {
+        parse_imm(displacement)?
+    };
+    Some((register.trim(), offset))
+}
+
+/// Resolve constant data-page setup and direct paged operands in straight-line code.
+fn recover_paged_xrefs(analysis: &Analysis) -> SdaReport {
+    let mut report = SdaReport::default();
+    let entries: BTreeSet<_> = analysis
+        .instructions
+        .iter()
+        .filter(|insn| insn.flow != Flow::Linear)
+        .filter_map(|insn| insn.target)
+        .chain(analysis.functions.iter().map(|function| function.start))
+        .collect();
+    let mut pages = [None; 4];
+    let mut prefix = None;
+    let mut ppage = None;
+    let mut accumulator = None;
+    let mut next = None;
+    for insn in &analysis.instructions {
+        if next != Some(insn.address) || entries.contains(&insn.address) {
+            pages = [None; 4];
+            prefix = None;
+            ppage = None;
+            accumulator = None;
+        }
+        next = (insn.flow == Flow::Linear && insn.mnemonic != ".byte")
+            .then_some(insn.address + u64::from(insn.size));
+        let mnemonic = insn.mnemonic.as_str();
+        let operands = insn.operands.trim();
+        let mut record_base = |register: &str, value| {
+            report.bases.push(SdaBase {
+                register: register.to_owned(),
+                base_address: value,
+                set_at: insn.address,
+            });
+        };
+        let resolved = if analysis.layout.architecture == Architecture::Hcs12 {
+            let absolute = parse_imm(operands);
+            let write = mnemonic.starts_with("st");
+            if write && absolute == Some(0x30) {
+                ppage = accumulator
+                    .filter(|&(load, _)| {
+                        matches!((load, mnemonic), ("ldaa", "staa") | ("ldab", "stab"))
+                    })
+                    .map(|(_, value): (&str, u64)| value << 16);
+                if let Some(base) = ppage {
+                    record_base("ppage", base);
+                }
+            } else if write && matches!(absolute, None | Some(0x2f)) {
+                ppage = None;
+            }
+            accumulator = match mnemonic {
+                "ldaa" | "ldab" if operands.starts_with('#') => {
+                    parse_imm(operands).map(|value| (mnemonic, (value as u64) & 0xff))
+                }
+                _ => None,
+            };
+            if (write || mnemonic.starts_with("ld")) && !operands.starts_with('#') {
+                ppage
+                    .zip(absolute.filter(|offset| (0x8000..0xc000).contains(offset)))
+                    .map(|(base, offset)| ("ppage", base, offset, write))
+            } else {
+                None
+            }
+        } else {
+            let Some((left, right)) = operands.split_once(',').map(|(a, b)| (a.trim(), b.trim()))
+            else {
+                prefix = prefix.and_then(|(name, base, mask, remaining)| {
+                    (remaining > 1).then(|| (name, base, mask, remaining - 1))
+                });
+                continue;
+            };
+            if matches!(mnemonic, "extp" | "exts") {
+                // Register-driven prefixes override DPPs too, even when their base is unknown.
+                let (shift, mask) = if mnemonic == "extp" {
+                    (14, 0x3fff)
+                } else {
+                    (16, 0xffff)
+                };
+                let base = left
+                    .starts_with('#')
+                    .then(|| parse_imm(left))
+                    .flatten()
+                    .map(|value| (value as u64) << shift);
+                if let Some(value) = base {
+                    record_base(mnemonic, value);
+                }
+                prefix = Some((
+                    mnemonic,
+                    base,
+                    mask,
+                    parse_imm(right).unwrap_or(4).clamp(1, 4),
+                ));
+                continue;
+            }
+            let active_prefix = prefix;
+            prefix = prefix.and_then(|(name, base, mask, remaining)| {
+                (remaining > 1).then(|| (name, base, mask, remaining - 1))
+            });
+            const DPP: [&str; 4] = ["dpp0", "dpp1", "dpp2", "dpp3"];
+            if let Some(index) = DPP.iter().position(|&reg| reg == left) {
+                pages[index] = if mnemonic == "mov" && right.starts_with('#') {
+                    parse_imm(right).map(|value| ((value as u64) & 0x3ff) << 14)
+                } else {
+                    None
+                };
+                if let Some(base) = pages[index] {
+                    record_base(DPP[index], base);
+                }
+            }
+            // Word MOV with an absolute data operand. Indirect operands require GPR dataflow.
+            if mnemonic != "mov" || right.starts_with('#') {
+                continue;
+            }
+            let candidate = parse_imm(left)
+                .map(|offset| (offset, true))
+                .or_else(|| parse_imm(right).map(|offset| (offset, false)));
+            candidate.and_then(|(offset, write)| {
+                let offset = offset & 0xffff;
+                if let Some((name, base, mask, _)) = active_prefix {
+                    base.map(|base| (name, base, offset & mask, write))
+                } else {
+                    let index = (offset >> 14) as usize;
+                    pages[index].map(|base| (DPP[index], base, offset & 0x3fff, write))
+                }
+            })
+        };
+        if let Some((name, base, offset, write)) = resolved {
+            let target = base + offset as u64;
+            report.xrefs.push(SdaXref {
+                insn_address: insn.address,
+                base_register: name.to_owned(),
+                offset,
+                target_va: target,
+                normalized_va: normalize_ecu_va(analysis, target),
+                access_kind: if write { "write" } else { "read" }.to_owned(),
+            });
+        }
+    }
+    report
+}
+
+/// Recover small data area register setup and resolve base-relative memory operands.
 pub fn recover_sda_and_xrefs(analysis: &Analysis) -> SdaReport {
     let mut bases: Vec<SdaBase> = Vec::new();
     let mut active_bases: BTreeMap<String, u64> = BTreeMap::new();
     let mut xrefs: Vec<SdaXref> = Vec::new();
     let arch = analysis.layout.architecture;
+    if matches!(arch, Architecture::Hcs12 | Architecture::C166) {
+        return recover_paged_xrefs(analysis);
+    }
 
     let mut pending_hi: BTreeMap<String, (u64, usize)> = BTreeMap::new();
 
@@ -330,7 +483,22 @@ pub fn recover_sda_and_xrefs(analysis: &Analysis) -> SdaReport {
                 }
             }
             Architecture::Rh850 => {
-                if mnem == "movhi" {
+                if mnem == "mov"
+                    && insn.size == 6
+                    && let Some((imm, reg)) = ops.split_once(',')
+                    && matches!(reg.trim(), "r4" | "r5" | "r30")
+                    && let Some(value) = parse_imm(imm)
+                {
+                    let reg = reg.trim();
+                    let full = value as u32 as u64;
+                    pending_hi.remove(reg);
+                    active_bases.insert(reg.to_owned(), full);
+                    bases.push(SdaBase {
+                        register: reg.to_owned(),
+                        base_address: full,
+                        set_at: insn.address,
+                    });
+                } else if mnem == "movhi" {
                     let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
                     if parts.len() == 3
                         && matches!(parts[2], "r4" | "r5" | "r30")
@@ -382,28 +550,14 @@ pub fn recover_sda_and_xrefs(analysis: &Analysis) -> SdaReport {
         }
 
         let resolved = match arch {
-            Architecture::TriCore => parse_bracket_base_off(ops).and_then(|(reg, off)| {
-                let scale = if !ops.contains(']') || (ops.contains("]+") && mnem.ends_with(".w")) {
-                    4
-                } else {
-                    1
-                };
-                // Note: 16-bit ld.w d15,[aN]+off4 scales by 4, while 32-bit BOL uses exact byte offset.
-                let byte_off = if insn.size == 2 && ops.contains("]+") && mnem.ends_with(".w") {
-                    off * scale
-                } else {
-                    off
-                };
-                active_bases
-                    .get(reg)
-                    .map(|&b| (reg.to_owned(), byte_off, b))
-            }),
+            Architecture::TriCore => parse_bracket_base_off(ops)
+                .and_then(|(reg, off)| active_bases.get(reg).map(|&b| (reg.to_owned(), off, b))),
             Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::PowerPcVle => {
                 parse_paren_disp_reg(ops).and_then(|(reg, disp)| {
                     active_bases.get(reg).map(|&b| (reg.to_owned(), disp, b))
                 })
             }
-            Architecture::Rh850 => parse_bracket_base_off(ops).and_then(|(reg, disp)| {
+            Architecture::Rh850 => rh850_memory_operand(ops).and_then(|(reg, disp)| {
                 let mapped = if reg == "ep" { "r30" } else { reg };
                 active_bases
                     .get(mapped)
@@ -693,12 +847,11 @@ fn is_valid_code_ptr(analysis: &Analysis, raw_ptr: u64) -> Option<u64> {
     if !sec.executable {
         return None;
     }
-    let min_align = match analysis.layout.architecture {
-        Architecture::TriCore
-        | Architecture::PowerPcVle
-        | Architecture::Rh850
-        | Architecture::Thumb => 2,
-        _ => 4,
+    let (min_align, max_encoding) = match analysis.layout.architecture {
+        Architecture::TriCore | Architecture::PowerPcVle | Architecture::Thumb => (2, 4),
+        Architecture::Hcs12 | Architecture::Rx => (1, 8),
+        Architecture::C166 | Architecture::Rh850 => (2, 6),
+        _ => (4, 4),
     };
     if !cand.is_multiple_of(min_align) {
         return None;
@@ -707,8 +860,8 @@ fn is_valid_code_ptr(analysis: &Analysis, raw_ptr: u64) -> Option<u64> {
     if analysis.function(canon).is_some() || analysis.function(cand).is_some() {
         return Some(canon);
     }
-    let bytes = analysis.bytes_at(cand, 4);
-    if bytes.len() < 2 || bytes.iter().all(|&b| b == 0x00 || b == 0xFF) {
+    let bytes = analysis.bytes_at(cand, max_encoding);
+    if bytes.len() < min_align as usize || bytes.iter().all(|&b| b == 0x00 || b == 0xFF) {
         return None;
     }
     let mut dec = Decoder::new(analysis.layout.architecture, analysis.layout.endian).ok()?;

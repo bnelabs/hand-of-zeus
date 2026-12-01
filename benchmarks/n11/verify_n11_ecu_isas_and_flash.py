@@ -207,7 +207,7 @@ def main() -> int:
 
         # 3. Renesas RH850 in Intel HEX (.hex): prepare, movhi/movea gp, mov, shl, st.w, ld.w, add, dispose
         rh_words = [
-            0x07C0, 0x00C4,
+            0x0784, 0x0861,  # Ghidra: prepare {r20,r29,lp},2
             0x2640, 0x0001,
             0x2624, 0x1000,
             0x520F,
@@ -216,7 +216,7 @@ def main() -> int:
             0x3724, 0x0009,
             0x324C,
             0x5006,
-            0x07DF, 0x00C5,
+            0x0644, 0x087F,  # Ghidra: dispose 2,{r20,r29,lp},[lp]
         ]
         rh_bytes = b"".join(struct.pack("<H", h) for h in rh_words)
         hex_path = tmp_dir / "rh850_denso.hex"

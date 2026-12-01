@@ -680,12 +680,14 @@ pub fn return_reg(arch: Architecture) -> VarNode {
         }
         Architecture::Wdc65816 => VarNode::reg("c", 2),
         Architecture::M68k => VarNode::reg("d0", 4),
-        Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => {
-            VarNode::reg("r3", w)
-        }
+        Architecture::PowerPc32
+        | Architecture::PowerPc64
+        | Architecture::PowerPcVle
+        | Architecture::CellSpu => VarNode::reg("r3", w),
         Architecture::SuperH => VarNode::reg("r0", 4),
         Architecture::Xtensa => VarNode::reg("a2", 4),
         Architecture::TriCore => VarNode::reg("d2", 4),
+        Architecture::Rh850 => VarNode::reg("r10", 4),
         Architecture::Sparc32 | Architecture::Sparc64 => VarNode::reg("o0", w),
         Architecture::S390x => VarNode::reg("r2", 8),
         Architecture::Hexagon => VarNode::reg("r0", 4),
@@ -703,12 +705,14 @@ fn sp_reg(arch: Architecture) -> VarNode {
         Architecture::Mips32 | Architecture::Mips64 => VarNode::reg("$sp", w),
         Architecture::Mos6502 | Architecture::Wdc65816 => VarNode::reg("s", w),
         Architecture::M68k => VarNode::reg("a7", 4),
-        Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => {
-            VarNode::reg("r1", w)
-        }
+        Architecture::PowerPc32
+        | Architecture::PowerPc64
+        | Architecture::PowerPcVle
+        | Architecture::CellSpu => VarNode::reg("r1", w),
         Architecture::SuperH | Architecture::S390x => VarNode::reg("r15", w),
         Architecture::Xtensa => VarNode::reg("a1", 4),
         Architecture::TriCore => VarNode::reg("a10", 4),
+        Architecture::Rh850 => VarNode::reg("r3", 4),
         Architecture::Sparc32 | Architecture::Sparc64 => VarNode::reg("o6", w),
         Architecture::Hexagon => VarNode::reg("r29", 4),
         Architecture::Ebpf => VarNode::reg("r10", 8),

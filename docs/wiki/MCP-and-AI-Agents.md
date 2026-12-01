@@ -33,8 +33,9 @@ Add Hand of Zeus to Claude Desktop, Cursor, Antigravity, or any MCP-compatible c
 | **Apple `dyld_shared_cache`** | `zeus-headless --mcp "/System/.../dyld_shared_cache_arm64e"` | Opens 4,000+ image cache in milliseconds; mount frameworks on demand |
 | **Firmware / Raw image** | `zeus-headless --mcp --firmware "/path/to/fw.bin"` | Scans regions, entropy, DTB/UEFI/SquashFS/JFFS2 recursively |
 | **Force binary on `.json`** | `zeus-headless --mcp --file "/path/to/raw.json"` | Prevents treating JSON input as a `.zeus.json` project |
-| **One-shot CLI tool call** | `zeus-headless tool <tool_name> --args '<json>' "<input>"` | Invokes any of the 39 MCP tools directly from shell/scripts |
+| **One-shot CLI tool call** | `zeus-headless tool <tool_name> --args '<json>' "<input>"` | Invokes any of the 40 MCP tools directly from shell/scripts |
 | **Compilable-C11 project export** | `zeus export-c "<input>" --out "<dir>" [--verify-compile]` | Exports standalone buildable C11 project + `Makefile` + `manifest.json` |
+| **Automotive ECU & Bus RE** | `zeus ecu <triage\|sda-resolve\|maps\|autosar\|parse-bus\|frame-re\|correlate> ...` | Offline TriCore/PPC-VLE/RH850 ECU triage, DBC/ARXML/ODX/A2L/BLF/MF4/PCAPNG, frame RE & bus-to-firmware correlation |
 
 ---
 
@@ -48,7 +49,7 @@ Add Hand of Zeus to Claude Desktop, Cursor, Antigravity, or any MCP-compatible c
 
 ---
 
-## 3. Complete MCP Tool Catalog (`39` Tools)
+## 3. Complete MCP Tool Catalog (`40` Tools)
 
 All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools`.
 
@@ -101,7 +102,7 @@ All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools
 | `zeus_probe` | No | `action` (`compile_plan`, `compile_template`, `ingest_ring`, `apply_feedback`, `feedback_status`, `live_attach_check`, `stub_query`, `export_runtime_c`), ... | Stealth hooks, ARM64/`x86_64` `@stalk_ttd`, ObjC/Swift/C templates, `ZEUSPRB1` ring ingest & remote `zeus-stub` |
 | `zeus_ttd` | No | `action` (`decode_pt`, `decode_coresight`, `decode_perf_data`, `from_probe_ring`, `stream_ingest`, `stream_open`, `taint_backslice`, `symbolicate`, `hv_run`, `load`, `step`, `reverse_step`, `continue`, `reverse_continue`, `seek`, `watch_history`, `reverse_watchpoint`, `register_history`, `query_state`, `hypervisor_qmp`, `kdnet_probe`), ... | Intel PT / ARM ETMv4 / `perf.data` / LZ4 streaming 2M-step TTD, `taint_backslice`, `register_history`, `.dSYM`/Build-ID symbolication, Hypervisor & KDNet |
 
-### E. Firmware, Banks, SLEIGH, Patching, Scripting, Collab & Proof (`9` Tools)
+### E. Firmware, Automotive ECU, Banks, SLEIGH, Patching, Scripting, Collab & Proof (`11` Tools)
 
 | Tool | Read-Only | Key Parameters | Purpose |
 |---|---:|---|---|
@@ -115,6 +116,7 @@ All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools
 | `zeus_plugin` | No | `action` (`run_wasm`, `run_ipc`, `list_panels`, `registry_list`, `registry_install`, `registry_enable`, `registry_disable`, `registry_verify`, `registry_sign`, `registry_run`), `capabilities`, ... | Capability-gated Wasm (`wasmi`), IPC JSON-RPC (`ida_compat.py`/`binja_compat.py`) & P-256-signed registry plugins |
 | `zeus_verify` | No | `action` (`hypothesize`, `auto_analyze`, `generate_keypair`, `verify_chain`, `list_evidence`, `export_report`), `kind`, ... | Closed-loop hypothesis proving, ECDSA P-256 attestation & SARIF/Markdown reports |
 | `zeus_export_c` | Yes | `out_dir`, `verify_compile`, `binary_name` | Export opened binary or `.zeusdb` project into buildable C11 project (`Makefile`, globals/relocs, `funcs.c`, `main.c`, `manifest.json`) |
+| `zeus_ecu` | Yes | `action` (`triage`, `sda_resolve`, `maps`, `autosar`, `parse_bus`, `frame_re`, `correlate`, `verify_handler`), `capture_path`, `dbc_path`, `arxml_path`, `odx_path`, `a2l_path`, `export_a2l_path`, `location`, `vectors` | Automotive ECU static analysis (SDA, maps+A2L, Dcm/CanIf, BMHD/crypto/HSM), offline bus forensics & frame RE, bus-to-firmware correlation & `0x27` ZIR verification |
 
 ---
 

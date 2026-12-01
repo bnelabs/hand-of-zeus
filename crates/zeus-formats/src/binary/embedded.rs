@@ -47,6 +47,9 @@ pub fn has_native_header(data: &[u8]) -> bool {
                 })
                 .is_some())
     }) || super::console::has_console_header(data)
+        || crate::ecu_flash::looks_like_vbf(data)
+        || crate::ecu_flash::looks_like_sgo(data)
+        || crate::ecu_flash::looks_like_odx_flash(data)
 }
 
 pub fn embedded_extent(data: &[u8], format: Embedded) -> Option<usize> {

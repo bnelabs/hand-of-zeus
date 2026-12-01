@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod ecu_tools;
 mod evidence;
 mod mcp;
 mod report;
@@ -28,6 +29,7 @@ pub const CLI_USAGE: &str = "\
        zeus run SCRIPT [--func NAME] [--file | --project | --firmware] [--] [INPUT]
        zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]
        zeus export-c --out DIR [--verify-compile] [--file | --project] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
+       zeus ecu <triage|parse-bus|frame-re|correlate|maps|autosar|sda-resolve> [--capture PATH] [--baseline PATH] [--dbc PATH] [--arxml PATH] [--odx PATH] [--a2l PATH] [--export-a2l PATH] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
        zeus metadata [--file | --project | --firmware] [--] [INPUT]
        zeus siggen INPUT... --output PACK.zsigpack [--header HEADER.h]
        zeus siggen --match PACK.zsigpack [--apply] [--min-confidence F] [--save-project NEW.zeusdb] [--] INPUT
@@ -247,7 +249,7 @@ pub fn dispatch(command: &str, args: impl Iterator<Item = OsString>) -> Option<E
     match command {
         "--mcp" => Some(run(args)),
         "inspect" | "index" | "compare" | "tools" | "tool" | "run" | "report" | "export-c"
-        | "metadata" | "siggen" | "debug" | "sync" | "plugin" => Some(cli(command, args)),
+        | "ecu" | "metadata" | "siggen" | "debug" | "sync" | "plugin" => Some(cli(command, args)),
         _ => None,
     }
 }
@@ -558,6 +560,7 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
         }
         "siggen" => run_siggen_cli(args),
         "export-c" => run_export_c_cli(args),
+        "ecu" => run_ecu_cli(args),
         "plugin" => run_plugin_cli(args),
         _ => Err(CLI_USAGE.into()),
     }
@@ -601,6 +604,61 @@ fn run_export_c_cli(args: impl Iterator<Item = OsString>) -> Result<CliOutput, S
     serde_json::to_value(report)
         .map(CliOutput::Json)
         .map_err(|e| e.to_string())
+}
+
+fn run_ecu_cli(mut args: impl Iterator<Item = OsString>) -> Result<CliOutput, String> {
+    let sub = args.next().and_then(|s| s.into_string().ok()).ok_or(
+        "Usage: zeus ecu <triage|sda-resolve|maps|autosar|parse-bus|frame-re|correlate> ...",
+    )?;
+    let action = match sub.as_str() {
+        "triage" => "triage",
+        "sda-resolve" | "sda_resolve" => "sda_resolve",
+        "maps" => "maps",
+        "autosar" => "autosar",
+        "parse-bus" | "parse_bus" => "parse_bus",
+        "frame-re" | "frame_re" => "frame_re",
+        "correlate" => "correlate",
+        other => return Err(format!("Unknown zeus ecu subcommand '{other}'.")),
+    };
+    let (cap_opt, rest) = extract_flag_value(args, "--capture")?;
+    let (base_opt, rest) = extract_flag_value(rest.into_iter(), "--baseline")?;
+    let (dbc_opt, rest) = extract_flag_value(rest.into_iter(), "--dbc")?;
+    let (arxml_opt, rest) = extract_flag_value(rest.into_iter(), "--arxml")?;
+    let (odx_opt, rest) = extract_flag_value(rest.into_iter(), "--odx")?;
+    let (a2l_opt, rest) = extract_flag_value(rest.into_iter(), "--a2l")?;
+    let (export_a2l_opt, rest) = extract_flag_value(rest.into_iter(), "--export-a2l")?;
+
+    let ecu_args = ecu_tools::EcuArgs {
+        action: action.to_owned(),
+        offset: None,
+        limit: None,
+        location: None,
+        capture_path: cap_opt,
+        baseline_capture_path: base_opt,
+        dbc_path: dbc_opt,
+        arxml_path: arxml_opt,
+        odx_path: odx_opt,
+        a2l_path: a2l_opt,
+        export_a2l_path: export_a2l_opt,
+        vectors: Vec::new(),
+        max_steps: None,
+    };
+
+    let doc_opt = if matches!(action, "parse_bus" | "frame_re") {
+        let rem: Vec<_> = rest.into_iter().collect();
+        if rem.is_empty() {
+            None
+        } else {
+            let launch = Launch::parse(rem.into_iter())?;
+            Some(session::Session::new(launch).open_document(&mut |_| {})?)
+        }
+    } else {
+        let launch = Launch::parse(rest.into_iter())?;
+        Some(session::Session::new(launch).open_document(&mut |_| {})?)
+    };
+
+    let out = ecu_tools::run_ecu_tool(doc_opt.as_deref(), ecu_args)?;
+    Ok(CliOutput::Json(out))
 }
 
 fn run_plugin_cli(mut args: impl Iterator<Item = OsString>) -> Result<CliOutput, String> {
@@ -976,6 +1034,7 @@ const TOOLS: &[&str] = &[
     "zeus_plugin",
     "zeus_verify",
     "zeus_export_c",
+    "zeus_ecu",
 ];
 
 fn tools_list(can_save: bool) -> Vec<Value> {
@@ -1831,6 +1890,41 @@ fn tools_list(can_save: bool) -> Vec<Value> {
             &["out_dir"],
             false,
         ),
+        tool(
+            "zeus_ecu",
+            "Automotive ECU reverse-engineering & bus-to-firmware correlation engine: recover TriCore/PPC-VLE/RH850 SDA bases & xrefs, scan calibration maps + import/synthesize A2L, recover AUTOSAR Dcm (SID/DID/RID) + CanIf tables + BMHD/crypto/HSM markers, parse DBC/ARXML/ODX/PDX/CDD/ASC/BLF/MF4/PCAPNG (DoIP/SOME-IP), run automated unknown-frame RE (rolling counters, CRC/DataID, E2E vs SecOC, capture diffing), correlate bus traffic to static firmware handlers, and verify 0x27 Seed-Key handlers via ZirEmulator.",
+            json!({
+                "action": {
+                    "type": "string",
+                    "enum": ["triage", "sda_resolve", "maps", "autosar", "parse_bus", "frame_re", "correlate", "verify_handler"]
+                },
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 64},
+                "location": {"type": "string", "description": "Target handler address (0x...) or symbol name for verify_handler."},
+                "capture_path": {"type": "string", "description": "Path to ASC, BLF, MF4, CSV, LOG, TRC, or PCAP/PCAPNG bus capture."},
+                "baseline_capture_path": {"type": "string", "description": "Optional baseline capture for differential capture diffing in frame_re."},
+                "dbc_path": {"type": "string"},
+                "arxml_path": {"type": "string"},
+                "odx_path": {"type": "string", "description": "Path to ODX, PDX, or CDD diagnostic database."},
+                "a2l_path": {"type": "string"},
+                "export_a2l_path": {"type": "string", "description": "Optional output path to synthesize an ASAP2 .a2l file from discovered maps."},
+                "vectors": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "input_regs": {"type": "object", "additionalProperties": true},
+                            "expected_reg": {"type": "string"},
+                            "expected_value": {}
+                        },
+                        "required": ["expected_value"]
+                    }
+                },
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": 500000}
+            }),
+            &["action"],
+            true,
+        ),
     ];
     if can_save {
         tools.push(tool("zeus_save_findings", "Save a new project in the configured findings folder. The project holds this mapping and its draft notes.", json!({}), &[], false));
@@ -2427,6 +2521,102 @@ define token op(8) opc=(0,7);
         assert_eq!(val["compile_ok"], true, "{val}");
         assert!(out_path.join("Makefile").exists());
         assert!(out_path.join("manifest.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n11_ecu_tool_schema_and_verify_handler_roundtrip() {
+        let defs = tools_list(true);
+        assert_eq!(defs.len(), 40); // 39 read/write + zeus_save_findings when can_save=true
+        let ecu_tool = defs
+            .iter()
+            .find(|t| t["name"] == "zeus_ecu")
+            .expect("zeus_ecu tool definition");
+        assert!(
+            ecu_tool["inputSchema"]["properties"]
+                .get("action")
+                .is_some()
+        );
+        assert!(
+            ecu_tool["inputSchema"]["properties"]
+                .get("capture_path")
+                .is_some()
+        );
+
+        // TriCore 0x27 Seed-Key handler: xor d4, #0xA5 (via mov.u d2, #0xA5; xor d2, d4, d2; ret)
+        // mov.u d2, #0xA5: opc=0xBB, c=2, a=0, imm16=0xA5 -> 0x200A_50BB
+        // xor d2, d4, d2: opc=0x0F, op2_8=0x0C, c=2, a=4, b=2 -> 0x20C0_240F
+        // ret: 0x9000
+        let mut rom = Vec::new();
+        rom.extend(0x200A_50BBu32.to_le_bytes());
+        rom.extend(0x20C0_240Fu32.to_le_bytes());
+        rom.extend(0x9000u16.to_le_bytes());
+        let dir = std::env::temp_dir().join(format!(
+            "zeus_agent_ecu_test_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let bin_path = dir.join("tricore_ecu.bin");
+        std::fs::write(&bin_path, &rom).expect("write rom");
+        let doc = Document::open(
+            bin_path,
+            None,
+            Some(zeus_core::arch::RawOptions {
+                architecture: zeus_core::arch::Architecture::TriCore,
+                base: 0x8000_0000,
+                endian: Some(zeus_core::arch::Endian::Little),
+            }),
+            None,
+        )
+        .expect("open TriCore doc");
+
+        let triage = ecu_tools::run_ecu_tool(
+            Some(&doc),
+            ecu_tools::EcuArgs {
+                action: "triage".into(),
+                offset: None,
+                limit: None,
+                location: None,
+                capture_path: None,
+                baseline_capture_path: None,
+                dbc_path: None,
+                arxml_path: None,
+                odx_path: None,
+                a2l_path: None,
+                export_a2l_path: None,
+                vectors: Vec::new(),
+                max_steps: None,
+            },
+        )
+        .expect("ecu triage");
+        assert_eq!(triage["architecture"], "TriCore");
+
+        let verified = ecu_tools::run_ecu_tool(
+            Some(&doc),
+            ecu_tools::EcuArgs {
+                action: "verify_handler".into(),
+                offset: None,
+                limit: None,
+                location: Some("0x80000000".into()),
+                capture_path: None,
+                baseline_capture_path: None,
+                dbc_path: None,
+                arxml_path: None,
+                odx_path: None,
+                a2l_path: None,
+                export_a2l_path: None,
+                vectors: vec![ecu_tools::VerifyVector {
+                    input_regs: [("d4".into(), json!(0x1234))].into_iter().collect(),
+                    expected_reg: Some("d2".into()),
+                    expected_value: json!(0x1234 ^ 0xA5),
+                }],
+                max_steps: None,
+            },
+        )
+        .expect("verify_handler");
+        assert_eq!(verified["all_passed"], true, "{verified}");
+        assert_eq!(verified["results"][0]["unlifted_steps"], 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -396,6 +396,17 @@ impl Session {
                 )?;
                 serde_json::to_value(report).map_err(|e| e.to_string())
             }
+            "zeus_ecu" => {
+                stage("ecu_analysis");
+                let args: crate::ecu_tools::EcuArgs = inputs(arguments)?;
+                if args.action == "verify_handler"
+                    && let Some(loc) = &args.location
+                    && let Ok(addr) = case.resolve(loc)
+                {
+                    case.prepare_function(addr);
+                }
+                crate::ecu_tools::run_ecu_tool(Some(&case.document), args)
+            }
             "zeus_diff" => {
                 stage("diff_binaries");
                 suite_tools::run_diff(&case.document, inputs(arguments)?)

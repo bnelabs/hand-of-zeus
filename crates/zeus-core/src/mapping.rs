@@ -15,6 +15,8 @@ pub enum BankController {
     SnesLoRom,
     SnesHiRom,
     PsxOverlay,
+    TriCoreOvc,
+    EcuFlashAlias,
     Custom,
 }
 

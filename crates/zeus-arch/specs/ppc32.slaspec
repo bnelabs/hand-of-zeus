@@ -110,10 +110,26 @@ define token op32(32)
     psq_w = (15,15)
     psq_i = (12,14)
     psq_d = (0,11) signed hex
+    vle_xo5 = (11,15)
+    vle_xo4_6 = (12,15)
+    vle_b15 = (15,15)
+    vle_b25 = (25,25)
+    vle_b24 = (24,24)
+    vle_bo2 = (22,23)
+    vle_bi2 = (20,21)
+    vle_bd24 = (1,24) signed hex
+    vle_bd15 = (1,15) signed hex
+    vle_hi5 = (16,20)
+    vle_hi5_s = (16,20) signed
+    vle_hi4 = (11,14)
+    vle_lo11 = (0,10)
+    vle_scl = (8,9)
+    vle_ui8 = (0,7)
 ;
 
 define token op16(16)
     vle_op = (0,15) hex
+    vle_op4 = (12,15)
     vle_op7 = (9,15)
     vle_op5 = (11,15)
     vle_op8 = (8,15)
@@ -123,6 +139,8 @@ define token op16(16)
     vle_bd8 = (0,7) signed hex
     vle_imm7 = (4,10) hex
     vle_oimm5 = (4,8) hex
+    vle_ui4 = (8,11) hex
+    vle_ui5 = (4,8) hex
     vle_rx = (0,3)
     vle_ry = (4,7)
 ;
@@ -547,23 +565,112 @@ bc_rel: tgt is bd14 [ tgt = inst_start + (bd14 * 4); ] { export tgt; }
 :lfs psd0, simm16"("ra")" is vle=0 & op=48 & psd0 & ra!=0 & simm16 { psd0 = *:4 (ra + sext(simm16:2)); }
 :stfs pss0, simm16"("ra")" is vle=0 & op=52 & pss0 & ra!=0 & simm16 { *:4 (ra + sext(simm16:2)) = pss0; }
 
-# VLE (vle=1): 16-bit se_* instructions
+# VLE (vle=1): 16-bit se_* & 32-bit e_* instructions
 vle_b_tgt: tgt is vle_bd8 [ tgt = inst_start + (vle_bd8 * 2); ] { export tgt; }
 :se_nop  is vle=1 & vle_op=0x4400 { }
+:se_isync is vle=1 & vle_op=0x0001 { }
 :se_blr  is vle=1 & vle_op=0x0004 { return [r3]; }
 :se_bctr is vle=1 & vle_op=0x0006 { goto [ctr]; }
-:se_mflr vle_rx is vle=1 & vle_op8=0x00 & vle_ry=8 & vle_rx { vle_rx = lr; }
-:se_mtlr vle_rx is vle=1 & vle_op8=0x00 & vle_ry=9 & vle_rx { lr = vle_rx; }
-:se_mr vle_rx, vle_ry is vle=1 & vle_op8=0x01 & vle_ry & vle_rx { vle_rx = vle_ry; }
-:se_add vle_rx, vle_ry is vle=1 & vle_op8=0x04 & vle_ry & vle_rx { vle_rx = vle_rx + vle_ry; }
-:se_sub vle_rx, vle_ry is vle=1 & vle_op8=0x06 & vle_ry & vle_rx { vle_rx = vle_rx - vle_ry; }
-:se_li vle_rx, vle_imm7 is vle=1 & vle_op5=0x09 & vle_imm7 & vle_rx { vle_rx = vle_imm7; }
-:se_addi vle_rx, vle_oimm5 is vle=1 & vle_op7=0x10 & vle_oimm5 & vle_rx { vle_rx = vle_rx + vle_oimm5 + 1; }
-:se_subi vle_rx, vle_oimm5 is vle=1 & vle_op7=0x11 & vle_oimm5 & vle_rx { vle_rx = vle_rx - (vle_oimm5 + 1); }
-:se_cmpi vle_rx, vle_oimm5 is vle=1 & vle_op7=0x15 & vle_oimm5 & vle_rx { set_cr_field_s(0, vle_rx, vle_oimm5); }
+:se_rfi  is vle=1 & vle_op=0x0008 { return [r3]; }
+:se_rfci is vle=1 & vle_op=0x0009 { return [r3]; }
+:se_neg vle_rx   is vle=1 & vle_op8=0x00 & vle_ry=3 & vle_rx { vle_rx = 0 - vle_rx; }
+:se_not vle_rx   is vle=1 & vle_op8=0x00 & vle_ry=5 & vle_rx { vle_rx = ~vle_rx; }
+:se_mflr vle_rx  is vle=1 & vle_op8=0x00 & vle_ry=8 & vle_rx { vle_rx = lr; }
+:se_mtlr vle_rx  is vle=1 & vle_op8=0x00 & vle_ry=9 & vle_rx { lr = vle_rx; }
+:se_extzb vle_rx is vle=1 & vle_op8=0x00 & vle_ry=12 & vle_rx { vle_rx = zext(vle_rx:1); }
+:se_extsb vle_rx is vle=1 & vle_op8=0x00 & vle_ry=13 & vle_rx { vle_rx = sext(vle_rx:1); }
+:se_extzh vle_rx is vle=1 & vle_op8=0x00 & vle_ry=14 & vle_rx { vle_rx = zext(vle_rx:2); }
+:se_extsh vle_rx is vle=1 & vle_op8=0x00 & vle_ry=15 & vle_rx { vle_rx = sext(vle_rx:2); }
+:se_mr vle_rx, vle_ry    is vle=1 & vle_op8=0x01 & vle_ry & vle_rx { vle_rx = vle_ry; }
+:se_add vle_rx, vle_ry   is vle=1 & vle_op8=0x04 & vle_ry & vle_rx { vle_rx = vle_rx + vle_ry; }
+:se_mullw vle_rx, vle_ry is vle=1 & vle_op8=0x05 & vle_ry & vle_rx { vle_rx = vle_rx * vle_ry; }
+:se_sub vle_rx, vle_ry   is vle=1 & vle_op8=0x06 & vle_ry & vle_rx { vle_rx = vle_rx - vle_ry; }
+:se_cmp vle_rx, vle_ry   is vle=1 & vle_op8=0x0C & vle_ry & vle_rx { set_cr_field_s(0, vle_rx, vle_ry); }
+:se_cmpl vle_rx, vle_ry  is vle=1 & vle_op8=0x0D & vle_ry & vle_rx { set_cr_field_u(0, vle_rx, vle_ry); }
+:se_or vle_rx, vle_ry    is vle=1 & vle_op8=0x44 & vle_ry & vle_rx { vle_rx = vle_rx | vle_ry; }
+:se_and vle_rx, vle_ry   is vle=1 & vle_op8=0x46 & vle_ry & vle_rx { vle_rx = vle_rx & vle_ry; }
+:se_li vle_rx, vle_imm7  is vle=1 & vle_op5=0x09 & vle_imm7 & vle_rx { vle_rx = vle_imm7; }
+:se_addi vle_rx, vle_oimm5  is vle=1 & vle_op7=0x10 & vle_oimm5 & vle_rx { vle_rx = vle_rx + vle_oimm5 + 1; }
+:se_subi vle_rx, vle_oimm5  is vle=1 & vle_op7=0x11 & vle_oimm5 & vle_rx { vle_rx = vle_rx - (vle_oimm5 + 1); }
+:se_cmpli vle_rx, vle_oimm5 is vle=1 & vle_op7=0x13 & vle_oimm5 & vle_rx { set_cr_field_u(0, vle_rx, vle_oimm5 + 1); }
+:se_cmpi vle_rx, vle_oimm5  is vle=1 & vle_op7=0x15 & vle_oimm5 & vle_rx { set_cr_field_s(0, vle_rx, vle_oimm5); }
+:se_bclri vle_rx, vle_ui5   is vle=1 & vle_op7=0x30 & vle_ui5 & vle_rx { vle_rx = vle_rx & (~(1 << (31 - vle_ui5))); }
+:se_bseti vle_rx, vle_ui5   is vle=1 & vle_op7=0x32 & vle_ui5 & vle_rx { vle_rx = vle_rx | (1 << (31 - vle_ui5)); }
+:se_btsti vle_rx, vle_ui5   is vle=1 & vle_op7=0x33 & vle_ui5 & vle_rx {
+    local bit:4 = (vle_rx >> (31 - vle_ui5)) & 1;
+    set_cr_field_u(0, bit, 1);
+}
+:se_srwi vle_rx, vle_ui5    is vle=1 & vle_op7=0x34 & vle_ui5 & vle_rx { vle_rx = vle_rx >> vle_ui5; }
+:se_srawi vle_rx, vle_ui5   is vle=1 & vle_op7=0x35 & vle_ui5 & vle_rx { vle_rx = vle_rx s>> vle_ui5; }
+:se_slwi vle_rx, vle_ui5    is vle=1 & vle_op7=0x36 & vle_ui5 & vle_rx { vle_rx = vle_rx << vle_ui5; }
+:se_lbz vle_rx, vle_ui4"("vle_ry")"  is vle=1 & vle_op4=0x8 & vle_ui4 & vle_ry & vle_rx { vle_rx = zext(*:1 (vle_ry + vle_ui4)); }
+:se_stb vle_rx, vle_ui4"("vle_ry")"  is vle=1 & vle_op4=0x9 & vle_ui4 & vle_ry & vle_rx { *:1 (vle_ry + vle_ui4) = vle_rx:1; }
+:se_lhz vle_rx, vle_ui4"("vle_ry")"  is vle=1 & vle_op4=0xA & vle_ui4 & vle_ry & vle_rx { vle_rx = zext(*:2 (vle_ry + (vle_ui4 * 2))); }
+:se_sth vle_rx, vle_ui4"("vle_ry")"  is vle=1 & vle_op4=0xB & vle_ui4 & vle_ry & vle_rx { *:2 (vle_ry + (vle_ui4 * 2)) = vle_rx:2; }
+:se_lwz vle_rx, vle_ui4"("vle_ry")"  is vle=1 & vle_op4=0xC & vle_ui4 & vle_ry & vle_rx { vle_rx = *:4 (vle_ry + (vle_ui4 * 4)); }
+:se_stw vle_rx, vle_ui4"("vle_ry")"  is vle=1 & vle_op4=0xD & vle_ui4 & vle_ry & vle_rx { *:4 (vle_ry + (vle_ui4 * 4)) = vle_rx; }
 :se_b vle_b_tgt is vle=1 & vle_op7=0x74 & vle_lk1=0 & vle_b_tgt { goto vle_b_tgt; }
 :se_bl vle_b_tgt is vle=1 & vle_op7=0x74 & vle_lk1=1 & vle_b_tgt { lr = inst_next; call vle_b_tgt; }
 :se_bc vle_bo, vle_bi, vle_b_tgt is vle=1 & vle_op5=0x1C & vle_bo & vle_bi & vle_b_tgt {
     local cbit:1 = ((cr >> (31 - vle_bi)) & 1):1;
     if (cbit == vle_bo:1) goto vle_b_tgt;
+}
+
+# 32-bit e_* VLE instructions
+vle_u16: val is vle_hi5 & vle_lo11 [ val = (vle_hi5 << 11) | vle_lo11; ] { export val; }
+vle_s16: val is vle_hi5_s & vle_lo11 [ val = (vle_hi5_s << 11) | vle_lo11; ] { export val; }
+vle32_b_tgt: tgt is vle_bd24 [ tgt = inst_start + (vle_bd24 * 2); ] { export tgt; }
+vle32_bc_tgt: tgt is vle_bd15 [ tgt = inst_start + (vle_bd15 * 2); ] { export tgt; }
+:e_addi rd, ra, vle_ui8 is vle=1 & op=6 & vle_xo4_6=0x8 & rd & ra & vle_scl=0 & vle_ui8 { rd = ra + vle_ui8; }
+:e_ori  rd, ra, vle_ui8 is vle=1 & op=6 & vle_xo4_6=0xC & rd & ra & vle_scl=0 & vle_ui8 { rd = ra | vle_ui8; }
+:e_xori rd, ra, vle_ui8 is vle=1 & op=6 & vle_xo4_6=0xE & rd & ra & vle_scl=0 & vle_ui8 { rd = ra ^ vle_ui8; }
+:e_andi. rd, ra, vle_ui8 is vle=1 & op=6 & vle_xo4_6=0xD & rd & ra & vle_scl=0 & vle_ui8 { rd = ra & vle_ui8; set_cr0(rd); }
+:e_add16i rd, ra, simm16 is vle=1 & op=7 & rd & ra & simm16 { rd = ra + sext(simm16:2); }
+:e_lbz rd, simm16"("ra")"  is vle=1 & op=12 & rd & ra!=0 & simm16 { rd = zext(*:1 (ra + sext(simm16:2))); }
+:e_lbz rd, simm16"(0)"     is vle=1 & op=12 & rd & ra=0  & simm16 { rd = zext(*:1 sext(simm16:2)); }
+:e_stb rs, simm16"("ra")"  is vle=1 & op=13 & rs & ra!=0 & simm16 { *:1 (ra + sext(simm16:2)) = rs:1; }
+:e_stb rs, simm16"(0)"     is vle=1 & op=13 & rs & ra=0  & simm16 { *:1 sext(simm16:2) = rs:1; }
+:e_lwz rd, simm16"("ra")"  is vle=1 & op=20 & rd & ra!=0 & simm16 { rd = *:4 (ra + sext(simm16:2)); }
+:e_lwz rd, simm16"(0)"     is vle=1 & op=20 & rd & ra=0  & simm16 { rd = *:4 sext(simm16:2); }
+:e_stw rs, simm16"("ra")"  is vle=1 & op=21 & rs & ra!=0 & simm16 { *:4 (ra + sext(simm16:2)) = rs; }
+:e_stw rs, simm16"(0)"     is vle=1 & op=21 & rs & ra=0  & simm16 { *:4 sext(simm16:2) = rs; }
+:e_lhz rd, simm16"("ra")"  is vle=1 & op=22 & rd & ra!=0 & simm16 { rd = zext(*:2 (ra + sext(simm16:2))); }
+:e_lhz rd, simm16"(0)"     is vle=1 & op=22 & rd & ra=0  & simm16 { rd = zext(*:2 sext(simm16:2)); }
+:e_sth rs, simm16"("ra")"  is vle=1 & op=23 & rs & ra!=0 & simm16 { *:2 (ra + sext(simm16:2)) = rs:2; }
+:e_sth rs, simm16"(0)"     is vle=1 & op=23 & rs & ra=0  & simm16 { *:2 sext(simm16:2) = rs:2; }
+:e_li rd, vle_lo11 is vle=1 & op=28 & vle_b15=0 & rd & vle_hi5 & vle_hi4 & vle_lo11 {
+    local raw20:4 = (vle_hi4 << 16) | (vle_hi5 << 11) | vle_lo11;
+    if ((raw20 & 0x80000) == 0) goto <pos>;
+    raw20 = raw20 | 0xFFF00000;
+    <pos>
+    rd = raw20;
+}
+:e_lis rd, vle_u16 is vle=1 & op=28 & vle_xo5=0x1C & rd & vle_u16 {
+    rd = vle_u16 << 16;
+}
+:e_or2i rd, vle_u16 is vle=1 & op=28 & vle_xo5=0x11 & rd & vle_u16 {
+    rd = rd | vle_u16;
+}
+:e_and2i. rd, vle_u16 is vle=1 & op=28 & vle_xo5=0x19 & rd & vle_u16 {
+    rd = rd & vle_u16;
+    set_cr0(rd);
+}
+:e_cmp16i rd, vle_s16 is vle=1 & op=28 & vle_xo5=0x13 & rd & vle_s16 {
+    set_cr_field_s(0, rd, vle_s16);
+}
+:e_cmpl16i rd, vle_u16 is vle=1 & op=28 & vle_xo5=0x15 & rd & vle_u16 {
+    set_cr_field_u(0, rd, vle_u16);
+}
+:e_rlwinm ra, rs, rc_sh, mb, me is vle=1 & op=29 & rs & ra & rc_sh & mb & me & rc_bit=0 {
+    local rot:4 = (rs << rc_sh) | (rs >> (32 - rc_sh));
+    local mask:4 = 0;
+    build_rlw_mask(mb, me, mask);
+    ra = rot & mask;
+}
+:e_b vle32_b_tgt  is vle=1 & op=30 & vle_b25=0 & lk=0 & vle32_b_tgt { goto vle32_b_tgt; }
+:e_bl vle32_b_tgt is vle=1 & op=30 & vle_b25=0 & lk=1 & vle32_b_tgt { lr = inst_next; call vle32_b_tgt; }
+:e_bc vle_bo2, vle_bi2, vle32_bc_tgt is vle=1 & op=30 & vle_b25=1 & vle_b24=0 & vle_bo2 & vle_bi2 & lk=0 & vle32_bc_tgt {
+    local cbit:1 = ((cr >> (31 - vle_bi2)) & 1):1;
+    local want:1 = (vle_bo2 & 1):1;
+    if (cbit == want) goto vle32_bc_tgt;
 }

@@ -283,23 +283,28 @@ fn statement(
                 | Architecture::Mcs51 => "a",
                 Architecture::Wdc65816 => "c",
                 Architecture::M68k => "d0",
-                Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => "r3",
+                Architecture::PowerPc32
+                | Architecture::PowerPc64
+                | Architecture::PowerPcVle
+                | Architecture::CellSpu => "r3",
                 Architecture::SuperH
                 | Architecture::Hexagon
                 | Architecture::Ebpf
                 | Architecture::Wasm => "r0",
                 Architecture::Xtensa => "a2",
                 Architecture::TriCore => "d2",
+                Architecture::Rh850 => "r10",
                 Architecture::Sparc32 | Architecture::Sparc64 => "i0",
                 Architecture::S390x => "r2",
                 Architecture::Other(_) => return unlifted(),
             };
             match row.mnemonic.as_str() {
-                "ret" | "retaa" | "retab" | "exit" | "rts" | "rtl" | "blr"
+                "ret" | "retaa" | "retab" | "exit" | "rts" | "rtl" | "blr" | "se_blr"
                     if row.operands.is_empty() =>
                 {
                     control(format!("return {register};"))
                 }
+                "dispose" => control(format!("return {register};")),
                 "ret" if matches!(architecture, Architecture::X86 | Architecture::X86_64) => {
                     control(format!(
                         "return_with_cleanup({register}, {});",

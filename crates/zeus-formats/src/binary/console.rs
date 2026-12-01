@@ -1728,6 +1728,7 @@ fn parse_ihex(data: &[u8], raw_override: Option<RawOptions>) -> Result<Layout, S
     if let Some(e) = layout.entry {
         layout.function_starts.push(e);
     }
+    crate::ecu_flash::attach_tricore_flash_mirror(&mut layout);
     Ok(layout)
 }
 
@@ -1823,6 +1824,7 @@ fn parse_srec(data: &[u8], raw_override: Option<RawOptions>) -> Result<Layout, S
     if let Some(e) = layout.entry {
         layout.function_starts.push(e);
     }
+    crate::ecu_flash::attach_tricore_flash_mirror(&mut layout);
     Ok(layout)
 }
 

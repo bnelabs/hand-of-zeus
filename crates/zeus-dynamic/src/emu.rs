@@ -461,6 +461,7 @@ pub struct ZirEmulator {
     xtensa_last_retw: Option<(u8, u64)>,
     tricore_csa_upper: Vec<[u64; 16]>,
     tricore_csa_lower: Vec<[u64; 16]>,
+    tricore_csfr: BTreeMap<u32, u32>,
     wasm_module: Option<zeus_core::arch::WasmModuleInfo>,
     wasm_globals: Vec<u64>,
     wasm_memory_pages: u32,
@@ -527,10 +528,14 @@ fn stack_register(arch: Architecture) -> &'static str {
         Architecture::Mips32 | Architecture::Mips64 => "$sp",
         Architecture::Mos6502 | Architecture::Wdc65816 | Architecture::Mcs51 => "s",
         Architecture::M68k => "a7",
-        Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => "r1",
+        Architecture::PowerPc32
+        | Architecture::PowerPc64
+        | Architecture::PowerPcVle
+        | Architecture::CellSpu => "r1",
         Architecture::SuperH | Architecture::S390x => "r15",
         Architecture::Xtensa => "a1",
         Architecture::TriCore => "a10",
+        Architecture::Rh850 => "r3",
         Architecture::Sparc32 | Architecture::Sparc64 => "o6",
         Architecture::Hexagon => "r29",
         Architecture::Ebpf => "r10",
@@ -589,6 +594,12 @@ impl ZirEmulator {
             xtensa_last_retw: None,
             tricore_csa_upper: Vec::new(),
             tricore_csa_lower: Vec::new(),
+            tricore_csfr: BTreeMap::from([
+                (0xFE00, 0x0000_0000), // PCXI
+                (0xFE04, 0x0000_0800), // PSW
+                (0xFE20, 0x8000_0200), // BIV
+                (0xFE24, 0x8000_0100), // BTV
+            ]),
             wasm_module: None,
             wasm_globals: Vec::new(),
             wasm_memory_pages: 1,
@@ -928,9 +939,13 @@ impl ZirEmulator {
             | Architecture::Mcs51 => "a",
             Architecture::Wdc65816 => "c",
             Architecture::M68k => "d0",
-            Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::CellSpu => "r3",
+            Architecture::PowerPc32
+            | Architecture::PowerPc64
+            | Architecture::PowerPcVle
+            | Architecture::CellSpu => "r3",
             Architecture::Xtensa => "a2",
             Architecture::TriCore => "d2",
+            Architecture::Rh850 => "r10",
             Architecture::Sparc32 | Architecture::Sparc64 => "o0",
             Architecture::S390x => "r2",
             Architecture::Other(_) => "ret",
@@ -5580,6 +5595,130 @@ impl ZirEmulator {
                         self.set_reg(name, saved[i]);
                     }
                 }
+                return StepControl::Next;
+            }
+            "tricore_mfcr" => {
+                let csfr_id = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let val = self.tricore_csfr.get(&csfr_id).copied().unwrap_or(0);
+                return write_out(self, u64::from(val));
+            }
+            "tricore_mtcr" => {
+                let csfr_id = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let val = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                self.tricore_csfr.insert(csfr_id, val);
+                return StepControl::Next;
+            }
+            "tricore_crc32" => {
+                let seed = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let word = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                // Infineon TriCore CRC32: IEEE 802.3 0xEDB88320 over 4 bytes (big-endian word)
+                let mut crc = seed;
+                for byte in word.to_be_bytes() {
+                    crc ^= u32::from(byte);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                return write_out(self, u64::from(crc));
+            }
+            "tricore_crcn" => {
+                let seed = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let data = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let mut crc = seed ^ (data & 0xFFFF);
+                for _ in 0..16 {
+                    crc = if crc & 0x8000 != 0 {
+                        (crc << 1) ^ 0x1021
+                    } else {
+                        crc << 1
+                    };
+                }
+                return write_out(self, u64::from(crc & 0xFFFF));
+            }
+            "tricore_isync" | "tricore_dsync" | "tricore_disable" | "tricore_enable" => {
+                return StepControl::Next;
+            }
+            "rh850_prepare" => {
+                let list = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let imm5 = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let mut sp = self.get_reg("r3");
+                for bit in 0..12u32 {
+                    if (list >> bit) & 1 != 0 {
+                        sp = sp.wrapping_sub(4);
+                        let reg_num = 20 + bit;
+                        let val = self.get_reg(&format!("r{reg_num}"));
+                        self.write_int(sp, val, 4);
+                    }
+                }
+                sp = sp.wrapping_sub(imm5.wrapping_mul(4));
+                self.set_reg("r3", sp);
+                return StepControl::Next;
+            }
+            "rh850_dispose" => {
+                let imm5 = insn
+                    .inputs
+                    .first()
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0);
+                let list = insn
+                    .inputs
+                    .get(1)
+                    .and_then(|v| self.try_read_var(v).ok())
+                    .unwrap_or(0) as u32;
+                let mut sp = self.get_reg("r3").wrapping_add(imm5.wrapping_mul(4));
+                for bit in (0..12u32).rev() {
+                    if (list >> bit) & 1 != 0 {
+                        let b = self.read_memory(sp, 4);
+                        let arr: [u8; 4] = b.try_into().unwrap_or([0; 4]);
+                        let val = u64::from(u32::from_le_bytes(arr));
+                        let reg_num = 20 + bit;
+                        self.set_reg(&format!("r{reg_num}"), val);
+                        sp = sp.wrapping_add(4);
+                    }
+                }
+                self.set_reg("r3", sp);
+                return StepControl::Next;
+            }
+            "rh850_switch" => {
                 return StepControl::Next;
             }
             "wasm_unreachable" => {
@@ -11233,12 +11372,15 @@ fn abi_arg_reg(arch: Architecture, format: &str, idx: usize) -> Option<&'static 
         (Architecture::Arm | Architecture::Thumb, _) => &["r0", "r1", "r2", "r3"],
         (Architecture::RiscV32 | Architecture::RiscV64, _) => &["a0", "a1", "a2", "a3", "a4", "a5"],
         (Architecture::Mips32 | Architecture::Mips64, _) => &["$a0", "$a1", "$a2", "$a3"],
-        (Architecture::PowerPc32 | Architecture::PowerPc64, _) => &["r3", "r4", "r5", "r6", "r7"],
+        (Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::PowerPcVle, _) => {
+            &["r3", "r4", "r5", "r6", "r7"]
+        }
         (Architecture::SuperH, _) => &["r4", "r5", "r6", "r7"],
         (Architecture::Sparc32 | Architecture::Sparc64, _) => &["o0", "o1", "o2", "o3", "o4", "o5"],
         (Architecture::S390x, _) => &["r2", "r3", "r4", "r5", "r6"],
         (Architecture::Xtensa, _) => &["a2", "a3", "a4", "a5", "a6", "a7"],
         (Architecture::TriCore, _) => &["d4", "d5", "d6", "d7"],
+        (Architecture::Rh850, _) => &["r6", "r7", "r8", "r9"],
         (Architecture::Hexagon, _) => &["r0", "r1", "r2", "r3", "r4", "r5"],
         (Architecture::Ebpf, _) => &["r1", "r2", "r3", "r4", "r5"],
         (Architecture::CellSpu, _) => &["r3", "r4", "r5", "r6"],

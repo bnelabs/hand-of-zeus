@@ -20,6 +20,7 @@ const S390X_SLASPEC: &str = include_str!("../specs/s390x.slaspec");
 const HEXAGON_SLASPEC: &str = include_str!("../specs/hexagon.slaspec");
 const WASM_SLASPEC: &str = include_str!("../specs/wasm.slaspec");
 const CELLSPU_SLASPEC: &str = include_str!("../specs/cellspu.slaspec");
+const RH850_SLASPEC: &str = include_str!("../specs/rh850.slaspec");
 
 fn compile_builtin(name: &str, src: &str) -> SleighEngine {
     SleighEngine::from_slaspec(src)
@@ -45,6 +46,7 @@ pub fn engine_for(arch: Architecture) -> Option<&'static SleighEngine> {
     static HEXAGON: OnceLock<SleighEngine> = OnceLock::new();
     static WASM: OnceLock<SleighEngine> = OnceLock::new();
     static CELLSPU: OnceLock<SleighEngine> = OnceLock::new();
+    static RH850: OnceLock<SleighEngine> = OnceLock::new();
     match arch {
         Architecture::Ebpf => Some(EBPF.get_or_init(|| compile_builtin("eBPF", EBPF_SLASPEC))),
         Architecture::Mos6502 => {
@@ -56,7 +58,7 @@ pub fn engine_for(arch: Architecture) -> Option<&'static SleighEngine> {
         Architecture::Z80 => Some(Z80.get_or_init(|| compile_builtin("Z80", Z80_SLASPEC))),
         Architecture::Sm83 => Some(SM83.get_or_init(|| compile_builtin("SM83", SM83_SLASPEC))),
         Architecture::M68k => Some(M68K.get_or_init(|| compile_builtin("m68k", M68K_SLASPEC))),
-        Architecture::PowerPc32 => {
+        Architecture::PowerPc32 | Architecture::PowerPcVle => {
             Some(PPC32.get_or_init(|| compile_builtin("PPC32", PPC32_SLASPEC)))
         }
         Architecture::PowerPc64 => {
@@ -86,6 +88,7 @@ pub fn engine_for(arch: Architecture) -> Option<&'static SleighEngine> {
         Architecture::CellSpu => {
             Some(CELLSPU.get_or_init(|| compile_builtin("CellSpu", CELLSPU_SLASPEC)))
         }
+        Architecture::Rh850 => Some(RH850.get_or_init(|| compile_builtin("RH850", RH850_SLASPEC))),
         _ => None,
     }
 }
@@ -115,6 +118,8 @@ mod tests {
             Architecture::Hexagon,
             Architecture::Wasm,
             Architecture::CellSpu,
+            Architecture::PowerPcVle,
+            Architecture::Rh850,
         ];
         for arch in archs {
             let eng = engine_for(arch).expect("registered SLEIGH engine");

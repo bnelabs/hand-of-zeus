@@ -36,11 +36,13 @@ pub enum Architecture {
     Ebpf,
     Wasm,
     CellSpu,
+    PowerPcVle,
+    Rh850,
     Other(u32),
 }
 
 impl Architecture {
-    pub const RAW: [Self; 28] = [
+    pub const RAW: [Self; 30] = [
         Self::Arm64,
         Self::Arm,
         Self::Thumb,
@@ -69,6 +71,8 @@ impl Architecture {
         Self::Ebpf,
         Self::Wasm,
         Self::CellSpu,
+        Self::PowerPcVle,
+        Self::Rh850,
     ];
 
     pub fn label(self) -> &'static str {
@@ -101,6 +105,8 @@ impl Architecture {
             Self::Ebpf => "eBPF",
             Self::Wasm => "WebAssembly",
             Self::CellSpu => "Cell SPU",
+            Self::PowerPcVle => "PowerPC VLE",
+            Self::Rh850 => "Renesas RH850",
             Self::Other(_) => "Unknown CPU",
         }
     }
@@ -125,6 +131,7 @@ impl Architecture {
             Self::M68k
             | Self::PowerPc32
             | Self::PowerPc64
+            | Self::PowerPcVle
             | Self::Sparc32
             | Self::Sparc64
             | Self::S390x
@@ -164,6 +171,10 @@ impl Architecture {
             "ebpf" | "bpf" => Some(Self::Ebpf),
             "wasm" | "webassembly" => Some(Self::Wasm),
             "spu" | "cellspu" | "cell_spu" | "cell-spu" => Some(Self::CellSpu),
+            "ppcvle" | "ppc32vle" | "ppc-vle" | "vle" | "mpc5xxx" | "powerpc vle" => {
+                Some(Self::PowerPcVle)
+            }
+            "rh850" | "v850" | "v850e" | "v850e2" | "renesas rh850" => Some(Self::Rh850),
             _ => None,
         }
     }

@@ -198,6 +198,15 @@ pub fn parse(
         return Err("The selected file is empty.".into());
     }
     if let Some(options) = raw {
+        if crate::ecu_flash::looks_like_vbf(data) {
+            return crate::ecu_flash::parse_vbf(data, Some(options));
+        }
+        if crate::ecu_flash::looks_like_sgo(data) {
+            return crate::ecu_flash::parse_sgo(data, Some(options));
+        }
+        if crate::ecu_flash::looks_like_odx_flash(data) {
+            return crate::ecu_flash::parse_odx_flash(data, Some(options));
+        }
         if console::is_text_hex_format(data)
             && let Some(parsed) = console::parse_console(data, Some(options))
         {
@@ -234,6 +243,7 @@ pub fn parse(
             writable: false,
             data: None,
         });
+        crate::ecu_flash::attach_tricore_flash_mirror(&mut layout);
         return Ok(layout);
     }
 
@@ -267,7 +277,13 @@ pub fn parse(
         Some(b"\x7fELF") => elf(payload),
         _ if payload.starts_with(b"MZ") => pe(payload),
         _ => {
-            if let Some(result) = console::parse_console(payload, None) {
+            if crate::ecu_flash::looks_like_vbf(payload) {
+                crate::ecu_flash::parse_vbf(payload, None)
+            } else if crate::ecu_flash::looks_like_sgo(payload) {
+                crate::ecu_flash::parse_sgo(payload, None)
+            } else if crate::ecu_flash::looks_like_odx_flash(payload) {
+                crate::ecu_flash::parse_odx_flash(payload, None)
+            } else if let Some(result) = console::parse_console(payload, None) {
                 result
             } else {
                 Err("This file has no recognized Mach-O, ELF, PE, console, or embedded header. Use Open raw if you know its CPU.".into())
@@ -719,6 +735,7 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
         21 => Architecture::PowerPc64,
         22 => Architecture::S390x,
         23 => Architecture::CellSpu,
+        36 | 87 | 195 => Architecture::Rh850,
         40 => Architecture::Arm,
         42 => Architecture::SuperH,
         43 => Architecture::Sparc64,

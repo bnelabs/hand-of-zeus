@@ -459,3 +459,100 @@ fn cellspu_e2e_local_store_loop_and_bi_return() {
         42,
     );
 }
+
+#[test]
+fn n11_ecu_isas_ppc_vle_rh850_and_expanded_tricore() {
+    // 1. PowerPcVle: mixed 32-bit e_* (SDA r13) and 16-bit se_*
+    let vle_words: [u32; 5] = [
+        0x71A0_E001, // e_lis r13, 1
+        0x71A4_8800, // e_or2i r13, 0x2000 -> r13 = 0x0001_2000
+        0x48A3_546D, // se_li r3, 10; top half of e_stw r3, 0x10(r13)
+        0x0010_506D, // low half of e_stw; top half of e_lwz r3, 0x10(r13)
+        0x0010_1863, // low half of e_lwz; top half of e_addi r3, r3, 32
+    ];
+    let mut vle_bytes = Vec::new();
+    for w in vle_words {
+        vle_bytes.extend(w.to_be_bytes());
+    }
+    vle_bytes.extend(0x8020u16.to_be_bytes()); // low half of e_addi
+    vle_bytes.extend(0x0004u16.to_be_bytes()); // se_blr
+    verify_direct_and_indexed(
+        "ppc_vle_ecu",
+        &vle_bytes,
+        RawOptions {
+            architecture: Architecture::PowerPcVle,
+            base: 0x1000,
+            endian: Some(Endian::Big),
+        },
+        0x1000,
+        &BTreeMap::new(),
+        &[(0x0001_2000u64, vec![0u8; 0x40])],
+        "r3",
+        42,
+    );
+
+    // 2. Renesas RH850: prepare, movhi/movea gp, shl, st.w/ld.w, add, dispose
+    let rh_words: [u16; 16] = [
+        0x07C0, 0x00C4, // prepare 0x3, 2
+        0x2640, 0x0001, // movhi 0x0001, r0, r4
+        0x2624, 0x1000, // movea 0x1000, r4, r4 -> r4 = 0x0001_1000
+        0x520F, // mov 15, r10
+        0x52C1, // shl 1, r10 -> 30
+        0x5764, 0x0009, // st.w r10, 8[r4]
+        0x3724, 0x0009, // ld.w 8[r4], r6
+        0x324C, // add 12, r6 -> 42
+        0x5006, // mov r6, r10
+        0x07DF, 0x00C5, // dispose 2, 0x3, [r31]
+    ];
+    let mut rh_bytes = Vec::new();
+    for hw in rh_words {
+        rh_bytes.extend(hw.to_le_bytes());
+    }
+    verify_direct_and_indexed(
+        "rh850_ecu",
+        &rh_bytes,
+        RawOptions {
+            architecture: Architecture::Rh850,
+            base: 0x2000,
+            endian: Some(Endian::Little),
+        },
+        0x2000,
+        &BTreeMap::new(),
+        &[(0x0001_1000u64, vec![0u8; 0x40])],
+        "r10",
+        42,
+    );
+
+    // 3. Expanded TriCore: mov.u, extr.u, hardware crc32, ret
+    let mut tc_bytes = Vec::new();
+    tc_bytes.extend(0x4123_40BBu32.to_le_bytes()); // mov.u d4, #0x1234
+    tc_bytes.extend(0x5404_0437u32.to_le_bytes()); // extr.u d5, d4, #4, #8 -> 0x23
+    tc_bytes.extend(0x26A0_450Fu32.to_le_bytes()); // crc32 d2, d5, d4
+    tc_bytes.extend(0x9000u16.to_le_bytes()); // ret
+
+    let mut expected_crc = 0x23u32;
+    for byte in 0x1234u32.to_be_bytes() {
+        expected_crc ^= u32::from(byte);
+        for _ in 0..8 {
+            expected_crc = if expected_crc & 1 != 0 {
+                (expected_crc >> 1) ^ 0xEDB8_8320
+            } else {
+                expected_crc >> 1
+            };
+        }
+    }
+    verify_direct_and_indexed(
+        "tricore_crc32_ecu",
+        &tc_bytes,
+        RawOptions {
+            architecture: Architecture::TriCore,
+            base: 0x8000_0000,
+            endian: Some(Endian::Little),
+        },
+        0x8000_0000,
+        &BTreeMap::new(),
+        &[],
+        "d2",
+        u64::from(expected_crc),
+    );
+}

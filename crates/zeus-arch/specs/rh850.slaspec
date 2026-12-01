@@ -1,0 +1,166 @@
+define endian=little;
+define alignment=2;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=4 [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+    psw eipc eipsw
+];
+define register offset=0x90 size=1 [ Z S OV CY ];
+
+define pcodeop [ rh850_prepare rh850_dispose rh850_switch ];
+
+define token op16(16)
+    w16 = (0,15) hex
+    op6 = (5,10)
+    op4 = (7,10)
+    r1 = (0,4)
+    r2 = (11,15)
+    imm5 = (0,4) hex
+    simm5 = (0,4) signed hex
+    cond4 = (0,3)
+    disp_hi = (4,6)
+    disp_mid = (11,15) signed
+    disp7 = (0,6) hex
+    disp6 = (1,6) hex
+    st_b0 = (0,0)
+    disp22_hi = (0,5) signed hex
+;
+
+define token ext16(16)
+    ew16 = (0,15) hex
+    simm16 = (0,15) signed hex
+    uimm16 = (0,15) hex
+    ext_b0 = (0,0)
+    ext_hi15 = (1,15) signed hex
+    ext_hi15_u = (1,15) hex
+    prep_imm5 = (1,5) hex
+    prep_list = (6,15) hex
+;
+
+attach variables [ r1 r2 ] [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+];
+
+macro update_flags_sub(a, b) {
+    local res:4 = a - b;
+    Z = (res == 0);
+    S = (res s< 0);
+    OV = sborrow(a, b);
+    CY = (a < b);
+}
+
+macro update_flags_add(a, b) {
+    local res:4 = a + b;
+    Z = (res == 0);
+    S = (res s< 0);
+    OV = scarry(a, b);
+    CY = carry(a, b);
+}
+
+macro update_flags_logic(res) {
+    Z = (res == 0);
+    S = (res s< 0);
+    OV = 0;
+}
+
+# 16-bit core instructions (op6 = 0x00..0x2F)
+:nop is w16=0x0000 { }
+:mov r1, r2 is op6=0x00 & r1 & r2!=0 { r2 = r1; }
+:not r1, r2 is op6=0x01 & r1 & r2 { r2 = ~r1; update_flags_logic(r2); }
+:switch r1  is op6=0x02 & r2=0 & r1 { rh850_switch(r1); goto [r1]; }
+:jmp "["r1"]" is op6=0x03 & r2=0 & r1=31 { return [r10]; }
+:jmp "["r1"]" is op6=0x03 & r2=0 & r1!=31 & r1 { goto [r1]; }
+:mulh r1, r2 is op6=0x07 & r1 & r2 { r2 = sext(r2:2) * sext(r1:2); }
+:or  r1, r2  is op6=0x08 & r1 & r2 { r2 = r2 | r1; update_flags_logic(r2); }
+:xor r1, r2  is op6=0x09 & r1 & r2 { r2 = r2 ^ r1; update_flags_logic(r2); }
+:and r1, r2  is op6=0x0A & r1 & r2 { r2 = r2 & r1; update_flags_logic(r2); }
+:tst r1, r2  is op6=0x0B & r1 & r2 { local t:4 = r2 & r1; update_flags_logic(t); }
+:subr r1, r2 is op6=0x0C & r1 & r2 { update_flags_sub(r1, r2); r2 = r1 - r2; }
+:sub r1, r2  is op6=0x0D & r1 & r2 { update_flags_sub(r2, r1); r2 = r2 - r1; }
+:add r1, r2  is op6=0x0E & r1 & r2 { update_flags_add(r2, r1); r2 = r2 + r1; }
+:cmp r1, r2  is op6=0x0F & r1 & r2 { update_flags_sub(r2, r1); }
+
+:mov simm5, r2 is op6=0x10 & simm5 & r2 { r2 = sext(simm5:1); }
+:add simm5, r2 is op6=0x12 & simm5 & r2 { local s:4 = sext(simm5:1); update_flags_add(r2, s); r2 = r2 + s; }
+:cmp simm5, r2 is op6=0x13 & simm5 & r2 { local s:4 = sext(simm5:1); update_flags_sub(r2, s); }
+:shr imm5, r2  is op6=0x14 & imm5 & r2  { CY = ((r2 >> (imm5 - 1)) & 1):1; r2 = r2 >> imm5; update_flags_logic(r2); }
+:sar imm5, r2  is op6=0x15 & imm5 & r2  { r2 = r2 s>> imm5; update_flags_logic(r2); }
+:shl imm5, r2  is op6=0x16 & imm5 & r2  { r2 = r2 << imm5; update_flags_logic(r2); }
+
+# Short ep (r30) loads/stores
+:sld.b disp7"[ep],"r2 is op4=0x6 & disp7 & r2 { r2 = sext(*:1 (r30 + disp7)); }
+:sst.b r2","disp7"[ep]" is op4=0x7 & disp7 & r2 { *:1 (r30 + disp7) = r2:1; }
+:sld.h disp7"[ep],"r2 is op4=0x8 & disp7 & r2 { r2 = sext(*:2 (r30 + (disp7 * 2))); }
+:sst.h r2","disp7"[ep]" is op4=0x9 & disp7 & r2 { *:2 (r30 + (disp7 * 2)) = r2:2; }
+:sld.w disp6"[ep],"r2 is op4=0xA & st_b0=0 & disp6 & r2 { r2 = *:4 (r30 + (disp6 * 4)); }
+:sst.w r2","disp6"[ep]" is op4=0xA & st_b0=1 & disp6 & r2 { *:4 (r30 + (disp6 * 4)) = r2; }
+
+# Conditional branches (op4 = 0xB)
+rh_b9: tgt is disp_mid & disp_hi [
+    tgt = inst_start + (((disp_mid << 3) | disp_hi) * 2);
+] { export tgt; }
+:bv  rh_b9 is op4=0xB & cond4=0x0 & rh_b9 { if (OV != 0) goto rh_b9; }
+:bl  rh_b9 is op4=0xB & cond4=0x1 & rh_b9 { if (CY != 0) goto rh_b9; }
+:be  rh_b9 is op4=0xB & cond4=0x2 & rh_b9 { if (Z != 0) goto rh_b9; }
+:bnh rh_b9 is op4=0xB & cond4=0x3 & rh_b9 { if ((CY | Z) != 0) goto rh_b9; }
+:bn  rh_b9 is op4=0xB & cond4=0x4 & rh_b9 { if (S != 0) goto rh_b9; }
+:br  rh_b9 is op4=0xB & cond4=0x5 & rh_b9 { goto rh_b9; }
+:blt rh_b9 is op4=0xB & cond4=0x6 & rh_b9 { if ((S ^ OV) != 0) goto rh_b9; }
+:ble rh_b9 is op4=0xB & cond4=0x7 & rh_b9 { if (((S ^ OV) | Z) != 0) goto rh_b9; }
+:bnv rh_b9 is op4=0xB & cond4=0x8 & rh_b9 { if (OV == 0) goto rh_b9; }
+:bnl rh_b9 is op4=0xB & cond4=0x9 & rh_b9 { if (CY == 0) goto rh_b9; }
+:bne rh_b9 is op4=0xB & cond4=0xA & rh_b9 { if (Z == 0) goto rh_b9; }
+:bh  rh_b9 is op4=0xB & cond4=0xB & rh_b9 { if ((CY | Z) == 0) goto rh_b9; }
+:bp  rh_b9 is op4=0xB & cond4=0xC & rh_b9 { if (S == 0) goto rh_b9; }
+:bge rh_b9 is op4=0xB & cond4=0xE & rh_b9 { if ((S ^ OV) == 0) goto rh_b9; }
+:bgt rh_b9 is op4=0xB & cond4=0xF & rh_b9 { if (((S ^ OV) | Z) == 0) goto rh_b9; }
+
+# 32-bit instructions (op6 = 0x30..0x3F; op16 ; ext16)
+:addi simm16, r1, r2  is op6=0x30 & r1 & r2 ; simm16 {
+    local s:4 = sext(simm16:2);
+    update_flags_add(r1, s);
+    r2 = r1 + s;
+}
+:movea simm16, r1, r2 is op6=0x31 & r1 & r2 ; simm16 { r2 = r1 + sext(simm16:2); }
+:movhi uimm16, r1, r2 is op6=0x32 & r1 & r2 ; uimm16 { r2 = r1 + (zext(uimm16:2) << 16); }
+:ori uimm16, r1, r2   is op6=0x34 & r1 & r2 ; uimm16 { r2 = r1 | zext(uimm16:2); update_flags_logic(r2); }
+:xori uimm16, r1, r2  is op6=0x35 & r1 & r2 ; uimm16 { r2 = r1 ^ zext(uimm16:2); update_flags_logic(r2); }
+:andi uimm16, r1, r2  is op6=0x36 & r1 & r2 ; uimm16 { r2 = r1 & zext(uimm16:2); update_flags_logic(r2); }
+:mulhi simm16, r1, r2 is op6=0x37 & r1 & r2 ; simm16 { r2 = r1 * sext(simm16:2); }
+
+:ld.b simm16"["r1"],"r2 is op6=0x38 & r1 & r2 ; simm16 { r2 = sext(*:1 (r1 + sext(simm16:2))); }
+:ld.h ext_hi15"["r1"],"r2 is op6=0x39 & r1 & r2 ; ext_b0=0 & ext_hi15 {
+    r2 = sext(*:2 (r1 + (sext(ext_hi15:2) * 2)));
+}
+:ld.w ext_hi15"["r1"],"r2 is op6=0x39 & r1 & r2 ; ext_b0=1 & ext_hi15 {
+    r2 = *:4 (r1 + (sext(ext_hi15:2) * 2));
+}
+:st.b r2","simm16"["r1"]" is op6=0x3A & r1 & r2 ; simm16 { *:1 (r1 + sext(simm16:2)) = r2:1; }
+:st.h r2","ext_hi15"["r1"]" is op6=0x3B & r1 & r2 ; ext_b0=0 & ext_hi15 {
+    *:2 (r1 + (sext(ext_hi15:2) * 2)) = r2:2;
+}
+:st.w r2","ext_hi15"["r1"]" is op6=0x3B & r1 & r2 ; ext_b0=1 & ext_hi15 {
+    *:4 (r1 + (sext(ext_hi15:2) * 2)) = r2;
+}
+:ld.bu simm16"["r1"],"r2 is op6=0x3D & r1 & r2 ; simm16 { r2 = zext(*:1 (r1 + sext(simm16:2))); }
+:ld.hu ext_hi15"["r1"],"r2 is op6=0x3F & r1 & r2 ; ext_b0=1 & ext_hi15 {
+    r2 = zext(*:2 (r1 + (sext(ext_hi15:2) * 2)));
+}
+
+rh_j22: tgt is disp22_hi ; ext_hi15_u [
+    tgt = inst_start + ((disp22_hi << 16) | (ext_hi15_u * 2));
+] { export tgt; }
+:jr rh_j22       is op6=0x3C & r2=0 & rh_j22 { goto rh_j22; }
+:jarl rh_j22, r2 is op6=0x3C & r2!=0 & r2 & rh_j22 { r2 = inst_next; call rh_j22; }
+
+:prepare prep_list, prep_imm5 is op6=0x3E & r1=0 ; ext_b0=0 & prep_imm5 & prep_list {
+    rh850_prepare(prep_list, prep_imm5);
+}
+:dispose prep_imm5, prep_list, "["r1"]" is op6=0x3E & r1 ; ext_b0=1 & prep_imm5 & prep_list {
+    rh850_dispose(prep_imm5, prep_list, r1);
+    return [r10];
+}

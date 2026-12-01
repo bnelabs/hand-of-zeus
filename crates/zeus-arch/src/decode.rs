@@ -78,6 +78,8 @@ impl Decoder {
             | Architecture::M68k
             | Architecture::SuperH
             | Architecture::TriCore
+            | Architecture::PowerPcVle
+            | Architecture::Rh850
             | Architecture::S390x => 2,
             Architecture::X86
             | Architecture::X86_64
@@ -114,12 +116,17 @@ impl Decoder {
                 architecture.label()
             ));
         }
+        let context = if architecture == Architecture::PowerPcVle {
+            1
+        } else {
+            0
+        };
         Ok(Self {
             architecture,
             endian,
             invalid_stride,
             custom_sleigh: None,
-            context: 0,
+            context,
             thumb_it_remaining: 0,
         })
     }

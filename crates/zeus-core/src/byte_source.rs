@@ -15,6 +15,54 @@ const OWNED_FILE_LIMIT: usize = 32 * 1024 * 1024;
 #[derive(Clone)]
 pub struct ByteSource(Arc<Image>);
 
+/// Construct a packed byte image with bounded heap use while appending extents.
+#[derive(Default)]
+pub struct ByteSourceBuilder {
+    bytes: Vec<u8>,
+    snapshot: Option<io::BufWriter<File>>,
+    length: usize,
+}
+
+impl ByteSourceBuilder {
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    pub fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let length = self
+            .length
+            .checked_add(bytes.len())
+            .filter(|&len| len <= isize::MAX as usize)
+            .ok_or_else(|| io::Error::other("Byte image exceeds the addressable range."))?;
+        if length > OWNED_FILE_LIMIT && self.snapshot.is_none() {
+            let mut snapshot = io::BufWriter::new(tempfile::tempfile()?);
+            snapshot.write_all(&self.bytes)?;
+            self.bytes = Vec::new();
+            self.snapshot = Some(snapshot);
+        }
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.write_all(bytes)?;
+        } else {
+            self.bytes.extend_from_slice(bytes);
+        }
+        self.length = length;
+        Ok(())
+    }
+
+    pub fn finish(self) -> io::Result<ByteSource> {
+        match self.snapshot {
+            Some(snapshot) => {
+                ByteSource::map_snapshot(snapshot.into_inner().map_err(|e| e.into_error())?)
+            }
+            None => Ok(ByteSource::from(Arc::<[u8]>::from(self.bytes))),
+        }
+    }
+}
+
 struct Image {
     storage: Storage,
     sha256: OnceLock<String>,

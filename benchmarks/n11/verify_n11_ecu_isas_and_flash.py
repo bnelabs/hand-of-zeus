@@ -149,10 +149,10 @@ def main() -> int:
 
         # Entry at 0x8000_0100:
         # movh.a a0, #0xA000 (0x0A00_0091)  -> tests 0xA000_0000 uncached mirror!
-        # lea a0, [a0]0x200  (0x8000_00C5)  -> a0 = 0xA000_0200 (off=0x200 => bol_hi=8)
+        # lea a0, [a0]0x200  (0x8000_00D9)  -> a0 = 0xA000_0200
         # ld.w d2, [a0]0x00  (0x0000_0219)  -> reads 0xA000_0200 -> mirrored to 0x8000_0200!
         # ret                (0x9000)
-        tc_code = struct.pack("<IIIH", 0x0A00_0091, 0x8000_00C5, 0x0000_0219, 0x9000)
+        tc_code = struct.pack("<IIIH", 0x0A00_0091, 0x8000_00D9, 0x0000_0219, 0x9000)
         tc_rom[0x100 : 0x100 + len(tc_code)] = tc_code
         tc_rom[0x200:0x204] = struct.pack("<I", 0x1337_C0DE)
 

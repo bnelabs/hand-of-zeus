@@ -264,7 +264,7 @@ pub enum SymbolKind {
     Import,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Symbol {
     pub name: String,
     pub address: Option<u64>,

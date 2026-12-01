@@ -23,6 +23,7 @@ pub enum ImageOrigin {
     Memory {
         label: String,
     },
+    EcuFlash,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -71,6 +72,7 @@ pub enum CrossXrefKind {
     NativeAotMethod,
     Il2CppMethod,
     OatPrecompiled,
+    SocIpc,
 }
 
 impl CrossXrefKind {
@@ -97,6 +99,7 @@ impl CrossXrefKind {
             Self::NativeAotMethod => "NativeAotMethod",
             Self::Il2CppMethod => "Il2CppMethod",
             Self::OatPrecompiled => "OatPrecompiled",
+            Self::SocIpc => "SocIpc",
         }
     }
 }

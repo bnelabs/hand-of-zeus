@@ -122,6 +122,16 @@ impl Document {
                 .find(|m| m.id == manifest.primary_id || m.is_primary)
         {
             match &primary.origin {
+                zeus_core::workspace::ImageOrigin::EcuFlash => {
+                    let analysis = crate::ecu_workspace::read_flash_analysis(&db, primary, stage)?;
+                    if analysis.hash != project.sha256 {
+                        return Err("ECU assembly hash differs from project metadata.".into());
+                    }
+                    return Ok((
+                        Self::from_analysis(primary.name.clone(), None, analysis),
+                        project,
+                    ));
+                }
                 zeus_core::workspace::ImageOrigin::DscDylib {
                     cache_path,
                     install_name,

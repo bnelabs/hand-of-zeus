@@ -56,6 +56,24 @@ pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Inst
         "adr" | "add" | "sub" | "addw" | "subw"
     ) {
         arm_address_target(arch, &mnemonic, &operands, address)
+    } else if matches!(
+        insn.opcode,
+        Opcode::LDR | Opcode::LDRB | Opcode::LDRH | Opcode::LDRSB | Opcode::LDRSH
+    ) && let Operand::RegDerefPreindexOffset(base, offset, add, false) = insn.operands[1]
+        && base.number() == 15
+    {
+        let address = address as u32;
+        let pc = if arch == Architecture::Thumb {
+            address.wrapping_add(4) & !3
+        } else {
+            address.wrapping_add(8)
+        };
+        let offset = u32::from(offset);
+        Some(u64::from(if add {
+            pc.wrapping_add(offset)
+        } else {
+            pc.wrapping_sub(offset)
+        }))
     } else {
         None
     };

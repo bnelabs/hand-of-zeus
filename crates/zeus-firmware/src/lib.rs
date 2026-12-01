@@ -1,3 +1,4 @@
+pub mod android_images;
 pub mod automotive;
 pub mod decompress;
 pub mod embedded_meta;

@@ -2,6 +2,8 @@
 
 mod ecu_tools;
 mod evidence;
+mod ipcf;
+mod ivi_clients;
 mod mcp;
 mod report;
 mod session;
@@ -30,6 +32,14 @@ pub const CLI_USAGE: &str = "\
        zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]
        zeus export-c --out DIR [--verify-compile] [--file | --project] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
        zeus ecu <triage|parse-bus|frame-re|correlate|maps|autosar|sda-resolve> [--capture PATH] [--baseline PATH] [--dbc PATH] [--arxml PATH] [--odx PATH] [--a2l PATH] [--export-a2l PATH] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
+       zeus ecu assemble-flash --manifest PATH --project NEW.zeusdb
+       zeus ecu ovc-overlay --project PATH.zeusdb [--core NAME] [--block N --enabled true|false] [--address VA --length N]
+       zeus ecu soc-ipc-graph --project PATH.zeusdb [--core NAME] [--view edges|accesses|regions|cores|diagnostics|sources|extents|observations] [--offset N --limit N]
+       zeus ecu android-ota --image PAYLOAD [--partition NAME --base IMAGE --output NEW_IMAGE]
+       zeus ecu android-super --image SUPER [--slot N] [--view partitions|extents] [--partition NAME --output NEW_IMAGE]
+       zeus ecu android-avb --image VBMETA_OR_PARTITION [--trusted-key-sha256 HASH] [--partition NAME --base IMAGE]
+       zeus ecu ivi-services --manifest PATH [--view services|clients|observations]
+       zeus ecu ipcf-snapshot --manifest PATH [--offset N --limit N]
        zeus metadata [--file | --project | --firmware] [--] [INPUT]
        zeus siggen INPUT... --output PACK.zsigpack [--header HEADER.h]
        zeus siggen --match PACK.zsigpack [--apply] [--min-confidence F] [--save-project NEW.zeusdb] [--] INPUT
@@ -608,8 +618,12 @@ fn run_export_c_cli(args: impl Iterator<Item = OsString>) -> Result<CliOutput, S
 
 fn run_ecu_cli(mut args: impl Iterator<Item = OsString>) -> Result<CliOutput, String> {
     let sub = args.next().and_then(|s| s.into_string().ok()).ok_or(
-        "Usage: zeus ecu <triage|sda-resolve|maps|autosar|parse-bus|frame-re|correlate> ...",
+        "Usage: zeus ecu <triage|sda-resolve|maps|autosar|parse-bus|frame-re|correlate|assemble-flash|ovc-overlay|soc-ipc-graph> ...",
     )?;
+    let soc_action = sub.replace('-', "_");
+    if ecu_tools::is_soc_action(&soc_action) {
+        return run_ecu_soc_cli(soc_action, args);
+    }
     let action = match sub.as_str() {
         "triage" => "triage",
         "sda-resolve" | "sda_resolve" => "sda_resolve",
@@ -659,6 +673,62 @@ fn run_ecu_cli(mut args: impl Iterator<Item = OsString>) -> Result<CliOutput, St
 
     let out = ecu_tools::run_ecu_tool(doc_opt.as_deref(), ecu_args)?;
     Ok(CliOutput::Json(out))
+}
+
+fn run_ecu_soc_cli(
+    action: String,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<CliOutput, String> {
+    let mut input = json!({"action": action});
+    while let Some(arg) = args.next() {
+        let flag = arg.to_str().ok_or("Expected a UTF-8 ECU option.")?;
+        let field = match flag {
+            "--manifest" => "manifest_path",
+            "--project" => "project_path",
+            "--image" => "image_path",
+            "--base" => "base_path",
+            "--output" => "output_path",
+            "--trusted-key-sha256" => "trusted_key_sha256",
+            "--view" | "--core" | "--address" | "--block" | "--enabled" | "--length"
+            | "--offset" | "--limit" | "--slot" | "--partition" => &flag[2..],
+            _ => return Err(format!("Unknown ECU option '{flag}'.")),
+        };
+        if input.get(field).is_some() {
+            return Err(format!("Duplicate ECU option '{flag}'."));
+        }
+        let value = args
+            .next()
+            .and_then(|s| s.into_string().ok())
+            .ok_or_else(|| format!("Supply a value after {flag}."))?;
+        input[field] = match field {
+            "block" | "length" | "offset" | "limit" | "slot" => json!(
+                value
+                    .parse::<u64>()
+                    .map_err(|e| format!("Invalid integer for {flag}: {e}"))?
+            ),
+            "enabled" => json!(
+                value
+                    .parse::<bool>()
+                    .map_err(|_| "Use true or false for --enabled.")?
+            ),
+            _ => json!(value),
+        };
+    }
+    let args: ecu_tools::EcuSocArgs = serde_json::from_value(input).map_err(|e| e.to_string())?;
+    let mut workspace = if ecu_tools::standalone_soc_action(&args.action) {
+        None
+    } else {
+        let path = Path::new(
+            args.project_path
+                .as_deref()
+                .ok_or("Supply --project PATH.zeusdb.")?,
+        );
+        let (doc, _) = zeus_analysis::Document::open_project(path, &mut |_| {})?;
+        let mut ws = zeus_analysis::workspace::Workspace::from_document(&doc);
+        ws.restore_from_zeusdb_into(path)?;
+        Some(ws)
+    };
+    ecu_tools::run_ecu_soc_tool(workspace.as_mut(), args).map(CliOutput::Json)
 }
 
 fn run_plugin_cli(mut args: impl Iterator<Item = OsString>) -> Result<CliOutput, String> {
@@ -1892,12 +1962,27 @@ fn tools_list(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_ecu",
-            "Automotive ECU reverse-engineering & bus-to-firmware correlation engine: recover TriCore/PPC-VLE/RH850 SDA bases & xrefs, scan calibration maps + import/synthesize A2L, recover AUTOSAR Dcm (SID/DID/RID) + CanIf tables + BMHD/crypto/HSM markers, parse DBC/ARXML/ODX/PDX/CDD/ASC/BLF/MF4/PCAPNG (DoIP/SOME-IP), run automated unknown-frame RE (rolling counters, CRC/DataID, E2E vs SecOC, capture diffing), correlate bus traffic to static firmware handlers, and verify 0x27 Seed-Key handlers via ZirEmulator.",
+            "Assemble offline ECU flash projects, inspect Android firmware images and infotainment services, switch TC3xx calibration views, inspect cross-core IPC, recover SDA/maps/AUTOSAR tables, and correlate vehicle captures to firmware.",
             json!({
                 "action": {
                     "type": "string",
-                    "enum": ["triage", "sda_resolve", "maps", "autosar", "parse_bus", "frame_re", "correlate", "verify_handler"]
+                    "enum": ["triage", "sda_resolve", "maps", "autosar", "parse_bus", "frame_re", "correlate", "verify_handler", "assemble_flash", "ovc_overlay", "soc_ipc_graph", "android_ota", "android_super", "android_avb", "ivi_services", "ipcf_snapshot"]
                 },
+                "manifest_path": {"type": "string", "description": "JSON manifest for assemble_flash, ivi_services, or ipcf_snapshot. Relative paths resolve from the manifest."},
+                "project_path": {"type": "string", "description": "Destination for a new, self-contained .zeusdb with assemble_flash."},
+                "core": {"type": "string", "description": "Restrict the SoC view to a named core."},
+                "view": {"enum": ["edges", "accesses", "regions", "cores", "diagnostics", "sources", "partitions", "extents", "services", "clients", "observations"]},
+                "image_path": {"type": "string", "description": "Android CrAU payload, super image, or AVB image."},
+                "base_path": {"type": "string", "description": "Source for OTA delta reconstruction or a separate partition image for AVB hashing."},
+                "output_path": {"type": "string", "description": "New output image path for reconstruction or extraction."},
+                "partition": {"type": "string"},
+                "slot": {"type": "integer", "minimum": 0, "maximum": 25, "description": "Explicit super metadata slot."},
+                "trusted_key_sha256": {"type": "string", "description": "Independently trusted SHA-256 of the serialized AVB public key."},
+                "block": {"type": "integer", "minimum": 0, "maximum": 31},
+                "enabled": {"type": "boolean", "description": "Switch the OVC block for this session. Requires block and revision."},
+                "revision": {"type": "integer", "minimum": 1},
+                "address": {"type": ["integer", "string"], "description": "Optional virtual memory read with ovc_overlay."},
+                "length": {"type": "integer", "minimum": 1, "maximum": 256},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 64},
                 "location": {"type": "string", "description": "Target handler address (0x...) or symbol name for verify_handler."},
@@ -1923,7 +2008,7 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "max_steps": {"type": "integer", "minimum": 1, "maximum": 500000}
             }),
             &["action"],
-            true,
+            false,
         ),
     ];
     if can_save {

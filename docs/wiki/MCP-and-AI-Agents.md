@@ -116,7 +116,29 @@ All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools
 | `zeus_plugin` | No | `action` (`run_wasm`, `run_ipc`, `list_panels`, `registry_list`, `registry_install`, `registry_enable`, `registry_disable`, `registry_verify`, `registry_sign`, `registry_run`), `capabilities`, ... | Capability-gated Wasm (`wasmi`), IPC JSON-RPC (`ida_compat.py`/`binja_compat.py`) & P-256-signed registry plugins |
 | `zeus_verify` | No | `action` (`hypothesize`, `auto_analyze`, `generate_keypair`, `verify_chain`, `list_evidence`, `export_report`), `kind`, ... | Closed-loop hypothesis proving, ECDSA P-256 attestation & SARIF/Markdown reports |
 | `zeus_export_c` | Yes | `out_dir`, `verify_compile`, `binary_name` | Export opened binary or `.zeusdb` project into buildable C11 project (`Makefile`, globals/relocs, `funcs.c`, `main.c`, `manifest.json`) |
-| `zeus_ecu` | Yes | `action` (`triage`, `sda_resolve`, `maps`, `autosar`, `parse_bus`, `frame_re`, `correlate`, `verify_handler`), `capture_path`, `dbc_path`, `arxml_path`, `odx_path`, `a2l_path`, `export_a2l_path`, `location`, `vectors` | Automotive ECU static analysis (SDA, maps+A2L, Dcm/CanIf, BMHD/crypto/HSM), offline bus forensics & frame RE, bus-to-firmware correlation & `0x27` ZIR verification |
+| `zeus_ecu` | No | `action` (`triage`, `sda_resolve`, `maps`, `autosar`, `parse_bus`, `frame_re`, `correlate`, `verify_handler`, `assemble_flash`, `ovc_overlay`, `soc_ipc_graph`, `ipcf_snapshot`, `android_ota`, `android_super`, `android_avb`, `ivi_services`) | Offline ECU and Android Automotive analysis, flash assembly, TC3xx calibration overlays and cross-core IPC |
+
+### ECU SoC projects
+
+1. Create a JSON manifest with cores, partition paths and optional shared-region views. Paths are relative to the manifest directory. See the [O1 verification report](../O1_COMPARISON.md) for the manifest fields and supported mappings.
+2. Call `zeus_ecu` with `action: "assemble_flash"`, `manifest_path` and a new `project_path` ending in `.zeusdb`. Reopen that project with `zeus-headless --mcp --project PATH`. The assembly response reports gaps and physical overlaps. VBF imports validate each block CRC-16 and the header's CRC-32 when it is present.
+3. Call `soc_ipc_graph` with `view: "edges"` for directed links or `"accesses"` for individual reads and writes. Pass the returned `next_offset` and use a `limit` from 1 to 64. Edges carry `declared_region_static_access` evidence and require shared-region views declared in the manifest. The `"regions"` view also lists candidate shared RAM where writable extents coincide. The other views are `"cores"` and `"diagnostics"`.
+4. Call `ovc_overlay` with a core name and address to read its active memory view. To switch a block, pass `block`, `enabled` and the current `artifact.mapping_revision` as `revision`. A successful switch applies to subsequent reads and emulation in that session.
+5. Use `core!symbol` or `core!0xADDRESS` with `zeus_function`, `zeus_decompile_ssa` or `zeus_emulate` to select a core when its virtual addresses overlap another core's.
+
+### Android Automotive firmware and IPC evidence
+
+The `soc_ipc_graph` action accepts `sources` for input hashes, `extents` for byte provenance and `observations` for paired accesses from an imported capture. Pass both `core` and `partition` for flash source extents. Static `accesses` can include a `last_possible_address` where an index is bounded. Exact static edges and paired capture observations have separate views.
+
+| `zeus_ecu` action | Inputs and output |
+|---|---|
+| `android_ota` | `image_path` points to an Android `payload.bin`. Use `view: "extents"` and `partition` for provenance, or add a new `output_path` to reconstruct it. Supply `base_path` for a delta with a declared base. |
+| `android_super` | `image_path` points to a raw or sparse `super` image. Select `slot` for multiple metadata slots. Use `view: "extents"` and `partition` for the selected map, or pass `output_path` to extract it. |
+| `android_avb` | `image_path` points to `vbmeta` or a partition with an AVB footer. `trusted_key_sha256` verifies the metadata signature against a pinned key. Use `partition` and optional `base_path` to verify the partition hash. |
+| `ivi_services` | `manifest_path` describes the selected VINTF, init, APK or DEX, and Perfetto evidence for each domain. Use `view: "services"`, `"clients"` or `"observations"`. |
+| `ipcf_snapshot` | `manifest_path` describes two NXP IPCF ring snapshots and their element geometry. Pending elements include direction, snapshot digest and the element's file offset. |
+
+List views accept `limit` from 1 to 64 and continue at `next_offset`. The [O1.6 report](../O1_6_COMPARISON.md) describes the capture and infotainment manifests and the supported reconstruction operations.
 
 ---
 

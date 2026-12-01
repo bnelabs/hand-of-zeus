@@ -962,6 +962,17 @@ impl ZirEmulator {
         Ok(())
     }
 
+    pub fn set_tricore_ovc(&mut self, block: u16, enabled: bool) -> Result<(), String> {
+        self.backing
+            .as_mut()
+            .ok_or("No backing AddressSpace attached to emulator.")?
+            .set_tricore_ovc(block, enabled)
+    }
+
+    pub fn set_address_space(&mut self, space: AddressSpace) {
+        self.backing = Some(space);
+    }
+
     pub fn write_memory(&mut self, address: u64, bytes: &[u8]) {
         let mut wrote_ram = false;
         for (i, &b) in bytes.iter().enumerate() {
@@ -969,6 +980,10 @@ impl ZirEmulator {
             if self.try_mmio_bank_switch(addr, b) {
                 continue;
             }
+            let addr = self
+                .backing
+                .as_ref()
+                .map_or(addr, |space| space.tricore_data_address(addr));
             self.ram_overlay.insert(addr, b);
             self.written_addrs.insert(addr);
             if self.track_wx_unpack {
@@ -1031,14 +1046,29 @@ impl ZirEmulator {
     }
 
     pub fn read_byte(&self, address: u64) -> u8 {
-        if let Some(&b) = self.ram_overlay.get(&address) {
+        self.read_byte_view(address, true)
+    }
+
+    fn read_byte_view(&self, address: u64, data: bool) -> u8 {
+        let backing_address = if data {
+            self.backing
+                .as_ref()
+                .map_or(address, |space| space.tricore_data_address(address))
+        } else {
+            address
+        };
+        if let Some(&b) = self.ram_overlay.get(&backing_address) {
             return b;
         }
-        if let Some(&b) = self.synthetic_ro_ram.get(&address) {
+        if let Some(&b) = self.synthetic_ro_ram.get(&backing_address) {
             return b;
         }
         if let Some(space) = &self.backing
-            && let Some(bytes) = space.read_virtual(address, 1)
+            && let Some(bytes) = if data {
+                space.read_virtual(address, 1)
+            } else {
+                space.read_virtual_without_ovc(address, 1)
+            }
             && let Some(&b) = bytes.first()
         {
             return b;
@@ -1075,11 +1105,13 @@ impl ZirEmulator {
     }
 
     pub fn read_code_byte(&self, address: u64) -> u8 {
-        self.read_byte(address)
+        self.read_byte_view(address, false)
     }
 
     pub fn read_code_memory(&self, address: u64, len: usize) -> Vec<u8> {
-        self.read_memory(address, len)
+        (0..len)
+            .map(|i| self.read_code_byte(address.wrapping_add(i as u64)))
+            .collect()
     }
 
     fn read_backing_byte(&self, address: u64) -> u8 {
@@ -7290,7 +7322,7 @@ impl ZirEmulator {
             let bank_switched = emu
                 .backing
                 .as_ref()
-                .is_some_and(|space| space.active_bank_at(address).is_some());
+                .is_some_and(|space| space.active_code_bank_at(address).is_some());
             let raw_smc =
                 (windows.is_none() && posix.is_none() && emu.written_addrs.contains(&address))
                     || (emu.track_wx_unpack && emu.written_addrs.contains(&address));
@@ -7308,7 +7340,9 @@ impl ZirEmulator {
                     let is_exec = |addr| {
                         emu.written_addrs.contains(&addr)
                             || emu.backing.as_ref().is_some_and(|space| {
-                                space.active_bank_at(addr).is_some_and(|b| b.executable)
+                                space
+                                    .active_code_bank_at(addr)
+                                    .is_some_and(|b| b.executable)
                                     || space
                                         .segment_at(addr)
                                         .is_some_and(|s| s.permissions.execute)

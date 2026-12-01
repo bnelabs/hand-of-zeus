@@ -47,7 +47,10 @@ define token op32(32)
     f_imm9 = (12,20) hex
     f_simm9 = (12,20) signed hex
     f_off10lo = (16,21)
-    f_off10hi = (28,31)
+    f_off10hi = (28,31) signed
+    f_abs18_top = (12,15)
+    f_abs18_mid = (22,25)
+    f_abs18_mode = (26,27)
     f_bol_lo = (22,27) signed
     f_bol_mid = (16,21)
     f_bol_hi = (28,31)
@@ -155,6 +158,10 @@ tc_loop16: tgt is s_u4 [ tgt = inst_start + ((s_u4 - 16) * 2); ] { export tgt; }
 }
 
 tc_bol16: off is f_bol_lo & f_bol_mid & f_bol_hi [ off = (f_bol_lo << 10) | (f_bol_hi << 6) | f_bol_mid; ] { export off; }
+tc_bo10: off is f_off10hi & f_off10lo [ off = (f_off10hi << 6) | f_off10lo; ] { export off; }
+tc_abs18: addr is f_abs18_top & f_abs18_mid & f_bol_hi & f_off10lo [
+    addr = (f_abs18_top << 28) | (f_abs18_mid << 10) | (f_bol_hi << 6) | f_off10lo;
+] { export addr; }
 
 # 32-bit Core
 :mov f_c, "#"f_simm16   is op32_opc=0x3B & f_c & f_a=0 & f_simm16 { f_c = sext(f_simm16:2); }
@@ -166,7 +173,13 @@ tc_bol16: off is f_bol_lo & f_bol_mid & f_bol_hi [ off = (f_bol_lo << 10) | (f_b
 :sub.a fa_c, fa_a, fa_b is op32_opc=0x01 & f_op2_8=0x02 & fa_c & fa_a & fa_b { fa_c = fa_a - fa_b; }
 :mov.a fa_c, f_a is op32_opc=0x01 & f_op2_8=0x63 & fa_c & f_a { fa_c = f_a; }
 :mov.d f_c, fa_a is op32_opc=0x01 & f_op2_8=0x4C & f_c & fa_a { f_c = fa_a; }
-:lea fa_a, "["fa_b"]"tc_bol16 is op32_opc=0xC5 & fa_a & fa_b & tc_bol16 {
+:lea fa_a, tc_abs18 is op32_opc=0xC5 & f_abs18_mode=0 & fa_a & tc_abs18 {
+    fa_a = tc_abs18;
+}
+:lea fa_a, "["fa_b"]"tc_bo10 is op32_opc=0x49 & f_op2_6=0x28 & fa_a & fa_b & tc_bo10 {
+    fa_a = fa_b + tc_bo10;
+}
+:lea fa_a, "["fa_b"]"tc_bol16 is op32_opc=0xD9 & fa_a & fa_b & tc_bol16 {
     fa_a = fa_b + tc_bol16;
 }
 :addi f_c, f_a, "#"f_simm16 is op32_opc=0x1B & f_c & f_a & f_simm16 { f_c = f_a + sext(f_simm16:2); }

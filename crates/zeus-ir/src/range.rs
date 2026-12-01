@@ -17,7 +17,7 @@ pub struct ValueRange {
 }
 
 impl ValueRange {
-    fn exact(value: u64) -> Self {
+    pub fn exact(value: u64) -> Self {
         Self {
             min: value,
             max: value,
@@ -31,11 +31,11 @@ impl ValueRange {
         }
     }
 
-    fn singleton(self) -> Option<u64> {
+    pub fn singleton(self) -> Option<u64> {
         (self.min == self.max).then_some(self.min)
     }
 
-    fn join(self, other: Self) -> Self {
+    pub fn join(self, other: Self) -> Self {
         Self {
             min: self.min.min(other.min),
             max: self.max.max(other.max),
@@ -55,7 +55,7 @@ impl ValueRange {
         }
     }
 
-    fn as_width(self, bytes: u16) -> Self {
+    pub fn as_width(self, bytes: u16) -> Self {
         Self::narrow(u128::from(self.min), u128::from(self.max), bytes)
     }
 }
@@ -285,14 +285,15 @@ impl<F: FnMut(u64, &[ValueRange]) -> Option<ValueRange>> Evaluator<'_, F> {
             | Op::UAddCarry => Some(ValueRange { min: 0, max: 1 }),
             Op::Add | Op::Sub | Op::Mul | Op::And | Op::Shl | Op::LShr | Op::Or | Op::Xor => {
                 let (a, b) = (input(self, 0)?, input(self, 1)?);
-                Some(binary(insn.op, bytes, a, b))
+                Some(binary_range(insn.op, bytes, a, b))
             }
             _ => Some(full),
         }
     }
 }
 
-fn binary(op: Op, bytes: u16, a: ValueRange, b: ValueRange) -> ValueRange {
+/// Evaluate scalar arithmetic using the unsigned range of each operand.
+pub fn binary_range(op: Op, bytes: u16, a: ValueRange, b: ValueRange) -> ValueRange {
     let (a0, a1, b0, b1) = (
         u128::from(a.min),
         u128::from(a.max),
@@ -302,7 +303,10 @@ fn binary(op: Op, bytes: u16, a: ValueRange, b: ValueRange) -> ValueRange {
     let (low, high) = match op {
         Op::Add => (a0 + b0, a1 + b1),
         Op::Sub if a0 >= b1 => (a0 - b1, a1 - b0),
-        Op::Sub if a == b && a.singleton().is_some() => (0, 0),
+        Op::Sub if a0 == a1 && b0 == b1 => {
+            let value = a.min.wrapping_sub(b.min);
+            (u128::from(value), u128::from(value))
+        }
         Op::Mul => (a0 * b0, a1 * b1),
         Op::And if a.singleton().is_some() && b.singleton().is_some() => (a0 & b0, a0 & b0),
         Op::And => (0, a1.min(b1)),

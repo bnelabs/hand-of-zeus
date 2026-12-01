@@ -154,7 +154,7 @@ pub struct BusFirmwareCorrelationReport {
     pub security_27_handler_va: Option<u64>,
 }
 
-fn parse_imm(tok: &str) -> Option<i64> {
+pub(crate) fn parse_imm(tok: &str) -> Option<i64> {
     let t = tok.trim().trim_start_matches(['#', '$']).trim();
     if let Some(neg) = t.strip_prefix('-') {
         let pos = parse_imm(neg)?;
@@ -200,7 +200,7 @@ fn canonical_tricore_va(analysis: &Analysis, va: u64) -> u64 {
     va
 }
 
-fn parse_bracket_base_off(ops: &str) -> Option<(&str, i64)> {
+pub(crate) fn parse_bracket_base_off(ops: &str) -> Option<(&str, i64)> {
     let lb = ops.find('[')?;
     let rb = ops[lb..].find(']')? + lb;
     let reg = ops[lb + 1..rb].trim().trim_end_matches('+');
@@ -1340,9 +1340,8 @@ mod tests {
         // 0x8000_0000: movh.a a0, #0x8000 (opcode 0x91, c=0 (a0), a=0, imm16=0x8000)
         // Little-endian 32-bit: opc=0x91 | a=0 | f_imm16=(12..27)=0x8000 | c=0 -> 0x0800_0091
         rom[0..4].copy_from_slice(&0x0800_0091u32.to_le_bytes());
-        // 0x8000_0004: lea a0, [a0]0x400 (opcode 0xC5, a=0, b=0, off=0x0400 -> mid=0, hi=0x0, lo=1)
-        // bol_mid(16..21)=0, bol_hi(28..31)=0, bol_lo(22..27)=1 -> 0x0040_00C5
-        rom[4..8].copy_from_slice(&0x0040_00C5u32.to_le_bytes());
+        // 0x8000_0004: lea a0, [a0]0x400 (base + long offset)
+        rom[4..8].copy_from_slice(&0x0040_00D9u32.to_le_bytes());
         // 0x8000_0008: ld.w d2, [a0]0x000 (opcode 0x19, a=2, b=0) -> 0x0000_0219
         rom[8..12].copy_from_slice(&0x0000_0219u32.to_le_bytes());
         // 0x8000_000C: ret

@@ -17,7 +17,7 @@ use std::{
 use zeus_arch::decode::{Decoder, Flow, Instruction, immediate};
 use zeus_core::{
     ByteSource,
-    arch::{Architecture, Layout, Section, SymbolKind},
+    arch::{Architecture, Endian, Layout, Section, SymbolKind},
     db::{IndexKind, ProjectIndex},
 };
 pub use zeus_formats::binary::{
@@ -457,7 +457,7 @@ impl Analysis {
             .enumerate()
             .map(|(index, function)| (function.start, index))
             .collect();
-        let mut outgoing = collect_references(&instructions, &layout);
+        let mut outgoing = collect_references(&instructions, &layout, payload);
         outgoing.extend(discover_jump_tables(&instructions, &layout, payload));
         outgoing.sort_unstable();
         outgoing.dedup();
@@ -926,14 +926,16 @@ impl Analysis {
     }
 
     fn refresh_references(&mut self) {
-        let mut outgoing = collect_references(&self.instructions, &self.layout);
-        if let Some(payload) = self.bytes.get(self.layout.slice.clone()) {
-            outgoing.extend(discover_jump_tables(
-                &self.instructions,
-                &self.layout,
-                payload,
-            ));
-        }
+        let payload = self
+            .bytes
+            .get(self.layout.slice.clone())
+            .unwrap_or_default();
+        let mut outgoing = collect_references(&self.instructions, &self.layout, payload);
+        outgoing.extend(discover_jump_tables(
+            &self.instructions,
+            &self.layout,
+            payload,
+        ));
         for blk in &self.metadata.objc_blocks {
             if let Some(inv) = blk.invoke_address
                 && self.layout.section(inv).is_some_and(|s| s.executable)
@@ -2556,7 +2558,101 @@ fn reachable_code(instructions: &[Instruction], entry: Option<u64>) -> Vec<bool>
     reached
 }
 
-pub(crate) fn collect_references(instructions: &[Instruction], layout: &Layout) -> Vec<Reference> {
+fn arm_image_word(layout: &Layout, payload: &[u8], address: u64) -> Option<u32> {
+    let section = layout.section(address)?;
+    let offset = usize::try_from(address.checked_sub(section.address)?).ok()?;
+    let word: [u8; 4] = section
+        .bytes(payload)
+        .get(offset..offset.checked_add(4)?)?
+        .try_into()
+        .ok()?;
+    Some(match layout.endian {
+        Endian::Little => u32::from_le_bytes(word),
+        Endian::Big => u32::from_be_bytes(word),
+    })
+}
+
+fn thumb_pointer_record(layout: &Layout, payload: &[u8], address: u64) -> bool {
+    if !address.is_multiple_of(4) {
+        return false;
+    }
+    let mut points_to_data = false;
+    let mut first_callback = None;
+    let mut distinct_callbacks = false;
+    // Embedded read-only descriptors can share an executable section with
+    // instructions. A run of backed data pointers and distinct Thumb-tagged
+    // callbacks supplies evidence even when the ELF data symbols are stripped.
+    for offset in (0..32_u64).step_by(4) {
+        let Some(pointer) = address
+            .checked_add(offset)
+            .and_then(|field| arm_image_word(layout, payload, field))
+            .map(u64::from)
+        else {
+            break;
+        };
+        let target = pointer & !1;
+        let Some(section) = layout
+            .section(target)
+            .filter(|section| section.contains_file_address(target))
+        else {
+            break;
+        };
+        if pointer & 1 == 1
+            && section.executable
+            && layout.architecture_at(target) == Architecture::Thumb
+        {
+            distinct_callbacks |= *first_callback.get_or_insert(target) != target;
+        } else if pointer != 0
+            && pointer.is_multiple_of(4)
+            && !section.writable
+            && pointer != address
+        {
+            points_to_data = true;
+        } else {
+            break;
+        }
+        if points_to_data && distinct_callbacks {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read the address loaded by a full-width ARM or Thumb PC-relative literal load.
+fn arm_literal_data_pointer(
+    instruction: &Instruction,
+    pool: u64,
+    layout: &Layout,
+    payload: &[u8],
+) -> Option<u64> {
+    if !matches!(instruction.mnemonic.as_str(), "ldr" | "ldr.w" | "ldr.n")
+        || instruction.flow != Flow::Linear
+        || !pool.is_multiple_of(4)
+        || !matches!(
+            layout.architecture_at(instruction.address),
+            Architecture::Arm | Architecture::Thumb
+        )
+    {
+        return None;
+    }
+    let address = u64::from(arm_image_word(layout, payload, pool)?);
+    let section = layout.section(address)?;
+    if !section.contains_file_address(address) {
+        return None;
+    }
+    // The load and the materialized pointer have separate xrefs.
+    (!section.executable
+        || (!section.writable
+            && layout.architecture_at(instruction.address) == Architecture::Thumb
+            && thumb_pointer_record(layout, payload, address)))
+    .then_some(address)
+}
+
+pub(crate) fn collect_references(
+    instructions: &[Instruction],
+    layout: &Layout,
+    payload: &[u8],
+) -> Vec<Reference> {
     let mut references = Vec::new();
     let mut pages = HashMap::<&str, (u64, u64)>::new();
     for instruction in instructions {
@@ -2621,6 +2717,13 @@ pub(crate) fn collect_references(instructions: &[Instruction], layout: &Layout) 
                 to,
                 kind: ReferenceKind::Data,
             });
+            if let Some(pointer) = arm_literal_data_pointer(instruction, to, layout, payload) {
+                references.push(Reference {
+                    from: address,
+                    to: pointer,
+                    kind: ReferenceKind::Data,
+                });
+            }
         }
         if instruction.flow != Flow::Linear {
             pages.clear();
@@ -3744,6 +3847,59 @@ mod tests {
         assert_eq!(function.end, first_deferred + body.len() as u64);
         assert_eq!(Graph::build(&analysis, function).unwrap().nodes.len(), 2);
         assert!(analysis.instruction_index(first_deferred + 4).is_none());
+    }
+
+    #[test]
+    fn thumb_literal_load_references_both_the_pool_and_the_mapped_data() {
+        let mut layout = Layout::new("ELF", Architecture::Thumb, Endian::Little, 32);
+        let section = |name: &str, address, offset, file_size, executable| Section {
+            group: String::new(),
+            name: name.into(),
+            address,
+            size: file_size as u64,
+            offset,
+            file_size,
+            executable,
+            writable: false,
+            data: None,
+        };
+        layout.sections = vec![
+            section(".text", 0x1000, 0, 64, true),
+            section(".rodata", 0x13000, 64, 8, false),
+        ];
+        let mut payload = vec![0; 72];
+        payload[..4].copy_from_slice(&[0, 0x48, 0x70, 0x47]); // ldr r0, [pc]; bx lr
+        for (start, words) in [
+            (16, [0x1001_u32, 0x13004, 0x1003]),
+            (32, [0x1001, 0x13004, 0x1001]),
+        ] {
+            for (field, word) in words.into_iter().enumerate() {
+                let offset = start + field * 4;
+                payload[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let mut instructions = Vec::new();
+        assert!(
+            Decoder::new(Architecture::Thumb, Endian::Little)
+                .unwrap()
+                .section(&payload[..4], 0x1000, 8, &mut instructions)
+        );
+
+        for (pointer, expected) in [
+            (0x13004u32, vec![0x1004, 0x13004]),
+            (0x1010, vec![0x1004, 0x1010]),
+            (0x1020, vec![0x1004]),
+            (0x1000, vec![0x1004]),
+            (0x13008, vec![0x1004]),
+        ] {
+            payload[4..8].copy_from_slice(&pointer.to_le_bytes());
+            let refs = collect_references(&instructions, &layout, &payload);
+            assert!(
+                refs.iter()
+                    .all(|r| r.from == 0x1000 && r.kind == ReferenceKind::Data)
+            );
+            assert_eq!(refs.iter().map(|r| r.to).collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]

@@ -218,7 +218,7 @@ pub fn build_project_index(
                             &analysis.noreturn_functions,
                             FUNCTION_BUDGET,
                         );
-                        let mut references = collect_references(&rows, &analysis.layout);
+                        let mut references = collect_references(&rows, &analysis.layout, payload);
                         references.extend(discover_jump_tables(&rows, &analysis.layout, payload));
                         references.sort_unstable();
                         references.dedup();

@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 pub use a2l::{
     A2lAxisDescription, A2lAxisPts, A2lCharacteristic, A2lCompuMethod, A2lCompuTab, A2lCompuVtab,
-    A2lDataType, A2lDatabase, A2lExportAxis, A2lExportMap, A2lLayoutField, A2lMeasurement,
-    A2lModuleDefaults, A2lPhysicalValue, A2lRecordLayout, convert_raw_to_physical,
+    A2lDataType, A2lDatabase, A2lExportAxis, A2lExportMap, A2lFixedAxis, A2lLayoutField,
+    A2lMeasurement, A2lModuleDefaults, A2lPhysicalValue, A2lRecordLayout, convert_raw_to_physical,
     convert_raw_to_physical_in, synthesize_typed_a2l,
 };
 pub use calibration_capture::{

@@ -204,6 +204,30 @@ pub struct A2lAxisDescription {
     pub limits: [f64; 2],
     pub axis_pts_ref: Option<String>,
     pub byte_order: Option<Endian>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_axis: Option<A2lFixedAxis>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2lFixedAxis {
+    Uniform { first: f64, step: f64, count: usize },
+    Explicit(Vec<f64>),
+}
+
+impl A2lFixedAxis {
+    pub fn points(&self, maximum: usize) -> Option<Vec<f64>> {
+        match self {
+            Self::Uniform { first, step, count } if (1..=maximum).contains(count) => (0..*count)
+                .map(|i| {
+                    let point = step.mul_add(i as f64, *first);
+                    point.is_finite().then_some(point)
+                })
+                .collect(),
+            Self::Explicit(points) if (1..=maximum).contains(&points.len()) => Some(points.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -871,6 +895,7 @@ fn characteristic(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lChara
             limits: limits(axis, 4)?,
             axis_pts_ref: option(axis, "AXIS_PTS_REF").map(str::to_owned),
             byte_order: byte_order(axis),
+            fixed_axis: fixed_axis(axis),
         });
     }
     let axis_refs = fields
@@ -903,6 +928,40 @@ fn coefficients<const N: usize>(fields: &[Token<'_>], key: &str) -> Option<[f64;
         *coefficient = number(&token.value)?;
     }
     Some(coefficients)
+}
+
+fn fixed_axis(fields: &[Token<'_>]) -> Option<A2lFixedAxis> {
+    if let Some(position) = fields
+        .windows(2)
+        .position(|pair| pair[0].is("/begin") && pair[1].is("FIX_AXIS_PAR_LIST"))
+    {
+        let tail = &fields[position + 2..];
+        let end = tail
+            .windows(2)
+            .position(|pair| pair[0].is("/end") && pair[1].is("FIX_AXIS_PAR_LIST"))?;
+        let points = tail[..end]
+            .iter()
+            .map(|token| number(&token.value))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(A2lFixedAxis::Explicit(points));
+    }
+    let [first, step, count] = if let Some(parts) = coefficients(fields, "FIX_AXIS_PAR_DIST") {
+        parts
+    } else {
+        let [first, exponent, count] = coefficients(fields, "FIX_AXIS_PAR")?;
+        if exponent.fract() != 0.0 || !(-1022.0..=1023.0).contains(&exponent) {
+            return None;
+        }
+        [first, 2_f64.powi(exponent as i32), count]
+    };
+    if step == 0.0 || count.fract() != 0.0 || !(1.0..=f64::from(u32::MAX)).contains(&count) {
+        return None;
+    }
+    Some(A2lFixedAxis::Uniform {
+        first,
+        step,
+        count: count as usize,
+    })
 }
 
 fn compu_method(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lCompuMethod> {
@@ -1344,6 +1403,23 @@ pub fn synthesize_a2l(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_axis_points_use_the_declared_equation_or_explicit_list() {
+        for (description, expected) in [
+            ("FIX_AXIS_PAR -10 -1 4", vec![-10.0, -9.5, -9.0, -8.5]),
+            ("FIX_AXIS_PAR_DIST 7 3 4", vec![7.0, 10.0, 13.0, 16.0]),
+            (
+                "/begin FIX_AXIS_PAR_LIST -2 0 5 6 /end FIX_AXIS_PAR_LIST",
+                vec![-2.0, 0.0, 5.0, 6.0],
+            ),
+        ] {
+            let tokens: Vec<_> = Tokens(description).collect();
+            let axis = fixed_axis(&tokens).unwrap();
+            assert_eq!(axis.points(expected.len()), Some(expected));
+            assert!(axis.points(3).is_none());
+        }
+    }
 
     #[test]
     fn asap2_conversion_methods_and_limits() {

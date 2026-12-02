@@ -208,12 +208,7 @@ fn match_map<'a>(
         let first_cell = (first - lo) / width;
         let last_cell = (last - 1 - lo) / width;
         for cell in first_cell..=last_cell {
-            let i = cell as usize;
-            let (x_idx, y_idx, z_idx) = if map.column_major {
-                (i / (map.ny * map.nz), (i / map.nz) % map.ny, i % map.nz)
-            } else {
-                (i % map.nx, (i / map.nx) % map.ny, i / (map.nx * map.ny))
-            };
+            let [x_idx, y_idx, z_idx] = map.logical_cell(cell as usize);
             let cell_address = lo + cell * width;
             let raw_value = obs.raw_at(
                 cell_address,

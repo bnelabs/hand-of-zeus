@@ -132,18 +132,20 @@ Use `zeus_ecu` with the actions below. Each list view accepts a `limit` from 1 t
 
 | Action | Options and results |
 |---|---|
-| `maps` | Recover inline curves, surfaces and cuboids, or join separately stored axes and values at interpolation calls. Supply optional `interp_helpers` addresses or symbols and an `a2l_path` for names, physical previews and units. Select `view: "annotations"` or `"interp_helpers"` to page those records. `export_a2l_path` writes the recovered raw calibrations with typed layouts and axis references. |
+| `maps` | Recover inline curves, surfaces and cuboids, or join separately stored axes and values at interpolation calls. Supply optional `interp_helpers` addresses or symbols and an `a2l_path` for module-scoped names, physical previews and units. Select `view: "annotations"` or `"interp_helpers"` to page those records. `export_a2l_path` writes representable raw calibrations with typed layouts and axis references. |
 | `autosar` | Use `view: "nvm_blocks"` or `"dem_dtcs"` for descriptor records. A Dem record includes a SID 0x19 handler when a firmware reference supports the link. |
 | `parse_bus` | Import a capture from disk and page `xcp_events`, `xcp_daq_samples`, `ccp_events` or `ccp_daq_samples`. CAN sessions are recognized through a CONNECT exchange. Supply `xcp_can_ids` or `ccp_can_ids` as a master/slave pair and optionally set `can_channel`. Use `ccp_byte_order` to select the CCP parameter order, which defaults to big-endian. |
 | `correlate` | Supply `capture_path` and optionally `a2l_path`. Use `view: "calibration_correlations"` for sample values, map cell indices and firmware cross-references. Use `view: "dtc_correlations"` for DTCs reported by UDS SID 0x19. |
 
 Map and correlation reads use the active TC3xx OVC view when the project supplies one. Address extensions are retained. A nonzero extension is matched only to an explicitly described A2L object with the same extension. Captured downloads report the command result and affect only the decoder's reconstruction of the transfer pointer.
 
+`discovery_source` identifies the evidence behind each map. A2L fixed axes have values and no memory address. For descending index layouts, previews and correlation indices use logical order, and `values_va` and cell addresses still refer to storage. The maps response reports shared definition addresses in `ambiguous_a2l_addresses` and lists any omitted raw export addresses in `unexported_a2l_map_addresses`. XCP block downloads preserve the individual request counters and byte ranges in `download_fragments`.
+
 Set `apply_annotations: true` on `maps` with the current `artifact.mapping_revision` as `revision` to save generated comments at map addresses and cross-references. Reapplying updates the generated comments for the current memory view. The comments appear in the assembly view of `zeus_function` and in `zeus_decompile_ssa`, and can be saved through `zeus_save_findings`.
 
 The CLI equivalents use hyphenated action and option names. Supported options include `--view`, `--offset`, `--limit`, `--interp-helpers VA,VA`, `--xcp-can MASTER,SLAVE`, `--ccp-can MASTER,SLAVE`, `--can-channel` and `--ccp-byte-order`.
 
-The O3 report records the fixture coverage and measured runtime. [O3 verification](../O3_COMPARISON.md)
+The O3 reports record fixture coverage, independent ASAM value checks and comparisons on real firmware. [O3 verification](../O3_COMPARISON.md) · [O3 qualification](../O3_QUALIFICATION.md)
 
 ### Android Automotive firmware and IPC evidence
 

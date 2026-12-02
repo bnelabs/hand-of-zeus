@@ -168,12 +168,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path, help="One unstripped firmware ELF for the offline oracle.")
     parser.add_argument("--hoz", required=True, type=Path, action="append")
-    parser.add_argument("--ghidra-headless", required=True, type=Path)
-    parser.add_argument("--java-home", required=True, type=Path)
+    parser.add_argument("--ghidra-headless", type=Path)
+    parser.add_argument("--java-home", type=Path)
     parser.add_argument("--llvm-bin", required=True, type=Path)
     parser.add_argument("--functions", default=r"interpolate[23]d<|Map3D<.*>::getValue\(")
     parser.add_argument("--tables", default=r"hardCoded.*Table")
     args = parser.parse_args()
+    if (args.ghidra_headless is None) != (args.java_home is None):
+        parser.error("--ghidra-headless and --java-home must be provided together.")
     expected = oracle(args.elf, args.llvm_bin, args.functions, args.tables)
     with TemporaryDirectory(prefix="hoz-o3-real-firmware-") as temp:
         folder = Path(temp)
@@ -187,7 +189,8 @@ def main():
             binary = binary.resolve()
             print(f"HoZ {i} SHA-256 {hashlib.sha256(binary.read_bytes()).hexdigest()}", flush=True)
             summarize(f"HoZ {i}", expected, invoke_hoz(binary, stripped, folder / f"hoz-{i}", expected[0], expected[2]))
-        summarize("stock Ghidra", expected, invoke_ghidra(args.ghidra_headless, args.java_home, folder, stripped))
+        if args.ghidra_headless:
+            summarize("stock Ghidra", expected, invoke_ghidra(args.ghidra_headless, args.java_home, folder, stripped))
 
 
 if __name__ == "__main__":

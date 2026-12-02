@@ -95,6 +95,8 @@ pub struct DiscoveredMap {
     #[serde(default, skip_serializing_if = "all_axes_missing")]
     pub axis_count_types: [Option<A2lDataType>; 3],
     #[serde(default)]
+    pub axis_index_reversed: [bool; 3],
+    #[serde(default)]
     pub byte_order: Option<Endian>,
     #[serde(default)]
     pub column_major: bool,
@@ -113,7 +115,27 @@ fn all_axes_missing(types: &[Option<A2lDataType>; 3]) -> bool {
 }
 
 impl DiscoveredMap {
+    pub(super) fn logical_cell(&self, stored_index: usize) -> [usize; 3] {
+        let shape = [self.nx, self.ny, self.nz];
+        let steps = grid_strides(shape, self.column_major);
+        std::array::from_fn(|i| {
+            let index = stored_index / steps[i] % shape[i];
+            if self.axis_index_reversed[i] {
+                shape[i] - 1 - index
+            } else {
+                index
+            }
+        })
+    }
+
     pub fn can_export_a2l(&self) -> bool {
+        if self.axis_index_reversed.contains(&true)
+            || (self.x_axis_va.is_none() && !self.x_axis_raw.is_empty())
+            || (self.y_axis_va.is_none() && !self.y_axis_raw.is_empty())
+            || (self.z_axis_va.is_none() && !self.z_axis_raw.is_empty())
+        {
+            return false;
+        }
         let axes = [
             (self.nx, self.x_axis_va),
             (self.ny, self.y_axis_va),
@@ -287,12 +309,13 @@ pub(super) fn calibration_va(analysis: &Analysis, address: u64) -> u64 {
 
 #[derive(Clone)]
 struct Axis {
-    address: u64,
+    address: Option<u64>,
     count_address: Option<u64>,
     count_datatype: Option<A2lDataType>,
     datatype: A2lDataType,
     endian: Endian,
     points: Vec<f64>,
+    reverse_index: bool,
 }
 
 struct Candidate {
@@ -303,6 +326,7 @@ struct Candidate {
     endian: Endian,
     values: Vec<f64>,
     byte_size: usize,
+    record_size: usize,
     separate: bool,
     column_major: bool,
     helper: Option<u64>,
@@ -319,29 +343,26 @@ impl Candidate {
     }
 
     fn ranges(&self) -> Vec<(u64, u64)> {
-        if !self.separate {
-            return vec![(
-                self.address,
-                self.address.saturating_add(self.byte_size as u64),
-            )];
+        let record_end = self.address.saturating_add(self.record_size as u64);
+        let mut ranges = vec![(self.address, record_end)];
+        for axis in &self.axes {
+            if let Some(va) = axis.address {
+                let start = axis.count_address.unwrap_or(va);
+                let end = va.saturating_add((axis.points.len() * axis.datatype.width()) as u64);
+                if start < self.address || end > record_end {
+                    ranges.push((start, end));
+                }
+            }
         }
-        let mut ranges: Vec<_> = self
-            .axes
-            .iter()
-            .map(|axis| {
-                (
-                    axis.count_address.unwrap_or(axis.address),
-                    axis.address
-                        .saturating_add((axis.points.len() * axis.datatype.width()) as u64),
-                )
-            })
-            .collect();
-        ranges.push((
-            self.values_va,
-            self.values_va
-                .saturating_add((self.values.len() * self.datatype.width()) as u64),
-        ));
         ranges
+    }
+}
+
+fn grid_strides([nx, ny, nz]: [usize; 3], column_major: bool) -> [usize; 3] {
+    if column_major {
+        [ny * nz, nz, 1]
+    } else {
+        [1, nx, nx * ny]
     }
 }
 
@@ -473,12 +494,13 @@ fn inline_map(
             return None;
         }
         axes.push(Axis {
-            address: address.checked_add(offset as u64)?,
+            address: Some(address.checked_add(offset as u64)?),
             count_address: Some(address.checked_add((i * 2) as u64)?),
             count_datatype: Some(A2lDataType::U16),
             datatype,
             endian,
             points,
+            reverse_index: false,
         });
         offset += len * width;
     }
@@ -490,12 +512,21 @@ fn inline_map(
         endian,
         values: words(&bytes[offset..], count, datatype, endian)?,
         byte_size: total,
+        record_size: total,
         separate: false,
         column_major: false,
         helper: None,
         xrefs: BTreeSet::new(),
     };
     plausible_values(&candidate).then_some(candidate)
+}
+
+fn reverse_axis_index(mode: Option<&str>) -> Option<bool> {
+    match mode {
+        Some("INDEX_INCR") => Some(false),
+        Some("INDEX_DECR") => Some(true),
+        _ => None,
+    }
 }
 
 fn read_declared_axis(
@@ -526,17 +557,20 @@ fn read_declared_axis(
                 count = read_count(image, address, field.datatype, endian, count)?;
                 address = address.checked_add(field.datatype.width() as u64)?;
             }
-            "AXIS_PTS_X"
-                if field.address_type.as_deref() == Some("DIRECT")
-                    && field.index_mode.as_deref() == Some("INDEX_INCR") =>
-            {
+            "AXIS_PTS_X" if field.address_type.as_deref() == Some("DIRECT") => {
+                let reverse_index = reverse_axis_index(field.index_mode.as_deref())?;
+                let mut points = image.points(address, count, field.datatype, endian)?;
+                if reverse_index {
+                    points.reverse();
+                }
                 return Some(Axis {
-                    address,
+                    address: Some(address),
                     count_address,
                     count_datatype,
                     datatype: field.datatype,
                     endian,
-                    points: image.points(address, count, field.datatype, endian)?,
+                    points,
+                    reverse_index,
                 });
             }
             _ => return None,
@@ -595,8 +629,24 @@ fn declared_map(
         match desc.kind.as_str() {
             "COM_AXIS" => {
                 let axis = read_declared_axis(image, db, module, desc, endian)?;
+                if axis.points.len() > counts[i] {
+                    return None;
+                }
                 counts[i] = axis.points.len();
                 axes[i] = Some(axis);
+            }
+            "FIX_AXIS" => {
+                let points = desc.fixed_axis.as_ref()?.points(counts[i])?;
+                counts[i] = points.len();
+                axes[i] = Some(Axis {
+                    address: None,
+                    count_address: None,
+                    count_datatype: None,
+                    datatype: A2lDataType::F64,
+                    endian,
+                    points,
+                    reverse_index: false,
+                });
             }
             "STD_AXIS" => {}
             _ => return None,
@@ -618,21 +668,23 @@ fn declared_map(
             count_datatypes[i] = Some(field.datatype);
             cursor = cursor.checked_add(field.datatype.width() as u64)?;
         } else if let Some(i) = AXIS_POINTS.iter().position(|&kind| kind == field.kind) {
-            if axes[i].is_some()
-                || field.address_type.as_deref() != Some("DIRECT")
-                || field.index_mode.as_deref() != Some("INDEX_INCR")
-            {
+            if axes[i].is_some() || field.address_type.as_deref() != Some("DIRECT") {
                 return None;
             }
+            let reverse_index = reverse_axis_index(field.index_mode.as_deref())?;
             let order = ch.axes.get(i)?.byte_order.unwrap_or(endian);
-            let points = image.points(cursor, counts[i], field.datatype, order)?;
+            let mut points = image.points(cursor, counts[i], field.datatype, order)?;
+            if reverse_index {
+                points.reverse();
+            }
             axes[i] = Some(Axis {
-                address: cursor,
+                address: Some(cursor),
                 datatype: field.datatype,
                 endian: order,
                 count_address: count_addresses[i],
                 count_datatype: count_datatypes[i],
                 points,
+                reverse_index,
             });
             cursor = cursor.checked_add((counts[i] * field.datatype.width()) as u64)?;
         } else if field.kind == "FNC_VALUES" && field.address_type.as_deref() == Some("DIRECT") {
@@ -653,24 +705,43 @@ fn declared_map(
             return None;
         }
     }
-    let (values_va, datatype, column_major, values) = grid?;
+    let (values_va, datatype, column_major, mut values) = grid?;
     let axes = axes
         .into_iter()
         .take(dimensions)
         .collect::<Option<Vec<_>>>()?;
-    let separate = ch.axes.iter().all(|desc| desc.kind == "COM_AXIS") && !axes.is_empty();
+    let separate = ch.axes.iter().all(|desc| desc.kind != "STD_AXIS") && !axes.is_empty();
+    let steps = grid_strides(counts, column_major);
+    for (i, axis) in axes
+        .iter()
+        .enumerate()
+        .filter(|(_, axis)| axis.reverse_index)
+    {
+        let (count, stride) = (axis.points.len(), steps[i]);
+        for index in 0..values.len() {
+            let coordinate = index / stride % count;
+            if coordinate < count / 2 {
+                let other = index + (count - 1 - 2 * coordinate) * stride;
+                values.swap(index, other);
+            }
+        }
+    }
     let external_size: usize = ch
         .axes
         .iter()
         .zip(&axes)
         .filter(|(desc, _)| desc.kind == "COM_AXIS")
-        .map(|(_, axis)| {
-            axis.points.len() * axis.datatype.width()
-                + axis
-                    .count_address
-                    .map_or(0, |address| (axis.address - address) as usize)
+        .filter_map(|(_, axis)| {
+            let address = axis.address?;
+            Some(
+                axis.points.len() * axis.datatype.width()
+                    + axis
+                        .count_address
+                        .map_or(0, |count| (address - count) as usize),
+            )
         })
         .sum();
+    let record_size = (cursor - start) as usize;
     Some(Candidate {
         address: start,
         axes,
@@ -678,7 +749,8 @@ fn declared_map(
         datatype,
         endian,
         values,
-        byte_size: (cursor - start) as usize + external_size,
+        byte_size: record_size + external_size,
+        record_size,
         separate,
         column_major,
         helper: None,
@@ -696,12 +768,13 @@ fn separate_axis(
     let decode = |address, count_address, count| {
         let points = image.points(address, count, datatype, endian)?;
         axis_ok(&points, datatype).then_some(Axis {
-            address,
+            address: Some(address),
             count_address,
             count_datatype: count_address.map(|_| A2lDataType::U16),
             datatype,
             endian,
             points,
+            reverse_index: false,
         })
     };
     if let Some(header) = image.read(address, 2)
@@ -732,12 +805,13 @@ fn separate_axis(
         }
     }
     (points.len() <= MAX_AXIS_POINTS && axis_ok(&points, datatype)).then_some(Axis {
-        address,
+        address: Some(address),
         count_address: None,
         count_datatype: None,
         datatype,
         endian,
         points,
+        reverse_index: false,
     })
 }
 
@@ -779,7 +853,7 @@ fn join_call(
             .axes
             .iter()
             .zip(axes_pointers)
-            .all(|(axis, &ptr)| ptr == axis.address || Some(ptr) == axis.count_address)
+            .all(|(axis, &ptr)| Some(ptr) == axis.address || Some(ptr) == axis.count_address)
     {
         return Some(Candidate {
             address: declared.address,
@@ -789,6 +863,7 @@ fn join_call(
             endian: declared.endian,
             values: declared.values.clone(),
             byte_size: declared.byte_size,
+            record_size: declared.record_size,
             separate: true,
             column_major: declared.column_major,
             helper: Some(site.target),
@@ -829,6 +904,7 @@ fn join_call(
             endian,
             values: image.points(values_va, count, datatype, endian)?,
             byte_size,
+            record_size: count * datatype.width(),
             separate: true,
             column_major: false,
             helper: Some(site.target),
@@ -1080,25 +1156,26 @@ fn materialize(
             Vec::new()
         };
         let converted = converted.into_iter().take(PREVIEW).collect();
-        map.axis_types[i] = Some(axis.datatype);
-        map.axis_byte_orders[i] = Some(axis.endian);
+        map.axis_types[i] = axis.address.map(|_| axis.datatype);
+        map.axis_byte_orders[i] = axis.address.map(|_| axis.endian);
         map.axis_count_addresses[i] = axis.count_address;
         map.axis_count_types[i] = axis.count_datatype;
+        map.axis_index_reversed[i] = axis.reverse_index;
         match i {
             0 => {
-                map.x_axis_va = Some(axis.address);
+                map.x_axis_va = axis.address;
                 map.x_axis_preview = preview;
                 map.x_axis_raw = raw;
                 map.x_axis_physical = converted;
             }
             1 => {
-                map.y_axis_va = Some(axis.address);
+                map.y_axis_va = axis.address;
                 map.y_axis_preview = preview;
                 map.y_axis_raw = raw;
                 map.y_axis_physical = converted;
             }
             _ => {
-                map.z_axis_va = Some(axis.address);
+                map.z_axis_va = axis.address;
                 map.z_axis_raw = raw;
                 map.z_axis_physical = converted;
             }
@@ -1175,6 +1252,11 @@ fn add_candidate(
         }
         return;
     }
+    claim_ranges(claimed, ranges);
+    maps.insert(map.address, map);
+}
+
+fn claim_ranges(claimed: &mut BTreeMap<u64, u64>, ranges: Vec<(u64, u64)>) {
     for (mut start, mut end) in ranges {
         if let Some((&previous, &previous_end)) = claimed.range(..=start).next_back()
             && previous_end >= start
@@ -1188,7 +1270,6 @@ fn add_candidate(
         }
         claimed.insert(start, end);
     }
-    maps.insert(map.address, map);
 }
 
 fn overlapping_end(claimed: &BTreeMap<u64, u64>, start: u64, end: u64) -> Option<u64> {
@@ -1231,21 +1312,29 @@ pub fn discover_calibration_maps_with_helpers(
             .or_default()
             .push(reference.from);
     }
-    let mut definitions = BTreeMap::new();
-    let mut conflicts = BTreeSet::new();
+    let mut definitions_by_address = BTreeMap::<u64, Vec<&A2lCharacteristic>>::new();
     if let Some(db) = a2l {
         for ch in &db.characteristics {
             if ch.address_extension.unwrap_or(0) == 0 {
                 let address = image.address(ch.address);
-                if definitions.insert(address, ch).is_some() {
-                    conflicts.insert(address);
-                }
+                definitions_by_address.entry(address).or_default().push(ch);
             }
         }
-        definitions.retain(|address, _| !conflicts.contains(address));
     }
+    let definitions: BTreeMap<_, _> = definitions_by_address
+        .iter()
+        .filter_map(|(&address, group)| match group.as_slice() {
+            [definition] => Some((address, *definition)),
+            _ => None,
+        })
+        .collect();
+    let conflicts: BTreeSet<_> = definitions_by_address
+        .iter()
+        .filter_map(|(&address, group)| (group.len() > 1).then_some(address))
+        .collect();
     let mut maps = BTreeMap::new();
     let mut claimed = BTreeMap::new();
+    let mut aliases = Vec::new();
     if let Some(db) = a2l {
         for &ch in definitions.values() {
             if let Some(candidate) = declared_map(&image, db, ch) {
@@ -1257,6 +1346,25 @@ pub fn discover_calibration_maps_with_helpers(
                     Some(ch),
                     &xrefs,
                 );
+            }
+        }
+        for address in &conflicts {
+            let group = &definitions_by_address[address];
+            let module = &group[0].module;
+            let mut names = BTreeSet::new();
+            if !group
+                .iter()
+                .all(|ch| &ch.module == module && names.insert(&ch.name))
+            {
+                continue;
+            }
+            // Several names in one module can describe separate logical views
+            // over one stored map. Preserve each verified view for inspection.
+            for &ch in group.iter().filter(|ch| !ch.axes.is_empty()) {
+                if let Some(candidate) = declared_map(&image, db, ch) {
+                    claim_ranges(&mut claimed, candidate.ranges());
+                    aliases.push(materialize(candidate, Some(db), Some(ch), &xrefs));
+                }
             }
         }
     }
@@ -1334,7 +1442,7 @@ pub fn discover_calibration_maps_with_helpers(
         }
     }
 
-    let mut a2l_matched = 0;
+    let mut a2l_matched = aliases.len();
     if let Some(db) = a2l {
         for (&address, &ch) in &definitions {
             maps.entry(address).or_insert_with(|| DiscoveredMap {
@@ -1354,9 +1462,11 @@ pub fn discover_calibration_maps_with_helpers(
             a2l_matched += 1;
         }
     }
-    let maps: Vec<_> = maps.into_values().collect();
+    let mut maps: Vec<_> = maps.into_values().chain(aliases).collect();
+    maps.sort_by(|a, b| (a.address, &a.name).cmp(&(b.address, &b.name)));
     let annotations = maps
         .iter()
+        .filter(|map| !conflicts.contains(&map.address))
         .filter_map(|map| Some((map, map.annotation.as_ref()?)))
         .flat_map(|(map, text)| {
             std::iter::once(map.address)
@@ -1384,6 +1494,21 @@ mod tests {
         arch::{Layout, Section},
         mapping::{BankController, MemoryBank},
     };
+
+    #[test]
+    fn logical_cell_coordinates_apply_each_axes_index_direction() {
+        let mut map = DiscoveredMap {
+            nx: 3,
+            ny: 2,
+            nz: 4,
+            axis_index_reversed: [true, false, true],
+            ..DiscoveredMap::default()
+        };
+        assert_eq!(map.logical_cell(0), [2, 0, 3]);
+        assert_eq!(map.logical_cell(7), [1, 0, 2]);
+        map.column_major = true;
+        assert_eq!(map.logical_cell(7), [2, 1, 0]);
+    }
 
     #[test]
     fn separate_axis_curve_reads_across_active_ovc_boundaries() {

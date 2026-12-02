@@ -284,8 +284,10 @@ def asam_reference(directory, archive_path):
         raise ValueError(f"Unexpected ASAM archive SHA-256 {digest}")
     with zipfile.ZipFile(archive_path) as archive:
         a2l = directory / "ASAP2_Demo_V171.a2l"
+        flash = directory / "ASAP2_Demo_V171.hex"
         a2l.write_bytes(archive.read(a2l.name))
-        memory = intel_hex_map(archive.read("ASAP2_Demo_V171.hex"))
+        flash.write_bytes(archive.read(flash.name))
+        memory = intel_hex_map(flash.read_bytes())
         cdf = ET.fromstring(archive.read("ASAP2_Demo_V171.CDFX"))
     text = re.sub(r"/\*.*?\*/", "", a2l.read_text(encoding="utf-8-sig"), flags=re.S)
     names = dict(re.findall(r'/begin\s+CHARACTERISTIC\s+(\S+)\s+"(?:[^"\\]|\\.)*"\s+VALUE\s+(0x[0-9a-fA-F]+)', text))
@@ -300,11 +302,37 @@ def asam_reference(directory, archive_path):
     packets = connect()
     for address in sorted({addr for addr, _ in expected.values()}):
         packets.extend(read(address, bytes(memory[address + i] for i in range(8))))
-    return a2l, udp_trace(directory / "asam.pcapng", packets), expected
+    instances = {item.findtext("SHORT-NAME"): item for item in cdf.findall(".//SW-INSTANCE")}
+    curves = {}
+    for name, item in instances.items():
+        if item.findtext("CATEGORY") != "CURVE":
+            continue
+        values = decimals(item, "./SW-VALUE-CONT/SW-VALUES-PHYS//V")
+        axis = item.find("./SW-AXIS-CONTS/SW-AXIS-CONT")
+        points = []
+        if axis is not None:
+            shared = instances.get(axis.findtext("SW-INSTANCE-REF"))
+            points = (
+                decimals(shared, "./SW-VALUE-CONT/SW-VALUES-PHYS//V")
+                if shared is not None else decimals(axis, "./SW-VALUES-PHYS//V")
+            )
+        if values:
+            curves[name] = (values, points)
+    return a2l, udp_trace(directory / "asam.pcapng", packets), expected, flash, curves
+
+
+def decimals(element, selector):
+    return [Decimal(value.text) for value in element.findall(selector)]
+
+
+def agrees_with_decimal(value, wanted):
+    # CDFX records rounded display values.
+    tolerance = Decimal("0.5").scaleb(wanted.as_tuple().exponent)
+    return isinstance(value, (int, float)) and abs(Decimal(str(value)) - wanted) <= tolerance
 
 
 def score_asam(binary, fixture, raw):
-    a2l, capture, expected = fixture
+    a2l, capture, expected, _, _ = fixture
     result = cli(binary, "correlate", "--capture", capture, "--a2l", a2l, *raw)
     rows = {}
     for row in result["correlation"]["calibration_correlations"]:
@@ -314,16 +342,54 @@ def score_asam(binary, fixture, raw):
     correct, mismatches, unresolved = 0, [], []
     for name, (_, wanted) in expected.items():
         value = rows.get(name)
-        # CDFX stores decimal display values, so compare within half a unit
-        # at the supplied precision.
-        tolerance = Decimal("0.5").scaleb(wanted.as_tuple().exponent)
         if value is None:
             unresolved.append(name)
-        elif isinstance(value, (int, float)) and abs(Decimal(str(value)) - wanted) <= tolerance:
+        elif agrees_with_decimal(value, wanted):
             correct += 1
         else:
             mismatches.append((name, str(wanted), value))
     return correct, mismatches, unresolved
+
+
+def score_asam_curves(binary, directory, fixture):
+    a2l, _, _, flash, curves = fixture
+    manifest = directory / "asam.json"
+    # A sparse Intel HEX image supplies only calibration bytes. A separate
+    # Thumb return instruction provides the ECU project's entry point.
+    (directory / "entry.bin").write_bytes(bytes.fromhex("7047"))
+    manifest.write_text(json.dumps({"cores": [{"name": "ASAM reference", "architecture": "Thumb",
+        "entry": 0x08000001, "partitions": [
+            {"name": "Entry", "path": "entry.bin", "base": 0x08000000, "executable": True},
+            {"name": "Calibration", "path": flash.name, "executable": False},
+        ]}]}))
+    project = directory / "asam.zeusdb"
+    cli(binary, "assemble-flash", "--manifest", manifest, "--project", project)
+    rows = {}
+    offset = 0
+    while offset is not None:
+        page = cli(binary, "maps", "--project", project, "--a2l", a2l,
+                   "--offset", offset, "--limit", 64)
+        rows.update({row["name"]: row for row in page["maps"]})
+        offset = page["next_offset"]
+    project.unlink()
+
+    def matches_preview(expected, observed):
+        limit = min(8, len(expected))
+        return len(observed) == limit and all(
+            agrees_with_decimal(got, wanted) for got, wanted in zip(observed, expected[:limit])
+        )
+
+    verified, mismatches, unresolved = 0, [], []
+    for name, (values, axis) in curves.items():
+        row = rows.get(name)
+        if not row or not row.get("values_va") or not row.get("z_preview_physical"):
+            unresolved.append(name)
+        elif (row["nx"] == len(values) and matches_preview(values, row["z_preview_physical"])
+              and (not axis or matches_preview(axis, row["x_axis_physical"]))):
+            verified += 1
+        else:
+            mismatches.append(name)
+    return verified, mismatches, unresolved
 
 
 def main():
@@ -366,6 +432,13 @@ def main():
                     print(f"  mismatch {field}")
                 for field in unresolved:
                     print(f"  unresolved {field}")
+                correct, mismatches, unresolved = score_asam_curves(binary, directory, asam)
+                print(f"{name} ASAM curves {correct}/{len(asam[4])} matched shape and preview, "
+                      f"{len(mismatches)} disagreed, {len(unresolved)} unresolved")
+                for field in mismatches:
+                    print(f"  curve mismatch {field}")
+                for field in unresolved:
+                    print(f"  unresolved curve {field}")
             if name == "candidate" and scores != maxima:
                 raise SystemExit("Generated qualification checks failed.")
 

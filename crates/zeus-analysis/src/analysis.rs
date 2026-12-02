@@ -1,3 +1,4 @@
+use crate::arm_vtables::find_vptr_stores;
 use crate::demand::{
     self, DemandState, FUNCTION_BUDGET, LARGE_CODE_BYTES, LARGE_FILE_BYTES, PREVIEW_BUDGET,
     STARTUP_FUNCTIONS, Window,
@@ -35,6 +36,7 @@ use zeus_types::{
 
 pub const DEFAULT_STRING_LENGTH: usize = 5;
 pub const MAX_FILE_BYTES: usize = zeus_core::MAX_FILE_BYTES;
+pub(crate) const VIRTUAL_FUNCTION_SOURCE: &str = "Itanium vtable slot";
 const MAX_INSTRUCTIONS: usize = 4_000_000;
 const MIN_PARALLEL_DECODE_BYTES: usize = 64 * 1024;
 const MAX_STRINGS: usize = 100_000;
@@ -117,6 +119,7 @@ pub struct Analysis {
     pub struct_overlays: BTreeMap<u64, StructOverlay>,
     incoming: BTreeMap<u64, Vec<Reference>>,
     outgoing: Vec<Reference>,
+    pub(crate) cpp_virtual_references: Vec<Reference>,
     names: BTreeMap<u64, String>,
     function_index: BTreeMap<u64, usize>,
     demand: Option<DemandState>,
@@ -389,6 +392,7 @@ impl Analysis {
         }
         layout.function_starts.sort_unstable();
         layout.function_starts.dedup();
+        let mut cpp_virtual_references = cpp_virtual_references(&layout, &metadata);
 
         let mut demand = (on_demand && has_code_sections).then(DemandState::default);
         if let Some(demand) = demand.as_mut()
@@ -398,7 +402,8 @@ impl Analysis {
             if let Err(error) = Decoder::new(layout.architecture, layout.endian) {
                 warnings.push(error);
             } else {
-                let seeds = collect_functions(&[], &layout, Some(&demand.calls));
+                let seeds =
+                    collect_functions(&[], &layout, Some(&demand.calls), &cpp_virtual_references);
                 let entry = layout.entry.and_then(|entry| {
                     seeds
                         .binary_search_by_key(&entry, |function| function.start)
@@ -440,6 +445,7 @@ impl Analysis {
             }
             warnings.push("Code and references cover the initial function seeds and the currently loaded windows.".into());
         }
+        cpp_virtual_references.extend(find_vptr_stores(&instructions, &layout, payload));
         let mut functions = if indexed {
             Vec::new()
         } else {
@@ -447,6 +453,7 @@ impl Analysis {
                 &instructions,
                 &layout,
                 demand.as_ref().map(|state| &state.calls),
+                &cpp_virtual_references,
             )
         };
         if let Some(demand) = demand.as_mut() {
@@ -459,6 +466,7 @@ impl Analysis {
             .collect();
         let mut outgoing = collect_references(&instructions, &layout, payload);
         outgoing.extend(discover_jump_tables(&instructions, &layout, payload));
+        outgoing.extend_from_slice(&cpp_virtual_references);
         outgoing.sort_unstable();
         outgoing.dedup();
         let mut incoming = BTreeMap::<u64, Vec<_>>::new();
@@ -498,6 +506,7 @@ impl Analysis {
             struct_overlays: BTreeMap::new(),
             incoming,
             outgoing,
+            cpp_virtual_references,
             names,
             function_index,
             demand,
@@ -590,7 +599,7 @@ impl Analysis {
         if funclets.iter().any(|address| !limits.contains_key(address)) {
             // Older stores may omit leaf routines referenced only from SEH tables.
             // Keep the existing index and decode those additional bodies on demand.
-            for mut function in collect_functions(&[], &self.layout, Some(&BTreeMap::new())) {
+            for mut function in collect_functions(&[], &self.layout, Some(&BTreeMap::new()), &[]) {
                 if funclets.binary_search(&function.start).is_err()
                     || limits.contains_key(&function.start)
                 {
@@ -727,6 +736,9 @@ impl Analysis {
                     .target
                     .is_some_and(|target| !self.function_index.contains_key(&target))
         });
+        let has_vptr_stores = self.project_index.is_none()
+            && !find_vptr_stores(&rows, &self.layout, &self.bytes[self.layout.slice.clone()])
+                .is_empty();
         demand.record_calls(&rows);
         self.instructions.retain(|old| {
             let end = old.address.saturating_add(u64::from(old.size));
@@ -741,7 +753,7 @@ impl Analysis {
         });
         self.instructions.extend(rows);
         self.instructions.sort_by_key(|row| row.address);
-        if has_new_target && self.project_index.is_none() {
+        if (has_new_target || has_vptr_stores) && self.project_index.is_none() {
             self.refresh_graph_and_refs();
         } else {
             if let Some(&index) = self.function_index.get(&start) {
@@ -890,6 +902,14 @@ impl Analysis {
     }
 
     pub fn refresh_graph_and_refs(&mut self) {
+        self.cpp_virtual_references = cpp_virtual_references(&self.layout, &self.metadata);
+        self.cpp_virtual_references.extend(find_vptr_stores(
+            &self.instructions,
+            &self.layout,
+            &self.bytes[self.layout.slice.clone()],
+        ));
+        self.cpp_virtual_references.sort_unstable();
+        self.cpp_virtual_references.dedup();
         let user_functions: Vec<Function> = self
             .functions
             .iter()
@@ -900,6 +920,7 @@ impl Analysis {
             &self.instructions,
             &self.layout,
             self.demand.as_ref().map(|state| &state.calls),
+            &self.cpp_virtual_references,
         );
         for uf in user_functions {
             functions.retain(|f| f.start != uf.start);
@@ -936,6 +957,7 @@ impl Analysis {
             &self.layout,
             payload,
         ));
+        outgoing.extend_from_slice(&self.cpp_virtual_references);
         for blk in &self.metadata.objc_blocks {
             if let Some(inv) = blk.invoke_address
                 && self.layout.section(inv).is_some_and(|s| s.executable)
@@ -1086,6 +1108,11 @@ impl Analysis {
         let Some(payload) = self.bytes.get(self.layout.slice.clone()) else {
             return;
         };
+        let refresh_virtual_tables = thumb_elf(&self.layout);
+        if refresh_virtual_tables {
+            self.metadata.cpp_classes =
+                metadata::extract_runtime_metadata(&self.bytes, &self.layout).cpp_classes;
+        }
         let exec_sections: Vec<_> = self
             .layout
             .sections
@@ -1323,7 +1350,7 @@ impl Analysis {
                 self.define_data_inner(addr, width);
             }
         }
-        if redecoded_code || self.is_on_demand() {
+        if redecoded_code || self.is_on_demand() || refresh_virtual_tables {
             self.refresh_graph_and_refs();
         }
     }
@@ -2376,6 +2403,7 @@ pub(crate) fn collect_functions(
     instructions: &[Instruction],
     layout: &Layout,
     known_calls: Option<&BTreeMap<u64, u64>>,
+    cpp_virtual_references: &[Reference],
 ) -> Vec<Function> {
     let mut seeds = BTreeMap::<u64, (String, u64, &'static str)>::new();
     let on_demand = known_calls.is_some();
@@ -2482,6 +2510,19 @@ pub(crate) fn collect_functions(
                 .or_insert_with(|| (format!("sub_{address:X}"), 0, "Direct call target"));
         }
     }
+    for reference in cpp_virtual_references {
+        let address = reference.to;
+        if is_seed(address)
+            && !declared_ranges
+                .range(..=address)
+                .next_back()
+                .is_some_and(|(_, &end)| address < end)
+        {
+            seeds
+                .entry(address)
+                .or_insert_with(|| (format!("sub_{address:X}"), 0, VIRTUAL_FUNCTION_SOURCE));
+        }
+    }
     for section in layout
         .sections
         .iter()
@@ -2535,6 +2576,30 @@ pub(crate) fn collect_functions(
     functions
 }
 
+fn cpp_virtual_references(layout: &Layout, metadata: &RuntimeMetadata) -> Vec<Reference> {
+    if !thumb_elf(layout) {
+        return Vec::new();
+    }
+    metadata
+        .cpp_classes
+        .iter()
+        .flat_map(|class| &class.vtables)
+        .flat_map(|table| {
+            table.slots.iter().filter_map(|slot| {
+                Some(Reference {
+                    from: table.address_point.checked_add(slot.offset)?,
+                    to: slot.target?,
+                    kind: ReferenceKind::Data,
+                })
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn thumb_elf(layout: &Layout) -> bool {
+    layout.format == "ELF" && layout.architecture == Architecture::Thumb && layout.bits == 32
+}
+
 fn reachable_code(instructions: &[Instruction], entry: Option<u64>) -> Vec<bool> {
     // Raw mappings can contain inline data, so start at the entry and follow decoded control flow.
     let mut reached = vec![false; instructions.len()];
@@ -2558,7 +2623,7 @@ fn reachable_code(instructions: &[Instruction], entry: Option<u64>) -> Vec<bool>
     reached
 }
 
-fn arm_image_word(layout: &Layout, payload: &[u8], address: u64) -> Option<u32> {
+pub(crate) fn arm_image_word(layout: &Layout, payload: &[u8], address: u64) -> Option<u32> {
     let section = layout.section(address)?;
     let offset = usize::try_from(address.checked_sub(section.address)?).ok()?;
     let word: [u8; 4] = section

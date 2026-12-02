@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -45,28 +46,64 @@ def oracle(elf, llvm, function_pattern, table_pattern):
     return functions, calls, tables
 
 
-def invoke_ghidra(headless, java, work, stripped):
+def abi_oracle(elf, llvm):
+    """Read function symbols and linked slot words without passing their names to either tool."""
+    data = elf.read_bytes()
+    if data[:6] not in (b"\x7fELF\x01\x01", b"\x7fELF\x01\x02"):
+        raise ValueError("ABI evidence requires an ELF32 firmware.")
+    endian = "<" if data[5] == 1 else ">"
+    if struct.unpack_from(endian + "H", data, 18)[0] != 40:
+        raise ValueError("ABI evidence requires an Arm firmware.")
+    shoff, = struct.unpack_from(endian + "I", data, 32)
+    stride, count = struct.unpack_from(endian + "HH", data, 46)
+    sections = [struct.unpack_from(endian + "10I", data, shoff + i * stride) for i in range(count)]
+    symbols = run(llvm / "llvm-readelf", "--symbols", "--wide", elf)
+    rows = re.findall(r"(?m)^\s*\d+:\s+([0-9a-f]+)\s+(\d+)\s+(\w+)\s+\S+\s+\S+\s+(\d+)\s+(\S+)", symbols)
+    entries = {int(va, 16) & ~1 for va, _, kind, _, _ in rows if kind == "FUNC"}
+    slots = set()
+    for va, size, kind, index, name in rows:
+        if kind != "OBJECT" or not name.startswith("_ZTV"):
+            continue
+        section = sections[int(index)]
+        address = int(va, 16)
+        offset = address - section[3]
+        if offset < 0 or offset + int(size) > section[5] or section[1] == 8:
+            raise ValueError(f"Invalid vtable symbol extent at {va}.")
+        for relative in range(8, int(size) - 3, 4):
+            word, = struct.unpack_from(endian + "I", data, section[4] + offset + relative)
+            if word & 1 and word & ~1 in entries:
+                slots.add((address + relative, word & ~1))
+    unwind = run(llvm / "llvm-readobj", "--unwind", elf)
+    unwind_starts = {int(va, 16) & ~1 for va in re.findall(r"FunctionAddress: 0x([0-9a-fA-F]+)", unwind)}
+    if not entries or not slots:
+        raise ValueError("No linked functions or Thumb vtable slots were found in the oracle.")
+    return entries, slots, unwind_starts & entries
+
+
+def invoke_ghidra(headless, java, work, stripped, abi_evidence=False):
     output = work / "ghidra.tsv"
     script_path = Path(__file__).resolve().parent
     start = monotonic()
     log = run(headless, work, "stock-ghidra", "-import", stripped,
               "-processor", "ARM:LE:32:Cortex", "-max-cpu", 2, "-analysisTimeoutPerFile", 300,
               "-scriptPath", script_path, "-postScript", "ReadCalibrationEvidence.java", output,
+              *(["data-slots"] if abi_evidence else []),
               "-deleteProject", timeout=330, env={**os.environ, "JAVA_HOME": str(java)})
     seconds = monotonic() - start
     if "Analysis timed out" in log or not output.exists():
         raise RuntimeError(f"Ghidra analysis incomplete\n{log[-4000:]}")
-    functions, calls, data = set(), set(), set()
+    functions, calls, data, slots = set(), set(), set(), set()
     for line in output.read_text().splitlines():
         kind, *values = line.split("\t")
         addresses = tuple(int(value, 16) for value in values)
         if kind == "function":
             functions.add(addresses[0])
         else:
-            (calls if kind == "call" else data).add(addresses)
+            {"call": calls, "data": data, "data_slot": slots}[kind].add(addresses)
     if not functions:
         raise ValueError("No Ghidra functions found in the stock analysis.")
-    return functions, calls, data, seconds
+    result = (functions, calls, data, seconds)
+    return (*result, slots) if abi_evidence else result
 
 
 @contextmanager
@@ -117,7 +154,7 @@ def pages(tool, name, **arguments):
         offset = result["next_offset"]
 
 
-def invoke_hoz(binary, artifact, work, targets, tables):
+def invoke_hoz(binary, artifact, work, targets, tables, slot_origins=None):
     work.mkdir()
     start = monotonic()
     with hoz_session(binary, artifact, work) as tool:
@@ -131,6 +168,11 @@ def invoke_hoz(binary, artifact, work, targets, tables):
                     calls.add(pair)
                 elif row["kind"] == "Data":
                     data.add(pair)
+        if slot_origins is not None:
+            slots = {(int(row["from"]["address"], 16), int(row["to"]["address"], 16))
+                     for address in sorted(slot_origins)
+                     for row in pages(tool, "zeus_references", location=hex(address), direction="outgoing")
+                     if row["kind"] == "Data"}
         functions_time = monotonic() - start
         maps = []
         offset = 0
@@ -138,7 +180,8 @@ def invoke_hoz(binary, artifact, work, targets, tables):
             reported = tool("zeus_ecu", action="maps", offset=offset, limit=64)
             maps.extend(reported["maps"])
             offset = reported["next_offset"]
-    return functions, calls, data, functions_time, maps
+    result = (functions, calls, data, functions_time, maps)
+    return (*result, slots) if slot_origins is not None else result
 
 
 def summarize(label, expected, result):
@@ -164,6 +207,27 @@ def summarize(label, expected, result):
     print(json.dumps(summary, sort_keys=True))
 
 
+def summarize_abi(label, expected, functions, slot_xrefs, baseline=None):
+    entries, slots, unwind_starts = expected
+    origins = {source for source, _ in slots}
+    methods = {target for _, target in slots}
+    matches = {(source, target & ~1) for source, target in slot_xrefs if source in origins}
+    summary = {
+        "tool": label,
+        "all_oracle_function_entries": [len(functions & entries), len(entries)],
+        "discovered_entries_absent_from_oracle": len(functions - entries),
+        "oracle_virtual_method_entries": [len(functions & methods), len(methods)],
+        "oracle_unwind_function_entries": [len(functions & unwind_starts), len(unwind_starts)],
+        "oracle_virtual_slots_with_exact_data_reference": [len(matches & slots), len(slots)],
+        "extra_targets_at_oracle_slot_origins": len(matches - slots),
+    }
+    if baseline is not None:
+        added, removed = functions - baseline, baseline - functions
+        summary.update(added_oracle_entries=len(added & entries), added_entries_absent_from_oracle=len(added - entries),
+                       removed_oracle_entries=len(removed & entries), removed_entries_absent_from_oracle=len(removed - entries))
+    print(json.dumps(summary, sort_keys=True))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path, help="One unstripped firmware ELF for the offline oracle.")
@@ -173,24 +237,37 @@ def main():
     parser.add_argument("--llvm-bin", required=True, type=Path)
     parser.add_argument("--functions", default=r"interpolate[23]d<|Map3D<.*>::getValue\(")
     parser.add_argument("--tables", default=r"hardCoded.*Table")
+    parser.add_argument("--abi-evidence", action="store_true", help="Also score Thumb vtable slots, virtual methods and EHABI function coverage.")
     args = parser.parse_args()
     if (args.ghidra_headless is None) != (args.java_home is None):
         parser.error("--ghidra-headless and --java-home must be provided together.")
     expected = oracle(args.elf, args.llvm_bin, args.functions, args.tables)
+    abi = abi_oracle(args.elf, args.llvm_bin) if args.abi_evidence else None
+    slot_origins = {source for source, _ in abi[1]} if abi else None
     with TemporaryDirectory(prefix="hoz-o3-real-firmware-") as temp:
         folder = Path(temp)
         stripped = folder / "stripped.elf"
         run(args.llvm_bin / "llvm-objcopy", "--strip-all", args.elf, stripped)
         headers = run(args.llvm_bin / "llvm-readobj", "--sections", stripped)
-        assert ".symtab" not in headers and ".debug_" not in headers
+        assert ".symtab" not in headers and ".debug_" not in headers and ".stab" not in headers
         print(f"Oracle ELF SHA-256 {hashlib.sha256(args.elf.read_bytes()).hexdigest()}", flush=True)
         print(f"Shared stripped ELF SHA-256 {hashlib.sha256(stripped.read_bytes()).hexdigest()}", flush=True)
+        baseline = None
         for i, binary in enumerate(args.hoz):
             binary = binary.resolve()
             print(f"HoZ {i} SHA-256 {hashlib.sha256(binary.read_bytes()).hexdigest()}", flush=True)
-            summarize(f"HoZ {i}", expected, invoke_hoz(binary, stripped, folder / f"hoz-{i}", expected[0], expected[2]))
+            label = f"HoZ {i}"
+            result = invoke_hoz(binary, stripped, folder / f"hoz-{i}", expected[0], expected[2], slot_origins)
+            summarize(label, expected, result[:5])
+            if abi:
+                summarize_abi(label, abi, result[0], result[5], baseline)
+            if i == 0:
+                baseline = result[0]
         if args.ghidra_headless:
-            summarize("stock Ghidra", expected, invoke_ghidra(args.ghidra_headless, args.java_home, folder, stripped))
+            result = invoke_ghidra(args.ghidra_headless, args.java_home, folder, stripped, args.abi_evidence)
+            summarize("stock Ghidra", expected, result[:4])
+            if abi:
+                summarize_abi("stock Ghidra", abi, result[0], result[4])
 
 
 if __name__ == "__main__":

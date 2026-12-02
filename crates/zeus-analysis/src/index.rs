@@ -1,17 +1,21 @@
 use crate::{
     Analysis, Document, EdgeKind, Function, Graph, Reference, ReferenceKind, TextString,
-    analysis::{collect_functions, collect_references, discover_jump_tables, visit_strings},
+    analysis::{
+        VIRTUAL_FUNCTION_SOURCE, collect_functions, collect_references, discover_jump_tables,
+        visit_strings,
+    },
+    arm_vtables::find_vptr_stores,
     demand::{BodyCoverage, FUNCTION_BUDGET, decode_body},
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
 };
 use zeus_arch::decode::{Flow, Instruction};
 use zeus_core::{
-    arch::{Layout, SymbolKind},
+    arch::{Architecture, Layout, SymbolKind},
     db::{IndexCounts, IndexEntry, IndexKind, IndexMetadata, IndexReference, ProjectIndex, ZeusDb},
     project::{Project, is_zeusdb},
     sha256_hex, sha256_reader,
@@ -43,6 +47,7 @@ impl IndexedFunction {
             "File entry point" => "File entry point",
             "Direct call target" => "Direct call target",
             "Section start" => "Section start",
+            VIRTUAL_FUNCTION_SOURCE => VIRTUAL_FUNCTION_SOURCE,
             _ => "Project index",
         };
         Function {
@@ -103,7 +108,13 @@ pub(crate) fn identity(
         None
     };
     let identity = serde_json::to_vec(&(
-        INDEX_VERSION,
+        if layout.format == "ELF"
+            && matches!(layout.architecture, Architecture::Arm | Architecture::Thumb)
+        {
+            INDEX_VERSION + 1
+        } else {
+            INDEX_VERSION
+        },
         hash,
         pdb,
         layout.format,
@@ -200,10 +211,10 @@ pub fn build_project_index(
             counts: IndexCounts::default(),
         };
         stage("discover_index_functions");
-        let functions = if analysis.is_on_demand() {
+        let (functions, virtual_slots) = if analysis.is_on_demand() {
             discover_functions(analysis)
         } else {
-            analysis.functions.clone()
+            (analysis.functions.clone(), BTreeSet::new())
         };
         stage("index_instructions_and_references");
         if analysis.is_on_demand() {
@@ -230,6 +241,7 @@ pub fn build_project_index(
                     writer.code(&rows, &references)?;
                 }
             }
+            writer.code(&[], &virtual_slots.into_iter().collect::<Vec<_>>())?;
         } else {
             writer.code(&analysis.instructions, analysis.outgoing(0, u64::MAX))?;
             for function in &functions {
@@ -308,13 +320,19 @@ pub fn build_project_index(
     })
 }
 
-fn discover_functions(analysis: &Analysis) -> Vec<Function> {
+fn discover_functions(analysis: &Analysis) -> (Vec<Function>, BTreeSet<Reference>) {
     let layout = &analysis.layout;
     let payload = &analysis.bytes[layout.slice.clone()];
-    let mut functions: BTreeMap<_, _> = collect_functions(&[], layout, Some(&BTreeMap::new()))
-        .into_iter()
-        .map(|function| (function.start, function))
-        .collect();
+    let mut virtual_slots: BTreeSet<_> = analysis.cpp_virtual_references.iter().copied().collect();
+    let mut functions: BTreeMap<_, _> = collect_functions(
+        &[],
+        layout,
+        Some(&BTreeMap::new()),
+        &analysis.cpp_virtual_references,
+    )
+    .into_iter()
+    .map(|function| (function.start, function))
+    .collect();
     let mut declared = layout.unwind_ends.clone();
     for symbol in &layout.symbols {
         if symbol.kind == SymbolKind::Function
@@ -342,7 +360,7 @@ fn discover_functions(analysis: &Analysis) -> Vec<Function> {
                 }
             })
             .collect();
-        let calls: Vec<Vec<_>> = batch
+        let discovered: Vec<_> = batch
             .par_iter()
             .map(|function| {
                 let (rows, _) = decode_body(
@@ -352,13 +370,32 @@ fn discover_functions(analysis: &Analysis) -> Vec<Function> {
                     &analysis.noreturn_functions,
                     FUNCTION_BUDGET,
                 );
-                rows.into_iter()
+                let calls = rows
+                    .iter()
                     .filter(|row| row.flow == Flow::Call)
                     .filter_map(|row| row.target)
-                    .collect()
+                    .collect::<Vec<_>>();
+                let slots = find_vptr_stores(&rows, layout, payload);
+                (calls, slots)
             })
             .collect();
-        for target in calls.into_iter().flatten() {
+        let mut new_slots = Vec::new();
+        let direct_calls = discovered
+            .into_iter()
+            .flat_map(|(calls, slots)| {
+                new_slots.extend(slots);
+                calls
+            })
+            .collect::<Vec<_>>();
+        let candidates = direct_calls
+            .into_iter()
+            .map(|target| (target, "Direct call target"))
+            .chain(
+                new_slots
+                    .iter()
+                    .map(|slot| (slot.to, VIRTUAL_FUNCTION_SOURCE)),
+            );
+        for (target, source) in candidates {
             if functions.contains_key(&target)
                 || declared
                     .range(..=target)
@@ -384,11 +421,12 @@ fn discover_functions(analysis: &Analysis) -> Vec<Function> {
                     start: target,
                     end,
                     name: format!("sub_{target:X}"),
-                    source: "Direct call target",
+                    source,
                 },
             );
             pending.push_back(target);
         }
+        virtual_slots.extend(new_slots);
     }
     let mut functions = functions.into_values().peekable();
     let mut bounded = Vec::new();
@@ -398,7 +436,7 @@ fn discover_functions(analysis: &Analysis) -> Vec<Function> {
         }
         bounded.push(function);
     }
-    bounded
+    (bounded, virtual_slots)
 }
 
 struct IndexWriter<'a> {

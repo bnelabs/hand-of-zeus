@@ -1,6 +1,7 @@
 // Export stock Ghidra analysis without creating functions or applying names.
 import java.io.PrintWriter;
 import ghidra.app.script.GhidraScript;
+import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.symbol.Reference;
@@ -25,6 +26,23 @@ public class ReadCalibrationEvidence extends GhidraScript {
                         String kind = directCall ? "call" : "data";
                         out.printf("%s\t%x\t%x%n", kind, ref.getFromAddress().getOffset(),
                             ref.getToAddress().getOffset());
+                    }
+                }
+            }
+            if (getScriptArgs().length > 1) {
+                var references = currentProgram.getReferenceManager();
+                var sources = references.getReferenceSourceIterator((AddressSetView) null, true);
+                while (sources.hasNext()) {
+                    monitor.checkCancelled();
+                    var source = sources.next();
+                    if (currentProgram.getListing().getInstructionContaining(source) != null) {
+                        continue;
+                    }
+                    for (Reference ref : references.getReferencesFrom(source)) {
+                        if (ref.getToAddress().isMemoryAddress() && ref.getReferenceType().isData()) {
+                            out.printf("data_slot\t%x\t%x%n", source.getOffset(),
+                                ref.getToAddress().getOffset());
+                        }
                     }
                 }
             }

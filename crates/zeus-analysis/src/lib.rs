@@ -1,4 +1,5 @@
 pub mod analysis;
+mod arm_vtables;
 pub mod bindiff;
 mod demand;
 pub mod document;

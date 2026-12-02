@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
 };
-use zeus_core::arch::{Endian, Layout};
+use zeus_core::arch::{Architecture, Endian, Layout};
 
 const MAX_CLASSES: usize = 32_768;
 const MAX_BASES: usize = 512;
@@ -468,6 +468,20 @@ impl Image<'_> {
             .any(|section| section.executable && section.contains_file_address(address))
     }
 
+    fn thumb_elf(&self) -> bool {
+        self.layout.format == "ELF"
+            && self.width == 4
+            && self.layout.architecture == Architecture::Thumb
+    }
+
+    fn thumb_method(&self, word: u64) -> Option<u64> {
+        let address = word & !1;
+        (word & 1 != 0
+            && self.code(address)
+            && self.layout.architecture_at(address) == Architecture::Thumb)
+            .then_some(address)
+    }
+
     fn string(&self, address: u64) -> Option<String> {
         let section = self
             .layout
@@ -497,11 +511,22 @@ impl Image<'_> {
             let Some(word) = self.word(address) else {
                 break;
             };
-            let target = self.pointer(address).filter(|&target| self.code(target));
+            let target = if self.thumb_elf() {
+                self.thumb_method(word)
+            } else {
+                self.pointer(address).filter(|&target| self.code(target))
+            };
             let symbol = target
                 .and_then(|target| symbols.get(&target).copied())
                 .or_else(|| self.import(word));
-            if target.is_none() && symbol.is_none() {
+            // Some Itanium abstract classes leave the leading destructor slots null.
+            let null_prefix = self.thumb_elf()
+                && index < 2
+                && word == 0
+                && slots
+                    .iter()
+                    .all(|slot: &CppVirtualSlot| slot.target.is_none());
+            if target.is_none() && symbol.is_none() && !null_prefix {
                 break;
             }
             slots.push(CppVirtualSlot {
@@ -510,7 +535,10 @@ impl Image<'_> {
                 symbol: symbol.map(demangle::display_name),
             });
         }
-        if slots.is_empty() {
+        if slots
+            .iter()
+            .all(|slot| slot.target.is_none() && slot.symbol.is_none())
+        {
             return None;
         }
         Some(CppVtable {
@@ -593,6 +621,94 @@ fn itanium_name(mangled: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+struct ItaniumHeader {
+    point: u64,
+    offset: i64,
+    type_info: u64,
+    limit: u64,
+}
+
+/// Bootstrap a stripped Thumb ELF from its own linked C++ ABI runtime. A class RTTI
+/// object's first word must reference an independently recognized ABI class vtable.
+fn thumb_rtti_headers(
+    image: &Image<'_>,
+    abi_tables: &mut BTreeMap<u64, ItaniumKind>,
+) -> Vec<ItaniumHeader> {
+    const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
+    if !image.thumb_elf() {
+        return Vec::new();
+    }
+    let Some(payload) = image.bytes.get(image.layout.slice.clone()) else {
+        return Vec::new();
+    };
+    let mut budget = MAX_SCAN_BYTES;
+    let mut headers = Vec::new();
+    for section in &image.layout.sections {
+        if section.executable || section.writable || budget == 0 {
+            continue;
+        }
+        let bytes = section.bytes(payload);
+        let bytes = &bytes[..bytes.len().min(budget)];
+        budget -= bytes.len();
+        let first = (section.address.wrapping_neg() % 4) as usize;
+        for offset in (first..bytes.len().saturating_sub(11)).step_by(4) {
+            if headers.len() >= MAX_CLASSES * 4 {
+                break;
+            }
+            let word = |at| read_u32_at(bytes, at, image.layout.endian).map(u64::from);
+            let top = image.signed(word(offset).unwrap());
+            let type_info = word(offset + 4).unwrap();
+            if top > 0 || top % 4 != 0 || type_info == 0 || !type_info.is_multiple_of(4) {
+                continue;
+            }
+            let first_method = (offset + 8..=offset + 16)
+                .step_by(4)
+                .filter_map(word)
+                .find(|&word| word != 0);
+            if first_method
+                .and_then(|word| image.thumb_method(word))
+                .is_none()
+                || image.data(type_info, 8).is_none()
+            {
+                continue;
+            }
+            headers.push(ItaniumHeader {
+                point: section.address + offset as u64 + 8,
+                offset: top,
+                type_info,
+                limit: section.address + bytes.len() as u64,
+            });
+        }
+    }
+
+    let names: BTreeMap<_, _> = headers
+        .iter()
+        .filter(|header| header.offset == 0)
+        .filter_map(|header| {
+            let vptr = image.pointer(header.type_info)?;
+            let name = image.string(image.pointer(header.type_info + 4)?)?;
+            let kind = abi_type_info(&format!("ZTV{}", name.trim_start_matches('*')))?;
+            Some((header.point, (kind, vptr)))
+        })
+        .collect();
+    for (&point, &(kind, vptr)) in &names {
+        if vptr == point {
+            abi_tables.entry(point).or_insert(kind);
+        }
+    }
+    for (&point, &(kind, vptr)) in &names {
+        if abi_tables.contains_key(&vptr) {
+            abi_tables.insert(point, kind);
+        }
+    }
+    headers.retain(|header| {
+        image
+            .pointer(header.type_info)
+            .is_some_and(|ptr| abi_tables.contains_key(&ptr))
+    });
+    headers
+}
+
 fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
     let symbols: BTreeMap<_, _> = image
         .layout
@@ -614,7 +730,7 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
             Some((symbol.address?, symbol))
         })
         .collect();
-    let abi_tables: BTreeMap<_, _> = image
+    let mut abi_tables: BTreeMap<_, _> = image
         .layout
         .symbols
         .iter()
@@ -625,6 +741,7 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
             ))
         })
         .collect();
+    let inferred = thumb_rtti_headers(image, &mut abi_tables);
     let by_type_name: BTreeMap<_, _> = type_symbols
         .iter()
         .map(|(&addr, symbol)| (symbol.name.trim_start_matches('_'), addr))
@@ -644,7 +761,12 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
         itanium_name(&format!("_ZTI{}", name.trim_start_matches('*')))
     };
     let mut classes = BTreeMap::new();
-    for (&address, symbol) in type_symbols.iter().take(MAX_CLASSES) {
+    let addresses: BTreeSet<_> = type_symbols
+        .keys()
+        .copied()
+        .chain(inferred.iter().map(|header| header.type_info))
+        .collect();
+    for address in addresses.into_iter().take(MAX_CLASSES) {
         let Some(file_offset) = image.layout.file_offset(address) else {
             continue;
         };
@@ -659,7 +781,7 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
                     .pointer(address)
                     .and_then(|pointer| abi_tables.get(&pointer).copied())
             })
-            .or_else(|| match symbol.size {
+            .or_else(|| match type_symbols.get(&address)?.size {
                 size if size == 2 * image.width => Some(ItaniumKind::Class),
                 size if image.layout.format == "ELF" && size == 3 * image.width => {
                     Some(ItaniumKind::Single)
@@ -692,7 +814,10 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
                         return None;
                     }
                     let length = 2 * image.width + 8 + count as u64 * 2 * image.width;
-                    if symbol.size != 0 && length > symbol.size {
+                    if type_symbols
+                        .get(&address)
+                        .is_some_and(|symbol| symbol.size != 0 && length > symbol.size)
+                    {
                         return None;
                     }
                     let mut entries = Vec::new();
@@ -792,6 +917,17 @@ fn itanium_classes(image: &Image<'_>) -> Vec<CppClass> {
             if let Some(table) = image.table(point, offset, limit, &symbols) {
                 class.vtables.push(table);
             }
+        }
+    }
+    for header in inferred {
+        if let Some(class) = classes.get_mut(&header.type_info)
+            && !class
+                .vtables
+                .iter()
+                .any(|table| table.address_point == header.point)
+            && let Some(table) = image.table(header.point, header.offset, header.limit, &symbols)
+        {
+            class.vtables.push(table);
         }
     }
     classes.into_values().collect()
@@ -980,4 +1116,61 @@ fn msvc_classes(image: &Image<'_>) -> Vec<CppClass> {
         .into_values()
         .filter(|class| !class.vtables.is_empty())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeus_core::arch::Section;
+
+    #[test]
+    fn stripped_thumb_rtti_requires_an_abi_runtime_anchor_and_normalizes_tagged_slots() {
+        let mut layout = Layout::new("ELF", Architecture::Thumb, Endian::Little, 32);
+        let mut file = vec![0; 0x160];
+        layout.slice = 0..file.len();
+        for (address, offset, size, executable) in
+            [(0x2000, 0, 0x20, true), (0x3000, 0x20, 0x140, false)]
+        {
+            layout.sections.push(Section {
+                group: String::new(),
+                name: String::new(),
+                address,
+                size: size as u64,
+                offset,
+                file_size: size,
+                executable,
+                writable: false,
+                data: None,
+            });
+        }
+        for (offset, words) in [
+            (0x00, &[0x3048_u32, 0x30a0][..]), // Self-referencing ABI runtime type.
+            (0x08, &[0x3048, 0x3100][..]),
+            (0x10, &[0x3088, 0x3110][..]), // A plausible type name with a non-ABI vptr.
+            (0x40, &[0, 0x3000, 0x2001][..]),
+            (0x60, &[0, 0x3008, 0, 0, 0x2005][..]), // Two abstract destructor slots.
+            (0x80, &[0, 0x3010, 0x2009][..]),
+        ] {
+            for (index, &word) in words.iter().enumerate() {
+                let start = 0x20 + offset + index * 4;
+                file[start..start + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        for (offset, name) in [
+            (0xa0, &b"N10__cxxabiv117__class_type_infoE\0"[..]),
+            (0x100, b"3Foo\0"),
+            (0x110, b"3Bar\0"),
+        ] {
+            let start = 0x20 + offset;
+            file[start..start + name.len()].copy_from_slice(name);
+        }
+
+        let classes = recover(&file, &layout);
+        let class = classes.iter().find(|class| class.name == "Foo").unwrap();
+        assert_eq!(class.vtables[0].address_point, 0x3068);
+        let slots = &class.vtables[0].slots;
+        assert_eq!((slots[2].offset, slots[2].target), (8, Some(0x2004)));
+        assert!(slots[..2].iter().all(|slot| slot.target.is_none()));
+        assert!(classes.iter().all(|class| class.name != "Bar"));
+    }
 }

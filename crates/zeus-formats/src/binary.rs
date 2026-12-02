@@ -4,6 +4,7 @@ pub use zeus_core::arch::{
 };
 use zeus_core::arch::{PeExportTarget, PeTlsTemplate};
 
+mod arm_exidx;
 mod console;
 mod embedded;
 mod lzx;
@@ -1173,6 +1174,26 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
             }
         }
         layout.mode_spans.sort_by_key(|s| s.start);
+        if !wide && matches!(elf_type, 2 | 3) {
+            // Linker scripts can rename the output section. Its ELF type identifies the index.
+            for section in (1..count).filter_map(get_section) {
+                if section.u32(4) != Some(0x7000_0001)
+                    || section.u32(8).unwrap_or(0) & 0x87 != 0x82
+                    || !section
+                        .u32(24)
+                        .and_then(|link| get_section(link as usize))
+                        .and_then(|text| text.u32(8))
+                        .is_some_and(|flags| flags & 6 == 6)
+                {
+                    continue;
+                }
+                if let Some(bytes) = file_range(section) {
+                    let address = u64::from(section.u32(12).unwrap());
+                    let starts = arm_exidx::starts(&layout, data, &data[bytes], address);
+                    layout.function_starts.extend(starts);
+                }
+            }
+        }
     }
     if relocatable {
         apply_relocatable_elf_relocs(

@@ -383,6 +383,61 @@ fn arm_cond_name(cond: u8) -> &'static str {
     }
 }
 
+fn decode_thumb_vfp(hw0: u16, hw1: u16, address: u64) -> Option<Instruction> {
+    let load_store = hw0 & 0xff20 == 0xed00;
+    let move_immediate = hw0 & 0xffb0 == 0xeeb0 && hw1 & 0x00f0 == 0;
+    if hw1 & 0x0e00 != 0x0a00 || !(load_store || move_immediate) {
+        return None;
+    }
+    let vd = hw1 >> 12;
+    let d = (hw0 >> 6) & 1;
+    let double = hw1 & 0x0100 != 0;
+    let register = if double {
+        format!("d{}", (d << 4) | vd)
+    } else {
+        format!("s{}", (vd << 1) | d)
+    };
+    let (mnemonic, operands, data_target) = if load_store {
+        let rn = hw0 & 0xf;
+        let load = hw0 & 0x0010 != 0;
+        if rn == 15 && !load {
+            return None;
+        }
+        let imm = i32::from(hw1 & 0xff) * 4;
+        let displacement = if hw0 & 0x0080 != 0 { imm } else { -imm };
+        let base = thumb_reg_name(rn);
+        let operands = if displacement == 0 {
+            format!("{register}, [{base}]")
+        } else {
+            format!("{register}, [{base}, #{displacement}]")
+        };
+        let target = (rn == 15).then(|| {
+            let pc = (address as u32).wrapping_add(4) & !3;
+            u64::from(pc.wrapping_add_signed(displacement))
+        });
+        (if load { "vldr" } else { "vstr" }, operands, target)
+    } else {
+        let imm8 = ((hw0 & 0xf) << 4) | (hw1 & 0xf);
+        let exponent_base = if imm8 & 0x40 != 0 { -3 } else { 1 };
+        let exponent = exponent_base + i32::from((imm8 >> 4) & 3);
+        let sign = if imm8 & 0x80 != 0 { -1.0 } else { 1.0 };
+        let value = sign * (1.0 + f64::from(imm8 & 0xf) / 16.0) * 2.0_f64.powi(exponent);
+        let name = if double { "vmov.f64" } else { "vmov.f32" };
+        (name, format!("{register}, #{value}"), None)
+    };
+    Some(Instruction {
+        address,
+        size: 4,
+        mnemonic: mnemonic.into(),
+        operands,
+        flow: Flow::Linear,
+        target: None,
+        data_target,
+        delay_slots: 0,
+        sleigh: None,
+    })
+}
+
 fn decode_thumb2_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
     let hw0 = u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?);
 
@@ -481,6 +536,9 @@ fn decode_thumb2_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
         return None;
     }
     let hw1 = u16::from_le_bytes(bytes.get(2..4)?.try_into().ok()?);
+    if let Some(vfp) = decode_thumb_vfp(hw0, hw1, address) {
+        return Some(vfp);
+    }
 
     // TBB / TBH: 1110 1000 1101 Rn | 1111 0000 000 H Rm
     if (hw0 & 0xFFF0) == 0xE8D0 && (hw1 & 0xFFE0) == 0xF000 {
@@ -702,4 +760,43 @@ fn decode_arm_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod thumb_vfp_tests {
+    use super::*;
+
+    #[test]
+    fn vfp_stores_loads_and_immediates_keep_the_full_thumb_instruction() {
+        for (bytes, mnemonic, operands, target) in [
+            ([0x48, 0xed, 0x06, 0x8a], "vstr", "s17, [r8, #-24]", None),
+            (
+                [0x5f, 0xed, 0x06, 0x8a],
+                "vldr",
+                "s17, [pc, #-24]",
+                Some(0xfec),
+            ),
+            (
+                [0x9f, 0xed, 0x03, 0xfb],
+                "vldr",
+                "d15, [pc, #12]",
+                Some(0x1010),
+            ),
+            ([0xff, 0xee, 0x08, 0x8a], "vmov.f32", "s17, #-1.5", None),
+            ([0xf4, 0xee, 0x00, 0x1b], "vmov.f64", "d17, #0.125", None),
+        ] {
+            let row = decode_one(Architecture::Thumb, &bytes, 0x1002).unwrap();
+            assert_eq!(
+                (
+                    row.size,
+                    row.mnemonic.as_str(),
+                    row.operands.as_str(),
+                    row.data_target
+                ),
+                (4, mnemonic, operands, target)
+            );
+            assert_eq!(row.flow, Flow::Linear);
+        }
+        assert!(decode_thumb_vfp(0xeeb0, 0x0a60, 0x1002).is_none()); // VMOV register form.
+    }
 }

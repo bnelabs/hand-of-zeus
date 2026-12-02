@@ -48,6 +48,7 @@ impl IndexedFunction {
             "Direct call target" => "Direct call target",
             "Section start" => "Section start",
             VIRTUAL_FUNCTION_SOURCE => VIRTUAL_FUNCTION_SOURCE,
+            crate::thumb_tail::TAIL_FUNCTION_SOURCE => crate::thumb_tail::TAIL_FUNCTION_SOURCE,
             _ => "Project index",
         };
         Function {
@@ -108,12 +109,10 @@ pub(crate) fn identity(
         None
     };
     let identity = serde_json::to_vec(&(
-        if layout.format == "ELF"
-            && matches!(layout.architecture, Architecture::Arm | Architecture::Thumb)
-        {
-            INDEX_VERSION + 1
-        } else {
-            INDEX_VERSION
+        match (layout.format, layout.architecture) {
+            ("ELF", Architecture::Thumb) => INDEX_VERSION + 2,
+            ("ELF", Architecture::Arm) | (_, Architecture::Thumb) => INDEX_VERSION + 1,
+            _ => INDEX_VERSION,
         },
         hash,
         pdb,

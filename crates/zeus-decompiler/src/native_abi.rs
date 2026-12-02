@@ -774,6 +774,29 @@ fn fp_producer(op: Op) -> bool {
     )
 }
 
+/// The shared SIMD interpreter represents these operations identically for one lane.
+pub(crate) fn scalar_vfp_width(insn: &ZirInsn) -> Option<u8> {
+    use zeus_ir::simd::VectorOp;
+    let Op::Vector(
+        VectorOp::FMAdd(bytes)
+        | VectorOp::FMSub(bytes)
+        | VectorOp::FNMAdd(bytes)
+        | VectorOp::FSqrt(bytes),
+    ) = insn.op
+    else {
+        return None;
+    };
+    (insn
+        .output
+        .as_ref()
+        .is_some_and(|out| out.size == u16::from(bytes))
+        && insn
+            .inputs
+            .iter()
+            .all(|input| input.size == u16::from(bytes)))
+    .then_some(bytes)
+}
+
 pub(crate) fn fp_consumer(op: Op) -> bool {
     matches!(
         op,

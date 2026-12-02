@@ -524,7 +524,8 @@ impl Solver<'_> {
                     | Op::FloatToInt
                     | Op::Arm64Flags(FlagOperation::FloatCompare)
                     | Op::X86Flags(zeus_ir::x86::FlagOperation::FloatCompare)
-            ) {
+            ) || crate::native_abi::scalar_vfp_width(insn).is_some()
+            {
                 for (value, variable) in insn.inputs.iter().zip(&inputs) {
                     constrain(
                         &mut self.constraints,
@@ -536,6 +537,13 @@ impl Solver<'_> {
                 }
             }
             match insn.op {
+                Op::Vector(_) if crate::native_abi::scalar_vfp_width(insn).is_some() => {
+                    constrain(
+                        &mut self.constraints,
+                        output,
+                        TypeFact::Concrete(TypeKind::Float { bits }),
+                    );
+                }
                 Op::Copy | Op::Phi | Op::Select => {
                     let start = usize::from(insn.op == Op::Select);
                     if insn.note.as_deref() == Some("addr_of") {

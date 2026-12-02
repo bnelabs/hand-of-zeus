@@ -12,6 +12,7 @@ pub mod index;
 pub mod objc_blocks;
 pub mod signatures;
 pub mod symbol_resolver;
+mod thumb_tail;
 pub mod warp;
 pub mod workspace;
 pub mod yara;

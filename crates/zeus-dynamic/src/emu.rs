@@ -571,6 +571,14 @@ fn default_stack_for_arch(arch: Architecture) -> u64 {
     }
 }
 
+fn arm_vfp_low_half(architecture: Architecture, register: &str) -> Option<u8> {
+    if architecture != Architecture::Thumb {
+        return None;
+    }
+    let index: u8 = register.strip_prefix('d')?.parse().ok()?;
+    (index < 16).then_some(index * 2)
+}
+
 impl ZirEmulator {
     pub fn new(architecture: Architecture, endian: Endian) -> Self {
         let mut cpu = CpuState::default();
@@ -939,6 +947,11 @@ impl ZirEmulator {
             self.set_reg("b", value & 0xff);
             return;
         }
+        if let Some(low) = arm_vfp_low_half(self.architecture, &key) {
+            self.set_reg(&format!("s{low}"), value & 0xffff_ffff);
+            self.set_reg(&format!("s{}", low + 1), value >> 32);
+            return;
+        }
         self.register_high_halves.remove(&key);
         self.register_upper_lanes.remove(&key);
         self.cpu.registers.insert(key, value);
@@ -948,6 +961,10 @@ impl ZirEmulator {
         let key = canonical_reg(self.architecture, name);
         if self.architecture == Architecture::Hcs12 && key == "d" {
             return ((self.get_reg("a") & 0xff) << 8) | (self.get_reg("b") & 0xff);
+        }
+        if let Some(low) = arm_vfp_low_half(self.architecture, &key) {
+            return (self.get_reg(&format!("s{low}")) & 0xffff_ffff)
+                | (self.get_reg(&format!("s{}", low + 1)) << 32);
         }
         self.cpu.registers.get(&key).copied().unwrap_or(0)
     }
@@ -6619,25 +6636,26 @@ impl ZirEmulator {
                 self.write_arith(insn, res)
             }
             Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => {
-                let (fa, fb) = if out_size == 4 {
-                    (
-                        f64::from(f32::from_bits(in0() as u32)),
-                        f64::from(f32::from_bits(in1() as u32)),
-                    )
-                } else {
-                    (f64::from_bits(in0()), f64::from_bits(in1()))
-                };
-                let res = match insn.op {
-                    Op::FAdd => fa + fb,
-                    Op::FSub => fa - fb,
-                    Op::FMul => fa * fb,
-                    Op::FDiv => fa / fb,
-                    _ => unreachable!(),
-                };
                 let bits = if out_size == 4 {
-                    u64::from((res as f32).to_bits())
+                    let (a, b) = (f32::from_bits(in0() as u32), f32::from_bits(in1() as u32));
+                    let result = match insn.op {
+                        Op::FAdd => a + b,
+                        Op::FSub => a - b,
+                        Op::FMul => a * b,
+                        Op::FDiv => a / b,
+                        _ => unreachable!(),
+                    };
+                    u64::from(result.to_bits())
                 } else {
-                    res.to_bits()
+                    let (a, b) = (f64::from_bits(in0()), f64::from_bits(in1()));
+                    let result = match insn.op {
+                        Op::FAdd => a + b,
+                        Op::FSub => a - b,
+                        Op::FMul => a * b,
+                        Op::FDiv => a / b,
+                        _ => unreachable!(),
+                    };
+                    result.to_bits()
                 };
                 self.write_arith(insn, bits)
             }
@@ -11820,6 +11838,81 @@ mod tests {
             emulator.set_reg("d0", value.to_bits());
             emulator.set_reg("d1", 0);
             let result = emulator.run_with_analysis(&analysis, 0x4000, 4).unwrap();
+            assert_eq!(result.stop_reason, EmuStopReason::Returned(expected));
+            assert_eq!(result.unlifted_steps, 0);
+        }
+    }
+
+    #[test]
+    fn thumb_vfp_preserves_fused_rounding_and_double_single_aliases() {
+        let thumb = |bytes: &[u8]| {
+            Analysis::analyze(
+                Arc::from(bytes),
+                None,
+                Some(RawOptions {
+                    architecture: Architecture::Thumb,
+                    base: 0x4000,
+                    endian: None,
+                }),
+            )
+            .unwrap()
+        };
+        // vfma.f32 s0, s1, s2; bx lr
+        let image = thumb(&[0xa0, 0xee, 0x81, 0x0a, 0x70, 0x47]);
+        let mut emulator = ZirEmulator::new(Architecture::Thumb, Endian::Little);
+        emulator.set_reg("s0", u64::from((-1.0_f32).to_bits()));
+        emulator.set_reg("s1", u64::from((1.0_f32 + f32::EPSILON).to_bits()));
+        emulator.set_reg("s2", u64::from((1.0_f32 - f32::EPSILON).to_bits()));
+        let result = emulator.run_with_analysis(&image, 0x4000, 20).unwrap();
+        assert_eq!(result.unlifted_steps, 0);
+        assert_eq!(
+            result.final_state.registers["s0"],
+            u64::from((-f32::EPSILON * f32::EPSILON).to_bits())
+        );
+
+        // vldmia r0!, {d0, d1}; vadd.f32 s1, s1, s0; vstr d0, [r1]; bx lr
+        let image = thumb(&[
+            0xb0, 0xec, 0x04, 0x0b, 0x70, 0xee, 0x80, 0x0a, 0x81, 0xed, 0x00, 0x0b, 0x70, 0x47,
+        ]);
+        let mut emulator = ZirEmulator::new(Architecture::Thumb, Endian::Little);
+        let input = [1.25_f32, 0.25, 7.0, 8.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        emulator.seed_memory(0x8200, &input);
+        emulator.set_reg("r0", 0x8200);
+        emulator.set_reg("r1", 0x8300);
+        let result = emulator.run_with_analysis(&image, 0x4000, 80).unwrap();
+        assert_eq!(result.unlifted_steps, 0);
+        assert_eq!(result.final_state.registers["r0"], 0x8210);
+        let bits = u64::from(1.25_f32.to_bits()) | (u64::from(1.50_f32.to_bits()) << 32);
+        assert_eq!(emulator.get_reg("d0"), bits);
+        assert_eq!(emulator.read_memory(0x8300, 8), bits.to_le_bytes());
+    }
+
+    #[test]
+    fn thumb_vfp_unordered_flags_cross_a_basic_block_before_apsr_transfer() {
+        // vcmp.f32 s0, s1; b test; nop; test: vmrs APSR_nzcv, FPSCR; bvs unordered
+        // movs r0, #0; bx lr; unordered: movs r0, #1; bx lr
+        let code = [
+            0xb4, 0xee, 0x60, 0x0a, 0x00, 0xe0, 0x00, 0xbf, 0xf1, 0xee, 0x10, 0xfa, 0x01, 0xd6,
+            0x00, 0x20, 0x70, 0x47, 0x01, 0x20, 0x70, 0x47,
+        ];
+        let analysis = Analysis::analyze(
+            Arc::from(code),
+            None,
+            Some(RawOptions {
+                architecture: Architecture::Thumb,
+                base: 0x4000,
+                endian: None,
+            }),
+        )
+        .unwrap();
+        for (value, expected) in [(f32::NAN, 1), (-1.0, 0), (1.0, 0)] {
+            let mut emulator = ZirEmulator::new(Architecture::Thumb, Endian::Little);
+            emulator.set_reg("s0", u64::from(value.to_bits()));
+            emulator.set_reg("s1", 0);
+            let result = emulator.run_with_analysis(&analysis, 0x4000, 30).unwrap();
             assert_eq!(result.stop_reason, EmuStopReason::Returned(expected));
             assert_eq!(result.unlifted_steps, 0);
         }

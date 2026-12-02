@@ -1,5 +1,6 @@
 mod arm64_flags;
 mod ext;
+mod thumb_vfp;
 mod vector;
 mod x86_flags;
 
@@ -78,6 +79,10 @@ fn lift_blocks_internal(
     let frames = Frame::with_transfers(architecture, raw_blocks, frame_transfers);
     let mut blocks: Vec<ZirBlock> = Vec::with_capacity(raw_blocks.len());
     let x86 = matches!(architecture, Architecture::X86 | Architecture::X86_64);
+    let thumb_flags = architecture == Architecture::Thumb
+        && raw_blocks
+            .iter()
+            .any(|(_, rows, _)| rows.iter().any(thumb_vfp::writes_apsr));
     let mut native_ops = Vec::new();
     for (id, ((start_address, insns, successors), mut frame)) in
         raw_blocks.iter().zip(frames).enumerate()
@@ -149,16 +154,24 @@ fn lift_blocks_internal(
                 if ext::is_thumb_it_mnemonic(mnem_low) {
                     let base_cond = insn.operands.trim().to_ascii_lowercase();
                     let mut seq = 48u64;
-                    let true_var = next_temp(insn.address, &mut seq, 1);
-                    let (cmp_op, lhs, rhs, cmp_note) =
-                        condition_from_suffix(&base_cond, last_cmp.as_ref());
-                    lifted.push(ZirInsn {
-                        address: insn.address,
-                        op: cmp_op,
-                        output: Some(true_var.clone()),
-                        inputs: vec![lhs, rhs],
-                        note: cmp_note,
-                    });
+                    let true_var = thumb_flags
+                        .then(|| {
+                            arm64_flags::condition(&base_cond, insn.address, &mut seq, &mut lifted)
+                        })
+                        .flatten()
+                        .unwrap_or_else(|| {
+                            let result = next_temp(insn.address, &mut seq, 1);
+                            let (op, lhs, rhs, note) =
+                                condition_from_suffix(&base_cond, last_cmp.as_ref());
+                            lifted.push(ZirInsn {
+                                address: insn.address,
+                                op,
+                                output: Some(result.clone()),
+                                inputs: vec![lhs, rhs],
+                                note,
+                            });
+                            result
+                        });
                     let inv_var = next_temp(insn.address, &mut seq, 1);
                     lifted.push(ZirInsn {
                         address: insn.address,
@@ -198,6 +211,12 @@ fn lift_blocks_internal(
                         architecture,
                         &effective_insn,
                         &mut it_cmp,
+                        thumb_flags
+                            && (insn.size > 2
+                                || matches!(
+                                    effective_insn.mnemonic.as_str(),
+                                    "cmp" | "cmn" | "tst"
+                                )),
                         frame,
                         &mut inner,
                     );
@@ -209,7 +228,14 @@ fn lift_blocks_internal(
                 }
             }
             let output = if x86 { &mut native_ops } else { &mut lifted };
-            lift_instruction(architecture, insn, &mut last_cmp, frame, output);
+            lift_instruction(
+                architecture,
+                insn,
+                &mut last_cmp,
+                thumb_flags,
+                frame,
+                output,
+            );
             if x86 {
                 x86_flags::lower_subregisters(architecture, &mut native_ops, &mut lifted);
             }
@@ -1314,7 +1340,7 @@ fn lift_native_with_delay_slot(
                     inputs: vec![not_cond, VarNode::constant(key, 8)],
                     note: Some(format!("__sleigh_lcbr:{key}")),
                 });
-                lift_instruction(arch, slot, last_cmp, frame, out);
+                lift_instruction(arch, slot, last_cmp, false, frame, out);
                 out.push(ZirInsn {
                     address: addr,
                     op: Op::Branch,
@@ -1330,7 +1356,7 @@ fn lift_native_with_delay_slot(
                     note: Some(format!("__sleigh_label:{key}")),
                 });
             } else {
-                lift_instruction(arch, slot, last_cmp, frame, out);
+                lift_instruction(arch, slot, last_cmp, false, frame, out);
                 out.push(ZirInsn {
                     address: addr,
                     op: Op::CBranch,
@@ -1397,7 +1423,7 @@ fn lift_native_with_delay_slot(
                     note: None,
                 });
             }
-            lift_instruction(arch, slot, last_cmp, frame, out);
+            lift_instruction(arch, slot, last_cmp, false, frame, out);
             match (insn.flow, insn.target, saved_indirect) {
                 (Flow::Call, Some(target), _) => out.push(ZirInsn {
                     address: addr,
@@ -1431,7 +1457,7 @@ fn lift_native_with_delay_slot(
             }
         }
         Flow::Return => {
-            lift_instruction(arch, slot, last_cmp, frame, out);
+            lift_instruction(arch, slot, last_cmp, false, frame, out);
             out.push(ZirInsn {
                 address: addr,
                 op: Op::Return,
@@ -1441,8 +1467,8 @@ fn lift_native_with_delay_slot(
             });
         }
         Flow::Linear => {
-            lift_instruction(arch, insn, last_cmp, frame, out);
-            lift_instruction(arch, slot, last_cmp, frame.after(arch, insn), out);
+            lift_instruction(arch, insn, last_cmp, false, frame, out);
+            lift_instruction(arch, slot, last_cmp, false, frame.after(arch, insn), out);
         }
     }
 }
@@ -1451,6 +1477,7 @@ fn lift_instruction(
     arch: Architecture,
     insn: &Instruction,
     last_cmp: &mut Option<CmpState>,
+    thumb_flags: bool,
     frame: Frame,
     out: &mut Vec<ZirInsn>,
 ) {
@@ -1557,7 +1584,7 @@ fn lift_instruction(
             return;
         }
         Flow::Conditional => {
-            let from_flags = if arch == Architecture::Arm64 {
+            let from_flags = if arch == Architecture::Arm64 || thumb_flags {
                 mnem.strip_prefix("b.")
                     .and_then(|suffix| arm64_flags::condition(suffix, addr, &mut seq, out))
             } else if matches!(arch, Architecture::X86 | Architecture::X86_64) {
@@ -1616,6 +1643,12 @@ fn lift_instruction(
 
     if arch == Architecture::Arm64 && arm64_flags::lift_writer(mnem, &ops, addr, &mut seq, out) {
         return;
+    }
+    if arch == Architecture::Thumb && thumb_vfp::lift(insn, &ops, &mut seq, out) {
+        return;
+    }
+    if thumb_flags {
+        thumb_vfp::core_flags(insn, mnem, &ops, &mut seq, out);
     }
     if arch == Architecture::Arm64
         && let Some(supported) = vector::arm(insn, &ops, frame, &mut seq, out)
@@ -2501,7 +2534,7 @@ fn lift_instruction(
             });
             emit_post_index(arch, addr, ops[1], ops.get(2).copied(), out);
         }
-        "stp" | "stnp" if ops.len() >= 3 => {
+        "stp" | "stnp" | "strd" if ops.len() >= 3 => {
             let v0 = parse_atom(arch, ops[0]);
             let v1 = parse_atom(arch, ops[1]);
             let stride = i64::from(v0.size);
@@ -2533,14 +2566,15 @@ fn lift_instruction(
             });
             emit_post_index(arch, addr, mem_op, ops.get(3).copied(), out);
         }
-        "ldp" | "ldnp" | "ldpsw" if ops.len() >= 3 => {
+        "ldp" | "ldnp" | "ldpsw" | "ldrd" if ops.len() >= 3 => {
             let d0 = parse_atom(arch, ops[0]);
             let d1 = parse_atom(arch, ops[1]);
             let signed = mnem == "ldpsw";
             let bytes = if signed { 4 } else { d0.size };
             let stride = i64::from(bytes);
             let mem_op = ops[2];
-            let (slot0, pre) = mem_expr_ir(arch, addr, &mut seq, mem_op, None, frame, out);
+            let (slot0, pre) =
+                mem_expr_ir(arch, addr, &mut seq, mem_op, insn.data_target, frame, out);
             if let Some((base, delta)) = pre {
                 emit_writeback(addr, base, delta, w, out);
             }
@@ -3755,7 +3789,14 @@ fn lift_instruction(
                 inner_insn.mnemonic = base_mnem.to_string();
                 let mut inner_cmp = last_cmp.clone();
                 let mut inner_ops = Vec::new();
-                lift_instruction(arch, &inner_insn, &mut inner_cmp, frame, &mut inner_ops);
+                lift_instruction(
+                    arch,
+                    &inner_insn,
+                    &mut inner_cmp,
+                    thumb_flags,
+                    frame,
+                    &mut inner_ops,
+                );
                 let cond_var = next_temp(addr, &mut seq, 1);
                 let (cmp_op, lhs, rhs, cmp_note) =
                     condition_from_suffix(cond_suf, last_cmp.as_ref());

@@ -17,6 +17,7 @@ mod native_types;
 pub mod return_flow;
 pub mod ssa_decompile;
 pub mod switches;
+mod thumb_abi;
 pub mod tokens;
 pub mod value_flow;
 

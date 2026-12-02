@@ -516,6 +516,8 @@ pub struct Layout {
     pub macho_got_imports: BTreeMap<u64, String>,
     pub macho_export_reexports: BTreeMap<String, (String, String)>,
     pub elf_soname: Option<String>,
+    /// A linked Arm ELF declares the VFP variant of AAPCS32 in e_flags.
+    pub elf_arm_vfp_abi: bool,
     pub elf_rpath: Vec<String>,
     pub elf_runpath: Vec<String>,
     pub elf_got_imports: BTreeMap<u64, String>,
@@ -576,6 +578,7 @@ impl Layout {
             macho_got_imports: BTreeMap::new(),
             macho_export_reexports: BTreeMap::new(),
             elf_soname: None,
+            elf_arm_vfp_abi: false,
             elf_rpath: Vec::new(),
             elf_runpath: Vec::new(),
             elf_got_imports: BTreeMap::new(),

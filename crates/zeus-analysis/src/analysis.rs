@@ -2523,6 +2523,15 @@ pub(crate) fn collect_functions(
                 .or_insert_with(|| (format!("sub_{address:X}"), 0, VIRTUAL_FUNCTION_SOURCE));
         }
     }
+    for start in crate::thumb_tail::discover(instructions, layout, &seeds) {
+        seeds.entry(start).or_insert_with(|| {
+            (
+                format!("sub_{start:X}"),
+                0,
+                crate::thumb_tail::TAIL_FUNCTION_SOURCE,
+            )
+        });
+    }
     for section in layout
         .sections
         .iter()

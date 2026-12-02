@@ -735,13 +735,25 @@ fn prepare_ssa_pipeline<'a>(
         format_zir_stage_lines(&lifted)
     };
     let mut trial = false;
+    let thumb_abi = !for_export
+        && known_signature.is_none()
+        && !root_debug_void
+        && arch == zeus_core::arch::Architecture::Thumb
+        && analysis.layout.elf_arm_vfp_abi;
     let MiddleIr {
         values: mut zir,
         memory,
     } = MiddleIr::lower_with_abi(lifted, |code| {
         trial = bindings.prepare(function.start, code, known_signature.is_none());
+        if thumb_abi {
+            crate::thumb_abi::prepare(code);
+        }
     });
+    let thumb_result = thumb_abi
+        .then(|| crate::thumb_abi::resolve(analysis, function, &mut zir))
+        .flatten();
     let mut float_return = trial && native_abi::choose_scalar_return(&mut zir).is_some();
+    float_return |= matches!(&thumb_result, Some(ReturnEvidence::CallerUse { .. }));
     if known_signature.is_some_and(|sig| *sig.return_type == TypeKind::Void) {
         for instruction in zir.blocks.iter_mut().flat_map(|block| &mut block.insns) {
             if instruction.op == Op::Return {
@@ -759,6 +771,8 @@ fn prepare_ssa_pipeline<'a>(
         ReturnEvidence::Declared
     } else if root_debug_void {
         ReturnEvidence::DebugVoid
+    } else if let Some(evidence) = thumb_result {
+        evidence
     } else {
         let mut evidence = native_abi::return_evidence(&zir);
         if let ReturnEvidence::Unresolved {
@@ -2162,7 +2176,7 @@ fn build_var_coalesce_map(
             let is_fp = matches!(
                 insn.op,
                 Op::FAdd | Op::FSub | Op::FMul | Op::FDiv | Op::IntToFloat
-            );
+            ) || native_abi::scalar_vfp_width(insn).is_some();
             if let Some(out) = &insn.output
                 && out.space == Space::Register
                 && out.version > 0
@@ -4044,18 +4058,21 @@ impl<'a> Emitter<'a> {
                 .enumerate()
                 .map(|(slot, v)| {
                     if v.space == Space::Constant
-                        && slot < 2
-                        && matches!(
-                            insn.op,
-                            Op::FAdd
-                                | Op::FSub
-                                | Op::FMul
-                                | Op::FDiv
-                                | Op::FCmp
-                                | Op::FloatToInt
-                                | Op::Arm64Flags(zeus_ir::arm64::FlagOperation::FloatCompare)
-                                | Op::X86Flags(zeus_ir::x86::FlagOperation::FloatCompare)
-                        )
+                        && (native_abi::scalar_vfp_width(insn).is_some()
+                            || slot < 2
+                                && matches!(
+                                    insn.op,
+                                    Op::FAdd
+                                        | Op::FSub
+                                        | Op::FMul
+                                        | Op::FDiv
+                                        | Op::FCmp
+                                        | Op::FloatToInt
+                                        | Op::Arm64Flags(
+                                            zeus_ir::arm64::FlagOperation::FloatCompare
+                                        )
+                                        | Op::X86Flags(zeus_ir::x86::FlagOperation::FloatCompare)
+                                ))
                         && let Some(text) = format_float_bits(v)
                     {
                         return FoldedValue {
@@ -5255,7 +5272,29 @@ impl<'a> Emitter<'a> {
                 } else {
                     ""
                 };
-                Some((format!("return {formatted};{note}"), LineKind::Control))
+                let extra = if insn.note.as_deref() == Some(crate::thumb_abi::EXIT_VALUES) {
+                    let values = insn
+                        .inputs
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .map(|(index, value)| {
+                            format!(
+                                "{} = {}",
+                                value.name.as_deref().unwrap_or("value"),
+                                arg(index)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" /* VFP registers at return {values} */")
+                } else {
+                    String::new()
+                };
+                Some((
+                    format!("return {formatted};{extra}{note}"),
+                    LineKind::Control,
+                ))
             }
             Op::X86InvalidOpcode => Some(("__builtin_trap();".into(), LineKind::Control)),
             Op::X86Breakpoint => Some(("__debugbreak();".into(), LineKind::Control)),
@@ -5828,6 +5867,24 @@ fn format_base_plus_offset(base: &str, offset: i64) -> String {
 }
 
 fn format_ir_intrinsic(insn: &ZirInsn, inputs: impl Iterator<Item = String>) -> String {
+    use zeus_ir::simd::VectorOp;
+    if let Some(bytes) = native_abi::scalar_vfp_width(insn) {
+        let mut args: Vec<_> = inputs.collect();
+        let name = match insn.op {
+            Op::Vector(VectorOp::FSqrt(_)) => "sqrt",
+            Op::Vector(VectorOp::FMSub(_)) if args.len() == 3 => {
+                args[2] = format!("-({})", args[2]);
+                "fma"
+            }
+            Op::Vector(VectorOp::FNMAdd(_)) if args.len() == 3 => {
+                args[0] = format!("-({})", args[0]);
+                "fma"
+            }
+            _ => "fma",
+        };
+        let suffix = if bytes == 4 { "f" } else { "" };
+        return format!("{name}{suffix}({})", args.join(", "));
+    }
     let name = match insn.op {
         Op::Arm64Flags(kind) => kind.name().to_owned(),
         Op::Arm64Condition(kind) => format!("arm64_{}", kind.suffix()),

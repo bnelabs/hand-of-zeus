@@ -757,6 +757,10 @@ pub(super) fn elf(data: &[u8]) -> Result<Layout, String> {
     };
     let mut layout = Layout::new("ELF", architecture, endian, if wide { 64 } else { 32 });
     let elf_type = header.u16(16).unwrap_or(0);
+    if !wide && architecture == Architecture::Arm && matches!(elf_type, 2 | 3) {
+        // EF_ARM_ABI_FLOAT_HARD in the Arm ELF header.
+        layout.elf_arm_vfp_abi = header.u32(36).is_some_and(|flags| flags & 0x600 == 0x400);
+    }
     if elf_type == 0xFFA0 {
         layout.subtype = Some("PSP PRX".into());
     } else if elf_type == 0xFF80 {

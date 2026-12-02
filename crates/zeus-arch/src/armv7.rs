@@ -1,3 +1,5 @@
+mod vfp;
+
 use crate::decode::{Flow, Instruction, arm_address_target, signed_immediate};
 use yaxpeax_arch::{Decoder as YaxDecoder, LengthedInstruction, U8Reader};
 use yaxpeax_arm::armv7::{ConditionCode, InstDecoder, Opcode, Operand};
@@ -58,8 +60,9 @@ pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Inst
         arm_address_target(arch, &mnemonic, &operands, address)
     } else if matches!(
         insn.opcode,
-        Opcode::LDR | Opcode::LDRB | Opcode::LDRH | Opcode::LDRSB | Opcode::LDRSH
-    ) && let Operand::RegDerefPreindexOffset(base, offset, add, false) = insn.operands[1]
+        Opcode::LDR | Opcode::LDRB | Opcode::LDRH | Opcode::LDRSB | Opcode::LDRSH | Opcode::LDRD
+    ) && let Operand::RegDerefPreindexOffset(base, offset, add, false) =
+        insn.operands[if insn.opcode == Opcode::LDRD { 2 } else { 1 }]
         && base.number() == 15
     {
         let address = address as u32;
@@ -383,61 +386,6 @@ fn arm_cond_name(cond: u8) -> &'static str {
     }
 }
 
-fn decode_thumb_vfp(hw0: u16, hw1: u16, address: u64) -> Option<Instruction> {
-    let load_store = hw0 & 0xff20 == 0xed00;
-    let move_immediate = hw0 & 0xffb0 == 0xeeb0 && hw1 & 0x00f0 == 0;
-    if hw1 & 0x0e00 != 0x0a00 || !(load_store || move_immediate) {
-        return None;
-    }
-    let vd = hw1 >> 12;
-    let d = (hw0 >> 6) & 1;
-    let double = hw1 & 0x0100 != 0;
-    let register = if double {
-        format!("d{}", (d << 4) | vd)
-    } else {
-        format!("s{}", (vd << 1) | d)
-    };
-    let (mnemonic, operands, data_target) = if load_store {
-        let rn = hw0 & 0xf;
-        let load = hw0 & 0x0010 != 0;
-        if rn == 15 && !load {
-            return None;
-        }
-        let imm = i32::from(hw1 & 0xff) * 4;
-        let displacement = if hw0 & 0x0080 != 0 { imm } else { -imm };
-        let base = thumb_reg_name(rn);
-        let operands = if displacement == 0 {
-            format!("{register}, [{base}]")
-        } else {
-            format!("{register}, [{base}, #{displacement}]")
-        };
-        let target = (rn == 15).then(|| {
-            let pc = (address as u32).wrapping_add(4) & !3;
-            u64::from(pc.wrapping_add_signed(displacement))
-        });
-        (if load { "vldr" } else { "vstr" }, operands, target)
-    } else {
-        let imm8 = ((hw0 & 0xf) << 4) | (hw1 & 0xf);
-        let exponent_base = if imm8 & 0x40 != 0 { -3 } else { 1 };
-        let exponent = exponent_base + i32::from((imm8 >> 4) & 3);
-        let sign = if imm8 & 0x80 != 0 { -1.0 } else { 1.0 };
-        let value = sign * (1.0 + f64::from(imm8 & 0xf) / 16.0) * 2.0_f64.powi(exponent);
-        let name = if double { "vmov.f64" } else { "vmov.f32" };
-        (name, format!("{register}, #{value}"), None)
-    };
-    Some(Instruction {
-        address,
-        size: 4,
-        mnemonic: mnemonic.into(),
-        operands,
-        flow: Flow::Linear,
-        target: None,
-        data_target,
-        delay_slots: 0,
-        sleigh: None,
-    })
-}
-
 fn decode_thumb2_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
     let hw0 = u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?);
 
@@ -464,6 +412,28 @@ fn decode_thumb2_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
             operands: arm_cond_name(firstcond).to_string(),
             flow: Flow::Linear,
             target: None,
+            data_target: None,
+            delay_slots: 0,
+            sleigh: None,
+        });
+    }
+
+    // B (conditional), T1. The architectural PC is the instruction address plus four.
+    let condition = ((hw0 >> 8) & 15) as u8;
+    if hw0 & 0xf000 == 0xd000 && condition < 14 {
+        let displacement = i32::from(hw0 as u8 as i8) * 2;
+        let target = u64::from(
+            (address as u32)
+                .wrapping_add(4)
+                .wrapping_add_signed(displacement),
+        );
+        return Some(Instruction {
+            address,
+            size: 2,
+            mnemonic: format!("b.{}", arm_cond_name(condition)),
+            operands: format!("0x{target:x}"),
+            flow: Flow::Conditional,
+            target: Some(target),
             data_target: None,
             delay_slots: 0,
             sleigh: None,
@@ -536,7 +506,7 @@ fn decode_thumb2_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
         return None;
     }
     let hw1 = u16::from_le_bytes(bytes.get(2..4)?.try_into().ok()?);
-    if let Some(vfp) = decode_thumb_vfp(hw0, hw1, address) {
+    if let Some(vfp) = vfp::decode(hw0, hw1, address) {
         return Some(vfp);
     }
 
@@ -767,6 +737,33 @@ mod thumb_vfp_tests {
     use super::*;
 
     #[test]
+    fn short_conditional_branch_uses_thumb_pc_and_sign_extension() {
+        for (bytes, target) in [([0x28, 0xdb], 0x1056), ([0xfe, 0xd1], 0x1002)] {
+            let branch = decode_one(Architecture::Thumb, &bytes, 0x1002).unwrap();
+            assert_eq!(branch.flow, Flow::Conditional);
+            assert_eq!(branch.target, Some(target));
+        }
+    }
+
+    #[test]
+    fn vfp_register_fields_distinguish_single_double_compare_and_writeback() {
+        for (code, op, operands) in [
+            ([0x72, 0xee, 0xa3, 0x1b], "vadd.f64", "d17, d18, d19"),
+            ([0xe1, 0xee, 0x61, 0x0a], "vfms.f32", "s1, s2, s3"),
+            ([0xf5, 0xee, 0xc0, 0x1b], "vcmpe.f64", "d17, #0.0"),
+            ([0xf1, 0xee, 0x10, 0xfa], "vmrs", "apsr_nzcv, fpscr"),
+            ([0x20, 0xed, 0x02, 0x0b], "vstmdb", "r0!, {d0}"),
+            ([0xfd, 0xec, 0x03, 0x1a], "vpop", "{s3, s4, s5}"),
+        ] {
+            let item = decode_one(Architecture::Thumb, &code, 0).unwrap();
+            assert_eq!(
+                (item.mnemonic.as_str(), item.operands.as_str(), item.size),
+                (op, operands, 4)
+            );
+        }
+    }
+
+    #[test]
     fn vfp_stores_loads_and_immediates_keep_the_full_thumb_instruction() {
         for (bytes, mnemonic, operands, target) in [
             ([0x48, 0xed, 0x06, 0x8a], "vstr", "s17, [r8, #-24]", None),
@@ -797,6 +794,6 @@ mod thumb_vfp_tests {
             );
             assert_eq!(row.flow, Flow::Linear);
         }
-        assert!(decode_thumb_vfp(0xeeb0, 0x0a60, 0x1002).is_none()); // VMOV register form.
+        assert!(vfp::decode(0xeeb0, 0x0a60, 0x1002).is_some()); // VMOV register form is distinct from an immediate.
     }
 }

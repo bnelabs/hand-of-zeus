@@ -40,7 +40,7 @@ pub(crate) fn refine(
     if register != return_register(convention) {
         return None;
     }
-    let callers = observe(analysis, target, convention);
+    let callers = observe(analysis, target, convention, banks(convention));
     if !callers.integer_uses.is_empty() {
         return Some((
             ReturnEvidence::CallerUse {
@@ -154,8 +154,26 @@ fn preserves_entry_results(code: &ZirFunction, convention: CallingConvention) ->
         })
 }
 
-fn observe(analysis: &Analysis, target: &Function, convention: CallingConvention) -> CallerTrials {
-    let result_banks = banks(convention);
+pub(crate) fn thumb_scalar_callers(analysis: &Analysis, target: &Function) -> Vec<u64> {
+    let trials = observe(
+        analysis,
+        target,
+        CallingConvention::Aapcs32,
+        &["r0", "s0", "s1", "s2", "s3", "r1"],
+    );
+    if trials.floating_width == Some(4) {
+        trials.floating_uses
+    } else {
+        Vec::new()
+    }
+}
+
+fn observe(
+    analysis: &Analysis,
+    target: &Function,
+    convention: CallingConvention,
+    result_banks: &[&str],
+) -> CallerTrials {
     let Ok(incoming) = analysis.query_references(true, target.start..=target.start) else {
         return CallerTrials::default();
     };
@@ -321,7 +339,8 @@ fn scan_site(
                 // x0 can become the next call's first argument. SysV AL can be
                 // its hidden vector-argument count, even when the ISA has one operand.
                 trial.integer_uncertain |= match convention {
-                    CallingConvention::Aapcs64
+                    CallingConvention::Aapcs32
+                    | CallingConvention::Aapcs64
                     | CallingConvention::SwiftArm64
                     | CallingConvention::ObjcStubArm64 => live[0] != 0,
                     CallingConvention::SysVAmd64
@@ -392,7 +411,10 @@ fn bank_of(input: &VarNode, banks: &[&str]) -> Option<usize> {
 }
 
 fn floating(name: &str) -> bool {
-    name.starts_with('v') || name.starts_with("xmm") || name.starts_with("st")
+    name.starts_with('v')
+        || name.starts_with("xmm")
+        || name.starts_with("st")
+        || matches!(name, "s0" | "s1" | "s2" | "s3")
 }
 
 fn low_bytes(size: u16) -> u16 {

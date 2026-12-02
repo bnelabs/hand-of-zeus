@@ -2,7 +2,7 @@
 
 mod ipc;
 mod ipc_trace;
-mod ipc_values;
+pub(crate) mod ipc_values;
 
 use crate::{
     Document,

@@ -1,9 +1,25 @@
 #![forbid(unsafe_code)]
 
-use super::{BusCapture, CanFrame, DoIpPacket, SomeIpPacket, UdsTransaction};
+use super::{
+    BusCapture, CalibrationCaptureOptions, CanFrame, DoIpPacket, SomeIpPacket, UdsTransaction,
+    calibration_capture::{EthernetXcp, decode_can},
+};
 use std::{collections::BTreeMap, io::Read};
 
 const MAX_BLF_DECOMPRESSED: usize = 64 * 1024 * 1024;
+
+pub fn parse_capture_with_options(
+    bytes: &[u8],
+    hint_name: Option<&str>,
+    options: CalibrationCaptureOptions,
+) -> Result<BusCapture, String> {
+    options.validate()?;
+    let mut capture = parse_capture(bytes, hint_name)?;
+    if options != CalibrationCaptureOptions::default() && !capture.frames.is_empty() {
+        decode_can(&mut capture, options);
+    }
+    Ok(capture)
+}
 
 pub fn parse_capture(bytes: &[u8], hint_name: Option<&str>) -> Result<BusCapture, String> {
     if bytes.starts_with(b"LOGG") {
@@ -594,6 +610,7 @@ pub fn parse_pcap_or_pcapng(bytes: &[u8]) -> Result<BusCapture, String> {
     }
 
     let mut uds_msgs: Vec<(f64, u32, u32, Vec<u8>)> = Vec::new();
+    let mut xcp = EthernetXcp::default();
     for (ts, pkt) in raw_packets {
         if pkt.len() < 14 {
             continue;
@@ -608,6 +625,7 @@ pub fn parse_pcap_or_pcapng(bytes: &[u8]) -> Result<BusCapture, String> {
             continue;
         }
         let ip = &pkt[l3_off..];
+        xcp.ingest(ts, ip, &mut cap);
         let ihl = usize::from(ip[0] & 0x0F) * 4;
         if ihl < 20 || ip.len() < ihl {
             continue;
@@ -690,8 +708,8 @@ pub fn parse_pcap_or_pcapng(bytes: &[u8]) -> Result<BusCapture, String> {
         }
     }
     cap.uds_transactions = pair_uds_messages(&uds_msgs);
-    if cap.doip_packets.is_empty() && cap.someip_packets.is_empty() {
-        return Err("No DoIP or SOME/IP packets decoded from Ethernet capture.".into());
+    if cap.doip_packets.is_empty() && cap.someip_packets.is_empty() && cap.xcp_events.is_empty() {
+        return Err("No DoIP, SOME/IP, or XCP packets decoded from Ethernet capture.".into());
     }
     Ok(cap)
 }
@@ -699,13 +717,14 @@ pub fn parse_pcap_or_pcapng(bytes: &[u8]) -> Result<BusCapture, String> {
 fn finalize_can_capture(format: &str, frames: Vec<CanFrame>) -> BusCapture {
     let isotp = reassemble_isotp(&frames);
     let uds_transactions = pair_uds_messages(&isotp);
-    BusCapture {
+    let mut capture = BusCapture {
         format: format.into(),
         frames,
         uds_transactions,
-        doip_packets: Vec::new(),
-        someip_packets: Vec::new(),
-    }
+        ..Default::default()
+    };
+    decode_can(&mut capture, CalibrationCaptureOptions::default());
+    capture
 }
 
 /// ISO 15765-2 (ISO-TP) reassembler producing `(timestamp_s, src_id, dst_id_hint, pdu)`.

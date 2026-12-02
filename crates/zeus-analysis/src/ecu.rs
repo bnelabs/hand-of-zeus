@@ -1,5 +1,18 @@
 #![forbid(unsafe_code)]
 
+mod bsw;
+mod calibration;
+mod calibration_correlation;
+pub use bsw::{DemDtcEntry, DtcCorrelation, NvMBlockEntry};
+pub use calibration::{
+    CalibrationReport, DiscoveredMap, MapAnnotation, discover_calibration_maps,
+    discover_calibration_maps_with_helpers,
+};
+
+pub use calibration_correlation::{
+    CalibrationA2lMatch, CalibrationCell, CalibrationCorrelation, CalibrationFirmwareXref,
+};
+
 use crate::Analysis;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,28 +44,6 @@ pub struct SdaXref {
 pub struct SdaReport {
     pub bases: Vec<SdaBase>,
     pub xrefs: Vec<SdaXref>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DiscoveredMap {
-    pub name: String,
-    pub kind: String,
-    pub address: u64,
-    pub nx: usize,
-    pub ny: usize,
-    pub byte_size: usize,
-    pub x_axis_preview: Vec<u16>,
-    pub y_axis_preview: Vec<u16>,
-    pub xref_sites: Vec<u64>,
-    pub a2l_unit: Option<String>,
-    pub confidence: f64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct CalibrationReport {
-    pub maps: Vec<DiscoveredMap>,
-    pub interp_helpers: Vec<u64>,
-    pub a2l_matched: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -90,13 +81,17 @@ pub struct CanIfEntry {
     pub rx_handler_va: u64,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AutosarReport {
     pub dcm_sids: Vec<DcmSidEntry>,
     pub dcm_dids: Vec<DcmDidEntry>,
     pub dcm_rids: Vec<DcmRidEntry>,
     pub canif_routes: Vec<CanIfEntry>,
     pub security_27_candidates: Vec<u64>,
+    #[serde(default)]
+    pub nvm_blocks: Vec<NvMBlockEntry>,
+    #[serde(default)]
+    pub dem_dtcs: Vec<DemDtcEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,6 +147,10 @@ pub struct BusFirmwareCorrelationReport {
     pub can_correlations: Vec<CanCorrelation>,
     pub uds_correlations: Vec<UdsCorrelation>,
     pub security_27_handler_va: Option<u64>,
+    #[serde(default)]
+    pub dtc_correlations: Vec<DtcCorrelation>,
+    #[serde(default)]
+    pub calibration_correlations: Vec<CalibrationCorrelation>,
 }
 
 pub(crate) fn parse_imm(tok: &str) -> Option<i64> {
@@ -611,233 +610,6 @@ fn read_u32_endian(bytes: &[u8], off: usize, endian: Endian) -> Option<u32> {
     })
 }
 
-fn strictly_monotonic_u16(
-    bytes: &[u8],
-    off: usize,
-    count: usize,
-    endian: Endian,
-) -> Option<Vec<u16>> {
-    let mut vals = Vec::with_capacity(count);
-    for i in 0..count {
-        let v = read_u16_endian(bytes, off + i * 2, endian)?;
-        if let Some(&prev) = vals.last()
-            && (v <= prev || v - prev > 12_000)
-        {
-            return None;
-        }
-        vals.push(v);
-    }
-    // Reject trivial constant +1 sequences starting at 0 like 0,1,2,3 unless at least 6 entries
-    if vals.len() < 6 && vals.windows(2).all(|w| w[1] - w[0] == 1) && vals[0] == 0 {
-        return None;
-    }
-    Some(vals)
-}
-
-/// Blindly scan flash/data sections for Bosch/Denso 1D/2D calibration maps and monotonic axes,
-/// cross-linking SDA xrefs, interpolation helpers, and optional A2L metadata.
-pub fn discover_calibration_maps(
-    analysis: &Analysis,
-    sda: Option<&SdaReport>,
-    a2l: Option<&A2lDatabase>,
-) -> CalibrationReport {
-    let endian = analysis.layout.endian;
-    let mut maps = Vec::new();
-    let mut covered_ranges: Vec<(u64, u64)> = Vec::new();
-
-    let mut xref_by_target: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    if let Some(sda_rep) = sda {
-        for xr in &sda_rep.xrefs {
-            xref_by_target
-                .entry(xr.normalized_va)
-                .or_default()
-                .push(xr.insn_address);
-        }
-    }
-
-    for sec in &analysis.layout.sections {
-        if sec.group.contains("Mirror") {
-            continue;
-        }
-        let sec_bytes = analysis.bytes_at(sec.address, sec.backed_size().min(4 * 1024 * 1024));
-        if sec_bytes.len() < 16 {
-            continue;
-        }
-        let mut off = 0usize;
-        while off + 16 <= sec_bytes.len() {
-            let va = sec.address + off as u64;
-            if covered_ranges.iter().any(|&(s, e)| va >= s && va < e) {
-                off += 2;
-                continue;
-            }
-            // Check 2D map header: [nx: u16, ny: u16, x_axis[nx], y_axis[ny], z_grid[nx*ny]]
-            if let (Some(nx), Some(ny)) = (
-                read_u16_endian(sec_bytes, off, endian),
-                read_u16_endian(sec_bytes, off + 2, endian),
-            ) && (4..=32).contains(&nx)
-                && (4..=32).contains(&ny)
-            {
-                let nx_u = usize::from(nx);
-                let ny_u = usize::from(ny);
-                let total_bytes = 4 + (nx_u + ny_u + nx_u * ny_u) * 2;
-                if off + total_bytes <= sec_bytes.len()
-                    && let Some(xaxis) = strictly_monotonic_u16(sec_bytes, off + 4, nx_u, endian)
-                    && let Some(yaxis) =
-                        strictly_monotonic_u16(sec_bytes, off + 4 + nx_u * 2, ny_u, endian)
-                {
-                    let z_off = off + 4 + (nx_u + ny_u) * 2;
-                    let mut z_vals = BTreeSet::new();
-                    for zi in 0..(nx_u * ny_u) {
-                        if let Some(zv) = read_u16_endian(sec_bytes, z_off + zi * 2, endian) {
-                            z_vals.insert(zv);
-                        }
-                    }
-                    if z_vals.len() >= 2 {
-                        let xrefs = xref_by_target
-                            .iter()
-                            .filter(|&(&t, _)| t >= va && t < va + total_bytes as u64)
-                            .flat_map(|(_, sites)| sites.iter().copied())
-                            .collect::<Vec<_>>();
-                        covered_ranges.push((va, va + total_bytes as u64));
-                        maps.push(DiscoveredMap {
-                            name: format!("CalMap2D_{va:08X}"),
-                            kind: "map_2d".into(),
-                            address: va,
-                            nx: nx_u,
-                            ny: ny_u,
-                            byte_size: total_bytes,
-                            x_axis_preview: xaxis.into_iter().take(8).collect(),
-                            y_axis_preview: yaxis.into_iter().take(8).collect(),
-                            xref_sites: xrefs,
-                            a2l_unit: None,
-                            confidence: 0.95,
-                        });
-                        off += total_bytes;
-                        continue;
-                    }
-                }
-            }
-            // Check 1D curve header: [nx: u16, x_axis[nx], z_vals[nx]]
-            if let Some(nx) = read_u16_endian(sec_bytes, off, endian)
-                && (4..=64).contains(&nx)
-            {
-                let nx_u = usize::from(nx);
-                let total_bytes = 2 + (nx_u * 2) * 2;
-                if off + total_bytes <= sec_bytes.len()
-                    && let Some(xaxis) = strictly_monotonic_u16(sec_bytes, off + 2, nx_u, endian)
-                {
-                    let z_off = off + 2 + nx_u * 2;
-                    let mut z_vals = BTreeSet::new();
-                    for zi in 0..nx_u {
-                        if let Some(zv) = read_u16_endian(sec_bytes, z_off + zi * 2, endian) {
-                            z_vals.insert(zv);
-                        }
-                    }
-                    // Ensure z_vals isn't just continuing monotonic address noise or all identical
-                    if z_vals.len() >= 2 && !z_vals.contains(&0xFFFF) {
-                        let xrefs = xref_by_target
-                            .iter()
-                            .filter(|&(&t, _)| t >= va && t < va + total_bytes as u64)
-                            .flat_map(|(_, sites)| sites.iter().copied())
-                            .collect::<Vec<_>>();
-                        if !xrefs.is_empty() || nx_u >= 6 {
-                            covered_ranges.push((va, va + total_bytes as u64));
-                            maps.push(DiscoveredMap {
-                                name: format!("CalCurve1D_{va:08X}"),
-                                kind: "curve_1d".into(),
-                                address: va,
-                                nx: nx_u,
-                                ny: 1,
-                                byte_size: total_bytes,
-                                x_axis_preview: xaxis.into_iter().take(8).collect(),
-                                y_axis_preview: Vec::new(),
-                                xref_sites: xrefs,
-                                a2l_unit: None,
-                                confidence: 0.85,
-                            });
-                            off += total_bytes;
-                            continue;
-                        }
-                    }
-                }
-            }
-            off += 2;
-        }
-    }
-
-    // Apply A2L names & units when provided
-    let mut a2l_matched = 0usize;
-    if let Some(a2l_db) = a2l {
-        let units_by_cm: BTreeMap<&str, &str> = a2l_db
-            .compu_methods
-            .iter()
-            .map(|c| (c.name.as_str(), c.unit.as_str()))
-            .collect();
-        for ch in &a2l_db.characteristics {
-            let norm = canonical_tricore_va(analysis, ch.address);
-            let unit = units_by_cm
-                .get(ch.compu_method.as_str())
-                .map(|s| (*s).to_owned());
-            if let Some(existing) = maps
-                .iter_mut()
-                .find(|m| canonical_tricore_va(analysis, m.address) == norm)
-            {
-                existing.name = ch.name.clone();
-                existing.a2l_unit = unit;
-                existing.confidence = 1.0;
-                a2l_matched += 1;
-            } else {
-                let xrefs = xref_by_target.get(&norm).cloned().unwrap_or_default();
-                maps.push(DiscoveredMap {
-                    name: ch.name.clone(),
-                    kind: ch.kind.to_ascii_lowercase(),
-                    address: norm,
-                    nx: 1,
-                    ny: 1,
-                    byte_size: 4,
-                    x_axis_preview: Vec::new(),
-                    y_axis_preview: Vec::new(),
-                    xref_sites: xrefs,
-                    a2l_unit: unit,
-                    confidence: 1.0,
-                });
-                a2l_matched += 1;
-            }
-        }
-    }
-
-    // Detect interpolation helper functions (compare/loop + multiply/madd + shift)
-    let mut interp_helpers = Vec::new();
-    for f in &analysis.functions {
-        let range = analysis.instruction_range(f.start, f.end);
-        let insns = &analysis.instructions[range];
-        let has_mul = insns.iter().any(|i| {
-            matches!(
-                i.mnemonic.as_str(),
-                "mul" | "madd" | "mullw" | "mulh" | "se_mullw"
-            )
-        });
-        let has_shift = insns.iter().any(|i| {
-            matches!(
-                i.mnemonic.as_str(),
-                "sh" | "sha" | "shr" | "sar" | "srwi" | "se_srwi" | "se_srawi"
-            )
-        });
-        let has_branch = insns
-            .iter()
-            .any(|i| matches!(i.flow, zeus_arch::decode::Flow::Conditional));
-        if has_mul && has_shift && has_branch {
-            interp_helpers.push(f.start);
-        }
-    }
-
-    CalibrationReport {
-        maps,
-        interp_helpers,
-        a2l_matched,
-    }
-}
-
 fn is_valid_code_ptr(analysis: &Analysis, raw_ptr: u64) -> Option<u64> {
     if raw_ptr == 0 || raw_ptr == 0xFFFF_FFFF {
         return None;
@@ -892,7 +664,7 @@ fn uds_sid_label(sid: u8) -> Option<&'static str> {
 
 /// Recover AUTOSAR Classic `Dcm` (SID/DID/RID dispatch tables), `CanIf` Rx/Tx CAN-ID routing tables,
 /// and UDS `0x27` SecurityAccess handler candidates directly from stripped ECU firmware.
-pub fn recover_autosar_tables(analysis: &Analysis, _sda: Option<&SdaReport>) -> AutosarReport {
+pub fn recover_autosar_tables(analysis: &Analysis, sda: Option<&SdaReport>) -> AutosarReport {
     let endian = analysis.layout.endian;
     let mut report = AutosarReport::default();
     let mut claimed_tables: Vec<(u64, u64)> = Vec::new();
@@ -1143,6 +915,7 @@ pub fn recover_autosar_tables(analysis: &Analysis, _sda: Option<&SdaReport>) -> 
         }
     }
     report.security_27_candidates = sec27.into_iter().collect();
+    bsw::scan_bsw(analysis, sda, &mut report, &claimed_tables);
     report
 }
 
@@ -1324,8 +1097,16 @@ pub fn scan_ecu_security_markers(
 }
 
 pub fn run_ecu_triage(analysis: &Analysis, a2l: Option<&A2lDatabase>) -> EcuTriageReport {
+    run_ecu_triage_with_helpers(analysis, a2l, &[])
+}
+
+pub fn run_ecu_triage_with_helpers(
+    analysis: &Analysis,
+    a2l: Option<&A2lDatabase>,
+    helpers: &[u64],
+) -> EcuTriageReport {
     let sda = recover_sda_and_xrefs(analysis);
-    let calibration = discover_calibration_maps(analysis, Some(&sda), a2l);
+    let calibration = discover_calibration_maps_with_helpers(analysis, Some(&sda), a2l, helpers);
     let autosar = recover_autosar_tables(analysis, Some(&sda));
     let security = scan_ecu_security_markers(analysis, Some(&sda));
     EcuTriageReport {
@@ -1476,7 +1257,25 @@ pub fn correlate_bus_to_firmware(
         can_correlations,
         uds_correlations,
         security_27_handler_va: triage.autosar.security_27_candidates.first().copied(),
+        dtc_correlations: bsw::correlate_dtcs(&triage.autosar, capture),
+        calibration_correlations: Vec::new(),
     }
+}
+
+/// Correlate passive calibration and diagnostic observations with the current firmware view.
+pub fn correlate_calibration_capture(
+    analysis: &Analysis,
+    triage: &EcuTriageReport,
+    capture: &BusCapture,
+    a2l: Option<&A2lDatabase>,
+    bus_db: Option<&BusDatabase>,
+    diag_db: Option<&DiagDatabase>,
+    frame_re: Option<&FrameReReport>,
+) -> BusFirmwareCorrelationReport {
+    let mut report = correlate_bus_to_firmware(triage, capture, bus_db, diag_db, frame_re);
+    report.calibration_correlations =
+        calibration_correlation::correlate(analysis, triage, capture, a2l);
+    report
 }
 
 #[cfg(test)]

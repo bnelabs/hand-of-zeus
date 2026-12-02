@@ -31,7 +31,7 @@ pub const CLI_USAGE: &str = "\
        zeus run SCRIPT [--func NAME] [--file | --project | --firmware] [--] [INPUT]
        zeus report [--format sarif|markdown] [--file | --project | --firmware] [--] [INPUT]
        zeus export-c --out DIR [--verify-compile] [--file | --project] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
-       zeus ecu <triage|parse-bus|frame-re|correlate|maps|autosar|sda-resolve> [--capture PATH] [--baseline PATH] [--dbc PATH] [--arxml PATH] [--odx PATH] [--a2l PATH] [--export-a2l PATH] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
+       zeus ecu <triage|parse-bus|frame-re|correlate|maps|autosar|sda-resolve> [--capture PATH] [--baseline PATH] [--dbc PATH] [--arxml PATH] [--odx PATH] [--a2l PATH] [--export-a2l PATH] [--view VIEW --offset N --limit N] [--interp-helpers VA,VA] [--xcp-can MASTER,SLAVE] [--ccp-can MASTER,SLAVE] [--can-channel N] [--ccp-byte-order little|big] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
        zeus ecu assemble-flash --manifest PATH --project NEW.zeusdb
        zeus ecu ovc-overlay --project PATH.zeusdb [--core NAME] [--block N --enabled true|false] [--address VA --length N]
        zeus ecu soc-ipc-graph --project PATH.zeusdb [--core NAME] [--view edges|accesses|regions|cores|diagnostics|sources|extents|observations] [--offset N --limit N]
@@ -641,12 +641,37 @@ fn run_ecu_cli(mut args: impl Iterator<Item = OsString>) -> Result<CliOutput, St
     let (odx_opt, rest) = extract_flag_value(rest.into_iter(), "--odx")?;
     let (a2l_opt, rest) = extract_flag_value(rest.into_iter(), "--a2l")?;
     let (export_a2l_opt, rest) = extract_flag_value(rest.into_iter(), "--export-a2l")?;
+    let (view, rest) = extract_flag_value(rest.into_iter(), "--view")?;
+    let (offset, rest) = extract_flag_value(rest.into_iter(), "--offset")?;
+    let (limit, rest) = extract_flag_value(rest.into_iter(), "--limit")?;
+    let (helpers, rest) = extract_flag_value(rest.into_iter(), "--interp-helpers")?;
+    let (xcp, rest) = extract_flag_value(rest.into_iter(), "--xcp-can")?;
+    let (ccp, rest) = extract_flag_value(rest.into_iter(), "--ccp-can")?;
+    let (channel, rest) = extract_flag_value(rest.into_iter(), "--can-channel")?;
+    let (ccp_byte_order, rest) = extract_flag_value(rest.into_iter(), "--ccp-byte-order")?;
 
+    let unsigned = |value: Option<String>, field| {
+        value
+            .map(|text| {
+                text.parse::<usize>()
+                    .map_err(|_| format!("Use a nonnegative integer for {field}."))
+            })
+            .transpose()
+    };
+    let can_ids = |value: Option<String>| {
+        value
+            .map(|pair| {
+                let (master, slave) = pair
+                    .split_once(',')
+                    .ok_or("Supply CAN IDs as MASTER,SLAVE.")?;
+                Ok::<_, String>([json!(master.trim()), json!(slave.trim())])
+            })
+            .transpose()
+    };
     let ecu_args = ecu_tools::EcuArgs {
         action: action.to_owned(),
-        offset: None,
-        limit: None,
-        location: None,
+        offset: unsigned(offset, "--offset")?,
+        limit: unsigned(limit, "--limit")?,
         capture_path: cap_opt,
         baseline_capture_path: base_opt,
         dbc_path: dbc_opt,
@@ -654,8 +679,19 @@ fn run_ecu_cli(mut args: impl Iterator<Item = OsString>) -> Result<CliOutput, St
         odx_path: odx_opt,
         a2l_path: a2l_opt,
         export_a2l_path: export_a2l_opt,
-        vectors: Vec::new(),
-        max_steps: None,
+        view,
+        interp_helpers: helpers
+            .as_deref()
+            .map(|list| list.split(',').map(|item| json!(item.trim())).collect())
+            .unwrap_or_default(),
+        xcp_can_ids: can_ids(xcp)?,
+        ccp_can_ids: can_ids(ccp)?,
+        can_channel: unsigned(channel, "--can-channel")?
+            .map(u8::try_from)
+            .transpose()
+            .map_err(|_| "CAN channel must fit in an unsigned byte.")?,
+        ccp_byte_order,
+        ..Default::default()
     };
 
     let doc_opt = if matches!(action, "parse_bus" | "frame_re") {
@@ -1971,7 +2007,13 @@ fn tools_list(can_save: bool) -> Vec<Value> {
                 "manifest_path": {"type": "string", "description": "JSON manifest for assemble_flash, ivi_services, or ipcf_snapshot. Relative paths resolve from the manifest."},
                 "project_path": {"type": "string", "description": "Destination for a new, self-contained .zeusdb with assemble_flash."},
                 "core": {"type": "string", "description": "Restrict the SoC view to a named core."},
-                "view": {"enum": ["edges", "accesses", "regions", "cores", "diagnostics", "sources", "partitions", "extents", "services", "clients", "observations"]},
+                "view": {"enum": ["edges", "accesses", "regions", "cores", "diagnostics", "sources", "partitions", "extents", "services", "clients", "observations", "maps", "annotations", "interp_helpers", "nvm_blocks", "dem_dtcs", "xcp_events", "xcp_daq_samples", "ccp_events", "ccp_daq_samples", "calibration_correlations", "dtc_correlations"]},
+                "interp_helpers": {"type": "array", "maxItems": 64, "items": {"type": ["integer", "string"]}, "description": "Additional interpolation helper addresses or firmware symbols."},
+                "apply_annotations": {"type": "boolean", "description": "Save calibration annotations in this session. Use maps with the current mapping revision."},
+                "xcp_can_ids": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": ["integer", "string"]}, "description": "Explicit XCP CAN master and slave IDs in that order."},
+                "ccp_can_ids": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": ["integer", "string"]}, "description": "Explicit CCP CAN CRO and CRM IDs in that order."},
+                "can_channel": {"type": "integer", "minimum": 0, "maximum": 255, "description": "Channel for explicit CAN ID pairs."},
+                "ccp_byte_order": {"enum": ["little", "big"], "description": "CCP 32-bit parameter byte order. Defaults to big."},
                 "image_path": {"type": "string", "description": "Android CrAU payload, super image, or AVB image."},
                 "base_path": {"type": "string", "description": "Source for OTA delta reconstruction or a separate partition image for AVB hashing."},
                 "output_path": {"type": "string", "description": "New output image path for reconstruction or extraction."},
@@ -2672,6 +2714,7 @@ define token op(8) opc=(0,7);
                 export_a2l_path: None,
                 vectors: Vec::new(),
                 max_steps: None,
+                ..Default::default()
             },
         )
         .expect("ecu triage");
@@ -2697,6 +2740,7 @@ define token op(8) opc=(0,7);
                     expected_value: json!(0x1234 ^ 0xA5),
                 }],
                 max_steps: None,
+                ..Default::default()
             },
         )
         .expect("verify_handler");

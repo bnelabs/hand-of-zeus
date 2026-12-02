@@ -7,21 +7,23 @@ use std::{collections::BTreeMap, path::Path};
 use zeus_analysis::{
     Document,
     ecu::{
-        correlate_bus_to_firmware, discover_calibration_maps, recover_autosar_tables,
-        recover_sda_and_xrefs, run_ecu_triage, scan_ecu_security_markers,
+        DiscoveredMap, MapAnnotation, correlate_calibration_capture,
+        discover_calibration_maps_with_helpers, recover_autosar_tables, recover_sda_and_xrefs,
+        run_ecu_triage_with_helpers, scan_ecu_security_markers,
     },
     ecu_workspace::assemble_flash_project,
     workspace::Workspace,
 };
-use zeus_core::arch::Architecture;
+use zeus_core::arch::{Architecture, Endian};
 use zeus_dynamic::emu::emulate_analysis_function_with_modules;
 use zeus_firmware::android_images::{
     IviManifest, OtaPayload, SuperImage, inspect_avb, inspect_ivi,
 };
 use zeus_firmware::automotive::{
-    A2lDatabase, BusCapture, BusDatabase, DiagDatabase, analyze_unknown_frames, diff_captures,
-    parse_a2l, parse_arxml, parse_capture, parse_cdd_xml, parse_dbc, parse_odx_xml, parse_pdx_zip,
-    synthesize_a2l,
+    A2lDatabase, BusCapture, BusDatabase, CalibrationCanIds, CalibrationCaptureOptions,
+    DiagDatabase, analyze_unknown_frames, diff_captures, parse_a2l, parse_arxml,
+    parse_capture_with_options, parse_cdd_xml, parse_dbc, parse_odx_xml, parse_pdx_zip,
+    synthesize_typed_a2l,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -34,7 +36,7 @@ pub(crate) struct VerifyVector {
     pub expected_value: Value,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EcuArgs {
     pub action: String,
@@ -62,6 +64,16 @@ pub(crate) struct EcuArgs {
     pub vectors: Vec<VerifyVector>,
     #[serde(default)]
     pub max_steps: Option<u64>,
+    pub view: Option<String>,
+    #[serde(default)]
+    pub interp_helpers: Vec<Value>,
+    #[serde(default)]
+    pub apply_annotations: bool,
+    pub revision: Option<u64>,
+    pub xcp_can_ids: Option<[Value; 2]>,
+    pub ccp_can_ids: Option<[Value; 2]>,
+    pub can_channel: Option<u8>,
+    pub ccp_byte_order: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -544,10 +556,72 @@ fn load_diag_db_opt(odx: Option<&str>) -> Result<Option<DiagDatabase>, String> {
     parse_odx_xml(text).map(Some)
 }
 
-fn load_capture_req(path: Option<&str>) -> Result<BusCapture, String> {
+fn load_capture_req(
+    path: Option<&str>,
+    options: CalibrationCaptureOptions,
+) -> Result<BusCapture, String> {
     let p = path.ok_or("Supply capture_path for this zeus_ecu action.")?;
     let bytes = zeus_core::read_bounded_file(Path::new(p))?;
-    parse_capture(&bytes, Some(p))
+    parse_capture_with_options(&bytes, Some(p), options)
+}
+
+fn calibration_capture_options(args: &EcuArgs) -> Result<CalibrationCaptureOptions, String> {
+    let ids = |pair: Option<&[Value; 2]>| {
+        pair.map(|[master, slave]| {
+            let id = |value| {
+                u32::try_from(parse_u64_json(value)?)
+                    .map_err(|_| "Expected a 29-bit CAN ID.".to_owned())
+            };
+            Ok::<_, String>(CalibrationCanIds {
+                master: id(master)?,
+                slave: id(slave)?,
+                channel: args.can_channel,
+            })
+        })
+        .transpose()
+    };
+    let ccp_byte_order = match args.ccp_byte_order.as_deref() {
+        None => None,
+        Some("big") => Some(Endian::Big),
+        Some("little") => Some(Endian::Little),
+        Some(_) => return Err("Use big or little for ccp_byte_order.".into()),
+    };
+    Ok(CalibrationCaptureOptions {
+        xcp_can: ids(args.xcp_can_ids.as_ref())?,
+        ccp_can: ids(args.ccp_can_ids.as_ref())?,
+        ccp_byte_order,
+    })
+}
+
+fn helper_addresses(doc: &Document, args: &EcuArgs) -> Result<Vec<u64>, String> {
+    if args.interp_helpers.len() > 64 {
+        return Err("Supply at most 64 interpolation helpers.".into());
+    }
+    args.interp_helpers
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(|name| doc.analysis.by_name(name))
+                .map_or_else(|| parse_u64_json(value), Ok)
+        })
+        .collect()
+}
+
+fn trim_page<T>(items: &mut Vec<T>, offset: usize, limit: usize) -> Value {
+    let total = items.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    items.truncate(end);
+    items.drain(..start);
+    json!({ "offset": offset, "total": total, "next_offset": (end < total).then_some(end) })
+}
+
+fn named_page<T: Serialize>(view: &str, items: &[T], offset: usize, limit: usize) -> Value {
+    let mut page = page_items(items, offset, limit);
+    page["view"] = json!(view);
+    page["offset"] = json!(offset);
+    page
 }
 
 fn parse_u64_json(v: &Value) -> Result<u64, String> {
@@ -591,11 +665,29 @@ fn default_abi_arg0_and_ret(arch: Architecture) -> (&'static str, &'static str, 
 }
 
 pub(crate) fn run_ecu_tool(document: Option<&Document>, args: EcuArgs) -> Result<Value, String> {
+    run_ecu_tool_with_notes(document, args, None)
+}
+
+type ApplyMapNotes<'a> = dyn FnMut(&[MapAnnotation]) -> usize + 'a;
+
+pub(crate) fn run_ecu_tool_with_notes(
+    document: Option<&Document>,
+    args: EcuArgs,
+    apply_notes: Option<&mut ApplyMapNotes<'_>>,
+) -> Result<Value, String> {
+    if args.apply_annotations && (args.action != "maps" || apply_notes.is_none()) {
+        return Err("Use apply_annotations on the maps action in an active MCP session.".into());
+    }
+    let capture_options = calibration_capture_options(&args)?;
     match args.action.as_str() {
         "triage" => {
             let doc = document.ok_or("Open an ECU binary or flash container first.")?;
             let a2l = load_a2l_opt(args.a2l_path.as_deref())?;
-            let rep = run_ecu_triage(&doc.analysis, a2l.as_ref());
+            let rep = run_ecu_triage_with_helpers(
+                &doc.analysis,
+                a2l.as_ref(),
+                &helper_addresses(doc, &args)?,
+            );
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "sda_resolve" => {
@@ -616,64 +708,123 @@ pub(crate) fn run_ecu_tool(document: Option<&Document>, args: EcuArgs) -> Result
         "maps" => {
             let doc = document.ok_or("Open an ECU binary or flash container first.")?;
             let (off, lim) = page_bounds(args.offset, args.limit)?;
+            let view = args.view.as_deref().unwrap_or("maps");
+            if !matches!(view, "maps" | "annotations" | "interp_helpers") {
+                return Err("Use maps, annotations, or interp_helpers for view.".into());
+            }
             let a2l = load_a2l_opt(args.a2l_path.as_deref())?;
             let sda = recover_sda_and_xrefs(&doc.analysis);
-            let rep = discover_calibration_maps(&doc.analysis, Some(&sda), a2l.as_ref());
+            let mut rep = discover_calibration_maps_with_helpers(
+                &doc.analysis,
+                Some(&sda),
+                a2l.as_ref(),
+                &helper_addresses(doc, &args)?,
+            );
             if let Some(export_path) = &args.export_a2l_path {
-                let synth_entries: Vec<(String, u64, String, usize, usize)> = rep
-                    .maps
-                    .iter()
-                    .map(|m| (m.name.clone(), m.address, m.kind.clone(), m.nx, m.ny))
-                    .collect();
-                let a2l_text = synthesize_a2l("HOZ_ECU", &synth_entries);
+                let entries: Vec<_> = rep.maps.iter().map(DiscoveredMap::a2l_export).collect();
+                let a2l_text = synthesize_typed_a2l("HOZ_ECU", &entries);
                 std::fs::write(export_path, a2l_text).map_err(|e| {
                     format!("Failed writing synthesized A2L to '{export_path}': {e}")
                 })?;
             }
-            let total = rep.maps.len();
-            let page: Vec<_> = rep.maps.into_iter().skip(off).take(lim).collect();
-            let next_offset = (off + page.len() < total).then_some(off + page.len());
-            Ok(json!({
-                "total_maps": total,
-                "offset": off,
-                "next_offset": next_offset,
-                "a2l_matched": rep.a2l_matched,
-                "interp_helpers": rep.interp_helpers,
-                "exported_a2l": args.export_a2l_path,
-                "maps": page,
-            }))
+            let applied = if args.apply_annotations {
+                apply_notes
+                    .map(|apply| apply(&rep.annotations))
+                    .unwrap_or_default()
+            } else {
+                0
+            };
+            let mut result = match view {
+                "annotations" => named_page(view, &rep.annotations, off, lim),
+                "interp_helpers" => named_page(view, &rep.interp_helpers, off, lim),
+                _ => {
+                    let maps = trim_page(&mut rep.maps, off, lim);
+                    let annotations = trim_page(&mut rep.annotations, off, lim);
+                    let helpers = trim_page(&mut rep.interp_helpers, off, lim);
+                    json!({
+                        "total_maps": maps["total"],
+                        "offset": off,
+                        "next_offset": maps["next_offset"],
+                        "interp_helpers": rep.interp_helpers,
+                        "interp_helpers_page": helpers,
+                        "maps": rep.maps,
+                        "annotations": rep.annotations,
+                        "annotations_page": annotations,
+                    })
+                }
+            };
+            result["a2l_matched"] = json!(rep.a2l_matched);
+            result["exported_a2l"] = json!(args.export_a2l_path);
+            if args.apply_annotations {
+                result["annotations_applied"] = json!(applied);
+            }
+            Ok(result)
         }
         "autosar" => {
             let doc = document.ok_or("Open an ECU binary or flash container first.")?;
+            let (off, lim) = page_bounds(args.offset, args.limit)?;
             let sda = recover_sda_and_xrefs(&doc.analysis);
-            let autosar = recover_autosar_tables(&doc.analysis, Some(&sda));
+            let mut autosar = recover_autosar_tables(&doc.analysis, Some(&sda));
+            match args.view.as_deref() {
+                Some("nvm_blocks") => {
+                    return Ok(named_page("nvm_blocks", &autosar.nvm_blocks, off, lim));
+                }
+                Some("dem_dtcs") => return Ok(named_page("dem_dtcs", &autosar.dem_dtcs, off, lim)),
+                None => {}
+                Some(_) => return Err("Use nvm_blocks or dem_dtcs for view.".into()),
+            }
             let security = scan_ecu_security_markers(&doc.analysis, Some(&sda));
+            let nvm = trim_page(&mut autosar.nvm_blocks, off, lim);
+            let dem = trim_page(&mut autosar.dem_dtcs, off, lim);
             Ok(json!({
                 "autosar": autosar,
                 "security": security,
+                "nvm_blocks_page": nvm,
+                "dem_dtcs_page": dem,
             }))
         }
         "parse_bus" => {
+            let (off, lim) = page_bounds(args.offset, args.limit)?;
+            if let Some(view) = args.view.as_deref() {
+                let capture = load_capture_req(args.capture_path.as_deref(), capture_options)?;
+                let page = match view {
+                    "xcp_events" => named_page(view, &capture.xcp_events, off, lim),
+                    "xcp_daq_samples" => named_page(view, &capture.xcp_daq_samples, off, lim),
+                    "ccp_events" => named_page(view, &capture.ccp_events, off, lim),
+                    "ccp_daq_samples" => named_page(view, &capture.ccp_daq_samples, off, lim),
+                    _ => return Err(
+                        "Use xcp_events, xcp_daq_samples, ccp_events, or ccp_daq_samples for view."
+                            .into(),
+                    ),
+                };
+                return Ok(page);
+            }
             let bus_db = load_bus_db_opt(args.dbc_path.as_deref(), args.arxml_path.as_deref())?;
             let diag_db = load_diag_db_opt(args.odx_path.as_deref())?;
             let a2l = load_a2l_opt(args.a2l_path.as_deref())?;
-            let capture = if let Some(cp) = args.capture_path.as_deref() {
-                Some(load_capture_req(Some(cp))?)
-            } else {
-                None
-            };
+            let mut capture = args
+                .capture_path
+                .as_deref()
+                .map(|path| load_capture_req(Some(path), capture_options))
+                .transpose()?;
+            let capture_pages = capture.as_mut().map(|capture| {
+                json!({
+                    "xcp_events": trim_page(&mut capture.xcp_events, off, lim),
+                    "xcp_daq_samples": trim_page(&mut capture.xcp_daq_samples, off, lim),
+                    "ccp_events": trim_page(&mut capture.ccp_events, off, lim),
+                    "ccp_daq_samples": trim_page(&mut capture.ccp_daq_samples, off, lim),
+                })
+            });
             Ok(json!({
-                "bus_db": bus_db,
-                "diag_db": diag_db,
-                "a2l": a2l,
-                "capture": capture,
+                "bus_db": bus_db, "diag_db": diag_db, "a2l": a2l,
+                "capture": capture, "calibration_pages": capture_pages,
             }))
         }
         "frame_re" => {
-            let capture = load_capture_req(args.capture_path.as_deref())?;
+            let capture = load_capture_req(args.capture_path.as_deref(), capture_options)?;
             let frame_re = analyze_unknown_frames(&capture);
             let diff = if let Some(base_path) = args.baseline_capture_path.as_deref() {
-                let base_cap = load_capture_req(Some(base_path))?;
+                let base_cap = load_capture_req(Some(base_path), capture_options)?;
                 Some(diff_captures(&base_cap, &capture))
             } else {
                 None
@@ -690,18 +841,49 @@ pub(crate) fn run_ecu_tool(document: Option<&Document>, args: EcuArgs) -> Result
         "correlate" => {
             let doc = document.ok_or("Open an ECU binary or flash container first.")?;
             let a2l = load_a2l_opt(args.a2l_path.as_deref())?;
-            let triage = run_ecu_triage(&doc.analysis, a2l.as_ref());
+            let (off, lim) = page_bounds(args.offset, args.limit)?;
+            let triage = run_ecu_triage_with_helpers(
+                &doc.analysis,
+                a2l.as_ref(),
+                &helper_addresses(doc, &args)?,
+            );
             let bus_db = load_bus_db_opt(args.dbc_path.as_deref(), args.arxml_path.as_deref())?;
             let diag_db = load_diag_db_opt(args.odx_path.as_deref())?;
-            let capture = load_capture_req(args.capture_path.as_deref())?;
+            let capture = load_capture_req(args.capture_path.as_deref(), capture_options)?;
             let frame_re = analyze_unknown_frames(&capture);
-            let corr = correlate_bus_to_firmware(
+            let mut corr = correlate_calibration_capture(
+                &doc.analysis,
                 &triage,
                 &capture,
+                a2l.as_ref(),
                 bus_db.as_ref(),
                 diag_db.as_ref(),
                 Some(&frame_re),
             );
+            match args.view.as_deref() {
+                Some("calibration_correlations") => {
+                    return Ok(named_page(
+                        "calibration_correlations",
+                        &corr.calibration_correlations,
+                        off,
+                        lim,
+                    ));
+                }
+                Some("dtc_correlations") => {
+                    return Ok(named_page(
+                        "dtc_correlations",
+                        &corr.dtc_correlations,
+                        off,
+                        lim,
+                    ));
+                }
+                None => {}
+                Some(_) => {
+                    return Err("Use calibration_correlations or dtc_correlations for view.".into());
+                }
+            }
+            let cal_page = trim_page(&mut corr.calibration_correlations, off, lim);
+            let dtc_page = trim_page(&mut corr.dtc_correlations, off, lim);
             Ok(json!({
                 "triage_summary": {
                     "architecture": triage.architecture,
@@ -713,8 +895,12 @@ pub(crate) fn run_ecu_tool(document: Option<&Document>, args: EcuArgs) -> Result
                     "dcm_rids": triage.autosar.dcm_rids.len(),
                     "canif_routes": triage.autosar.canif_routes.len(),
                     "security_markers": triage.security.markers.len(),
+                    "nvm_blocks": triage.autosar.nvm_blocks.len(),
+                    "dem_dtcs": triage.autosar.dem_dtcs.len(),
                 },
                 "correlation": corr,
+                "calibration_correlations_page": cal_page,
+                "dtc_correlations_page": dtc_page,
             }))
         }
         "verify_handler" => {
@@ -744,7 +930,7 @@ pub(crate) fn run_ecu_tool(document: Option<&Document>, args: EcuArgs) -> Result
             if vectors.is_empty()
                 && let Some(cp) = args.capture_path.as_deref()
             {
-                let cap = load_capture_req(Some(cp))?;
+                let cap = load_capture_req(Some(cp), capture_options)?;
                 // Pair observed 0x27 RequestSeed (odd subfunc) -> SendKey (even subfunc) pairs
                 let mut last_seed: Option<(u8, u32)> = None;
                 for tx in &cap.uds_transactions {

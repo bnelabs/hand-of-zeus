@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::analysis::{Analysis, Function};
+use crate::analysis::{Analysis, Function, ReferenceKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use zeus_core::arch::{Architecture, Endian};
 use zeus_ir::{
@@ -35,11 +35,89 @@ pub(super) struct Access<'a> {
     pub caller_instruction: Option<u64>,
 }
 
-pub(super) fn scan(analysis: &Analysis, mut record: impl FnMut(Access<'_>)) -> ScanStats {
+pub(super) fn scan(analysis: &Analysis, record: impl FnMut(Access<'_>)) -> ScanStats {
+    scan_selected(analysis, None, record, |_, _, _| {})
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct CallSiteArguments {
+    pub address: u64,
+    pub target: u64,
+    pub arguments: Vec<Option<u64>>,
+    pub tricore_data_arguments: Vec<Option<u64>>,
+}
+
+pub(crate) fn calibration_call_sites(
+    analysis: &Analysis,
+    targets: &BTreeSet<u64>,
+) -> BTreeSet<CallSiteArguments> {
+    // Include the callers of callers so a startup-established SDA base can
+    // reach the interpolation caller through a validated call context.
+    let mut selected = BTreeSet::new();
+    let mut layer = targets.clone();
+    for _ in 0..=CALL_DEPTH {
+        let mut parents = BTreeSet::new();
+        for target in layer {
+            if let Ok(incoming) = analysis.query_references(true, target..=target) {
+                for call in incoming
+                    .iter()
+                    .filter(|item| item.kind == ReferenceKind::Call)
+                {
+                    if let Some(caller) = analysis.function(call.from)
+                        && selected.insert(caller.start)
+                    {
+                        parents.insert(caller.start);
+                    }
+                }
+            }
+        }
+        layer = parents;
+    }
+    let mut sites = BTreeSet::new();
+    let mut collect = |address, target, values: &Values| {
+        if !targets.contains(&target) {
+            return;
+        }
+        let arch = analysis.layout.architecture_at(address);
+        let names = param_registers(default_convention(arch, analysis.layout.format));
+        let values_for = |registers: &[&str]| {
+            registers
+                .iter()
+                .map(|name| {
+                    let key = VarNode::reg(*name, u16::from(arch.bits()) / 8).base_key();
+                    values.get(&key).and_then(|range| range.singleton())
+                })
+                .collect::<Vec<_>>()
+        };
+        let (arguments, tricore_data_arguments) = if arch == Architecture::TriCore {
+            (values_for(&["a4", "a5", "a6", "a7"]), values_for(names))
+        } else {
+            (values_for(names), Vec::new())
+        };
+        sites.insert(CallSiteArguments {
+            address,
+            target,
+            arguments,
+            tricore_data_arguments,
+        });
+    };
+    scan_selected(analysis, Some(&selected), |_| {}, &mut collect);
+    sites
+}
+
+fn scan_selected(
+    analysis: &Analysis,
+    selected: Option<&BTreeSet<u64>>,
+    mut record: impl FnMut(Access<'_>),
+    mut observe_call: impl FnMut(u64, u64, &Values),
+) -> ScanStats {
     let mut stats = ScanStats::default();
     let mut seen = BTreeMap::<u64, BTreeSet<Values>>::new();
     let mut pending = VecDeque::new();
     for function in &analysis.functions {
+        if selected.is_some_and(|callers| !callers.contains(&function.start)) {
+            continue;
+        }
         if analysis
             .layout
             .section(function.start)
@@ -59,9 +137,14 @@ pub(super) fn scan(analysis: &Analysis, mut record: impl FnMut(Access<'_>)) -> S
             arguments: Values::new(),
             caller: None,
             depth: 0,
+            preserve_sda: selected.is_some(),
         };
         loop {
             let mut call = |address, target, arguments| {
+                observe_call(address, target, &arguments);
+                if selected.is_some_and(|callers| !callers.contains(&target)) {
+                    return;
+                }
                 let Some(function) = analysis.function(target).filter(|f| f.start == target) else {
                     return;
                 };
@@ -79,6 +162,7 @@ pub(super) fn scan(analysis: &Analysis, mut record: impl FnMut(Access<'_>)) -> S
                     arguments,
                     caller: Some(address),
                     depth: current.depth + 1,
+                    preserve_sda: current.preserve_sda,
                 });
             };
             if scan_function(analysis, &current, &mut record, &mut call) {
@@ -104,6 +188,7 @@ struct Context<'a> {
     arguments: Values,
     caller: Option<u64>,
     depth: u8,
+    preserve_sda: bool,
 }
 
 #[derive(Clone, Default)]
@@ -172,6 +257,7 @@ fn scan_function(
             block,
             by_id[id].expect("reachable block"),
             &mut facts,
+            context.preserve_sda,
             |_, _, _| {},
             |_, _, _| {},
         );
@@ -196,6 +282,7 @@ fn scan_function(
             block,
             by_id[block.id].expect("reachable block"),
             &mut facts,
+            context.preserve_sda,
             |instruction, range, (width, write)| {
                 record(Access {
                     function: context.function,
@@ -217,6 +304,7 @@ fn walk(
     block: &ZirBlock,
     memory: &MemoryBlock,
     facts: &mut Facts,
+    preserve_sda: bool,
     mut access: impl FnMut(u64, ValueRange, (u8, bool)),
     mut call: impl FnMut(u64, u64, Values),
 ) {
@@ -283,7 +371,7 @@ fn walk(
                     if matches!(architecture, Architecture::Thumb | Architecture::Arm) {
                         target &= !1;
                     }
-                    let arguments = call_arguments(analysis, architecture, facts);
+                    let arguments = call_arguments(analysis, architecture, facts, preserve_sda);
                     if !arguments.is_empty() {
                         call(insn.address, target, arguments);
                     }
@@ -291,6 +379,14 @@ fn walk(
                 // Calls and opaque instructions have no register or memory
                 // preservation guarantee in this pass.
                 *facts = Facts::default();
+                None
+            }
+            Some(MemoryEffect::Unlifted) | None
+                if insn.op == Op::CallOther
+                    && insn.note.as_deref() == Some("pcodeop:tricore_save_upper") =>
+            {
+                // TriCore CALL saves the upper context before transferring
+                // control. The saved argument registers still reach the call.
                 None
             }
             Some(MemoryEffect::Unlifted) | None
@@ -310,7 +406,12 @@ fn walk(
     }
 }
 
-fn call_arguments(analysis: &Analysis, architecture: Architecture, facts: &Facts) -> Values {
+fn call_arguments(
+    analysis: &Analysis,
+    architecture: Architecture,
+    facts: &Facts,
+    preserve_sda: bool,
+) -> Values {
     let register_names = param_registers(default_convention(architecture, analysis.layout.format));
     // The TriCore EABI has a separate bank for pointer arguments.
     let address_arguments: &[&str] = if architecture == Architecture::TriCore {
@@ -318,10 +419,21 @@ fn call_arguments(analysis: &Analysis, architecture: Architecture, facts: &Facts
     } else {
         &[]
     };
+    let sda: &[&str] = if preserve_sda {
+        match architecture {
+            Architecture::TriCore => &["a0", "a1", "a8", "a9"],
+            Architecture::PowerPc32 | Architecture::PowerPcVle => &["r2", "r13"],
+            Architecture::Rh850 => &["r4", "r5", "r30"],
+            _ => &[],
+        }
+    } else {
+        &[]
+    };
     let width = u16::from(architecture.bits()) / 8;
     register_names
         .iter()
         .chain(address_arguments)
+        .chain(sda)
         .filter_map(|name| {
             let key = VarNode::reg(*name, width).base_key();
             facts.values.get(&key).map(|&value| (key, value))

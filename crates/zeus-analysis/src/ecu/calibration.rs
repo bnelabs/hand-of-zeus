@@ -1,0 +1,1335 @@
+#![forbid(unsafe_code)]
+
+use super::{SdaReport, canonical_tricore_va, normalize_ecu_va, read_u16_endian};
+use crate::{
+    Analysis,
+    analysis::ReferenceKind,
+    ecu_workspace::ipc_values::{CallSiteArguments, calibration_call_sites},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
+use zeus_arch::decode::Flow;
+use zeus_core::{
+    arch::{Architecture, Endian},
+    memory::AddressSpace,
+};
+use zeus_firmware::automotive::{
+    A2lAxisDescription, A2lCharacteristic, A2lDataType, A2lDatabase, A2lExportAxis, A2lExportMap,
+    A2lPhysicalValue, convert_raw_to_physical,
+};
+
+const MAX_AXIS_POINTS: usize = 64;
+const MAX_GRID_CELLS: usize = 65_536;
+const PREVIEW: usize = 8;
+const SCAN_BYTES: usize = 4 * 1024 * 1024;
+const TYPES: [A2lDataType; 4] = [
+    A2lDataType::F32,
+    A2lDataType::I32,
+    A2lDataType::I16,
+    A2lDataType::U16,
+];
+const AXIS_COUNTS: [&str; 3] = ["NO_AXIS_PTS_X", "NO_AXIS_PTS_Y", "NO_AXIS_PTS_Z"];
+const AXIS_POINTS: [&str; 3] = ["AXIS_PTS_X", "AXIS_PTS_Y", "AXIS_PTS_Z"];
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredMap {
+    pub name: String,
+    pub kind: String,
+    pub address: u64,
+    pub nx: usize,
+    pub ny: usize,
+    pub byte_size: usize,
+    pub x_axis_preview: Vec<u16>,
+    pub y_axis_preview: Vec<u16>,
+    pub xref_sites: Vec<u64>,
+    pub a2l_unit: Option<String>,
+    pub confidence: f64,
+    #[serde(default = "one")]
+    pub nz: usize,
+    #[serde(default)]
+    pub element_type: A2lDataType,
+    #[serde(default)]
+    pub x_axis_va: Option<u64>,
+    #[serde(default)]
+    pub y_axis_va: Option<u64>,
+    #[serde(default)]
+    pub z_axis_va: Option<u64>,
+    #[serde(default)]
+    pub values_va: Option<u64>,
+    #[serde(default)]
+    pub x_axis_raw: Vec<f64>,
+    #[serde(default)]
+    pub y_axis_raw: Vec<f64>,
+    #[serde(default)]
+    pub z_axis_raw: Vec<f64>,
+    #[serde(default)]
+    pub z_preview: Vec<f64>,
+    #[serde(default)]
+    pub x_axis_physical: Vec<Option<A2lPhysicalValue>>,
+    #[serde(default)]
+    pub y_axis_physical: Vec<Option<A2lPhysicalValue>>,
+    #[serde(default)]
+    pub z_axis_physical: Vec<Option<A2lPhysicalValue>>,
+    #[serde(default)]
+    pub z_preview_physical: Vec<Option<A2lPhysicalValue>>,
+    #[serde(default)]
+    pub compu_method: Option<String>,
+    #[serde(default)]
+    pub axis_units: [Option<String>; 3],
+    #[serde(default)]
+    pub axis_types: [Option<A2lDataType>; 3],
+    #[serde(default)]
+    pub axis_byte_orders: [Option<Endian>; 3],
+    #[serde(default)]
+    pub axis_count_addresses: [Option<u64>; 3],
+    #[serde(default)]
+    pub byte_order: Option<Endian>,
+    #[serde(default)]
+    pub column_major: bool,
+    #[serde(default)]
+    pub interpolation_helper: Option<u64>,
+    #[serde(default)]
+    pub annotation: Option<String>,
+}
+
+const fn one() -> usize {
+    1
+}
+
+impl DiscoveredMap {
+    pub fn a2l_export(&self) -> A2lExportMap {
+        let mut axes = Vec::new();
+        for (index, (count, address)) in [
+            (self.nx, self.x_axis_va),
+            (self.ny, self.y_axis_va),
+            (self.nz, self.z_axis_va),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Some(address) = address else { break };
+            let count_address = self.axis_count_addresses[index];
+            axes.push(A2lExportAxis {
+                point_count: count,
+                address: self
+                    .kind
+                    .ends_with("_separate")
+                    .then_some(count_address.unwrap_or(address)),
+                count_prefix: count_address.is_some(),
+                datatype: self.axis_types[index],
+                byte_order: self.axis_byte_orders[index],
+            });
+        }
+        A2lExportMap {
+            name: self.name.clone(),
+            address: self.address,
+            datatype: self.element_type,
+            byte_order: self.byte_order,
+            axes,
+            value_count: self.nx.saturating_mul(self.ny).saturating_mul(self.nz),
+            column_major: self.column_major,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MapAnnotation {
+    pub address: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationReport {
+    pub maps: Vec<DiscoveredMap>,
+    pub interp_helpers: Vec<u64>,
+    pub a2l_matched: usize,
+    #[serde(default)]
+    pub annotations: Vec<MapAnnotation>,
+}
+
+struct ImageData<'a> {
+    analysis: &'a Analysis,
+    overlay: Option<AddressSpace>,
+}
+
+impl<'a> ImageData<'a> {
+    fn new(analysis: &'a Analysis) -> Self {
+        let overlay = analysis
+            .layout
+            .banks
+            .iter()
+            .any(|b| b.active && b.redirects_tricore_data())
+            .then(|| AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout));
+        Self { analysis, overlay }
+    }
+
+    fn address(&self, address: u64) -> u64 {
+        calibration_va(self.analysis, address)
+    }
+
+    fn read(&self, address: u64, count: usize) -> Option<Cow<'a, [u8]>> {
+        let last = address.checked_add(count.checked_sub(1)? as u64)?;
+        if let Some(space) = &self.overlay
+            && space.banks().iter().any(|bank| {
+                bank.active
+                    && bank.redirects_tricore_data()
+                    && bank.virtual_base <= last
+                    && address < bank.virtual_base.saturating_add(bank.size)
+            })
+        {
+            return space.read_virtual(address, count).map(Cow::Owned);
+        }
+        let section = self.analysis.layout.section(address)?;
+        if !section.contains_file_address(last) {
+            return None;
+        }
+        let bytes = self.analysis.bytes_at(address, count);
+        (bytes.len() == count).then_some(Cow::Borrowed(bytes))
+    }
+
+    fn points(
+        &self,
+        address: u64,
+        count: usize,
+        datatype: A2lDataType,
+        endian: Endian,
+    ) -> Option<Vec<f64>> {
+        let bytes = self.read(address, count.checked_mul(datatype.width())?)?;
+        words(&bytes, count, datatype, endian)
+    }
+}
+
+pub(super) fn calibration_va(analysis: &Analysis, address: u64) -> u64 {
+    if analysis.layout.architecture != Architecture::TriCore {
+        return address;
+    }
+    // Normalize observed accesses to active OVC backing RAM to the flash
+    // calibration address used by the firmware and its A2L.
+    let mut redirected = analysis
+        .layout
+        .banks
+        .iter()
+        .filter(|bank| bank.active && bank.redirects_tricore_data())
+        .filter_map(|bank| bank.linear_to_virtual(address))
+        .map(|address| canonical_tricore_va(analysis, address));
+    let first = redirected.next();
+    let address = first
+        .filter(|va| redirected.all(|other| other == *va))
+        .unwrap_or(address);
+    canonical_tricore_va(analysis, normalize_ecu_va(analysis, address))
+}
+
+#[derive(Clone)]
+struct Axis {
+    address: u64,
+    count_address: Option<u64>,
+    datatype: A2lDataType,
+    endian: Endian,
+    points: Vec<f64>,
+}
+
+struct Candidate {
+    address: u64,
+    axes: Vec<Axis>,
+    values_va: u64,
+    datatype: A2lDataType,
+    endian: Endian,
+    values: Vec<f64>,
+    byte_size: usize,
+    separate: bool,
+    column_major: bool,
+    helper: Option<u64>,
+    xrefs: BTreeSet<u64>,
+}
+
+impl Candidate {
+    fn shape(&self) -> [usize; 3] {
+        let mut dims = [1; 3];
+        for (dim, axis) in dims.iter_mut().zip(&self.axes) {
+            *dim = axis.points.len();
+        }
+        dims
+    }
+
+    fn ranges(&self) -> Vec<(u64, u64)> {
+        if !self.separate {
+            return vec![(
+                self.address,
+                self.address.saturating_add(self.byte_size as u64),
+            )];
+        }
+        let mut ranges: Vec<_> = self
+            .axes
+            .iter()
+            .map(|axis| {
+                (
+                    axis.count_address.unwrap_or(axis.address),
+                    axis.address
+                        .saturating_add((axis.points.len() * axis.datatype.width()) as u64),
+                )
+            })
+            .collect();
+        ranges.push((
+            self.values_va,
+            self.values_va
+                .saturating_add((self.values.len() * self.datatype.width()) as u64),
+        ));
+        ranges
+    }
+}
+
+fn words(bytes: &[u8], count: usize, datatype: A2lDataType, endian: Endian) -> Option<Vec<f64>> {
+    let width = datatype.width();
+    bytes
+        .get(..count.checked_mul(width)?)?
+        .chunks_exact(width)
+        .map(|bytes| datatype.decode(bytes, endian))
+        .collect()
+}
+
+fn count_valid(count: usize) -> Option<usize> {
+    (1..=MAX_AXIS_POINTS).contains(&count).then_some(count)
+}
+
+fn cell_count(dims: [usize; 3]) -> Option<usize> {
+    let count = dims.into_iter().try_fold(1usize, usize::checked_mul)?;
+    (count <= MAX_GRID_CELLS).then_some(count)
+}
+
+fn axis_ok(values: &[f64], datatype: A2lDataType) -> bool {
+    if values.len() < 3 || (datatype == A2lDataType::F32 && !floats_ok(values)) {
+        return false;
+    }
+    let sign = (values[1] - values[0]).signum();
+    let (mut min, mut max) = (f64::INFINITY, 0.0_f64);
+    for pair in values.windows(2) {
+        let step = (pair[1] - pair[0]) * sign;
+        if step <= 0.0 || (datatype == A2lDataType::U16 && step > 12_000.0) {
+            return false;
+        }
+        min = min.min(step);
+        max = max.max(step);
+    }
+    max <= min * 64.0
+        && !(datatype == A2lDataType::U16 && values.len() < 6 && values[0] == 0.0 && max == 1.0)
+}
+
+fn floats_ok(values: &[f64]) -> bool {
+    values.iter().all(|&v| {
+        v == 0.0 || {
+            let abs = v.abs();
+            (1.0e-15..=1.0e15).contains(&abs) && (v as f32).is_normal()
+        }
+    })
+}
+
+fn smooth_grid(values: &[f64], dims: [usize; 3], independent: bool) -> bool {
+    let mut strides = 1;
+    let mut varying = false;
+    for n in dims.into_iter().filter(|&count| count > 1) {
+        let mut variation = 0.0;
+        let mut curvature = 0.0;
+        for (i, &value) in values.iter().enumerate() {
+            let point = (i / strides) % n;
+            if point + 1 < n {
+                let delta = values[i + strides] - value;
+                variation += delta.abs();
+                if point + 2 < n {
+                    curvature += ((values[i + 2 * strides] - values[i + strides]) - delta).abs();
+                }
+            }
+        }
+        if (independent && variation == 0.0) || curvature > variation * 0.95 {
+            return false;
+        }
+        varying |= variation > 0.0;
+        strides *= n;
+    }
+    varying
+}
+
+fn plausible_values(candidate: &Candidate) -> bool {
+    let has_negative = || {
+        candidate
+            .axes
+            .iter()
+            .flat_map(|axis| &axis.points)
+            .chain(&candidate.values)
+            .any(|&value| value < 0.0)
+    };
+    match candidate.datatype {
+        A2lDataType::F32 if !floats_ok(&candidate.values) => return false,
+        A2lDataType::I16 | A2lDataType::I32 if !has_negative() => return false,
+        A2lDataType::U16 if candidate.axes.len() == 1 && candidate.values.contains(&65535.0) => {
+            return false;
+        }
+        _ => {}
+    }
+    smooth_grid(
+        &candidate.values,
+        candidate.shape(),
+        candidate.axes.len() == 3,
+    )
+}
+
+fn inline_map(
+    bytes: &[u8],
+    address: u64,
+    dimensions: usize,
+    datatype: A2lDataType,
+    endian: Endian,
+) -> Option<Candidate> {
+    let mut shape = [1; 3];
+    for (i, dimension) in shape.iter_mut().take(dimensions).enumerate() {
+        let count = usize::from(read_u16_endian(bytes, i * 2, endian)?);
+        let bounds = if dimensions == 3 {
+            3..=32
+        } else if i == 0 && dimensions == 1 {
+            4..=64
+        } else {
+            4..=32
+        };
+        if !bounds.contains(&count) {
+            return None;
+        }
+        *dimension = count;
+    }
+    let width = datatype.width();
+    let count = cell_count(shape)?;
+    let mut offset = dimensions * 2;
+    let total = offset + (shape[..dimensions].iter().sum::<usize>() + count) * width;
+    let bytes = bytes.get(..total)?;
+    let mut axes = Vec::with_capacity(dimensions);
+    for (i, len) in shape.into_iter().take(dimensions).enumerate() {
+        let points = words(&bytes[offset..], len, datatype, endian)?;
+        if !axis_ok(&points, datatype) {
+            return None;
+        }
+        axes.push(Axis {
+            address: address.checked_add(offset as u64)?,
+            count_address: Some(address.checked_add((i * 2) as u64)?),
+            datatype,
+            endian,
+            points,
+        });
+        offset += len * width;
+    }
+    let candidate = Candidate {
+        address,
+        axes,
+        values_va: address.checked_add(offset as u64)?,
+        datatype,
+        endian,
+        values: words(&bytes[offset..], count, datatype, endian)?,
+        byte_size: total,
+        separate: false,
+        column_major: false,
+        helper: None,
+        xrefs: BTreeSet::new(),
+    };
+    plausible_values(&candidate).then_some(candidate)
+}
+
+fn read_declared_axis(
+    image: &ImageData<'_>,
+    db: &A2lDatabase,
+    desc: &A2lAxisDescription,
+    endian: Endian,
+) -> Option<Axis> {
+    let ref_name = desc.axis_pts_ref.as_ref()?;
+    let axis = db.axis_pts.iter().find(|axis| axis.name == *ref_name)?;
+    let layout = db.record_layout(&axis.record_layout)?;
+    let mut address = image.address(axis.address);
+    let endian = axis.byte_order.or(desc.byte_order).unwrap_or(endian);
+    let mut count_address = None;
+    let mut count = count_valid(axis.max_pts.try_into().ok()?)?;
+    for field in &layout.fields {
+        match field.kind.as_str() {
+            "NO_AXIS_PTS_X" => {
+                count_address = Some(address);
+                count = read_count(image, address, field.datatype, endian, count)?;
+                address = address.checked_add(field.datatype.width() as u64)?;
+            }
+            "AXIS_PTS_X" if field.address_type.as_deref() == Some("DIRECT") => {
+                return Some(Axis {
+                    address,
+                    count_address,
+                    datatype: field.datatype,
+                    endian,
+                    points: image.points(address, count, field.datatype, endian)?,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn read_count(
+    image: &ImageData<'_>,
+    address: u64,
+    datatype: A2lDataType,
+    endian: Endian,
+    max: usize,
+) -> Option<usize> {
+    let bytes = image.read(address, datatype.width())?;
+    let raw = datatype.decode(&bytes, endian)?;
+    (raw.fract() == 0.0 && raw >= 1.0 && raw <= max as f64).then_some(raw as usize)
+}
+
+fn declared_map(
+    image: &ImageData<'_>,
+    db: &A2lDatabase,
+    ch: &A2lCharacteristic,
+) -> Option<Candidate> {
+    let dimensions = match ch.kind.as_str() {
+        "CURVE" => 1,
+        "MAP" => 2,
+        "CUBOID" => 3,
+        "VALUE" => 0,
+        _ => return None,
+    };
+    if ch.axes.len() != dimensions || ch.address_extension.unwrap_or(0) != 0 {
+        return None;
+    }
+    let layout = db.record_layout(&ch.record_layout)?;
+    let start = image.address(ch.address);
+    let endian = ch
+        .byte_order
+        .or(db.byte_order)
+        .unwrap_or(image.analysis.layout.endian);
+    let mut cursor = start;
+    let mut axes = [None, None, None];
+    let mut counts = [1; 3];
+    let mut count_addresses = [None; 3];
+    for (i, desc) in ch.axes.iter().enumerate() {
+        counts[i] = count_valid(desc.max_pts.try_into().ok()?)?;
+        match desc.kind.as_str() {
+            "COM_AXIS" => {
+                let axis = read_declared_axis(image, db, desc, endian)?;
+                counts[i] = axis.points.len();
+                axes[i] = Some(axis);
+            }
+            "STD_AXIS" => {}
+            _ => return None,
+        }
+    }
+    let mut grid = None;
+    for field in &layout.fields {
+        if let Some(i) = AXIS_COUNTS.iter().position(|&kind| kind == field.kind) {
+            let desc = ch.axes.get(i)?;
+            let order = desc.byte_order.unwrap_or(endian);
+            counts[i] = read_count(image, cursor, field.datatype, order, counts[i])?;
+            count_addresses[i] = Some(cursor);
+            cursor = cursor.checked_add(field.datatype.width() as u64)?;
+        } else if let Some(i) = AXIS_POINTS.iter().position(|&kind| kind == field.kind) {
+            if field.address_type.as_deref() != Some("DIRECT") {
+                return None;
+            }
+            let order = ch.axes.get(i)?.byte_order.unwrap_or(endian);
+            let points = image.points(cursor, counts[i], field.datatype, order)?;
+            axes[i] = Some(Axis {
+                address: cursor,
+                datatype: field.datatype,
+                endian: order,
+                count_address: count_addresses[i],
+                points,
+            });
+            cursor = cursor.checked_add((counts[i] * field.datatype.width()) as u64)?;
+        } else if field.kind == "FNC_VALUES" && field.address_type.as_deref() == Some("DIRECT") {
+            let column_major = match field.index_mode.as_deref() {
+                Some("ROW_DIR") => false,
+                Some("COLUMN_DIR") => true,
+                _ => return None,
+            };
+            let count = cell_count(counts)?;
+            grid = Some((
+                cursor,
+                field.datatype,
+                column_major,
+                image.points(cursor, count, field.datatype, endian)?,
+            ));
+            cursor = cursor.checked_add((count * field.datatype.width()) as u64)?;
+        } else {
+            return None;
+        }
+    }
+    let (values_va, datatype, column_major, values) = grid?;
+    let axes = axes
+        .into_iter()
+        .take(dimensions)
+        .collect::<Option<Vec<_>>>()?;
+    let separate = ch.axes.iter().all(|desc| desc.kind == "COM_AXIS") && !axes.is_empty();
+    let external_size: usize = ch
+        .axes
+        .iter()
+        .zip(&axes)
+        .filter(|(desc, _)| desc.kind == "COM_AXIS")
+        .map(|(_, axis)| {
+            axis.points.len() * axis.datatype.width()
+                + 2 * usize::from(axis.count_address.is_some())
+        })
+        .sum();
+    Some(Candidate {
+        address: start,
+        axes,
+        values_va,
+        datatype,
+        endian,
+        values,
+        byte_size: (cursor - start) as usize + external_size,
+        separate,
+        column_major,
+        helper: None,
+        xrefs: BTreeSet::new(),
+    })
+}
+
+fn separate_axis(
+    image: &ImageData<'_>,
+    address: u64,
+    explicit: Option<usize>,
+    datatype: A2lDataType,
+    endian: Endian,
+) -> Option<Axis> {
+    let decode = |address, count_address, count| {
+        let points = image.points(address, count, datatype, endian)?;
+        axis_ok(&points, datatype).then_some(Axis {
+            address,
+            count_address,
+            datatype,
+            endian,
+            points,
+        })
+    };
+    if let Some(header) = image.read(address, 2)
+        && let Some(count) = read_u16_endian(&header, 0, endian).map(usize::from)
+        && (3..=MAX_AXIS_POINTS).contains(&count)
+        && explicit.is_none_or(|len| len == count)
+        && let Some(axis) = decode(address.checked_add(2)?, Some(address), count)
+    {
+        return Some(axis);
+    }
+    if let Some(count) = explicit {
+        return decode(address, None, count);
+    }
+    let width = datatype.width();
+    let mut points = Vec::new();
+    for index in 0..=MAX_AXIS_POINTS {
+        let cursor = address.checked_add((index * width) as u64)?;
+        let Some(value) = image
+            .read(cursor, width)
+            .and_then(|bytes| datatype.decode(&bytes, endian))
+        else {
+            break;
+        };
+        points.push(value);
+        if points.len() >= 3 && !axis_ok(&points, datatype) {
+            points.pop();
+            break;
+        }
+    }
+    (points.len() <= MAX_AXIS_POINTS && axis_ok(&points, datatype)).then_some(Axis {
+        address,
+        count_address: None,
+        datatype,
+        endian,
+        points,
+    })
+}
+
+fn join_call(
+    image: &ImageData<'_>,
+    site: &CallSiteArguments,
+    declared: Option<&Candidate>,
+) -> Option<Candidate> {
+    let arch = image.analysis.layout.architecture_at(site.address);
+    if !matches!(
+        arch,
+        Architecture::TriCore
+            | Architecture::Arm
+            | Architecture::Thumb
+            | Architecture::PowerPc32
+            | Architecture::PowerPcVle
+            | Architecture::Rh850
+    ) {
+        return None;
+    }
+    let mut pointers = Vec::new();
+    for &argument in site.arguments.iter().take(4) {
+        let Some(address) = argument.filter(|&va| va != 0).map(|va| image.address(va)) else {
+            break;
+        };
+        if image.read(address, 2).is_none() {
+            break;
+        }
+        pointers.push(address);
+    }
+    let (&values_va, axes_pointers) = pointers.split_last()?;
+    if !(1..=3).contains(&axes_pointers.len()) {
+        return None;
+    }
+    if let Some(declared) = declared
+        && declared.values_va == values_va
+        && declared.axes.len() == axes_pointers.len()
+        && declared
+            .axes
+            .iter()
+            .zip(axes_pointers)
+            .all(|(axis, &ptr)| ptr == axis.address || Some(ptr) == axis.count_address)
+    {
+        return Some(Candidate {
+            address: declared.address,
+            axes: declared.axes.clone(),
+            values_va,
+            datatype: declared.datatype,
+            endian: declared.endian,
+            values: declared.values.clone(),
+            byte_size: declared.byte_size,
+            separate: true,
+            column_major: declared.column_major,
+            helper: Some(site.target),
+            xrefs: BTreeSet::from([site.address]),
+        });
+    }
+    let remaining = if arch == Architecture::TriCore {
+        &site.tricore_data_arguments[..]
+    } else {
+        &site.arguments[pointers.len()..]
+    };
+    let endian = image.analysis.layout.endian;
+    TYPES.into_iter().find_map(|datatype| {
+        let mut dims = [1; 3];
+        let mut axes = Vec::new();
+        for (i, &pointer) in axes_pointers.iter().enumerate() {
+            let explicit = remaining
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|len| (3..=MAX_AXIS_POINTS).contains(len));
+            let axis = separate_axis(image, pointer, explicit, datatype, endian)?;
+            dims[i] = axis.points.len();
+            axes.push(axis);
+        }
+        let count = cell_count(dims)?;
+        let byte_size = (count + dims[..axes.len()].iter().sum::<usize>()) * datatype.width()
+            + 2 * axes
+                .iter()
+                .filter(|axis| axis.count_address.is_some())
+                .count();
+        let candidate = Candidate {
+            address: values_va,
+            axes,
+            values_va,
+            datatype,
+            endian,
+            values: image.points(values_va, count, datatype, endian)?,
+            byte_size,
+            separate: true,
+            column_major: false,
+            helper: Some(site.target),
+            xrefs: BTreeSet::from([site.address]),
+        };
+        let mut ranges = candidate.ranges();
+        ranges.sort_unstable();
+        (ranges.windows(2).all(|w| w[0].1 <= w[1].0) && plausible_values(&candidate))
+            .then_some(candidate)
+    })
+}
+
+fn interpolation_helpers(analysis: &Analysis, supplied: &[u64]) -> BTreeSet<u64> {
+    let mut helpers: BTreeSet<_> = supplied
+        .iter()
+        .map(|&address| {
+            let address = if matches!(
+                analysis.layout.architecture,
+                Architecture::Arm | Architecture::Thumb
+            ) {
+                address & !1
+            } else {
+                address
+            };
+            canonical_tricore_va(analysis, address)
+        })
+        .collect();
+    for function in &analysis.functions {
+        let insns =
+            &analysis.instructions[analysis.instruction_range(function.start, function.end)];
+        if insns.is_empty() {
+            continue;
+        }
+        let mut multiply = false;
+        let mut shift = false;
+        let mut conditional = false;
+        let mut float = false;
+        for row in insns {
+            let op = row.mnemonic.as_str();
+            multiply |= matches!(
+                op,
+                "mul"
+                    | "muls"
+                    | "madd"
+                    | "mullw"
+                    | "mulh"
+                    | "se_mullw"
+                    | "mul.f"
+                    | "madd.f"
+                    | "vmul.f32"
+                    | "vmla.f32"
+            );
+            shift |= matches!(
+                op,
+                "sh" | "sha"
+                    | "shr"
+                    | "sar"
+                    | "srwi"
+                    | "se_srwi"
+                    | "se_srawi"
+                    | "lsl"
+                    | "lsls"
+                    | "lsr"
+                    | "lsrs"
+                    | "asr"
+                    | "asrs"
+                    | "shl"
+            );
+            float |= matches!(
+                op,
+                "add.f" | "sub.f" | "madd.f" | "vadd.f32" | "vsub.f32" | "vmla.f32"
+            );
+            conditional |= matches!(row.flow, Flow::Conditional);
+        }
+        if (conditional && multiply && (shift || float))
+            || function.name.to_ascii_lowercase().contains("interp")
+        {
+            helpers.insert(canonical_tricore_va(analysis, function.start));
+        }
+    }
+    helpers
+}
+
+fn map_kind(dimensions: usize, separate: bool) -> &'static str {
+    match (dimensions, separate) {
+        (1, false) => "curve_1d",
+        (1, true) => "curve_1d_separate",
+        (2, false) => "map_2d",
+        (2, true) => "map_2d_separate",
+        (3, false) => "cuboid_3d",
+        (3, true) => "cuboid_3d_separate",
+        _ => "value",
+    }
+}
+
+fn map_unit(db: &A2lDatabase, method: &str) -> Option<String> {
+    db.compu_method(method)
+        .map(|method| method.unit.clone())
+        .filter(|unit| !unit.is_empty())
+}
+
+fn physical(
+    db: &A2lDatabase,
+    method: &str,
+    values: &[f64],
+    limits: [f64; 2],
+) -> Vec<Option<A2lPhysicalValue>> {
+    values
+        .iter()
+        .map(|&raw| convert_raw_to_physical(db, method, raw, Some(limits)))
+        .collect()
+}
+
+fn render_range(
+    values: &[f64],
+    converted: &[Option<A2lPhysicalValue>],
+    unit: Option<&str>,
+) -> String {
+    let mut extrema = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut enum_values = BTreeSet::new();
+    let mut include = |value: f64| {
+        extrema[0] = extrema[0].min(value);
+        extrema[1] = extrema[1].max(value);
+    };
+    if converted.is_empty() {
+        values.iter().copied().for_each(&mut include);
+    } else {
+        for value in converted.iter().flatten() {
+            match value {
+                A2lPhysicalValue::Number(value) => include(*value),
+                A2lPhysicalValue::Text(text) => {
+                    enum_values.insert(text.as_str());
+                }
+            }
+        }
+    }
+    let format = |value: f64| {
+        if value != 0.0 && !(0.001..1.0e6).contains(&value.abs()) {
+            format!("{value:.4e}")
+        } else {
+            let display = format!("{value:.4}");
+            display
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned()
+        }
+    };
+    if extrema[0].is_finite() {
+        let [low, high] = extrema.map(format);
+        let range = if low == high {
+            low
+        } else {
+            format!("{low}..{high}")
+        };
+        let unit = unit.map_or(if converted.is_empty() { "raw" } else { "" }, str::trim);
+        if unit.is_empty() {
+            range
+        } else {
+            format!("{range} {unit}")
+        }
+    } else if !enum_values.is_empty() {
+        enum_values
+            .into_iter()
+            .take(4)
+            .collect::<Vec<_>>()
+            .join("/")
+    } else {
+        "unavailable".into()
+    }
+}
+
+fn materialize(
+    candidate: Candidate,
+    db: Option<&A2lDatabase>,
+    ch: Option<&A2lCharacteristic>,
+    xrefs: &BTreeMap<u64, Vec<u64>>,
+) -> DiscoveredMap {
+    let address = candidate.address;
+    let dims = candidate.shape();
+    let mut sites = candidate.xrefs.clone();
+    for (start, end) in candidate.ranges() {
+        sites.extend(
+            xrefs
+                .range(start..end)
+                .flat_map(|(_, sites)| sites)
+                .copied(),
+        );
+    }
+    let label = match candidate.axes.len() {
+        1 => "CalCurve1D",
+        2 => "CalMap2D",
+        3 => "CalCuboid3D",
+        _ => "CalValue",
+    };
+    let mut map = DiscoveredMap {
+        name: ch.map_or_else(|| format!("{label}_{address:08X}"), |ch| ch.name.clone()),
+        kind: map_kind(candidate.axes.len(), candidate.separate).into(),
+        address,
+        nx: dims[0],
+        ny: dims[1],
+        nz: dims[2],
+        byte_size: candidate.byte_size,
+        values_va: Some(candidate.values_va),
+        element_type: candidate.datatype,
+        byte_order: Some(candidate.endian),
+        column_major: candidate.column_major,
+        interpolation_helper: candidate.helper,
+        xref_sites: sites.into_iter().collect(),
+        z_preview: candidate.values.iter().copied().take(PREVIEW).collect(),
+        confidence: if ch.is_some() {
+            1.0
+        } else if candidate.helper.is_some() {
+            0.95
+        } else {
+            0.85
+        },
+        ..DiscoveredMap::default()
+    };
+    let mut annotations = Vec::new();
+    for (i, axis) in candidate.axes.iter().enumerate() {
+        let spec = ch.and_then(|ch| ch.axes.get(i));
+        let converted = match (db, spec) {
+            (Some(db), Some(spec)) => {
+                map.axis_units[i] = map_unit(db, &spec.compu_method);
+                physical(db, &spec.compu_method, &axis.points, spec.limits)
+            }
+            _ => Vec::new(),
+        };
+        let range = render_range(&axis.points, &converted, map.axis_units[i].as_deref());
+        annotations.push(format!("{}={range}", ["X", "Y", "Z"][i]));
+        let raw = axis.points.iter().copied().take(PREVIEW).collect();
+        let preview = if axis.datatype == A2lDataType::U16 {
+            axis.points
+                .iter()
+                .take(PREVIEW)
+                .map(|&value| value as u16)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let converted = converted.into_iter().take(PREVIEW).collect();
+        map.axis_types[i] = Some(axis.datatype);
+        map.axis_byte_orders[i] = Some(axis.endian);
+        map.axis_count_addresses[i] = axis.count_address;
+        match i {
+            0 => {
+                map.x_axis_va = Some(axis.address);
+                map.x_axis_preview = preview;
+                map.x_axis_raw = raw;
+                map.x_axis_physical = converted;
+            }
+            1 => {
+                map.y_axis_va = Some(axis.address);
+                map.y_axis_preview = preview;
+                map.y_axis_raw = raw;
+                map.y_axis_physical = converted;
+            }
+            _ => {
+                map.z_axis_va = Some(axis.address);
+                map.z_axis_raw = raw;
+                map.z_axis_physical = converted;
+            }
+        }
+    }
+    let converted = if let (Some(db), Some(ch)) = (db, ch) {
+        map.compu_method = Some(ch.compu_method.clone());
+        map.a2l_unit = map_unit(db, &ch.compu_method);
+        physical(
+            db,
+            &ch.compu_method,
+            &candidate.values,
+            [ch.lower_limit, ch.upper_limit],
+        )
+    } else {
+        Vec::new()
+    };
+    let range = render_range(&candidate.values, &converted, map.a2l_unit.as_deref());
+    let axis_label = if candidate.axes.len() == 3 {
+        "Values"
+    } else {
+        "Z"
+    };
+    annotations.push(format!("{axis_label}={range}"));
+    map.z_preview_physical = converted.into_iter().take(PREVIEW).collect();
+    let shape = dims
+        .into_iter()
+        .take(candidate.axes.len())
+        .map(|dim| dim.to_string())
+        .collect::<Vec<_>>()
+        .join("x");
+    let dtype = match candidate.datatype {
+        A2lDataType::F32 => "f32",
+        A2lDataType::I16 => "i16",
+        A2lDataType::I32 => "i32",
+        A2lDataType::U16 => "u16",
+        other => other.asap2(),
+    };
+    let annotation = format!(
+        "{label} {} [{}{}{}] {}",
+        map.name,
+        shape,
+        if shape.is_empty() { "" } else { " " },
+        dtype,
+        annotations.join(", ")
+    );
+    map.annotation = Some(annotation.split_whitespace().collect::<Vec<_>>().join(" "));
+    map
+}
+
+fn add_candidate(
+    maps: &mut BTreeMap<u64, DiscoveredMap>,
+    claimed: &mut BTreeMap<u64, u64>,
+    candidate: Candidate,
+    db: Option<&A2lDatabase>,
+    ch: Option<&A2lCharacteristic>,
+    xrefs: &BTreeMap<u64, Vec<u64>>,
+) {
+    let ranges = candidate.ranges();
+    let map = materialize(candidate, db, ch, xrefs);
+    if let Some(existing) = maps.get_mut(&map.address) {
+        if existing.values_va == map.values_va
+            && existing.x_axis_va == map.x_axis_va
+            && existing.y_axis_va == map.y_axis_va
+            && existing.z_axis_va == map.z_axis_va
+        {
+            existing.xref_sites.extend(map.xref_sites);
+            existing.xref_sites.sort_unstable();
+            existing.xref_sites.dedup();
+            existing.interpolation_helper =
+                existing.interpolation_helper.or(map.interpolation_helper);
+        }
+        return;
+    }
+    for (mut start, mut end) in ranges {
+        if let Some((&previous, &previous_end)) = claimed.range(..=start).next_back()
+            && previous_end >= start
+        {
+            start = previous;
+            end = end.max(previous_end);
+        }
+        while let Some((&next, &next_end)) = claimed.range(start..=end).next() {
+            claimed.remove(&next);
+            end = end.max(next_end);
+        }
+        claimed.insert(start, end);
+    }
+    maps.insert(map.address, map);
+}
+
+fn overlapping_end(claimed: &BTreeMap<u64, u64>, start: u64, end: u64) -> Option<u64> {
+    claimed
+        .range(..end)
+        .next_back()
+        .and_then(|(_, &claimed_end)| (claimed_end > start).then_some(claimed_end))
+}
+
+/// Recover calibration maps using direct A2L layouts, interpolation call sites and inline headers.
+pub fn discover_calibration_maps(
+    analysis: &Analysis,
+    sda: Option<&SdaReport>,
+    a2l: Option<&A2lDatabase>,
+) -> CalibrationReport {
+    discover_calibration_maps_with_helpers(analysis, sda, a2l, &[])
+}
+
+pub fn discover_calibration_maps_with_helpers(
+    analysis: &Analysis,
+    sda: Option<&SdaReport>,
+    a2l: Option<&A2lDatabase>,
+    helpers: &[u64],
+) -> CalibrationReport {
+    let image = ImageData::new(analysis);
+    let mut xrefs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for xr in sda.into_iter().flat_map(|report| &report.xrefs) {
+        xrefs
+            .entry(image.address(xr.normalized_va))
+            .or_default()
+            .push(xr.insn_address);
+    }
+    for reference in analysis
+        .outgoing(0, u64::MAX)
+        .iter()
+        .filter(|reference| reference.kind == ReferenceKind::Data)
+    {
+        xrefs
+            .entry(image.address(reference.to))
+            .or_default()
+            .push(reference.from);
+    }
+    let definitions: BTreeMap<_, _> = a2l
+        .into_iter()
+        .flat_map(|db| &db.characteristics)
+        .filter(|ch| ch.address_extension.unwrap_or(0) == 0)
+        .map(|ch| (image.address(ch.address), ch))
+        .collect();
+    let mut maps = BTreeMap::new();
+    let mut claimed = BTreeMap::new();
+    let helpers = interpolation_helpers(analysis, helpers);
+    for site in calibration_call_sites(analysis, &helpers) {
+        let decl = site
+            .arguments
+            .iter()
+            .flatten()
+            .take(4)
+            .filter_map(|&addr| definitions.get(&image.address(addr)))
+            .find_map(|ch| a2l.and_then(|db| declared_map(&image, db, ch)));
+        if let Some(joined) = join_call(&image, &site, decl.as_ref()) {
+            let ch = definitions.get(&joined.address).copied();
+            add_candidate(&mut maps, &mut claimed, joined, a2l, ch, &xrefs);
+        }
+    }
+    if let Some(db) = a2l {
+        for &ch in definitions.values() {
+            if let Some(candidate) = declared_map(&image, db, ch) {
+                add_candidate(
+                    &mut maps,
+                    &mut claimed,
+                    candidate,
+                    Some(db),
+                    Some(ch),
+                    &xrefs,
+                );
+            }
+        }
+    }
+
+    let endian = analysis.layout.endian;
+    for section in &analysis.layout.sections {
+        if section.group.contains("Mirror") || section.writable || section.backed_size() < 16 {
+            continue;
+        }
+        let start = section.address;
+        let size = section.backed_size().min(SCAN_BYTES);
+        let Some(bytes) = image.read(start, size) else {
+            continue;
+        };
+        let mut offset = 0;
+        while offset + 16 <= bytes.len() {
+            let address = start + offset as u64;
+            if let Some(end) = overlapping_end(&claimed, address, address + 1) {
+                offset = ((end - start) as usize + 1) & !1;
+                continue;
+            }
+            if !read_u16_endian(&bytes, offset, endian).is_some_and(|n| (3..=64).contains(&n)) {
+                offset += 2;
+                continue;
+            }
+            let candidate = [3, 2, 1].into_iter().find_map(|dimensions| {
+                TYPES.into_iter().find_map(|datatype| {
+                    let candidate =
+                        inline_map(&bytes[offset..], address, dimensions, datatype, endian)?;
+                    let end = address.checked_add(candidate.byte_size as u64)?;
+                    let referenced = xrefs.range(address..end).next().is_some();
+                    if (dimensions == 1
+                        && datatype == A2lDataType::U16
+                        && candidate.axes[0].points.len() < 6
+                        && !referenced)
+                        || overlapping_end(&claimed, address, end).is_some()
+                    {
+                        return None;
+                    }
+                    Some(candidate)
+                })
+            });
+            if let Some(candidate) = candidate {
+                offset += candidate.byte_size;
+                add_candidate(
+                    &mut maps,
+                    &mut claimed,
+                    candidate,
+                    a2l,
+                    definitions.get(&address).copied(),
+                    &xrefs,
+                );
+            } else {
+                offset += 2;
+            }
+        }
+    }
+
+    let mut a2l_matched = 0;
+    if let Some(db) = a2l {
+        for (&address, &ch) in &definitions {
+            maps.entry(address).or_insert_with(|| DiscoveredMap {
+                name: ch.name.clone(),
+                kind: ch.kind.to_ascii_lowercase(),
+                address,
+                nx: 1,
+                ny: 1,
+                nz: 1,
+                byte_size: 4,
+                confidence: 1.0,
+                a2l_unit: map_unit(db, &ch.compu_method),
+                compu_method: Some(ch.compu_method.clone()),
+                xref_sites: xrefs.get(&address).cloned().unwrap_or_default(),
+                ..DiscoveredMap::default()
+            });
+            a2l_matched += 1;
+        }
+    }
+    let maps: Vec<_> = maps.into_values().collect();
+    let annotations = maps
+        .iter()
+        .filter_map(|map| Some((map, map.annotation.as_ref()?)))
+        .flat_map(|(map, text)| {
+            std::iter::once(map.address)
+                .chain(map.xref_sites.iter().copied())
+                .map(move |address| MapAnnotation {
+                    address,
+                    text: text.clone(),
+                })
+        })
+        .collect();
+    CalibrationReport {
+        maps,
+        interp_helpers: helpers.into_iter().collect(),
+        a2l_matched,
+        annotations,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use zeus_core::{
+        arch::{Layout, Section},
+        mapping::{BankController, MemoryBank},
+    };
+
+    #[test]
+    fn separate_axis_curve_reads_across_active_ovc_boundaries() {
+        let base = 0x8000_0000;
+        let axis = base + 0x20;
+        let values = base + 0x60;
+        let mut bytes = vec![0xff; 160];
+        for (offset, words) in [(0x20, [-40_i16, -10, 0, 50]), (0x60, [10, 20, 30, 40])] {
+            for (i, value) in words.into_iter().enumerate() {
+                bytes[offset + i * 2..][..2].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        bytes[0x80..0x84].copy_from_slice(&[15, 0, 25, 0]);
+        let mut layout = Layout::new("test", Architecture::TriCore, Endian::Little, 32);
+        layout.slice = 0..bytes.len();
+        layout.sections.push(Section {
+            name: "cal".into(),
+            group: "PFlash".into(),
+            address: base,
+            size: 128,
+            offset: 0,
+            file_size: 128,
+            executable: false,
+            writable: false,
+            data: None,
+        });
+        layout.banks.push(MemoryBank {
+            id: 0,
+            name: "test-ovc".into(),
+            group: "OVC".into(),
+            virtual_base: values,
+            size: 4,
+            file_offset: 0x80,
+            file_size: 4,
+            executable: false,
+            writable: true,
+            active: true,
+            overlay: true,
+            linear_base: Some(0x9000_0000),
+            controller: BankController::TriCoreOvc,
+        });
+        let analysis = Analysis::with_layout(Arc::from(bytes), layout, &mut |_| {});
+        let image = ImageData::new(&analysis);
+        let site = CallSiteArguments {
+            address: base,
+            target: base + 2,
+            arguments: vec![Some(axis | 0x2000_0000), Some(values | 0x2000_0000)],
+            tricore_data_arguments: vec![Some(4)],
+        };
+        let candidate = join_call(&image, &site, None).expect("separate curve");
+        assert_eq!(candidate.datatype, A2lDataType::I16);
+        assert_eq!(candidate.values, [15.0, 25.0, 30.0, 40.0]);
+        assert_eq!(candidate.axes[0].points, [-40.0, -10.0, 0.0, 50.0]);
+        assert_eq!(image.address(0x9000_0002), values + 2);
+    }
+
+    #[test]
+    fn typed_inline_rejects_nan_subnormal_and_nonmonotonic_axes() {
+        let layout = |axes: [f32; 4]| {
+            [4, 0]
+                .into_iter()
+                .chain(
+                    axes.into_iter()
+                        .chain([1.0, 3.0, 6.0, 10.0])
+                        .flat_map(f32::to_le_bytes),
+                )
+                .collect::<Vec<_>>()
+        };
+        let parse = |bytes: &[u8]| inline_map(bytes, 32, 1, A2lDataType::F32, Endian::Little);
+        assert!(parse(&layout([1.0, 3.0, 5.0, 7.0])).is_some());
+        assert!(parse(&layout([1.0, 5.0, 3.0, 7.0])).is_none());
+        assert!(parse(&layout([f32::from_bits(1), 3.0, 5.0, 7.0])).is_none());
+        assert!(parse(&layout([1.0, f32::NAN, 5.0, 7.0])).is_none());
+    }
+}

@@ -1,15 +1,13 @@
 #![forbid(unsafe_code)]
 
-use super::{
-    A2lAxisPts, A2lCharacteristic, A2lCompuMethod, A2lDatabase, A2lMeasurement, BusDatabase,
-    DiagDatabase, DiagDid, DiagRid, DiagService, MessageDef, SignalDef,
-};
+pub use super::a2l::{parse_a2l, synthesize_a2l};
+use super::{BusDatabase, DiagDatabase, DiagDid, DiagRid, DiagService, MessageDef, SignalDef};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
 };
 
-fn parse_num_u64(s: &str) -> Option<u64> {
+pub(super) fn parse_num_u64(s: &str) -> Option<u64> {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).ok()
@@ -652,176 +650,6 @@ pub fn parse_pdx_zip(bytes: &[u8]) -> Result<DiagDatabase, String> {
         return Err("No valid ODX XML entries found inside PDX archive.".into());
     }
     Ok(merged)
-}
-
-/// Parse ASAM ASAP2 `.a2l` calibration database (`CHARACTERISTIC`, `AXIS_PTS`, `MEASUREMENT`, `COMPU_METHOD`).
-pub fn parse_a2l(text: &str) -> Result<A2lDatabase, String> {
-    let mut db = A2lDatabase::default();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i].trim();
-        if line.starts_with("/begin PROJECT ") {
-            let parts = split_quoted_or_ws(line);
-            if let Some(name) = parts.get(2) {
-                db.project_name = name.clone();
-            }
-        } else if line.starts_with("/begin CHARACTERISTIC") {
-            let mut block = Vec::new();
-            while i < lines.len() {
-                let l = lines[i].trim();
-                block.push(l);
-                if l.contains("/end CHARACTERISTIC") {
-                    break;
-                }
-                i += 1;
-            }
-            let joined = block.join(" ");
-            let toks = split_quoted_or_ws(&joined);
-            // /begin CHARACTERISTIC <name> "<desc>" <type> <addr> <record_layout> <maxdiff> <compu> <lower> <upper>
-            if toks.len() >= 11
-                && let Some(addr) = parse_num_u64(&toks[5])
-            {
-                let mut axis_refs = Vec::new();
-                for w in toks.windows(2) {
-                    if w[0] == "AXIS_PTS_REF" {
-                        axis_refs.push(w[1].clone());
-                    }
-                }
-                db.characteristics.push(A2lCharacteristic {
-                    name: toks[2].clone(),
-                    description: toks[3].clone(),
-                    kind: toks[4].clone(),
-                    address: addr,
-                    record_layout: toks[6].clone(),
-                    compu_method: toks[8].clone(),
-                    lower_limit: toks[9].parse::<f64>().unwrap_or(0.0),
-                    upper_limit: toks[10].parse::<f64>().unwrap_or(0.0),
-                    axis_refs,
-                });
-            }
-        } else if line.starts_with("/begin AXIS_PTS") {
-            let mut block = Vec::new();
-            while i < lines.len() {
-                let l = lines[i].trim();
-                block.push(l);
-                if l.contains("/end AXIS_PTS") {
-                    break;
-                }
-                i += 1;
-            }
-            let toks = split_quoted_or_ws(&block.join(" "));
-            if toks.len() >= 9
-                && let Some(addr) = parse_num_u64(&toks[4])
-            {
-                db.axis_pts.push(A2lAxisPts {
-                    name: toks[2].clone(),
-                    address: addr,
-                    max_pts: toks[8].parse::<u32>().unwrap_or(0),
-                    compu_method: toks[7].clone(),
-                });
-            }
-        } else if line.starts_with("/begin MEASUREMENT") {
-            let mut block = Vec::new();
-            while i < lines.len() {
-                let l = lines[i].trim();
-                block.push(l);
-                if l.contains("/end MEASUREMENT") {
-                    break;
-                }
-                i += 1;
-            }
-            let toks = split_quoted_or_ws(&block.join(" "));
-            if toks.len() >= 6 {
-                let addr = toks
-                    .iter()
-                    .position(|t| t == "ECU_ADDRESS")
-                    .and_then(|pos| toks.get(pos + 1))
-                    .and_then(|s| parse_num_u64(s))
-                    .unwrap_or(0);
-                db.measurements.push(A2lMeasurement {
-                    name: toks[2].clone(),
-                    datatype: toks[4].clone(),
-                    address: addr,
-                    compu_method: toks[5].clone(),
-                });
-            }
-        } else if line.starts_with("/begin COMPU_METHOD") {
-            let mut block = Vec::new();
-            while i < lines.len() {
-                let l = lines[i].trim();
-                block.push(l);
-                if l.contains("/end COMPU_METHOD") {
-                    break;
-                }
-                i += 1;
-            }
-            let toks = split_quoted_or_ws(&block.join(" "));
-            if toks.len() >= 6 {
-                let coeffs = toks
-                    .iter()
-                    .position(|t| t == "COEFFS")
-                    .and_then(|p| toks.get(p + 1..p + 7))
-                    .map(|slice| {
-                        [
-                            slice[0].parse::<f64>().unwrap_or(0.0),
-                            slice[1].parse::<f64>().unwrap_or(1.0),
-                            slice[2].parse::<f64>().unwrap_or(0.0),
-                            slice[3].parse::<f64>().unwrap_or(0.0),
-                            slice[4].parse::<f64>().unwrap_or(0.0),
-                            slice[5].parse::<f64>().unwrap_or(1.0),
-                        ]
-                    });
-                db.compu_methods.push(A2lCompuMethod {
-                    name: toks[2].clone(),
-                    unit: toks[5].clone(),
-                    coeffs,
-                    vtab: BTreeMap::new(),
-                });
-            }
-        }
-        i += 1;
-    }
-    if db.characteristics.is_empty() && db.axis_pts.is_empty() && db.measurements.is_empty() {
-        return Err("No A2L CHARACTERISTIC, AXIS_PTS, or MEASUREMENT records found.".into());
-    }
-    Ok(db)
-}
-
-/// Synthesize a valid ASAM ASAP2 `.a2l` skeleton from discovered calibration maps.
-pub fn synthesize_a2l(
-    project_name: &str,
-    entries: &[(String, u64, String, usize, usize)],
-) -> String {
-    let mut out = format!(
-        "ASAP2_VERSION 1 71\n/begin PROJECT {project_name} \"Hand-of-Zeus Auto-Synthesized A2L\"\n  /begin MODULE ECU \"\"\n"
-    );
-    out.push_str(
-        "    /begin COMPU_METHOD CM_RAW \"Raw scaling\" IDENTICAL \"%6.2\" \"raw\" /end COMPU_METHOD\n",
-    );
-    for (name, addr, kind, nx, ny) in entries {
-        let a2l_kind = match kind.as_str() {
-            "map_2d" | "MAP" => "MAP",
-            "curve_1d" | "CURVE" => "CURVE",
-            _ => "VAL_BLK",
-        };
-        out.push_str(&format!(
-            "    /begin CHARACTERISTIC {name} \"Auto-discovered {a2l_kind} ({nx}x{ny})\" {a2l_kind} 0x{addr:08X} RL_UWORD 0 CM_RAW 0 65535\n"
-        ));
-        if *nx > 0 {
-            out.push_str(&format!(
-                "      /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY CM_RAW {nx} 0 65535 /end AXIS_DESCR\n"
-            ));
-        }
-        if *ny > 0 && a2l_kind == "MAP" {
-            out.push_str(&format!(
-                "      /begin AXIS_DESCR STD_AXIS NO_INPUT_QUANTITY CM_RAW {ny} 0 65535 /end AXIS_DESCR\n"
-            ));
-        }
-        out.push_str("    /end CHARACTERISTIC\n");
-    }
-    out.push_str("  /end MODULE\n/end PROJECT\n");
-    out
 }
 
 #[cfg(test)]

@@ -126,6 +126,25 @@ All tool schemas are introspectable via MCP `tools/list` or `zeus-headless tools
 4. Call `ovc_overlay` with a core name and address to read its active memory view. To switch a block, pass `block`, `enabled` and the current `artifact.mapping_revision` as `revision`. A successful switch applies to subsequent reads and emulation in that session.
 5. Use `core!symbol` or `core!0xADDRESS` with `zeus_function`, `zeus_decompile_ssa` or `zeus_emulate` to select a core when its virtual addresses overlap another core's.
 
+### Calibration maps, AUTOSAR tables and bus captures
+
+Use `zeus_ecu` with the actions below. Each list view accepts a `limit` from 1 to 64 and continues at the returned `next_offset`. Aggregate responses include separate pagination metadata for each new list.
+
+| Action | Options and results |
+|---|---|
+| `maps` | Recover inline curves, surfaces and cuboids, or join separately stored axes and values at interpolation calls. Supply optional `interp_helpers` addresses or symbols and an `a2l_path` for names, physical previews and units. Select `view: "annotations"` or `"interp_helpers"` to page those records. `export_a2l_path` writes the recovered raw calibrations with typed layouts and axis references. |
+| `autosar` | Use `view: "nvm_blocks"` or `"dem_dtcs"` for descriptor records. A Dem record includes a SID 0x19 handler when a firmware reference supports the link. |
+| `parse_bus` | Import a capture from disk and page `xcp_events`, `xcp_daq_samples`, `ccp_events` or `ccp_daq_samples`. CAN sessions are recognized through a CONNECT exchange. Supply `xcp_can_ids` or `ccp_can_ids` as a master/slave pair and optionally set `can_channel`. Use `ccp_byte_order` to select the CCP parameter order, which defaults to big-endian. |
+| `correlate` | Supply `capture_path` and optionally `a2l_path`. Use `view: "calibration_correlations"` for sample values, map cell indices and firmware cross-references. Use `view: "dtc_correlations"` for DTCs reported by UDS SID 0x19. |
+
+Map and correlation reads use the active TC3xx OVC view when the project supplies one. Address extensions are retained. A nonzero extension is matched only to an explicitly described A2L object with the same extension. Captured downloads report the command result and affect only the decoder's reconstruction of the transfer pointer.
+
+Set `apply_annotations: true` on `maps` with the current `artifact.mapping_revision` as `revision` to save generated comments at map addresses and cross-references. Reapplying updates the generated comments for the current memory view. The comments appear in the assembly view of `zeus_function` and in `zeus_decompile_ssa`, and can be saved through `zeus_save_findings`.
+
+The CLI equivalents use hyphenated action and option names. Supported options include `--view`, `--offset`, `--limit`, `--interp-helpers VA,VA`, `--xcp-can MASTER,SLAVE`, `--ccp-can MASTER,SLAVE`, `--can-channel` and `--ccp-byte-order`.
+
+The O3 report records the fixture coverage and measured runtime. [O3 verification](../O3_COMPARISON.md)
+
 ### Android Automotive firmware and IPC evidence
 
 The `soc_ipc_graph` action accepts `sources` for input hashes, `extents` for byte provenance and `observations` for paired accesses from an imported capture. Pass both `core` and `partition` for flash source extents. Static `accesses` can include a `last_possible_address` where an index is bounded. Exact static edges and paired capture observations have separate views.

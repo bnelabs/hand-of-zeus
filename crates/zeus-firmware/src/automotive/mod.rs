@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod a2l;
+mod calibration_capture;
 pub mod captures;
 pub mod databases;
 pub mod frame_re;
@@ -7,9 +9,19 @@ pub mod frame_re;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use a2l::{
+    A2lAxisDescription, A2lAxisPts, A2lCharacteristic, A2lCompuMethod, A2lCompuTab, A2lCompuVtab,
+    A2lDataType, A2lDatabase, A2lExportAxis, A2lExportMap, A2lLayoutField, A2lMeasurement,
+    A2lPhysicalValue, A2lRecordLayout, convert_raw_to_physical, synthesize_typed_a2l,
+};
+pub use calibration_capture::{
+    CalibrationCanIds, CalibrationCaptureOptions, CalibrationDaqSample, CalibrationEvent,
+    CalibrationLink, CalibrationStatus, CalibrationTransport, CcpDaqSample, CcpEvent, XcpDaqSample,
+    XcpEvent,
+};
 pub use captures::{
-    parse_asc, parse_blf, parse_candump_log, parse_capture, parse_csv, parse_mf4,
-    parse_pcap_or_pcapng, parse_trc,
+    parse_asc, parse_blf, parse_candump_log, parse_capture, parse_capture_with_options, parse_csv,
+    parse_mf4, parse_pcap_or_pcapng, parse_trc,
 };
 pub use databases::{
     decode_frame_signals, parse_a2l, parse_arxml, parse_cdd_xml, parse_dbc, parse_odx_xml,
@@ -82,6 +94,14 @@ pub struct BusCapture {
     pub uds_transactions: Vec<UdsTransaction>,
     pub doip_packets: Vec<DoIpPacket>,
     pub someip_packets: Vec<SomeIpPacket>,
+    #[serde(default)]
+    pub xcp_events: Vec<XcpEvent>,
+    #[serde(default)]
+    pub xcp_daq_samples: Vec<XcpDaqSample>,
+    #[serde(default)]
+    pub ccp_events: Vec<CcpEvent>,
+    #[serde(default)]
+    pub ccp_daq_samples: Vec<CcpDaqSample>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,50 +165,4 @@ pub struct DiagDatabase {
     pub dids: Vec<DiagDid>,
     pub rids: Vec<DiagRid>,
     pub security_levels: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct A2lCompuMethod {
-    pub name: String,
-    pub unit: String,
-    pub coeffs: Option<[f64; 6]>,
-    pub vtab: BTreeMap<i64, String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct A2lCharacteristic {
-    pub name: String,
-    pub description: String,
-    pub kind: String,
-    pub address: u64,
-    pub record_layout: String,
-    pub compu_method: String,
-    pub lower_limit: f64,
-    pub upper_limit: f64,
-    pub axis_refs: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct A2lAxisPts {
-    pub name: String,
-    pub address: u64,
-    pub max_pts: u32,
-    pub compu_method: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct A2lMeasurement {
-    pub name: String,
-    pub datatype: String,
-    pub address: u64,
-    pub compu_method: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct A2lDatabase {
-    pub project_name: String,
-    pub characteristics: Vec<A2lCharacteristic>,
-    pub axis_pts: Vec<A2lAxisPts>,
-    pub measurements: Vec<A2lMeasurement>,
-    pub compu_methods: Vec<A2lCompuMethod>,
 }

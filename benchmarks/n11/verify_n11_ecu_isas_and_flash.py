@@ -149,10 +149,10 @@ def main() -> int:
 
         # Entry at 0x8000_0100:
         # movh.a a0, #0xA000 (0x0A00_0091)  -> tests 0xA000_0000 uncached mirror!
-        # lea a0, [a0]0x200  (0x8000_00C5)  -> a0 = 0xA000_0200 (off=0x200 => bol_hi=8)
+        # lea a0, [a0]0x200  (0x8000_00D9)  -> a0 = 0xA000_0200
         # ld.w d2, [a0]0x00  (0x0000_0219)  -> reads 0xA000_0200 -> mirrored to 0x8000_0200!
         # ret                (0x9000)
-        tc_code = struct.pack("<IIIH", 0x0A00_0091, 0x8000_00C5, 0x0000_0219, 0x9000)
+        tc_code = struct.pack("<IIIH", 0x0A00_0091, 0x8000_00D9, 0x0000_0219, 0x9000)
         tc_rom[0x100 : 0x100 + len(tc_code)] = tc_code
         tc_rom[0x200:0x204] = struct.pack("<I", 0x1337_C0DE)
 
@@ -207,7 +207,7 @@ def main() -> int:
 
         # 3. Renesas RH850 in Intel HEX (.hex): prepare, movhi/movea gp, mov, shl, st.w, ld.w, add, dispose
         rh_words = [
-            0x07C0, 0x00C4,
+            0x0784, 0x0861,  # Ghidra: prepare {r20,r29,lp},2
             0x2640, 0x0001,
             0x2624, 0x1000,
             0x520F,
@@ -216,7 +216,7 @@ def main() -> int:
             0x3724, 0x0009,
             0x324C,
             0x5006,
-            0x07DF, 0x00C5,
+            0x0644, 0x087F,  # Ghidra: dispose 2,{r20,r29,lp},[lp]
         ]
         rh_bytes = b"".join(struct.pack("<H", h) for h in rh_words)
         hex_path = tmp_dir / "rh850_denso.hex"

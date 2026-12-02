@@ -106,18 +106,14 @@ def build_tricore_ecu_rom() -> bytes:
 
     # Entry at 0x0100: sets up a0=0x8000_0800 (cal maps), a1=0x8000_0C00 (tables), calls HSM IPC check, returns
     # movh.a a0, #0x8000 (0x0800_0091)
-    # lea a0, [a0]0x800  (0x0080_00C5)
-    # movh.a a1, #0x8000 (0x1800_0091)
-    # lea a1, [a1]0xC00  (0x10C0_01C5? Let's use movh.a a8, #0xF004 for HSM IPC!)
-    # Check lea encoding: f_a=(8,11), f_b=(12,15), bol_lo=(22,27), bol_mid=(16,21), bol_hi=(28,31)
-    # off=0x0800: lo=0x02, hi=0x00, mid=0x00 -> (2<<22) | 0x0000_00C5 = 0x0080_00C5
+    # lea a0, [a0]0x800  (0x0080_00D9)
     # movh.a a8, #0xF004: c=8 -> (8<<28) | (0xF004<<12) | 0x91 = 0x8F00_4091
     # ld.w d2, [a0]0x00: 0x0000_0219
     # ret: 0x9000
     rom[0x100:0x11A] = struct.pack(
         "<IIIIIIH",
         0x0800_0091,
-        0x0080_00C5,
+        0x0080_00D9,
         0x8F00_4091,
         0x0000_0219,
         0x0000_020B,  # add d2, d2, d0

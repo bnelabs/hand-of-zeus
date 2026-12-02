@@ -5,6 +5,7 @@ pub mod document;
 pub mod dsc_index;
 pub mod dsc_loader;
 pub mod ecu;
+pub mod ecu_workspace;
 pub mod flirt;
 pub mod index;
 pub mod objc_blocks;

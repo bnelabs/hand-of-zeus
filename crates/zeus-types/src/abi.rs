@@ -27,6 +27,9 @@ pub enum CallingConvention {
     ObjcStubArm64,
     ObjcStubX64,
     Unknown,
+    Hcs12Abi,
+    C166Keil,
+    RxAbi,
 }
 
 pub fn default_convention(arch: Architecture, format: &str) -> CallingConvention {
@@ -46,6 +49,9 @@ pub fn default_convention(arch: Architecture, format: &str) -> CallingConvention
         (Architecture::Xtensa, _) => CallingConvention::XtensaAbi,
         (Architecture::TriCore, _) => CallingConvention::TriCoreAbi,
         (Architecture::Rh850, _) => CallingConvention::Rh850Abi,
+        (Architecture::Hcs12, _) => CallingConvention::Hcs12Abi,
+        (Architecture::C166, _) => CallingConvention::C166Keil,
+        (Architecture::Rx, _) => CallingConvention::RxAbi,
         (Architecture::Hexagon, _) => CallingConvention::HexagonAbi,
         (Architecture::Ebpf, _) => CallingConvention::EbpfAbi,
         (Architecture::CellSpu, _) => CallingConvention::CellSpuAbi,
@@ -74,6 +80,9 @@ pub fn param_registers(conv: CallingConvention) -> &'static [&'static str] {
         CallingConvention::XtensaAbi => &["a2", "a3", "a4", "a5", "a6", "a7"],
         CallingConvention::TriCoreAbi => &["d4", "d5", "d6", "d7"],
         CallingConvention::Rh850Abi => &["r6", "r7", "r8", "r9"],
+        CallingConvention::Hcs12Abi => &["d", "x"],
+        CallingConvention::C166Keil => &["r8", "r9", "r10", "r11", "r12"],
+        CallingConvention::RxAbi => &["r1", "r2", "r3", "r4"],
         CallingConvention::HexagonAbi => &["r0", "r1", "r2", "r3", "r4", "r5"],
         CallingConvention::EbpfAbi => &["r1", "r2", "r3", "r4", "r5"],
         CallingConvention::CellSpuAbi => &["r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"],
@@ -97,8 +106,12 @@ pub fn return_register(conv: CallingConvention) -> &'static str {
         CallingConvention::RiscVLp64 => "a0",
         CallingConvention::PowerPcSysV | CallingConvention::CellSpuAbi => "r3",
         CallingConvention::Rh850Abi => "r10",
+        CallingConvention::Hcs12Abi => "d",
+        CallingConvention::C166Keil => "r4",
+        CallingConvention::RxAbi => "r1",
         CallingConvention::SparcAbi => "o0",
-        CallingConvention::S390xAbi | CallingConvention::TriCoreAbi => "r2",
+        CallingConvention::TriCoreAbi => "d2",
+        CallingConvention::S390xAbi => "r2",
         CallingConvention::XtensaAbi => "a2",
         CallingConvention::Cdecl | CallingConvention::Stdcall | CallingConvention::Fastcall => {
             "eax"

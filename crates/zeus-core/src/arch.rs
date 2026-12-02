@@ -39,10 +39,13 @@ pub enum Architecture {
     PowerPcVle,
     Rh850,
     Other(u32),
+    Hcs12,
+    C166,
+    Rx,
 }
 
 impl Architecture {
-    pub const RAW: [Self; 30] = [
+    pub const RAW: [Self; 33] = [
         Self::Arm64,
         Self::Arm,
         Self::Thumb,
@@ -73,6 +76,9 @@ impl Architecture {
         Self::CellSpu,
         Self::PowerPcVle,
         Self::Rh850,
+        Self::Hcs12,
+        Self::C166,
+        Self::Rx,
     ];
 
     pub fn label(self) -> &'static str {
@@ -107,6 +113,9 @@ impl Architecture {
             Self::CellSpu => "Cell SPU",
             Self::PowerPcVle => "PowerPC VLE",
             Self::Rh850 => "Renesas RH850",
+            Self::Hcs12 => "HCS12",
+            Self::C166 => "C166",
+            Self::Rx => "Renesas RX",
             Self::Other(_) => "Unknown CPU",
         }
     }
@@ -121,7 +130,14 @@ impl Architecture {
             | Self::Sparc64
             | Self::S390x
             | Self::Ebpf => 64,
-            Self::Avr | Self::Mos6502 | Self::Wdc65816 | Self::Z80 | Self::Sm83 | Self::Mcs51 => 16,
+            Self::Avr
+            | Self::Mos6502
+            | Self::Wdc65816
+            | Self::Z80
+            | Self::Sm83
+            | Self::Mcs51
+            | Self::Hcs12
+            | Self::C166 => 16,
             _ => 32,
         }
     }
@@ -135,7 +151,8 @@ impl Architecture {
             | Self::Sparc32
             | Self::Sparc64
             | Self::S390x
-            | Self::CellSpu => Endian::Big,
+            | Self::CellSpu
+            | Self::Hcs12 => Endian::Big,
             _ => Endian::Little,
         }
     }
@@ -175,6 +192,9 @@ impl Architecture {
                 Some(Self::PowerPcVle)
             }
             "rh850" | "v850" | "v850e" | "v850e2" | "renesas rh850" => Some(Self::Rh850),
+            "hcs12" | "hc12" | "68hc12" | "s12" | "s12x" | "hcs12x" => Some(Self::Hcs12),
+            "c166" | "c167" | "st10" | "xc166" | "xc16x" => Some(Self::C166),
+            "rx" | "rxv1" | "rxv2" | "rxv3" | "renesas rx" => Some(Self::Rx),
             _ => None,
         }
     }
@@ -264,7 +284,7 @@ pub enum SymbolKind {
     Import,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Symbol {
     pub name: String,
     pub address: Option<u64>,

@@ -144,17 +144,18 @@ fn xtensa_e2e_narrow_24bit_loop_and_literal_pool() {
 
 #[test]
 fn tricore_e2e_16bit_32bit_split_regs_and_loop() {
+    // Ghidra TC29x encodings, also exercised by the O2 n11_short_loop oracle.
     // 0x8000_0000:
     //   82 02          mov d2, #0
     //   BB A0 00 30    mov.u d3, #10
-    //   82 34          mov d4, #3
+    //   82 24          mov d4, #2
     //   60 42          mov.a a2, d4
     // 0x8000_000A (loop):
     //   42 32          add d2, d3
-    //   FC F2          loop a2, 0x8000_000A
+    //   FC 2F          loop a2, 0x8000_000A
     //   00 90          ret
     let bytes: Vec<u8> = vec![
-        0x82, 0x02, 0xBB, 0xA0, 0x00, 0x30, 0x82, 0x34, 0x60, 0x42, 0x42, 0x32, 0xFC, 0xF2, 0x00,
+        0x82, 0x02, 0xBB, 0xA0, 0x00, 0x30, 0x82, 0x24, 0x60, 0x42, 0x42, 0x32, 0xFC, 0x2F, 0x00,
         0x90,
     ];
     verify_direct_and_indexed(
@@ -493,7 +494,7 @@ fn n11_ecu_isas_ppc_vle_rh850_and_expanded_tricore() {
 
     // 2. Renesas RH850: prepare, movhi/movea gp, shl, st.w/ld.w, add, dispose
     let rh_words: [u16; 16] = [
-        0x07C0, 0x00C4, // prepare 0x3, 2
+        0x0784, 0x0861, // prepare {r20,r29,lp}, 2 (Ghidra V850E3V5)
         0x2640, 0x0001, // movhi 0x0001, r0, r4
         0x2624, 0x1000, // movea 0x1000, r4, r4 -> r4 = 0x0001_1000
         0x520F, // mov 15, r10
@@ -502,7 +503,7 @@ fn n11_ecu_isas_ppc_vle_rh850_and_expanded_tricore() {
         0x3724, 0x0009, // ld.w 8[r4], r6
         0x324C, // add 12, r6 -> 42
         0x5006, // mov r6, r10
-        0x07DF, 0x00C5, // dispose 2, 0x3, [r31]
+        0x0644, 0x087F, // dispose 2, {r20,r29,lp}, [lp] (Ghidra V850E3V5)
     ];
     let mut rh_bytes = Vec::new();
     for hw in rh_words {
@@ -526,11 +527,11 @@ fn n11_ecu_isas_ppc_vle_rh850_and_expanded_tricore() {
     // 3. Expanded TriCore: mov.u, extr.u, hardware crc32, ret
     let mut tc_bytes = Vec::new();
     tc_bytes.extend(0x4123_40BBu32.to_le_bytes()); // mov.u d4, #0x1234
-    tc_bytes.extend(0x5404_0437u32.to_le_bytes()); // extr.u d5, d4, #4, #8 -> 0x23
-    tc_bytes.extend(0x26A0_450Fu32.to_le_bytes()); // crc32 d2, d5, d4
+    tc_bytes.extend(0x5268_0437u32.to_le_bytes()); // extr.u d5, d4, #4, #8 -> 0x23
+    tc_bytes.extend(0x2030_544Bu32.to_le_bytes()); // crc32 d2, d5, d4
     tc_bytes.extend(0x9000u16.to_le_bytes()); // ret
 
-    let mut expected_crc = 0x23u32;
+    let mut expected_crc = !0x23u32;
     for byte in 0x1234u32.to_be_bytes() {
         expected_crc ^= u32::from(byte);
         for _ in 0..8 {
@@ -553,6 +554,34 @@ fn n11_ecu_isas_ppc_vle_rh850_and_expanded_tricore() {
         &BTreeMap::new(),
         &[],
         "d2",
-        u64::from(expected_crc),
+        u64::from(!expected_crc),
     );
+}
+
+#[test]
+fn o2_legacy_isa_packs_emulate_and_reopen_with_their_default_abis() {
+    // Ghidra HCS12 and the C166 and RX vendor MOV and return encodings.
+    let hcs12 = [0xcc, 0x12, 0x34, 0x3d];
+    let c166 = [0xe6, 0xf4, 0x34, 0x12, 0xcb, 0];
+    let rx = [0xfb, 0x12, 0x78, 0x56, 0x34, 0x12, 0x02];
+    for (arch, bytes, register, expected) in [
+        (Architecture::Hcs12, hcs12.as_slice(), "d", 0x1234),
+        (Architecture::C166, c166.as_slice(), "r4", 0x1234),
+        (Architecture::Rx, rx.as_slice(), "r1", 0x1234_5678),
+    ] {
+        verify_direct_and_indexed(
+            arch.label(),
+            bytes,
+            RawOptions {
+                architecture: arch,
+                base: 0x1000,
+                endian: None,
+            },
+            0x1000,
+            &BTreeMap::new(),
+            &[],
+            register,
+            expected,
+        );
+    }
 }

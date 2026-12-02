@@ -41,6 +41,14 @@ pub struct MemoryBank {
 }
 
 impl MemoryBank {
+    /// TC3xx OVC redirects data. Older project files also used this controller
+    /// for PFlash aliases, which have distinct instruction-fetch semantics.
+    pub fn redirects_tricore_data(&self) -> bool {
+        self.controller == BankController::TriCoreOvc
+            && self.linear_base.is_some()
+            && self.group != "TriCore Mirror"
+    }
+
     pub fn contains_virtual(&self, address: u64) -> bool {
         address >= self.virtual_base && address - self.virtual_base < self.size
     }
@@ -61,6 +69,39 @@ impl MemoryBank {
         self.contains_linear(laddr)
             .then(|| self.virtual_base.wrapping_add(laddr - base))
     }
+}
+
+/// Activate or deactivate the cached and uncached views of one OVC block.
+pub fn set_tricore_ovc(banks: &mut [MemoryBank], block: u16, enabled: bool) -> Result<(), String> {
+    if !banks
+        .iter()
+        .any(|b| b.redirects_tricore_data() && b.id == block)
+    {
+        return Err(format!("OVC block {block} is not mapped."));
+    }
+    if enabled
+        && banks
+            .iter()
+            .filter(|b| b.redirects_tricore_data() && b.id == block)
+            .any(|b| {
+                banks.iter().any(|other| {
+                    other.redirects_tricore_data()
+                        && other.active
+                        && other.id != block
+                        && other.virtual_base < b.virtual_base.saturating_add(b.size)
+                        && b.virtual_base < other.virtual_base.saturating_add(other.size)
+                })
+            })
+    {
+        return Err(format!("OVC block {block} overlaps an enabled block."));
+    }
+    for bank in banks
+        .iter_mut()
+        .filter(|b| b.redirects_tricore_data() && b.id == block)
+    {
+        bank.active = enabled;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

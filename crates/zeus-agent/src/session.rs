@@ -135,6 +135,18 @@ struct Case {
     project_path: Option<std::path::PathBuf>,
 }
 
+const CALIBRATION_PREFIX: &str = "[calibration] ";
+
+fn calibration_note(annotation: &Annotation) -> Option<String> {
+    let tagged = annotation
+        .note
+        .lines()
+        .filter(|line| line.starts_with(CALIBRATION_PREFIX))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    (!tagged.is_empty()).then_some(tagged)
+}
+
 struct Draft {
     focus: u64,
     notes: BTreeMap<u64, Annotation>,
@@ -224,6 +236,23 @@ impl Session {
             return Err("Choose a findings folder in AI access settings to save a project.".into());
         }
         match name {
+            "zeus_ecu"
+                if arguments["action"]
+                    .as_str()
+                    .is_some_and(crate::ecu_tools::standalone_soc_action) =>
+            {
+                stage("inspect_ecu_artifacts");
+                return crate::ecu_tools::run_ecu_soc_tool(None, inputs(arguments)?)
+                    .map(SessionReply::Json);
+            }
+            "zeus_ecu"
+                if self.launch.input.is_none()
+                    && matches!(arguments["action"].as_str(), Some("parse_bus" | "frame_re")) =>
+            {
+                stage("decode_bus_capture");
+                return crate::ecu_tools::run_ecu_tool(None, inputs(arguments)?)
+                    .map(SessionReply::Json);
+            }
             "zeus_sleigh_compile" => {
                 stage("compile_sleigh_spec");
                 return suite_tools::run_sleigh_compile(inputs(arguments)?).map(SessionReply::Json);
@@ -398,6 +427,30 @@ impl Session {
             }
             "zeus_ecu" => {
                 stage("ecu_analysis");
+                if arguments["action"]
+                    .as_str()
+                    .is_some_and(crate::ecu_tools::is_soc_action)
+                {
+                    let args: crate::ecu_tools::EcuSocArgs = inputs(arguments)?;
+                    if args.action == "ovc_overlay" && args.enabled.is_some() {
+                        case.check_revision(
+                            args.revision
+                                .ok_or("Supply the current mapping revision for an OVC switch.")?,
+                        )?;
+                    }
+                    let result =
+                        crate::ecu_tools::run_ecu_soc_tool(Some(&mut case.workspace), args)?;
+                    if result["state_changed"] == true {
+                        if result["image_id"] == case.workspace.primary_id() {
+                            Arc::make_mut(&mut case.document).analysis.layout.banks =
+                                case.workspace.primary().analysis.layout.banks.clone();
+                        }
+                        case.cached_code = None;
+                        case.cached_ssa.clear();
+                        case.revision += 1;
+                    }
+                    return Ok(SessionReply::Json(result));
+                }
                 let args: crate::ecu_tools::EcuArgs = inputs(arguments)?;
                 if args.action == "verify_handler"
                     && let Some(loc) = &args.location
@@ -405,7 +458,19 @@ impl Session {
                 {
                     case.prepare_function(addr);
                 }
-                crate::ecu_tools::run_ecu_tool(Some(&case.document), args)
+                if args.apply_annotations && args.action == "maps" {
+                    case.check_revision(args.revision.ok_or(
+                        "Supply the current mapping revision to apply calibration annotations.",
+                    )?)?;
+                    let document = Arc::clone(&case.document);
+                    crate::ecu_tools::run_ecu_tool_with_notes(
+                        Some(&document),
+                        args,
+                        Some(&mut |notes| case.apply_calibration_notes(notes)),
+                    )
+                } else {
+                    crate::ecu_tools::run_ecu_tool(Some(&case.document), args)
+                }
             }
             "zeus_diff" => {
                 stage("diff_binaries");
@@ -1184,10 +1249,10 @@ impl Case {
     }
 
     fn decompile_ssa(&mut self, address: u64, args: suite_tools::DecompileSsaArgs) -> ToolResult {
-        if let Some(owner) = self.workspace.image_at(address).map(|i| i.meta.id)
+        if let Some(owner) = self.function_image(&args.location, address)
             && owner != self.workspace.primary_id()
         {
-            self.prepare_function(address);
+            self.prepare_image_function(owner, address);
             let img = self
                 .workspace
                 .image(owner)
@@ -1265,6 +1330,7 @@ impl Case {
                 address,
                 &mut rendered,
             );
+            self.show_ssa_calibration_notes(address, &mut rendered);
             return Ok(rendered);
         }
         let fold_arc = args.fold_arc.unwrap_or(true);
@@ -1288,6 +1354,7 @@ impl Case {
             address,
             &mut rendered,
         );
+        self.show_ssa_calibration_notes(address, &mut rendered);
         if cacheable {
             self.cache_decompilation(entry);
         }
@@ -1470,12 +1537,14 @@ impl Case {
     fn function(&mut self, args: FunctionArgs, stage: &mut dyn FnMut(&'static str)) -> ToolResult {
         stage("select_function");
         let address = self.resolve(&args.location)?;
-        self.prepare_function(address);
         let secondary_id = self
-            .workspace
-            .image_at(address)
-            .map(|i| i.meta.id)
+            .function_image(&args.location, address)
             .filter(|&id| id != self.workspace.primary_id());
+        if let Some(id) = secondary_id {
+            self.prepare_image_function(id, address);
+        } else {
+            self.prepare_function(address);
+        }
         let analysis = if let Some(id) = secondary_id {
             &self
                 .workspace
@@ -1511,19 +1580,26 @@ impl Case {
                 }
             }
             FunctionView::Pseudocode | FunctionView::Review => {
-                if !self
-                    .cached_code
-                    .as_ref()
-                    .is_some_and(|(address, _)| *address == function.start)
-                {
-                    stage("generate_pseudocode");
-                    self.cached_code = Some((
-                        function.start,
-                        decompiler::decompile(analysis, function.start),
-                    ));
-                }
+                let uncached;
+                let code = if secondary_id.is_some() && self.workspace.ecu_ipc_graph().is_some() {
+                    uncached = decompiler::decompile(analysis, function.start);
+                    &uncached
+                } else {
+                    if !self
+                        .cached_code
+                        .as_ref()
+                        .is_some_and(|(address, _)| *address == function.start)
+                    {
+                        stage("generate_pseudocode");
+                        self.cached_code = Some((
+                            function.start,
+                            decompiler::decompile(analysis, function.start),
+                        ));
+                    }
+                    &self.cached_code.as_ref().expect("pseudocode outcome").1
+                };
                 stage("read_pseudocode");
-                match &self.cached_code.as_ref().expect("pseudocode outcome").1 {
+                match code {
                     Ok(code) => evidence::pseudocode(
                         analysis,
                         code,
@@ -1535,11 +1611,44 @@ impl Case {
                 }
             }
         }?;
+        if secondary_id.is_none()
+            && matches!(args.view, FunctionView::Assembly)
+            && let Some(rows) = result.get_mut("items").and_then(Value::as_array_mut)
+        {
+            for row in rows {
+                if let Some(address) = row["location"]["address"]
+                    .as_str()
+                    .and_then(|value| evidence::address(value).ok())
+                    && let Some(text) = self.draft.notes.get(&address).and_then(calibration_note)
+                {
+                    row["comment"] = json!(text);
+                }
+            }
+        }
         result["function"] = evidence::function(analysis, function);
         if result["available"].is_null() {
             result["available"] = json!(true);
         }
         Ok(result)
+    }
+
+    fn function_image(&self, location: &str, address: u64) -> Option<u32> {
+        if self.workspace.ecu_ipc_graph().is_some()
+            && let Ok((id, _)) = self.workspace.resolve_location(location)
+        {
+            return Some(id);
+        }
+        self.workspace.image_at(address).map(|image| image.meta.id)
+    }
+
+    fn prepare_image_function(&mut self, image_id: u32, address: u64) {
+        if self.workspace.ecu_ipc_graph().is_some() {
+            if let Some(image) = self.workspace.image_mut(image_id) {
+                image.analysis.ensure_function_decoded(address);
+            }
+        } else {
+            self.prepare_function(address);
+        }
     }
 
     fn references(&mut self, args: ReferencesArgs) -> ToolResult {
@@ -1763,6 +1872,110 @@ impl Case {
         }))
     }
 
+    fn apply_calibration_notes(&mut self, entries: &[zeus_analysis::ecu::MapAnnotation]) -> usize {
+        let mut grouped = BTreeMap::<u64, std::collections::BTreeSet<&str>>::new();
+        for entry in entries {
+            if self
+                .document
+                .analysis
+                .layout
+                .section(entry.address)
+                .is_some()
+            {
+                grouped
+                    .entry(entry.address)
+                    .or_default()
+                    .insert(&entry.text);
+            }
+        }
+        let mut updates = Vec::new();
+        for (address, texts) in grouped {
+            let note = self.draft.notes.entry(address).or_default();
+            let mut text = note
+                .note
+                .lines()
+                .filter(|line| !line.starts_with(CALIBRATION_PREFIX))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for annotation in texts {
+                let clear = usize::from(!text.is_empty());
+                if clear + text.len() + CALIBRATION_PREFIX.len() + annotation.len() > 4096 {
+                    break;
+                }
+                if clear > 0 {
+                    text.push('\n');
+                }
+                text.push_str(CALIBRATION_PREFIX);
+                text.push_str(annotation);
+            }
+            if text != note.note {
+                note.note.clone_from(&text);
+                updates.push((address, text));
+            }
+        }
+        if !updates.is_empty() {
+            let log = self.workspace.ensure_collab_log("local");
+            for (address, comment) in &updates {
+                log.record_local(
+                    self.revision,
+                    zeus_core::collab::MutationKind::SetComment {
+                        address: *address,
+                        comment: comment.clone(),
+                    },
+                );
+            }
+        }
+        updates.len()
+    }
+
+    fn show_ssa_calibration_notes(&self, address: u64, result: &mut Value) {
+        let Some(function) = self.document.analysis.function(address) else {
+            return;
+        };
+        let mut notes: BTreeMap<_, _> = self
+            .draft
+            .notes
+            .range(function.start..function.end)
+            .filter_map(|(&address, note)| Some((address, calibration_note(note)?)))
+            .collect();
+        if notes.is_empty() {
+            return;
+        }
+        result["calibration_annotations"] = json!(
+            notes
+                .iter()
+                .map(|(&address, text)| json!({
+                    "address": format!("0x{address:X}"), "text": text
+                }))
+                .collect::<Vec<_>>()
+        );
+        let Some(lines) = result.get_mut("lines").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for line in &mut *lines {
+            if let Some(addr) = line["address"]
+                .as_str()
+                .and_then(|value| evidence::address(value).ok())
+                && let Some(note) = notes.remove(&addr)
+                && let Some(text) = line["text"].as_str()
+            {
+                line["text"] = json!(format!("{text} // {note}"));
+            }
+        }
+        if let Some(line) = lines.first_mut()
+            && let Some(text) = line["text"].as_str()
+            && !notes.is_empty()
+        {
+            let comments = notes
+                .iter()
+                .take(8)
+                .map(|(&site, note)| format!("// 0x{site:X} {note}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            line["text"] = json!(format!("{comments}\n{text}"));
+        }
+    }
+
     fn note(&mut self, args: NoteArgs) -> ToolResult {
         self.check_revision(args.revision)?;
         let address = self.resolve(&args.location)?;
@@ -1827,8 +2040,10 @@ impl Case {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
+        let ecu = self.workspace.ecu_ipc_graph().is_some();
+        let suffix = if ecu { "zeusdb" } else { "zeus.json" };
         let path = folder.join(format!(
-            "zeus-findings-{stamp}-{}-{call}.zeus.json",
+            "zeus-findings-{stamp}-{}-{call}.{suffix}",
             std::process::id()
         ));
         let filename = path
@@ -1837,7 +2052,11 @@ impl Case {
         let project = self
             .document
             .project(self.draft.focus, self.draft.notes.clone());
-        project::save_new(&path, &project)?;
+        if ecu {
+            self.workspace.save_ecu_project(&path, &project)?;
+        } else {
+            project::save_new(&path, &project)?;
+        }
         Ok(json!({"project": filename, "notes": project.annotations.len()}))
     }
 }

@@ -17,6 +17,8 @@ use zeus_ir::arm64::{UNKNOWN_NZCV, canonical_register as arm64_register};
 use zeus_ir::simd::{VectorOp, sve_pattern_count};
 use zeus_ir::{Op, Space, VarNode, ZirFunction, ZirInsn, lift_blocks};
 
+#[path = "emu_automotive.rs"]
+mod automotive;
 #[path = "posix_runtime.rs"]
 mod posix_runtime;
 #[path = "windows_image.rs"]
@@ -31,6 +33,16 @@ pub use windows_seh::{WindowsExceptionEvent, WindowsExceptionPhase};
 
 pub const DEFAULT_STACK_BASE: u64 = 0x7FFF_0000_0000;
 pub const DEFAULT_MAX_STEPS: u64 = 100_000;
+
+fn tricore_csfr_register(id: u32) -> Option<&'static str> {
+    match id {
+        0xfe00 => Some("pcxi"),
+        0xfe04 => Some("psw"),
+        0xfe38 => Some("fcx"),
+        0xfe3c => Some("lcx"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum EmuStopReason {
@@ -536,6 +548,7 @@ fn stack_register(arch: Architecture) -> &'static str {
         Architecture::Xtensa => "a1",
         Architecture::TriCore => "a10",
         Architecture::Rh850 => "r3",
+        Architecture::Rx => "r0",
         Architecture::Sparc32 | Architecture::Sparc64 => "o6",
         Architecture::Hexagon => "r29",
         Architecture::Ebpf => "r10",
@@ -551,6 +564,8 @@ fn default_stack_for_arch(arch: Architecture) -> u64 {
         Architecture::Mcs51 => 0x0030,
         Architecture::Z80 | Architecture::Avr => 0xFF00,
         Architecture::CellSpu => 0x0003_FFF0,
+        Architecture::Hcs12 => 0x3F00,
+        Architecture::C166 => 0xFC00,
         _ if arch.bits() <= 32 => 0x7FFF_0000,
         _ => DEFAULT_STACK_BASE,
     }
@@ -566,6 +581,13 @@ impl ZirEmulator {
             cpu.registers.insert("rbp".to_owned(), stack_base);
         } else if matches!(architecture, Architecture::X86) {
             cpu.registers.insert("ebp".to_owned(), stack_base);
+        } else if architecture == Architecture::C166 {
+            cpu.registers.insert("cp".to_owned(), 0xFC00);
+            for page in 0..4 {
+                cpu.registers.insert(format!("dpp{page}"), page);
+            }
+        } else if architecture == Architecture::Rx {
+            cpu.registers.insert("fpsw".to_owned(), 0x100);
         }
         Self {
             architecture,
@@ -909,6 +931,14 @@ impl ZirEmulator {
 
     pub fn set_reg(&mut self, name: &str, value: u64) {
         let key = canonical_reg(self.architecture, name);
+        if self.architecture == Architecture::Rh850 && key == "r0" {
+            return;
+        }
+        if self.architecture == Architecture::Hcs12 && key == "d" {
+            self.set_reg("a", (value >> 8) & 0xff);
+            self.set_reg("b", value & 0xff);
+            return;
+        }
         self.register_high_halves.remove(&key);
         self.register_upper_lanes.remove(&key);
         self.cpu.registers.insert(key, value);
@@ -916,6 +946,9 @@ impl ZirEmulator {
 
     pub fn get_reg(&self, name: &str) -> u64 {
         let key = canonical_reg(self.architecture, name);
+        if self.architecture == Architecture::Hcs12 && key == "d" {
+            return ((self.get_reg("a") & 0xff) << 8) | (self.get_reg("b") & 0xff);
+        }
         self.cpu.registers.get(&key).copied().unwrap_or(0)
     }
 
@@ -946,6 +979,9 @@ impl ZirEmulator {
             Architecture::Xtensa => "a2",
             Architecture::TriCore => "d2",
             Architecture::Rh850 => "r10",
+            Architecture::Hcs12 => "d",
+            Architecture::C166 => "r4",
+            Architecture::Rx => "r1",
             Architecture::Sparc32 | Architecture::Sparc64 => "o0",
             Architecture::S390x => "r2",
             Architecture::Other(_) => "ret",
@@ -962,6 +998,17 @@ impl ZirEmulator {
         Ok(())
     }
 
+    pub fn set_tricore_ovc(&mut self, block: u16, enabled: bool) -> Result<(), String> {
+        self.backing
+            .as_mut()
+            .ok_or("No backing AddressSpace attached to emulator.")?
+            .set_tricore_ovc(block, enabled)
+    }
+
+    pub fn set_address_space(&mut self, space: AddressSpace) {
+        self.backing = Some(space);
+    }
+
     pub fn write_memory(&mut self, address: u64, bytes: &[u8]) {
         let mut wrote_ram = false;
         for (i, &b) in bytes.iter().enumerate() {
@@ -969,6 +1016,10 @@ impl ZirEmulator {
             if self.try_mmio_bank_switch(addr, b) {
                 continue;
             }
+            let addr = self
+                .backing
+                .as_ref()
+                .map_or(addr, |space| space.tricore_data_address(addr));
             self.ram_overlay.insert(addr, b);
             self.written_addrs.insert(addr);
             if self.track_wx_unpack {
@@ -1031,14 +1082,29 @@ impl ZirEmulator {
     }
 
     pub fn read_byte(&self, address: u64) -> u8 {
-        if let Some(&b) = self.ram_overlay.get(&address) {
+        self.read_byte_view(address, true)
+    }
+
+    fn read_byte_view(&self, address: u64, data: bool) -> u8 {
+        let backing_address = if data {
+            self.backing
+                .as_ref()
+                .map_or(address, |space| space.tricore_data_address(address))
+        } else {
+            address
+        };
+        if let Some(&b) = self.ram_overlay.get(&backing_address) {
             return b;
         }
-        if let Some(&b) = self.synthetic_ro_ram.get(&address) {
+        if let Some(&b) = self.synthetic_ro_ram.get(&backing_address) {
             return b;
         }
         if let Some(space) = &self.backing
-            && let Some(bytes) = space.read_virtual(address, 1)
+            && let Some(bytes) = if data {
+                space.read_virtual(address, 1)
+            } else {
+                space.read_virtual_without_ovc(address, 1)
+            }
             && let Some(&b) = bytes.first()
         {
             return b;
@@ -1075,11 +1141,13 @@ impl ZirEmulator {
     }
 
     pub fn read_code_byte(&self, address: u64) -> u8 {
-        self.read_byte(address)
+        self.read_byte_view(address, false)
     }
 
     pub fn read_code_memory(&self, address: u64, len: usize) -> Vec<u8> {
-        self.read_memory(address, len)
+        (0..len)
+            .map(|i| self.read_code_byte(address.wrapping_add(i as u64)))
+            .collect()
     }
 
     fn read_backing_byte(&self, address: u64) -> u8 {
@@ -1565,6 +1633,12 @@ impl ZirEmulator {
             Space::Register => {
                 if let Some(name) = &node.name {
                     let key = canonical_reg(self.architecture, name);
+                    if (self.architecture == Architecture::Hcs12 && key == "d")
+                        || (self.architecture == Architecture::Rh850 && key == "r0")
+                    {
+                        self.set_reg(&key, masked);
+                        return;
+                    }
                     let arm_vector = self.architecture == Architecture::Arm64
                         && key
                             .strip_prefix('v')
@@ -5603,8 +5677,12 @@ impl ZirEmulator {
                     .first()
                     .and_then(|v| self.try_read_var(v).ok())
                     .unwrap_or(0) as u32;
-                let val = self.tricore_csfr.get(&csfr_id).copied().unwrap_or(0);
-                return write_out(self, u64::from(val));
+                let val = if let Some(reg) = tricore_csfr_register(csfr_id) {
+                    self.get_reg(reg)
+                } else {
+                    u64::from(self.tricore_csfr.get(&csfr_id).copied().unwrap_or(0))
+                };
+                return write_out(self, val);
             }
             "tricore_mtcr" => {
                 let csfr_id = insn
@@ -5617,7 +5695,11 @@ impl ZirEmulator {
                     .get(1)
                     .and_then(|v| self.try_read_var(v).ok())
                     .unwrap_or(0) as u32;
-                self.tricore_csfr.insert(csfr_id, val);
+                if let Some(reg) = tricore_csfr_register(csfr_id) {
+                    self.set_reg(reg, u64::from(val));
+                } else {
+                    self.tricore_csfr.insert(csfr_id, val);
+                }
                 return StepControl::Next;
             }
             "tricore_crc32" => {
@@ -5632,7 +5714,7 @@ impl ZirEmulator {
                     .and_then(|v| self.try_read_var(v).ok())
                     .unwrap_or(0) as u32;
                 // Infineon TriCore CRC32: IEEE 802.3 0xEDB88320 over 4 bytes (big-endian word)
-                let mut crc = seed;
+                let mut crc = !seed;
                 for byte in word.to_be_bytes() {
                     crc ^= u32::from(byte);
                     for _ in 0..8 {
@@ -5643,7 +5725,7 @@ impl ZirEmulator {
                         };
                     }
                 }
-                return write_out(self, u64::from(crc));
+                return write_out(self, u64::from(!crc));
             }
             "tricore_crcn" => {
                 let seed = insn
@@ -5669,57 +5751,118 @@ impl ZirEmulator {
             "tricore_isync" | "tricore_dsync" | "tricore_disable" | "tricore_enable" => {
                 return StepControl::Next;
             }
-            "rh850_prepare" => {
-                let list = insn
-                    .inputs
-                    .first()
-                    .and_then(|v| self.try_read_var(v).ok())
-                    .unwrap_or(0) as u32;
-                let imm5 = insn
-                    .inputs
-                    .get(1)
-                    .and_then(|v| self.try_read_var(v).ok())
-                    .unwrap_or(0);
-                let mut sp = self.get_reg("r3");
-                for bit in 0..12u32 {
-                    if (list >> bit) & 1 != 0 {
-                        sp = sp.wrapping_sub(4);
-                        let reg_num = 20 + bit;
-                        let val = self.get_reg(&format!("r{reg_num}"));
-                        self.write_int(sp, val, 4);
+            op if op.starts_with("tricore_") => {
+                let mut args = [0; 6];
+                for (arg, input) in args.iter_mut().zip(&insn.inputs) {
+                    match self.try_read_var(input) {
+                        Ok(value) => *arg = value,
+                        Err(stop) => return StepControl::Stop(stop),
                     }
                 }
-                sp = sp.wrapping_sub(imm5.wrapping_mul(4));
-                self.set_reg("r3", sp);
-                return StepControl::Next;
+                if let Some(result) = automotive::tricore_arithmetic(op, args) {
+                    return write_out(self, result);
+                }
             }
-            "rh850_dispose" => {
-                let imm5 = insn
-                    .inputs
-                    .first()
-                    .and_then(|v| self.try_read_var(v).ok())
-                    .unwrap_or(0);
-                let list = insn
-                    .inputs
-                    .get(1)
-                    .and_then(|v| self.try_read_var(v).ok())
-                    .unwrap_or(0) as u32;
-                let mut sp = self.get_reg("r3").wrapping_add(imm5.wrapping_mul(4));
-                for bit in (0..12u32).rev() {
-                    if (list >> bit) & 1 != 0 {
-                        let b = self.read_memory(sp, 4);
-                        let arr: [u8; 4] = b.try_into().unwrap_or([0; 4]);
-                        let val = u64::from(u32::from_le_bytes(arr));
-                        let reg_num = 20 + bit;
-                        self.set_reg(&format!("r{reg_num}"), val);
-                        sp = sp.wrapping_add(4);
+            "rx_fadd" | "rx_fsub" | "rx_fmul" | "rx_fdiv" | "rx_itof" | "rx_ftoi" => {
+                let [fpsw, a, b] = insn.inputs.as_slice() else {
+                    return StepControl::Stop(EmuStopReason::Halted(format!(
+                        "Invalid {op_name} operands"
+                    )));
+                };
+                let mut args = [0; 3];
+                for (arg, input) in args.iter_mut().zip([fpsw, a, b]) {
+                    match self.try_read_var(input) {
+                        Ok(value) => *arg = value as u32,
+                        Err(stop) => return StepControl::Stop(stop),
                     }
                 }
-                self.set_reg("r3", sp);
-                return StepControl::Next;
+                let [fpsw, a, b] = args;
+                if let Some(result) = automotive::rx_float(op_name, fpsw, a, b) {
+                    return write_out(self, result);
+                }
             }
-            "rh850_switch" => {
-                return StepControl::Next;
+            "rh850_fma" | "rh850_float_to_word" => {
+                let [a, b, c] = insn.inputs.as_slice() else {
+                    return StepControl::Stop(EmuStopReason::Halted(format!(
+                        "Invalid {op_name} operands"
+                    )));
+                };
+                let mut args = [0; 3];
+                for (arg, input) in args.iter_mut().zip([a, b, c]) {
+                    match self.try_read_var(input) {
+                        Ok(value) => *arg = value,
+                        Err(stop) => return StepControl::Stop(stop),
+                    }
+                }
+                let [x, y, z] = args;
+                if op_name == "rh850_fma" {
+                    let x = f32::from_bits(x as u32);
+                    let y = f32::from_bits(y as u32);
+                    let z = f32::from_bits(z as u32);
+                    return write_out(self, u64::from(x.mul_add(y, z).to_bits()));
+                }
+                let fpsr = y as u32;
+                let float = |bits: u64| {
+                    if a.size == 4 {
+                        let value = f32::from_bits(bits as u32);
+                        if fpsr & (1 << 17) != 0 && value.is_subnormal() {
+                            0.0
+                        } else {
+                            f64::from(value)
+                        }
+                    } else {
+                        let value = f64::from_bits(bits);
+                        if fpsr & (1 << 17) != 0 && value.is_subnormal() {
+                            0.0
+                        } else {
+                            value
+                        }
+                    }
+                };
+                let rounded = float(x).trunc();
+                let valid = (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded);
+                let word = if rounded.is_nan() {
+                    i32::MIN
+                } else {
+                    rounded as i32
+                };
+                let sticky = if !valid {
+                    1 << 4
+                } else {
+                    u32::from(rounded != float(z))
+                };
+                return write_out(
+                    self,
+                    (u64::from(fpsr | sticky) << 32) | u64::from(word as u32),
+                );
+            }
+            "c166_switch_context" => {
+                let Some(input) = insn.inputs.first() else {
+                    return StepControl::Stop(EmuStopReason::Halted(
+                        "Missing C166 context pointer".into(),
+                    ));
+                };
+                let value = match self.try_read_var(input) {
+                    Ok(value) => value,
+                    Err(stop) => return StepControl::Stop(stop),
+                };
+                // Bits 15:12 read as ones; an all-zero 11:9 selects the FC00 window.
+                let mut next = 0xf000 | (value & 0x0ffe);
+                if next & 0x0e00 == 0 {
+                    next |= 0x0c00;
+                }
+                let old = self.get_reg("cp");
+                if old != next {
+                    for register in 0..16 {
+                        let value = self.get_reg(&format!("r{register}"));
+                        self.write_int(old + register * 2, value, 2);
+                    }
+                    for register in 0..16 {
+                        let value = self.read_int(next + register * 2, 2);
+                        self.set_reg(&format!("r{register}"), value);
+                    }
+                }
+                return write_out(self, next);
             }
             "wasm_unreachable" => {
                 return StepControl::Stop(EmuStopReason::Halted(format!(
@@ -6169,6 +6312,20 @@ impl ZirEmulator {
             _ => {}
         }
 
+        if matches!(
+            self.architecture,
+            Architecture::TriCore
+                | Architecture::Rh850
+                | Architecture::Hcs12
+                | Architecture::C166
+                | Architecture::Rx
+        ) {
+            self.unlifted_steps += 1;
+            return StepControl::Stop(EmuStopReason::Halted(format!(
+                "Unsupported p-code operation {op_name} at 0x{:x}",
+                insn.address,
+            )));
+        }
         if let Some(out) = &insn.output
             && out.size <= 8
             && let Err(stop) = self.try_write_var(out, 0)
@@ -7251,6 +7408,17 @@ impl ZirEmulator {
                 .copied()
                 .find(|img| img.layout.section(address).is_some())
         };
+        let is_decoded_entry = |target| {
+            windows.is_none()
+                && posix.is_none()
+                && analysis_at(target).is_some_and(|image| {
+                    image.layout.section(target).is_some_and(|s| s.executable)
+                        && image.instruction_index(target).is_some_and(|index| {
+                            let row = &image.instructions[index];
+                            row.address == target && row.mnemonic != ".byte"
+                        })
+                })
+        };
         let detached_entry = |emu: &Self, target| {
             let recognized = analysis_at(target).is_some_and(|image| {
                 image
@@ -7270,7 +7438,15 @@ impl ZirEmulator {
                 runtime
                     .memory
                     .page_is_executable(target, emu.stack_base, emu.heap_cursor)
-            }) || (emu.track_wx_unpack && emu.written_addrs.contains(&target))
+            }) || (matches!(
+                emu.architecture,
+                Architecture::TriCore
+                    | Architecture::Rh850
+                    | Architecture::Hcs12
+                    | Architecture::C166
+                    | Architecture::Rx
+            ) && is_decoded_entry(target))
+                || (emu.track_wx_unpack && emu.written_addrs.contains(&target))
                 || (windows.is_none() && posix.is_none() && emu.written_addrs.contains(&target))
             {
                 Some(true)
@@ -7290,7 +7466,7 @@ impl ZirEmulator {
             let bank_switched = emu
                 .backing
                 .as_ref()
-                .is_some_and(|space| space.active_bank_at(address).is_some());
+                .is_some_and(|space| space.active_code_bank_at(address).is_some());
             let raw_smc =
                 (windows.is_none() && posix.is_none() && emu.written_addrs.contains(&address))
                     || (emu.track_wx_unpack && emu.written_addrs.contains(&address));
@@ -7308,7 +7484,9 @@ impl ZirEmulator {
                     let is_exec = |addr| {
                         emu.written_addrs.contains(&addr)
                             || emu.backing.as_ref().is_some_and(|space| {
-                                space.active_bank_at(addr).is_some_and(|b| b.executable)
+                                space
+                                    .active_code_bank_at(addr)
+                                    .is_some_and(|b| b.executable)
                                     || space
                                         .segment_at(addr)
                                         .is_some_and(|s| s.permissions.execute)
@@ -10246,7 +10424,14 @@ impl ZirEmulator {
                                 }
                             }
                         }
-                        let Some(detached) = detached_entry(self, target) else {
+                        let detached = detached_entry(self, target).or_else(|| {
+                            // A direct branch can cross the interval split at a call target.
+                            // Reuse the detached decoder for a confirmed instruction boundary.
+                            (matches!(insn.op, Op::Branch | Op::CBranch)
+                                && is_decoded_entry(target))
+                            .then_some(true)
+                        });
+                        let Some(detached) = detached else {
                             if let Some(runtime) = windows {
                                 if runtime.memory.page_is_executable(
                                     target,
@@ -10555,9 +10740,7 @@ impl ZirEmulator {
         let mut recovered_strings = recover_strings_from_ranges(&written_ranges);
         if self.include_stack_strings {
             let mut stack_ranges: Vec<(u64, Vec<u8>)> = Vec::new();
-            let lo = self.stack_base.saturating_sub(0x10_000);
-            let hi = self.stack_base.saturating_add(0x10_000);
-            for &addr in self.written_addrs.range(lo..=hi) {
+            for &addr in self.written_addrs.range(self.stack_window()) {
                 let byte = self.ram_overlay.get(&addr).copied().unwrap_or(0);
                 if let Some((start, buf)) = stack_ranges.last_mut()
                     && start.wrapping_add(buf.len() as u64) == addr
@@ -10573,9 +10756,13 @@ impl ZirEmulator {
                 }
             }
         }
+        let mut final_state = self.cpu.clone();
+        if self.architecture == Architecture::Hcs12 {
+            final_state.registers.insert("d".into(), self.get_reg("d"));
+        }
         EmuResult {
             stop_reason,
-            final_state: self.cpu.clone(),
+            final_state,
             return_value,
             steps_executed: self.step_count,
             unlifted_steps: self.unlifted_steps,
@@ -10594,13 +10781,21 @@ impl ZirEmulator {
         }
     }
 
+    fn stack_window(&self) -> std::ops::RangeInclusive<u64> {
+        // A 64 KiB exclusion hides all ordinary data writes on a 16-bit MCU.
+        let radius = match self.architecture {
+            Architecture::Hcs12 | Architecture::C166 => 0x100,
+            _ => 0x10_000,
+        };
+        self.stack_base.saturating_sub(radius)..=self.stack_base.saturating_add(radius)
+    }
+
     pub fn extract_written_ranges(&self) -> Vec<(u64, Vec<u8>)> {
         let mut ranges: Vec<(u64, Vec<u8>)> = Vec::new();
+        let stack = self.stack_window();
         for &addr in &self.written_addrs {
             // Skip transient stack writes unless explicitly inspected
-            if addr >= self.stack_base.saturating_sub(0x10_000)
-                && addr <= self.stack_base.saturating_add(0x10_000)
-            {
+            if stack.contains(&addr) {
                 continue;
             }
             let byte = self.ram_overlay.get(&addr).copied().unwrap_or(0);
@@ -11381,6 +11576,9 @@ fn abi_arg_reg(arch: Architecture, format: &str, idx: usize) -> Option<&'static 
         (Architecture::Xtensa, _) => &["a2", "a3", "a4", "a5", "a6", "a7"],
         (Architecture::TriCore, _) => &["d4", "d5", "d6", "d7"],
         (Architecture::Rh850, _) => &["r6", "r7", "r8", "r9"],
+        (Architecture::Hcs12, _) => &["d", "x"],
+        (Architecture::C166, _) => &["r8", "r9", "r10", "r11", "r12"],
+        (Architecture::Rx, _) => &["r1", "r2", "r3", "r4"],
         (Architecture::Hexagon, _) => &["r0", "r1", "r2", "r3", "r4", "r5"],
         (Architecture::Ebpf, _) => &["r1", "r2", "r3", "r4", "r5"],
         (Architecture::CellSpu, _) => &["r3", "r4", "r5", "r6"],
@@ -11483,6 +11681,7 @@ pub(crate) fn canonical_reg(arch: Architecture, reg: &str) -> String {
             _ => lower,
         },
         Architecture::Arm64 => arm64_register(&lower),
+        Architecture::Rx if lower == "sp" => "r0".to_owned(),
         _ => lower,
     }
 }

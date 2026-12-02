@@ -1,13 +1,481 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use std::{io::Read, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use zeus_core::{
-    arch::{Architecture, Endian, Layout, RawOptions, Section},
-    mapping::{BankController, MemoryBank},
+    ByteSource, ByteSourceBuilder,
+    arch::{Architecture, Endian, Layout, RawOptions, Section, Symbol, SymbolKind},
+    mapping::{BankController, MemoryBank, set_tricore_ovc},
 };
 
 const MAX_CONTAINER_EXPANDED: usize = 64 * 1024 * 1024;
+pub const ASSEMBLED_FLASH_FORMAT: &str = "ECU flash assembly";
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlashPartition {
+    pub name: String,
+    pub path: PathBuf,
+    /// When present, treat the file as raw bytes at this address.
+    pub base: Option<u64>,
+    pub executable: Option<bool>,
+    pub writable: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlashCore {
+    pub name: String,
+    pub architecture: Architecture,
+    pub endian: Option<Endian>,
+    /// Size of each cached/uncached PFlash address window on TriCore.
+    pub pflash_size: Option<u64>,
+    pub entry: Option<u64>,
+    #[serde(default)]
+    pub entries: BTreeMap<String, u64>,
+    pub partitions: Vec<FlashPartition>,
+    #[serde(default)]
+    pub ovc: Vec<OvcRegisters>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OvcRegisters {
+    pub block: u8,
+    pub rabr: u32,
+    pub otar: u32,
+    pub omask: u32,
+    /// Optional dumped memory window for the selected OMEM (e.g. device-specific EMEM).
+    pub memory_base: Option<u64>,
+    pub uncached_memory_base: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashDiagnosticKind {
+    Gap,
+    Overlap,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlashDiagnostic {
+    pub core: String,
+    pub kind: FlashDiagnosticKind,
+    pub start: u64,
+    /// Exclusive.
+    pub end: u64,
+    pub previous_partition: String,
+    pub next_partition: String,
+}
+
+pub struct AssembledFlash {
+    pub bytes: ByteSource,
+    pub layout: Layout,
+    pub diagnostics: Vec<FlashDiagnostic>,
+    pub sources: Vec<FlashSource>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlashSource {
+    pub core: String,
+    pub partition: String,
+    pub path: PathBuf,
+    pub format: String,
+    pub sha256: String,
+    pub size: usize,
+    pub extents: Vec<FlashSourceExtent>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlashSourceExtent {
+    pub address: u64,
+    pub packed_offset: usize,
+    pub file_offset: Option<usize>,
+    pub size: usize,
+}
+
+fn tricore_flash_alias(address: u64, pflash_size: u64) -> Option<u64> {
+    [0x8000_0000, 0xA000_0000]
+        .into_iter()
+        .any(|base| (base..base + pflash_size).contains(&address))
+        .then_some(address ^ 0x2000_0000)
+}
+
+fn flash_diagnostics(
+    core: &FlashCore,
+    sections: &[Section],
+    pflash_size: u64,
+) -> Vec<FlashDiagnostic> {
+    let mut ranges: Vec<_> = sections
+        .iter()
+        .map(|s| {
+            let start = if tricore_flash_alias(s.address, pflash_size).is_some() {
+                s.address & !0x2000_0000
+            } else {
+                s.address
+            };
+            (start, start + s.size, s.group.as_str())
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut diagnostics = Vec::new();
+    let Some(&(first_start, first_end, first_partition)) = ranges.first() else {
+        return diagnostics;
+    };
+    let mut covered = (first_start, first_end, first_partition);
+    for (start, end, partition) in ranges.into_iter().skip(1) {
+        let (previous_start, previous_end, previous_partition) = covered;
+        if start != previous_end {
+            let (kind, lo, hi) = if start < previous_end {
+                (
+                    FlashDiagnosticKind::Overlap,
+                    start.max(previous_start),
+                    end.min(previous_end),
+                )
+            } else {
+                (FlashDiagnosticKind::Gap, previous_end, start)
+            };
+            diagnostics.push(FlashDiagnostic {
+                core: core.name.clone(),
+                kind,
+                start: lo,
+                end: hi,
+                previous_partition: previous_partition.to_owned(),
+                next_partition: partition.to_owned(),
+            });
+        }
+        if end > previous_end {
+            covered = (start, end, partition);
+        }
+    }
+    diagnostics
+}
+
+fn flash_partition_layout(
+    data: &[u8],
+    part: &FlashPartition,
+    architecture: Architecture,
+    endian: Endian,
+) -> Result<Layout, String> {
+    if data.is_empty() {
+        return Err("The partition is empty.".into());
+    }
+    if let Some(base) = part.base {
+        let mut layout = Layout::new("Raw binary", architecture, endian, architecture.bits());
+        layout.slice = 0..data.len();
+        layout.entry = Some(base);
+        layout.sections.push(Section {
+            group: part.name.clone(),
+            name: "raw".into(),
+            address: base,
+            size: data.len() as u64,
+            offset: 0,
+            file_size: data.len(),
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        return Ok(layout);
+    }
+    let layout = crate::binary::parse(data, None, None)?;
+    match layout.format {
+        "ELF" => {
+            let compatible = layout.architecture == architecture
+                || (layout.architecture == Architecture::Arm
+                    && architecture == Architecture::Thumb)
+                || (layout.architecture == Architecture::PowerPc32
+                    && architecture == Architecture::PowerPcVle);
+            if !compatible || layout.endian != endian {
+                return Err(format!(
+                    "ELF CPU or endianness ({:?}, {:?}) conflicts with the core ({architecture:?}, {endian:?}).",
+                    layout.architecture, layout.endian
+                ));
+            }
+        }
+        "Ford/Volvo VBF" | "VAG SGO" | "ASAM ODX-F" | "Intel HEX" | "Motorola S-Record" => {}
+        _ => return Err(format!("Unsupported ECU flash format: {}.", layout.format)),
+    }
+    Ok(layout)
+}
+
+/// Pack file-backed extents while keeping their native addresses and sparse gaps.
+pub fn assemble_flash_core(core: &FlashCore, directory: &Path) -> Result<AssembledFlash, String> {
+    let architecture = core.architecture;
+    let endian = core.endian.unwrap_or_else(|| architecture.default_endian());
+    // TC3xx PFlash occupies up to 16 MiB. Other derivatives can supply their map.
+    let pflash_size = if architecture == Architecture::TriCore {
+        core.pflash_size.unwrap_or(16 * 1024 * 1024)
+    } else {
+        0
+    };
+    if pflash_size > 0x1000_0000 {
+        return Err("TriCore PFlash exceeds its address segment.".into());
+    }
+    let mut layout = Layout::new(
+        ASSEMBLED_FLASH_FORMAT,
+        architecture,
+        endian,
+        architecture.bits(),
+    );
+    let mut bytes = ByteSourceBuilder::default();
+    let mut sources = Vec::new();
+    let mut partition_names = std::collections::BTreeSet::new();
+    let mut default_entry = None;
+    for part in &core.partitions {
+        if part.name.trim().is_empty() || !partition_names.insert(&part.name) {
+            return Err(format!(
+                "Empty or duplicate partition name on {}.",
+                core.name
+            ));
+        }
+        let path = directory.join(&part.path);
+        let data = ByteSource::open(&path)
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let input = flash_partition_layout(&data, part, architecture, endian)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut source = FlashSource {
+            core: core.name.clone(),
+            partition: part.name.clone(),
+            path: part.path.clone(),
+            format: input.format.to_owned(),
+            sha256: data.sha256().map_err(|e| e.to_string())?,
+            size: data.len(),
+            extents: Vec::new(),
+        };
+        let payload = &data[input.slice.clone()];
+        let first_section = layout.sections.len();
+        for sec in input
+            .sections
+            .iter()
+            .filter(|s| s.size > 0 && s.group != "TriCore Mirror")
+        {
+            let last = sec
+                .address
+                .checked_add(sec.size - 1)
+                .filter(|&last| {
+                    last < u64::MAX && (layout.bits > 32 || last <= u64::from(u32::MAX))
+                })
+                .ok_or_else(|| format!("Partition {} exceeds the address space.", part.name))?;
+            if pflash_size != 0
+                && [0x8000_0000, 0xA000_0000]
+                    .into_iter()
+                    .flat_map(|base| [base, base + pflash_size])
+                    .any(|boundary| sec.address < boundary && boundary <= last)
+            {
+                return Err(format!(
+                    "Partition {} crosses a TriCore PFlash window boundary.",
+                    part.name
+                ));
+            }
+            let data = sec.bytes(payload);
+            if data.len() != sec.backed_size() || data.len() as u64 > sec.size {
+                return Err(format!("Invalid byte extent in partition {}.", part.name));
+            }
+            let offset = bytes.len();
+            bytes.append(data).map_err(|e| e.to_string())?;
+            source.extents.push(FlashSourceExtent {
+                address: sec.address,
+                packed_offset: offset,
+                size: data.len(),
+                file_offset: (sec.data.is_none() && !data.is_empty())
+                    .then_some(input.slice.start.saturating_add(sec.offset)),
+            });
+            layout.sections.push(Section {
+                group: part.name.clone(),
+                name: sec.name.clone(),
+                address: sec.address,
+                size: sec.size,
+                offset,
+                file_size: data.len(),
+                executable: part.executable.unwrap_or(sec.executable),
+                writable: part.writable.unwrap_or(sec.writable),
+                data: None,
+            });
+        }
+        let sections = &layout.sections[first_section..];
+        if sections.is_empty() {
+            return Err(format!(
+                "Partition {} contains no loadable extents.",
+                part.name
+            ));
+        }
+        let is_code = |a| {
+            sections
+                .iter()
+                .any(|s| s.executable && s.contains_file_address(a))
+        };
+        default_entry = default_entry.or(input
+            .entry
+            .map(|a| align_code(architecture, a))
+            .filter(|&a| is_code(a)));
+        layout
+            .function_starts
+            .extend(input.function_starts.into_iter().filter(|&a| is_code(a)));
+        layout.symbols.extend(input.symbols.into_iter().filter(|s| {
+            s.address
+                .is_some_and(|a| sections.iter().any(|sec| sec.contains(a)))
+        }));
+        if input.architecture == architecture && part.executable != Some(false) {
+            layout.mode_spans.extend(input.mode_spans);
+        }
+        sources.push(source);
+    }
+    if layout.sections.is_empty() {
+        return Err(format!("Core {} has no flash partitions.", core.name));
+    }
+    layout.sections.sort_by_key(|s| s.address);
+    layout.mode_spans.sort_by_key(|span| span.start);
+    let diagnostics = flash_diagnostics(core, &layout.sections, pflash_size);
+    layout.image_base = layout.sections.first().map(|s| s.address);
+    layout.slice = 0..bytes.len();
+    if diagnostics
+        .iter()
+        .any(|d| d.kind == FlashDiagnosticKind::Overlap)
+    {
+        return Ok(AssembledFlash {
+            bytes: bytes.finish().map_err(|e| e.to_string())?,
+            layout,
+            diagnostics,
+            sources,
+        });
+    }
+
+    mirror_tricore_flash(&mut layout, pflash_size, false);
+    layout.entry = if let Some(entry) = core.entry {
+        Some(flash_code_entry(&layout, entry)?)
+    } else {
+        default_entry.or_else(|| {
+            layout
+                .sections
+                .iter()
+                .find(|s| s.executable && s.file_size > 0)
+                .map(|s| s.address)
+        })
+    };
+    layout.function_starts.extend(layout.entry);
+    for (name, &address) in &core.entries {
+        let address = flash_code_entry(&layout, address)?;
+        layout.function_starts.push(address);
+        layout.symbols.push(Symbol {
+            name: name.clone(),
+            address: Some(address),
+            size: 0,
+            kind: SymbolKind::Function,
+        });
+    }
+    layout.function_starts.sort_unstable();
+    layout.function_starts.dedup();
+    install_ovc_banks(&mut layout, &core.ovc)?;
+    Ok(AssembledFlash {
+        bytes: bytes.finish().map_err(|e| e.to_string())?,
+        layout,
+        diagnostics,
+        sources,
+    })
+}
+
+fn align_code(architecture: Architecture, address: u64) -> u64 {
+    if architecture == Architecture::Thumb {
+        address & !1
+    } else {
+        address
+    }
+}
+
+fn flash_code_entry(layout: &Layout, entry: u64) -> Result<u64, String> {
+    let address = align_code(layout.architecture, entry);
+    if !layout
+        .section(address)
+        .is_some_and(|s| s.executable && s.contains_file_address(address))
+    {
+        return Err(format!("Entry 0x{entry:X} is outside executable flash."));
+    }
+    Ok(address)
+}
+
+fn install_ovc_banks(layout: &mut Layout, registers: &[OvcRegisters]) -> Result<(), String> {
+    if !registers.is_empty() && layout.architecture != Architecture::TriCore {
+        return Err("TC3xx OVC requires a TriCore core.".into());
+    }
+    for regs in registers {
+        let block = u16::from(regs.block);
+        if block >= 32 || layout.banks.iter().any(|b| b.id == block) {
+            return Err(format!("Invalid or duplicate TC3xx OVC block {block}."));
+        }
+        // TC3xx UM part 1 §5.3.9.7: mask[16:5] is writable; [27:17] reads as ones.
+        let mask = 0x0FFE_0000 | (regs.omask & 0x0001_FFE0);
+        let size = u64::from((!mask & 0x0FFF_FFFF) + 1);
+        if !size.is_power_of_two() {
+            return Err(format!("Noncontiguous TC3xx OMASK for block {block}."));
+        }
+        let target = 0x8000_0000 | u64::from(regs.otar & mask);
+        let offset = u64::from(regs.rabr & mask & 0x003F_FFE0);
+        let omem = (regs.rabr >> 24) & 0xF;
+        let (default_cached, default_uncached) = match omem {
+            0..=5 => {
+                let base = (7 - u64::from(omem)) << 28;
+                (Some(base), Some(base))
+            }
+            8 => (Some(0x9000_0000), Some(0xB000_0000)),
+            9 => (None, None),
+            10 => (Some(0x8100_0000), Some(0xA100_0000)),
+            _ => return Err(format!("Reserved TC3xx OMEM {omem} for block {block}.")),
+        };
+        let cached = regs
+            .memory_base
+            .or(default_cached)
+            .ok_or_else(|| format!("Supply memory_base for OMEM {omem} in block {block}."))?;
+        let uncached = regs
+            .uncached_memory_base
+            .or(regs.memory_base)
+            .or(default_uncached)
+            .unwrap_or(cached);
+        if [cached, uncached]
+            .into_iter()
+            .any(|base| base & 0x003F_FFFF != 0 || base > u64::from(u32::MAX))
+        {
+            return Err(format!(
+                "OVC memory bases must be 4 MiB aligned for block {block}."
+            ));
+        }
+        for (virtual_base, source_base, alternate_base) in [
+            (target, cached, uncached),
+            (target | 0x2000_0000, uncached, cached),
+        ] {
+            let (source, section) = [source_base, alternate_base]
+                .into_iter()
+                .find_map(|base| {
+                    let source = base + offset;
+                    let section = layout.section(source)?;
+                    (section.contains_file_address(source + size - 1)).then_some((source, section))
+                })
+                .ok_or_else(|| format!("Missing captured overlay bytes for OVC block {block}."))?;
+            let file_offset = section.offset + (source - section.address) as usize;
+            layout.banks.push(MemoryBank {
+                id: block,
+                name: format!("OVC block {block}"),
+                group: "TC3xx OVC".into(),
+                virtual_base,
+                size,
+                file_offset,
+                file_size: size as usize,
+                executable: false,
+                writable: section.writable,
+                active: false,
+                overlay: true,
+                linear_base: Some(source),
+                controller: BankController::TriCoreOvc,
+            });
+        }
+        set_tricore_ovc(&mut layout.banks, block, regs.rabr & 0x8000_0000 != 0)?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VbfMetadata {
@@ -180,33 +648,72 @@ pub fn looks_like_odx_flash(data: &[u8]) -> bool {
     head.contains("<ODX") && (head.contains("<FLASH") || head.contains("FLASHDATA"))
 }
 
-fn find_vbf_header_end(data: &[u8]) -> Option<usize> {
-    let limit = data.len().min(64 * 1024);
-    let hdr_pos = data[..limit].windows(6).position(|w| w == b"header")?;
-    let brace_start = data[hdr_pos..limit].iter().position(|&b| b == b'{')? + hdr_pos;
+fn read_vbf_fields(data: &[u8]) -> Result<(Vec<String>, usize), String> {
+    let mut bytes = data.iter().copied().take(64 * 1024).enumerate().peekable();
+    let mut fields = Vec::new();
+    let mut field = Vec::new();
     let mut depth = 0usize;
     let mut in_string = false;
-    for (rel, &b) in data[brace_start..limit].iter().enumerate() {
-        if b == b'"' {
-            in_string = !in_string;
-            continue;
-        }
-        if in_string {
-            continue;
-        }
-        if b == b'{' {
-            depth += 1;
-        } else if b == b'}' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(brace_start + rel + 1);
+    while let Some((pos, byte)) = bytes.next() {
+        match byte {
+            b'"' => in_string = !in_string,
+            b'\\' if in_string => {
+                let Some((_, escaped)) = bytes.next() else {
+                    break;
+                };
+                field.extend([byte, escaped]);
+                continue;
             }
+            _ if in_string => {}
+            b'/' if bytes.peek().is_some_and(|&(_, next)| next == b'/') => {
+                for (_, next) in bytes.by_ref() {
+                    if next == b'\n' {
+                        break;
+                    }
+                }
+                field.push(b' ');
+                continue;
+            }
+            b'/' if bytes.peek().is_some_and(|&(_, next)| next == b'*') => {
+                bytes.next();
+                while let Some((_, next)) = bytes.next() {
+                    if next == b'*' && bytes.next_if(|&(_, tail)| tail == b'/').is_some() {
+                        break;
+                    }
+                }
+                field.push(b' ');
+                continue;
+            }
+            b'{' if depth == 0 => {
+                if field.trim_ascii() != b"header" {
+                    break;
+                }
+                field.clear();
+                depth = 1;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' if depth > 1 => depth -= 1,
+            b';' if depth <= 1 => {
+                fields.push(vbf_field(std::mem::take(&mut field))?);
+                continue;
+            }
+            b'}' if depth == 1 => {
+                fields.push(vbf_field(field)?);
+                return Ok((fields, pos + 1));
+            }
+            _ => {}
         }
+        field.push(byte);
     }
-    None
+    Err("Malformed VBF ASCII header.".into())
 }
 
-fn parse_vbf_header_text(hdr: &str) -> VbfMetadata {
+fn vbf_field(field: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(field).map_err(|_| "VBF header contains non-UTF-8 characters.".into())
+}
+
+fn parse_vbf_header(fields: &[String]) -> Result<VbfMetadata, String> {
     let mut version = String::new();
     let mut sw_part_number = None;
     let mut sw_part_type = None;
@@ -216,69 +723,44 @@ fn parse_vbf_header_text(hdr: &str) -> VbfMetadata {
     let mut erase_ranges = Vec::new();
     let mut file_checksum_expected = None;
 
-    let mut in_erase = false;
-    for raw_line in hdr.lines() {
-        let line = raw_line.split("//").next().unwrap_or("").trim();
-        if line.is_empty() {
+    for field in fields {
+        let Some((name, value)) = field.split_once('=') else {
             continue;
-        }
-        if line.starts_with("vbf_version")
-            && let Some((_, rhs)) = line.split_once('=')
-        {
-            version = rhs.trim().trim_end_matches(';').trim().to_owned();
-        } else if line.starts_with("sw_part_number")
-            && let Some((_, rhs)) = line.split_once('=')
-        {
-            sw_part_number = Some(
-                rhs.trim()
-                    .trim_end_matches(';')
-                    .trim()
-                    .trim_matches('"')
-                    .to_owned(),
-            );
-        } else if line.starts_with("sw_part_type")
-            && let Some((_, rhs)) = line.split_once('=')
-        {
-            sw_part_type = Some(rhs.trim().trim_end_matches(';').trim().to_owned());
-        } else if line.starts_with("data_format_identifier")
-            && let Some((_, rhs)) = line.split_once('=')
-        {
-            if let Some(v) = decode_hex_u64(rhs) {
-                data_format_identifier = v as u8;
-            }
-        } else if line.starts_with("ecu_address")
-            && let Some((_, rhs)) = line.split_once('=')
-        {
-            ecu_address = decode_hex_u64(rhs).map(|v| v as u32);
-        } else if line.starts_with("call")
-            && let Some((_, rhs)) = line.split_once('=')
-        {
-            call_address = decode_hex_u64(rhs);
-        } else if line.starts_with("file_checksum")
-            && let Some((_, rhs)) = line.split_once('=')
-        {
-            file_checksum_expected = decode_hex_u64(rhs).map(|v| v as u32);
-        } else if line.starts_with("erase") {
-            in_erase = true;
-        }
-        if in_erase {
-            if let Some(open) = line.find('{')
-                && let Some(close) = line[open..].find('}')
-            {
-                let inner = &line[open + 1..open + close];
-                if let Some((a, b)) = inner.split_once(',')
-                    && let (Some(start), Some(len)) = (decode_hex_u64(a), decode_hex_u64(b))
-                {
-                    erase_ranges.push((start, len));
+        };
+        let value = value.trim();
+        match name.trim() {
+            "vbf_version" => version = value.to_owned(),
+            "sw_part_number" => sw_part_number = Some(value.trim_matches('"').to_owned()),
+            "sw_part_type" => sw_part_type = Some(value.to_owned()),
+            "data_format_identifier" => {
+                if let Some(v) = decode_hex_u64(value) {
+                    data_format_identifier = v as u8;
                 }
             }
-            if line.contains("};") {
-                in_erase = false;
+            "ecu_address" => ecu_address = decode_hex_u64(value).map(|v| v as u32),
+            "call" | "call_address" => call_address = decode_hex_u64(value),
+            "file_checksum" => {
+                let checksum = decode_hex_u64(value)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("Invalid VBF file_checksum. Expected a 32-bit value.")?;
+                if file_checksum_expected.replace(checksum).is_some() {
+                    return Err("VBF header contains multiple file_checksum fields.".into());
+                }
             }
+            "erase" => {
+                for (range, _) in value.split('{').filter_map(|row| row.split_once('}')) {
+                    if let Some((a, b)) = range.split_once(',')
+                        && let (Some(start), Some(len)) = (decode_hex_u64(a), decode_hex_u64(b))
+                    {
+                        erase_ranges.push((start, len));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    VbfMetadata {
+    Ok(VbfMetadata {
         version,
         sw_part_number,
         sw_part_type,
@@ -290,7 +772,7 @@ fn parse_vbf_header_text(hdr: &str) -> VbfMetadata {
         crc16_valid_blocks: 0,
         file_checksum_expected,
         file_checksum_actual: 0,
-    }
+    })
 }
 
 fn infer_ecu_arch(addresses: &[u64], raw_override: Option<RawOptions>) -> (Architecture, Endian) {
@@ -311,76 +793,48 @@ fn infer_ecu_arch(addresses: &[u64], raw_override: Option<RawOptions>) -> (Archi
     (Architecture::Arm, Endian::Little)
 }
 
-/// Parse a Ford/Volvo `.vbf` (Versatile Binary Format) ECU flash container.
+/// Inspect a VBF and return checksum observations, including failed checks.
 pub fn parse_vbf_with_meta(
     data: &[u8],
     raw_override: Option<RawOptions>,
 ) -> Result<(Layout, VbfMetadata), String> {
+    parse_vbf_impl(data, raw_override, false)
+}
+
+fn parse_vbf_impl(
+    data: &[u8],
+    raw_override: Option<RawOptions>,
+    verify_checksums: bool,
+) -> Result<(Layout, VbfMetadata), String> {
     if !looks_like_vbf(data) {
         return Err("Not a Ford/Volvo VBF file.".into());
     }
-    let header_end =
-        find_vbf_header_end(data).ok_or_else(|| "Malformed VBF ASCII header.".to_string())?;
-    let hdr_text = std::str::from_utf8(&data[..header_end])
-        .map_err(|_| "VBF header contains non-UTF-8 characters.".to_string())?;
-    let mut meta = parse_vbf_header_text(hdr_text);
+    let (fields, header_end) = read_vbf_fields(data)?;
+    let mut meta = parse_vbf_header(&fields)?;
+    let body = &data[header_end..];
+    let trimmed = body.trim_ascii_start();
+    let after_line = body
+        .strip_prefix(b"\r\n")
+        .or_else(|| body.strip_prefix(b"\n"));
+    // The first byte of the binary address can itself look like whitespace.
+    // Prefer an earlier boundary only when its block and file checks agree.
+    let parsed = [Some(body), after_line]
+        .into_iter()
+        .flatten()
+        .filter(|candidate| candidate.len() > trimmed.len())
+        .find_map(|candidate| parse_vbf_body(candidate, &meta, true).ok())
+        .map_or_else(|| parse_vbf_body(trimmed, &meta, verify_checksums), Ok)?;
+    meta.block_count = parsed.blocks.len();
+    meta.crc16_valid_blocks = parsed.crc16_valid_blocks;
+    meta.file_checksum_actual = parsed.file_checksum_actual;
 
-    let mut pos = header_end;
-    while pos < data.len() && matches!(data[pos], b' ' | b'\t' | b'\r' | b'\n') {
-        pos += 1;
-    }
-    if pos >= data.len() {
-        return Err("VBF file contains no binary data blocks.".into());
-    }
-
-    let mut blocks: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut crc32_hasher = crc32fast::Hasher::new();
-
-    while pos + 10 <= data.len() {
-        let addr = u64::from(u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()));
-        let len = usize::try_from(u32::from_be_bytes(
-            data[pos + 4..pos + 8].try_into().unwrap(),
-        ))
-        .map_err(|_| "VBF block length overflow.".to_string())?;
-        let payload_start = pos + 8;
-        let Some(payload_end) = payload_start.checked_add(len) else {
-            return Err("VBF block length overflow.".into());
-        };
-        if payload_end + 2 > data.len() {
-            return Err("Truncated VBF binary block.".into());
-        }
-        let raw_payload = &data[payload_start..payload_end];
-        let expected_crc16 =
-            u16::from_be_bytes(data[payload_end..payload_end + 2].try_into().unwrap());
-        let actual_crc16 = crc16_ccitt(raw_payload);
-        meta.block_count += 1;
-        if actual_crc16 == expected_crc16 {
-            meta.crc16_valid_blocks += 1;
-        }
-        crc32_hasher.update(&data[pos..payload_end]);
-
-        let decoded = match meta.data_format_identifier {
-            0x00 => raw_payload.to_vec(),
-            0x10 => decompress_zlib_or_deflate(raw_payload)?,
-            0x11 => decompress_automotive_lzss(raw_payload, None),
-            _ => raw_payload.to_vec(),
-        };
-        blocks.push((addr, decoded));
-        pos = payload_end + 2;
-    }
-
-    if blocks.is_empty() {
-        return Err("No valid binary blocks found in VBF container.".into());
-    }
-    meta.file_checksum_actual = crc32_hasher.finalize();
-
-    let addrs: Vec<u64> = blocks.iter().map(|(a, _)| *a).collect();
+    let addrs: Vec<u64> = parsed.blocks.iter().map(|(a, _)| *a).collect();
     let (arch, endian) = infer_ecu_arch(&addrs, raw_override);
     let mut layout = Layout::new("Ford/Volvo VBF", arch, endian, arch.bits());
     layout.slice = 0..data.len();
     layout.raw = raw_override;
 
-    for (idx, (addr, bytes)) in blocks.into_iter().enumerate() {
+    for (idx, (addr, bytes)) in parsed.blocks.into_iter().enumerate() {
         let len = bytes.len();
         layout.sections.push(Section {
             group: "VBF".into(),
@@ -407,8 +861,96 @@ pub fn parse_vbf_with_meta(
     Ok((layout, meta))
 }
 
+struct VbfBody {
+    blocks: Vec<(u64, Vec<u8>)>,
+    crc16_valid_blocks: usize,
+    file_checksum_actual: u32,
+}
+
+fn parse_vbf_body(
+    data: &[u8],
+    meta: &VbfMetadata,
+    verify_checksums: bool,
+) -> Result<VbfBody, String> {
+    if data.is_empty() {
+        return Err("VBF file contains no binary data blocks.".into());
+    }
+    let mut pos = 0;
+    let mut blocks: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut crc16_valid_blocks = 0;
+    let mut legacy_file_crc = crc32fast::Hasher::new();
+
+    while pos + 10 <= data.len() {
+        let addr = u64::from(u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()));
+        let len = usize::try_from(u32::from_be_bytes(
+            data[pos + 4..pos + 8].try_into().unwrap(),
+        ))
+        .map_err(|_| "VBF block length overflow.".to_string())?;
+        let payload_start = pos + 8;
+        let Some(payload_end) = payload_start.checked_add(len) else {
+            return Err("VBF block length overflow.".into());
+        };
+        if payload_end > data.len() - 2 {
+            return Err("Truncated VBF binary block.".into());
+        }
+        let raw_payload = &data[payload_start..payload_end];
+        let expected_crc16 =
+            u16::from_be_bytes(data[payload_end..payload_end + 2].try_into().unwrap());
+        let decoded = match meta.data_format_identifier {
+            0x00 => raw_payload.to_vec(),
+            0x10 => decompress_zlib_or_deflate(raw_payload)?,
+            0x11 => decompress_automotive_lzss(raw_payload, None),
+            _ => raw_payload.to_vec(),
+        };
+        let actual_crc16 = crc16_ccitt(raw_payload);
+        let checksum_ok = actual_crc16 == expected_crc16
+            || (meta.data_format_identifier != 0 && crc16_ccitt(&decoded) == expected_crc16);
+        if checksum_ok {
+            crc16_valid_blocks += 1;
+        } else if verify_checksums {
+            return Err(format!(
+                "VBF block CRC-16 mismatch at 0x{addr:08X} (block {}, expected 0x{expected_crc16:04X}).",
+                blocks.len() + 1,
+            ));
+        }
+        legacy_file_crc.update(&data[pos..payload_end]);
+        blocks.push((addr, decoded));
+        pos = payload_end + 2;
+    }
+
+    if blocks.is_empty() {
+        return Err("No valid binary blocks found in VBF container.".into());
+    }
+    if verify_checksums && pos != data.len() {
+        return Err("Unexpected trailing bytes after the last VBF block.".into());
+    }
+    let body_crc = crc32fast::hash(&data[..pos]);
+    let legacy_crc = legacy_file_crc.finalize();
+    // Older HoZ generators omitted the block CRC-16 words from file_checksum.
+    // The block checks still guard those inputs independently.
+    let file_checksum_actual = if meta.file_checksum_expected == Some(legacy_crc) {
+        legacy_crc
+    } else {
+        body_crc
+    };
+    if verify_checksums
+        && let Some(expected) = meta.file_checksum_expected
+        && expected != file_checksum_actual
+    {
+        return Err(format!(
+            "VBF file_checksum CRC-32 mismatch (expected 0x{expected:08X}, computed 0x{body_crc:08X})."
+        ));
+    }
+
+    Ok(VbfBody {
+        blocks,
+        crc16_valid_blocks,
+        file_checksum_actual,
+    })
+}
+
 pub fn parse_vbf(data: &[u8], raw_override: Option<RawOptions>) -> Result<Layout, String> {
-    parse_vbf_with_meta(data, raw_override).map(|(l, _)| l)
+    parse_vbf_impl(data, raw_override, true).map(|(layout, _)| layout)
 }
 
 /// Parse VAG `.sgo` / `.frf`-unwrapped binary flash container or `.odx-f` XML flash container.
@@ -690,22 +1232,25 @@ pub fn parse_tricore_bmhd(bytes: &[u8], base_addr: u64) -> Vec<TriCoreBmhdInfo> 
 /// Mirror Infineon AURIX TriCore cached (`0x8000_0000`) <-> uncached (`0xA000_0000`) PFlash windows
 /// so pointer literals and SDA accesses targeting either window resolve to the exact same bytes.
 pub fn attach_tricore_flash_mirror(layout: &mut Layout) {
-    if layout.architecture != Architecture::TriCore {
+    mirror_tricore_flash(layout, 0x1000_0000, true);
+}
+
+fn mirror_tricore_flash(layout: &mut Layout, pflash_size: u64, add_alias_banks: bool) {
+    if layout.architecture != Architecture::TriCore || pflash_size == 0 {
         return;
     }
     let existing = layout.sections.clone();
     let mut mirrored_sections = Vec::new();
-    let mut next_bank_id = layout.banks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+    let mut next_bank_id = layout
+        .banks
+        .iter()
+        .map(|b| b.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
 
     for sec in &existing {
-        let alias_addr = if (0x8000_0000..=0x8FFF_FFFF).contains(&sec.address) {
-            Some(sec.address | 0x2000_0000)
-        } else if (0xA000_0000..=0xAFFF_FFFF).contains(&sec.address) {
-            Some(sec.address & !0x2000_0000)
-        } else {
-            None
-        };
-        let Some(alias) = alias_addr else {
+        let Some(alias) = tricore_flash_alias(sec.address, pflash_size) else {
             continue;
         };
         if existing.iter().any(|other| other.contains(alias))
@@ -722,7 +1267,7 @@ pub fn attach_tricore_flash_mirror(layout: &mut Layout) {
         mirror.writable = false;
         mirrored_sections.push(mirror);
 
-        if sec.data.is_none() {
+        if add_alias_banks && sec.data.is_none() {
             layout.banks.push(MemoryBank {
                 id: next_bank_id,
                 name: format!("{} alias", sec.name),

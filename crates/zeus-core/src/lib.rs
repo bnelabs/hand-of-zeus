@@ -1,4 +1,5 @@
 pub mod arch;
+pub mod avb_crypto;
 pub mod collab;
 pub mod db;
 pub mod evidence_chain;
@@ -10,9 +11,9 @@ pub mod undo;
 pub mod workspace;
 
 mod byte_source;
-pub use byte_source::ByteSource;
+pub use byte_source::{ByteSource, ByteSourceBuilder};
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::{fmt::Write, fs::File, io::Read, path::Path, sync::Arc};
 
 pub const APP_NAME: &str = "Hand of Zeus (HoZ)";
@@ -49,9 +50,17 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub fn sha256_reader(source: impl Read) -> std::io::Result<String> {
+    hash_reader::<Sha256>(source)
+}
+
+pub fn sha512_reader(source: impl Read) -> std::io::Result<String> {
+    hash_reader::<Sha512>(source)
+}
+
+fn hash_reader<Hash: Digest>(source: impl Read) -> std::io::Result<String> {
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::with_capacity(1024 * 1024, source);
-    let mut digest = Sha256::new();
+    let mut digest = Hash::new();
     loop {
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {

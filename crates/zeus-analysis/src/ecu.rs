@@ -1,9 +1,22 @@
 #![forbid(unsafe_code)]
 
+mod bsw;
+mod calibration;
+mod calibration_correlation;
+pub use bsw::{DemDtcEntry, DtcCorrelation, NvMBlockEntry};
+pub use calibration::{
+    CalibrationReport, DiscoveredMap, MapAnnotation, discover_calibration_maps,
+    discover_calibration_maps_with_helpers,
+};
+
+pub use calibration_correlation::{
+    CalibrationA2lMatch, CalibrationCell, CalibrationCorrelation, CalibrationFirmwareXref,
+};
+
 use crate::Analysis;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use zeus_arch::decode::Decoder;
+use zeus_arch::decode::{Decoder, Flow};
 use zeus_core::arch::{Architecture, Endian};
 use zeus_firmware::automotive::{
     A2lDatabase, BusCapture, BusDatabase, DiagDatabase, FrameReReport,
@@ -31,28 +44,6 @@ pub struct SdaXref {
 pub struct SdaReport {
     pub bases: Vec<SdaBase>,
     pub xrefs: Vec<SdaXref>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DiscoveredMap {
-    pub name: String,
-    pub kind: String,
-    pub address: u64,
-    pub nx: usize,
-    pub ny: usize,
-    pub byte_size: usize,
-    pub x_axis_preview: Vec<u16>,
-    pub y_axis_preview: Vec<u16>,
-    pub xref_sites: Vec<u64>,
-    pub a2l_unit: Option<String>,
-    pub confidence: f64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct CalibrationReport {
-    pub maps: Vec<DiscoveredMap>,
-    pub interp_helpers: Vec<u64>,
-    pub a2l_matched: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -90,13 +81,17 @@ pub struct CanIfEntry {
     pub rx_handler_va: u64,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AutosarReport {
     pub dcm_sids: Vec<DcmSidEntry>,
     pub dcm_dids: Vec<DcmDidEntry>,
     pub dcm_rids: Vec<DcmRidEntry>,
     pub canif_routes: Vec<CanIfEntry>,
     pub security_27_candidates: Vec<u64>,
+    #[serde(default)]
+    pub nvm_blocks: Vec<NvMBlockEntry>,
+    #[serde(default)]
+    pub dem_dtcs: Vec<DemDtcEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,9 +147,13 @@ pub struct BusFirmwareCorrelationReport {
     pub can_correlations: Vec<CanCorrelation>,
     pub uds_correlations: Vec<UdsCorrelation>,
     pub security_27_handler_va: Option<u64>,
+    #[serde(default)]
+    pub dtc_correlations: Vec<DtcCorrelation>,
+    #[serde(default)]
+    pub calibration_correlations: Vec<CalibrationCorrelation>,
 }
 
-fn parse_imm(tok: &str) -> Option<i64> {
+pub(crate) fn parse_imm(tok: &str) -> Option<i64> {
     let t = tok.trim().trim_start_matches(['#', '$']).trim();
     if let Some(neg) = t.strip_prefix('-') {
         let pos = parse_imm(neg)?;
@@ -200,7 +199,7 @@ fn canonical_tricore_va(analysis: &Analysis, va: u64) -> u64 {
     va
 }
 
-fn parse_bracket_base_off(ops: &str) -> Option<(&str, i64)> {
+pub(crate) fn parse_bracket_base_off(ops: &str) -> Option<(&str, i64)> {
     let lb = ops.find('[')?;
     let rb = ops[lb..].find(']')? + lb;
     let reg = ops[lb + 1..rb].trim().trim_end_matches('+');
@@ -233,13 +232,166 @@ fn parse_paren_disp_reg(ops: &str) -> Option<(&str, i64)> {
     Some((reg, disp))
 }
 
-/// Recover Small Data Area (SDA) base registers (`a0/a1/a8/a9` on TriCore, `r2/r13` on PPC/VLE,
-/// `r4/r5/r30` on RH850) and resolve base-relative memory accesses into concrete virtual addresses.
+fn rh850_memory_operand(ops: &str) -> Option<(&str, i64)> {
+    let (before, rest) = ops.split_once('[')?;
+    let (register, _) = rest.split_once(']')?;
+    let displacement = before.rsplit(',').next()?.trim();
+    let offset = if displacement.is_empty() {
+        0
+    } else {
+        parse_imm(displacement)?
+    };
+    Some((register.trim(), offset))
+}
+
+/// Resolve constant data-page setup and direct paged operands in straight-line code.
+fn recover_paged_xrefs(analysis: &Analysis) -> SdaReport {
+    let mut report = SdaReport::default();
+    let entries: BTreeSet<_> = analysis
+        .instructions
+        .iter()
+        .filter(|insn| insn.flow != Flow::Linear)
+        .filter_map(|insn| insn.target)
+        .chain(analysis.functions.iter().map(|function| function.start))
+        .collect();
+    let mut pages = [None; 4];
+    let mut prefix = None;
+    let mut ppage = None;
+    let mut accumulator = None;
+    let mut next = None;
+    for insn in &analysis.instructions {
+        if next != Some(insn.address) || entries.contains(&insn.address) {
+            pages = [None; 4];
+            prefix = None;
+            ppage = None;
+            accumulator = None;
+        }
+        next = (insn.flow == Flow::Linear && insn.mnemonic != ".byte")
+            .then_some(insn.address + u64::from(insn.size));
+        let mnemonic = insn.mnemonic.as_str();
+        let operands = insn.operands.trim();
+        let mut record_base = |register: &str, value| {
+            report.bases.push(SdaBase {
+                register: register.to_owned(),
+                base_address: value,
+                set_at: insn.address,
+            });
+        };
+        let resolved = if analysis.layout.architecture == Architecture::Hcs12 {
+            let absolute = parse_imm(operands);
+            let write = mnemonic.starts_with("st");
+            if write && absolute == Some(0x30) {
+                ppage = accumulator
+                    .filter(|&(load, _)| {
+                        matches!((load, mnemonic), ("ldaa", "staa") | ("ldab", "stab"))
+                    })
+                    .map(|(_, value): (&str, u64)| value << 16);
+                if let Some(base) = ppage {
+                    record_base("ppage", base);
+                }
+            } else if write && matches!(absolute, None | Some(0x2f)) {
+                ppage = None;
+            }
+            accumulator = match mnemonic {
+                "ldaa" | "ldab" if operands.starts_with('#') => {
+                    parse_imm(operands).map(|value| (mnemonic, (value as u64) & 0xff))
+                }
+                _ => None,
+            };
+            if (write || mnemonic.starts_with("ld")) && !operands.starts_with('#') {
+                ppage
+                    .zip(absolute.filter(|offset| (0x8000..0xc000).contains(offset)))
+                    .map(|(base, offset)| ("ppage", base, offset, write))
+            } else {
+                None
+            }
+        } else {
+            let Some((left, right)) = operands.split_once(',').map(|(a, b)| (a.trim(), b.trim()))
+            else {
+                prefix = prefix.and_then(|(name, base, mask, remaining)| {
+                    (remaining > 1).then(|| (name, base, mask, remaining - 1))
+                });
+                continue;
+            };
+            if matches!(mnemonic, "extp" | "exts") {
+                // Register-driven prefixes override DPPs too, even when their base is unknown.
+                let (shift, mask) = if mnemonic == "extp" {
+                    (14, 0x3fff)
+                } else {
+                    (16, 0xffff)
+                };
+                let base = left
+                    .starts_with('#')
+                    .then(|| parse_imm(left))
+                    .flatten()
+                    .map(|value| (value as u64) << shift);
+                if let Some(value) = base {
+                    record_base(mnemonic, value);
+                }
+                prefix = Some((
+                    mnemonic,
+                    base,
+                    mask,
+                    parse_imm(right).unwrap_or(4).clamp(1, 4),
+                ));
+                continue;
+            }
+            let active_prefix = prefix;
+            prefix = prefix.and_then(|(name, base, mask, remaining)| {
+                (remaining > 1).then(|| (name, base, mask, remaining - 1))
+            });
+            const DPP: [&str; 4] = ["dpp0", "dpp1", "dpp2", "dpp3"];
+            if let Some(index) = DPP.iter().position(|&reg| reg == left) {
+                pages[index] = if mnemonic == "mov" && right.starts_with('#') {
+                    parse_imm(right).map(|value| ((value as u64) & 0x3ff) << 14)
+                } else {
+                    None
+                };
+                if let Some(base) = pages[index] {
+                    record_base(DPP[index], base);
+                }
+            }
+            // Word MOV with an absolute data operand. Indirect operands require GPR dataflow.
+            if mnemonic != "mov" || right.starts_with('#') {
+                continue;
+            }
+            let candidate = parse_imm(left)
+                .map(|offset| (offset, true))
+                .or_else(|| parse_imm(right).map(|offset| (offset, false)));
+            candidate.and_then(|(offset, write)| {
+                let offset = offset & 0xffff;
+                if let Some((name, base, mask, _)) = active_prefix {
+                    base.map(|base| (name, base, offset & mask, write))
+                } else {
+                    let index = (offset >> 14) as usize;
+                    pages[index].map(|base| (DPP[index], base, offset & 0x3fff, write))
+                }
+            })
+        };
+        if let Some((name, base, offset, write)) = resolved {
+            let target = base + offset as u64;
+            report.xrefs.push(SdaXref {
+                insn_address: insn.address,
+                base_register: name.to_owned(),
+                offset,
+                target_va: target,
+                normalized_va: normalize_ecu_va(analysis, target),
+                access_kind: if write { "write" } else { "read" }.to_owned(),
+            });
+        }
+    }
+    report
+}
+
+/// Recover small data area register setup and resolve base-relative memory operands.
 pub fn recover_sda_and_xrefs(analysis: &Analysis) -> SdaReport {
     let mut bases: Vec<SdaBase> = Vec::new();
     let mut active_bases: BTreeMap<String, u64> = BTreeMap::new();
     let mut xrefs: Vec<SdaXref> = Vec::new();
     let arch = analysis.layout.architecture;
+    if matches!(arch, Architecture::Hcs12 | Architecture::C166) {
+        return recover_paged_xrefs(analysis);
+    }
 
     let mut pending_hi: BTreeMap<String, (u64, usize)> = BTreeMap::new();
 
@@ -330,7 +482,22 @@ pub fn recover_sda_and_xrefs(analysis: &Analysis) -> SdaReport {
                 }
             }
             Architecture::Rh850 => {
-                if mnem == "movhi" {
+                if mnem == "mov"
+                    && insn.size == 6
+                    && let Some((imm, reg)) = ops.split_once(',')
+                    && matches!(reg.trim(), "r4" | "r5" | "r30")
+                    && let Some(value) = parse_imm(imm)
+                {
+                    let reg = reg.trim();
+                    let full = value as u32 as u64;
+                    pending_hi.remove(reg);
+                    active_bases.insert(reg.to_owned(), full);
+                    bases.push(SdaBase {
+                        register: reg.to_owned(),
+                        base_address: full,
+                        set_at: insn.address,
+                    });
+                } else if mnem == "movhi" {
                     let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
                     if parts.len() == 3
                         && matches!(parts[2], "r4" | "r5" | "r30")
@@ -382,28 +549,14 @@ pub fn recover_sda_and_xrefs(analysis: &Analysis) -> SdaReport {
         }
 
         let resolved = match arch {
-            Architecture::TriCore => parse_bracket_base_off(ops).and_then(|(reg, off)| {
-                let scale = if !ops.contains(']') || (ops.contains("]+") && mnem.ends_with(".w")) {
-                    4
-                } else {
-                    1
-                };
-                // Note: 16-bit ld.w d15,[aN]+off4 scales by 4, while 32-bit BOL uses exact byte offset.
-                let byte_off = if insn.size == 2 && ops.contains("]+") && mnem.ends_with(".w") {
-                    off * scale
-                } else {
-                    off
-                };
-                active_bases
-                    .get(reg)
-                    .map(|&b| (reg.to_owned(), byte_off, b))
-            }),
+            Architecture::TriCore => parse_bracket_base_off(ops)
+                .and_then(|(reg, off)| active_bases.get(reg).map(|&b| (reg.to_owned(), off, b))),
             Architecture::PowerPc32 | Architecture::PowerPc64 | Architecture::PowerPcVle => {
                 parse_paren_disp_reg(ops).and_then(|(reg, disp)| {
                     active_bases.get(reg).map(|&b| (reg.to_owned(), disp, b))
                 })
             }
-            Architecture::Rh850 => parse_bracket_base_off(ops).and_then(|(reg, disp)| {
+            Architecture::Rh850 => rh850_memory_operand(ops).and_then(|(reg, disp)| {
                 let mapped = if reg == "ep" { "r30" } else { reg };
                 active_bases
                     .get(mapped)
@@ -457,233 +610,6 @@ fn read_u32_endian(bytes: &[u8], off: usize, endian: Endian) -> Option<u32> {
     })
 }
 
-fn strictly_monotonic_u16(
-    bytes: &[u8],
-    off: usize,
-    count: usize,
-    endian: Endian,
-) -> Option<Vec<u16>> {
-    let mut vals = Vec::with_capacity(count);
-    for i in 0..count {
-        let v = read_u16_endian(bytes, off + i * 2, endian)?;
-        if let Some(&prev) = vals.last()
-            && (v <= prev || v - prev > 12_000)
-        {
-            return None;
-        }
-        vals.push(v);
-    }
-    // Reject trivial constant +1 sequences starting at 0 like 0,1,2,3 unless at least 6 entries
-    if vals.len() < 6 && vals.windows(2).all(|w| w[1] - w[0] == 1) && vals[0] == 0 {
-        return None;
-    }
-    Some(vals)
-}
-
-/// Blindly scan flash/data sections for Bosch/Denso 1D/2D calibration maps and monotonic axes,
-/// cross-linking SDA xrefs, interpolation helpers, and optional A2L metadata.
-pub fn discover_calibration_maps(
-    analysis: &Analysis,
-    sda: Option<&SdaReport>,
-    a2l: Option<&A2lDatabase>,
-) -> CalibrationReport {
-    let endian = analysis.layout.endian;
-    let mut maps = Vec::new();
-    let mut covered_ranges: Vec<(u64, u64)> = Vec::new();
-
-    let mut xref_by_target: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    if let Some(sda_rep) = sda {
-        for xr in &sda_rep.xrefs {
-            xref_by_target
-                .entry(xr.normalized_va)
-                .or_default()
-                .push(xr.insn_address);
-        }
-    }
-
-    for sec in &analysis.layout.sections {
-        if sec.group.contains("Mirror") {
-            continue;
-        }
-        let sec_bytes = analysis.bytes_at(sec.address, sec.backed_size().min(4 * 1024 * 1024));
-        if sec_bytes.len() < 16 {
-            continue;
-        }
-        let mut off = 0usize;
-        while off + 16 <= sec_bytes.len() {
-            let va = sec.address + off as u64;
-            if covered_ranges.iter().any(|&(s, e)| va >= s && va < e) {
-                off += 2;
-                continue;
-            }
-            // Check 2D map header: [nx: u16, ny: u16, x_axis[nx], y_axis[ny], z_grid[nx*ny]]
-            if let (Some(nx), Some(ny)) = (
-                read_u16_endian(sec_bytes, off, endian),
-                read_u16_endian(sec_bytes, off + 2, endian),
-            ) && (4..=32).contains(&nx)
-                && (4..=32).contains(&ny)
-            {
-                let nx_u = usize::from(nx);
-                let ny_u = usize::from(ny);
-                let total_bytes = 4 + (nx_u + ny_u + nx_u * ny_u) * 2;
-                if off + total_bytes <= sec_bytes.len()
-                    && let Some(xaxis) = strictly_monotonic_u16(sec_bytes, off + 4, nx_u, endian)
-                    && let Some(yaxis) =
-                        strictly_monotonic_u16(sec_bytes, off + 4 + nx_u * 2, ny_u, endian)
-                {
-                    let z_off = off + 4 + (nx_u + ny_u) * 2;
-                    let mut z_vals = BTreeSet::new();
-                    for zi in 0..(nx_u * ny_u) {
-                        if let Some(zv) = read_u16_endian(sec_bytes, z_off + zi * 2, endian) {
-                            z_vals.insert(zv);
-                        }
-                    }
-                    if z_vals.len() >= 2 {
-                        let xrefs = xref_by_target
-                            .iter()
-                            .filter(|&(&t, _)| t >= va && t < va + total_bytes as u64)
-                            .flat_map(|(_, sites)| sites.iter().copied())
-                            .collect::<Vec<_>>();
-                        covered_ranges.push((va, va + total_bytes as u64));
-                        maps.push(DiscoveredMap {
-                            name: format!("CalMap2D_{va:08X}"),
-                            kind: "map_2d".into(),
-                            address: va,
-                            nx: nx_u,
-                            ny: ny_u,
-                            byte_size: total_bytes,
-                            x_axis_preview: xaxis.into_iter().take(8).collect(),
-                            y_axis_preview: yaxis.into_iter().take(8).collect(),
-                            xref_sites: xrefs,
-                            a2l_unit: None,
-                            confidence: 0.95,
-                        });
-                        off += total_bytes;
-                        continue;
-                    }
-                }
-            }
-            // Check 1D curve header: [nx: u16, x_axis[nx], z_vals[nx]]
-            if let Some(nx) = read_u16_endian(sec_bytes, off, endian)
-                && (4..=64).contains(&nx)
-            {
-                let nx_u = usize::from(nx);
-                let total_bytes = 2 + (nx_u * 2) * 2;
-                if off + total_bytes <= sec_bytes.len()
-                    && let Some(xaxis) = strictly_monotonic_u16(sec_bytes, off + 2, nx_u, endian)
-                {
-                    let z_off = off + 2 + nx_u * 2;
-                    let mut z_vals = BTreeSet::new();
-                    for zi in 0..nx_u {
-                        if let Some(zv) = read_u16_endian(sec_bytes, z_off + zi * 2, endian) {
-                            z_vals.insert(zv);
-                        }
-                    }
-                    // Ensure z_vals isn't just continuing monotonic address noise or all identical
-                    if z_vals.len() >= 2 && !z_vals.contains(&0xFFFF) {
-                        let xrefs = xref_by_target
-                            .iter()
-                            .filter(|&(&t, _)| t >= va && t < va + total_bytes as u64)
-                            .flat_map(|(_, sites)| sites.iter().copied())
-                            .collect::<Vec<_>>();
-                        if !xrefs.is_empty() || nx_u >= 6 {
-                            covered_ranges.push((va, va + total_bytes as u64));
-                            maps.push(DiscoveredMap {
-                                name: format!("CalCurve1D_{va:08X}"),
-                                kind: "curve_1d".into(),
-                                address: va,
-                                nx: nx_u,
-                                ny: 1,
-                                byte_size: total_bytes,
-                                x_axis_preview: xaxis.into_iter().take(8).collect(),
-                                y_axis_preview: Vec::new(),
-                                xref_sites: xrefs,
-                                a2l_unit: None,
-                                confidence: 0.85,
-                            });
-                            off += total_bytes;
-                            continue;
-                        }
-                    }
-                }
-            }
-            off += 2;
-        }
-    }
-
-    // Apply A2L names & units when provided
-    let mut a2l_matched = 0usize;
-    if let Some(a2l_db) = a2l {
-        let units_by_cm: BTreeMap<&str, &str> = a2l_db
-            .compu_methods
-            .iter()
-            .map(|c| (c.name.as_str(), c.unit.as_str()))
-            .collect();
-        for ch in &a2l_db.characteristics {
-            let norm = canonical_tricore_va(analysis, ch.address);
-            let unit = units_by_cm
-                .get(ch.compu_method.as_str())
-                .map(|s| (*s).to_owned());
-            if let Some(existing) = maps
-                .iter_mut()
-                .find(|m| canonical_tricore_va(analysis, m.address) == norm)
-            {
-                existing.name = ch.name.clone();
-                existing.a2l_unit = unit;
-                existing.confidence = 1.0;
-                a2l_matched += 1;
-            } else {
-                let xrefs = xref_by_target.get(&norm).cloned().unwrap_or_default();
-                maps.push(DiscoveredMap {
-                    name: ch.name.clone(),
-                    kind: ch.kind.to_ascii_lowercase(),
-                    address: norm,
-                    nx: 1,
-                    ny: 1,
-                    byte_size: 4,
-                    x_axis_preview: Vec::new(),
-                    y_axis_preview: Vec::new(),
-                    xref_sites: xrefs,
-                    a2l_unit: unit,
-                    confidence: 1.0,
-                });
-                a2l_matched += 1;
-            }
-        }
-    }
-
-    // Detect interpolation helper functions (compare/loop + multiply/madd + shift)
-    let mut interp_helpers = Vec::new();
-    for f in &analysis.functions {
-        let range = analysis.instruction_range(f.start, f.end);
-        let insns = &analysis.instructions[range];
-        let has_mul = insns.iter().any(|i| {
-            matches!(
-                i.mnemonic.as_str(),
-                "mul" | "madd" | "mullw" | "mulh" | "se_mullw"
-            )
-        });
-        let has_shift = insns.iter().any(|i| {
-            matches!(
-                i.mnemonic.as_str(),
-                "sh" | "sha" | "shr" | "sar" | "srwi" | "se_srwi" | "se_srawi"
-            )
-        });
-        let has_branch = insns
-            .iter()
-            .any(|i| matches!(i.flow, zeus_arch::decode::Flow::Conditional));
-        if has_mul && has_shift && has_branch {
-            interp_helpers.push(f.start);
-        }
-    }
-
-    CalibrationReport {
-        maps,
-        interp_helpers,
-        a2l_matched,
-    }
-}
-
 fn is_valid_code_ptr(analysis: &Analysis, raw_ptr: u64) -> Option<u64> {
     if raw_ptr == 0 || raw_ptr == 0xFFFF_FFFF {
         return None;
@@ -693,12 +619,11 @@ fn is_valid_code_ptr(analysis: &Analysis, raw_ptr: u64) -> Option<u64> {
     if !sec.executable {
         return None;
     }
-    let min_align = match analysis.layout.architecture {
-        Architecture::TriCore
-        | Architecture::PowerPcVle
-        | Architecture::Rh850
-        | Architecture::Thumb => 2,
-        _ => 4,
+    let (min_align, max_encoding) = match analysis.layout.architecture {
+        Architecture::TriCore | Architecture::PowerPcVle | Architecture::Thumb => (2, 4),
+        Architecture::Hcs12 | Architecture::Rx => (1, 8),
+        Architecture::C166 | Architecture::Rh850 => (2, 6),
+        _ => (4, 4),
     };
     if !cand.is_multiple_of(min_align) {
         return None;
@@ -707,8 +632,8 @@ fn is_valid_code_ptr(analysis: &Analysis, raw_ptr: u64) -> Option<u64> {
     if analysis.function(canon).is_some() || analysis.function(cand).is_some() {
         return Some(canon);
     }
-    let bytes = analysis.bytes_at(cand, 4);
-    if bytes.len() < 2 || bytes.iter().all(|&b| b == 0x00 || b == 0xFF) {
+    let bytes = analysis.bytes_at(cand, max_encoding);
+    if bytes.len() < min_align as usize || bytes.iter().all(|&b| b == 0x00 || b == 0xFF) {
         return None;
     }
     let mut dec = Decoder::new(analysis.layout.architecture, analysis.layout.endian).ok()?;
@@ -739,7 +664,7 @@ fn uds_sid_label(sid: u8) -> Option<&'static str> {
 
 /// Recover AUTOSAR Classic `Dcm` (SID/DID/RID dispatch tables), `CanIf` Rx/Tx CAN-ID routing tables,
 /// and UDS `0x27` SecurityAccess handler candidates directly from stripped ECU firmware.
-pub fn recover_autosar_tables(analysis: &Analysis, _sda: Option<&SdaReport>) -> AutosarReport {
+pub fn recover_autosar_tables(analysis: &Analysis, sda: Option<&SdaReport>) -> AutosarReport {
     let endian = analysis.layout.endian;
     let mut report = AutosarReport::default();
     let mut claimed_tables: Vec<(u64, u64)> = Vec::new();
@@ -990,6 +915,7 @@ pub fn recover_autosar_tables(analysis: &Analysis, _sda: Option<&SdaReport>) -> 
         }
     }
     report.security_27_candidates = sec27.into_iter().collect();
+    bsw::scan_bsw(analysis, sda, &mut report, &claimed_tables);
     report
 }
 
@@ -1171,8 +1097,16 @@ pub fn scan_ecu_security_markers(
 }
 
 pub fn run_ecu_triage(analysis: &Analysis, a2l: Option<&A2lDatabase>) -> EcuTriageReport {
+    run_ecu_triage_with_helpers(analysis, a2l, &[])
+}
+
+pub fn run_ecu_triage_with_helpers(
+    analysis: &Analysis,
+    a2l: Option<&A2lDatabase>,
+    helpers: &[u64],
+) -> EcuTriageReport {
     let sda = recover_sda_and_xrefs(analysis);
-    let calibration = discover_calibration_maps(analysis, Some(&sda), a2l);
+    let calibration = discover_calibration_maps_with_helpers(analysis, Some(&sda), a2l, helpers);
     let autosar = recover_autosar_tables(analysis, Some(&sda));
     let security = scan_ecu_security_markers(analysis, Some(&sda));
     EcuTriageReport {
@@ -1323,7 +1257,25 @@ pub fn correlate_bus_to_firmware(
         can_correlations,
         uds_correlations,
         security_27_handler_va: triage.autosar.security_27_candidates.first().copied(),
+        dtc_correlations: bsw::correlate_dtcs(&triage.autosar, capture),
+        calibration_correlations: Vec::new(),
     }
+}
+
+/// Correlate passive calibration and diagnostic observations with the current firmware view.
+pub fn correlate_calibration_capture(
+    analysis: &Analysis,
+    triage: &EcuTriageReport,
+    capture: &BusCapture,
+    a2l: Option<&A2lDatabase>,
+    bus_db: Option<&BusDatabase>,
+    diag_db: Option<&DiagDatabase>,
+    frame_re: Option<&FrameReReport>,
+) -> BusFirmwareCorrelationReport {
+    let mut report = correlate_bus_to_firmware(triage, capture, bus_db, diag_db, frame_re);
+    report.calibration_correlations =
+        calibration_correlation::correlate(analysis, triage, capture, a2l);
+    report
 }
 
 #[cfg(test)]
@@ -1340,9 +1292,8 @@ mod tests {
         // 0x8000_0000: movh.a a0, #0x8000 (opcode 0x91, c=0 (a0), a=0, imm16=0x8000)
         // Little-endian 32-bit: opc=0x91 | a=0 | f_imm16=(12..27)=0x8000 | c=0 -> 0x0800_0091
         rom[0..4].copy_from_slice(&0x0800_0091u32.to_le_bytes());
-        // 0x8000_0004: lea a0, [a0]0x400 (opcode 0xC5, a=0, b=0, off=0x0400 -> mid=0, hi=0x0, lo=1)
-        // bol_mid(16..21)=0, bol_hi(28..31)=0, bol_lo(22..27)=1 -> 0x0040_00C5
-        rom[4..8].copy_from_slice(&0x0040_00C5u32.to_le_bytes());
+        // 0x8000_0004: lea a0, [a0]0x400 (base + long offset)
+        rom[4..8].copy_from_slice(&0x0040_00D9u32.to_le_bytes());
         // 0x8000_0008: ld.w d2, [a0]0x000 (opcode 0x19, a=2, b=0) -> 0x0000_0219
         rom[8..12].copy_from_slice(&0x0000_0219u32.to_le_bytes());
         // 0x8000_000C: ret

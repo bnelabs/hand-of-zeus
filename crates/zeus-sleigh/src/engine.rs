@@ -1594,7 +1594,7 @@ impl SleighEngine {
                     .into_iter()
                     .next()
                     .ok_or("int2float requires 1 argument")?;
-                let out = alloc_temp(ctx, self.spec.pointer_bytes);
+                let out = alloc_temp(ctx, size_hint.unwrap_or(self.spec.pointer_bytes));
                 ctx.ops.push(SleighPcodeOp::IntToFloat {
                     output: out.clone(),
                     input: v,

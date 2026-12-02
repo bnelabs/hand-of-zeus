@@ -6734,6 +6734,7 @@ dependencies = [
  "zeus-dotnet",
  "zeus-firmware",
  "zeus-formats",
+ "zeus-ir",
  "zeus-types",
 ]
 

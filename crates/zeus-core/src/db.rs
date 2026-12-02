@@ -27,6 +27,7 @@ const PATCHES: TableDefinition<u64, &str> = TableDefinition::new("patches");
 const TYPES: TableDefinition<&str, &str> = TableDefinition::new("types");
 const KV: TableDefinition<&str, &str> = TableDefinition::new("kv");
 const ZSLA_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("zsla_cache");
+const ECU_FLASH: TableDefinition<u32, &[u8]> = TableDefinition::new("ecu_flash_v1");
 const CODE_BODIES: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("code_bodies");
 
 mod dsc_index;
@@ -460,6 +461,28 @@ impl ZeusDb {
             .get(key)
             .map_err(|error| format!("Could not read kv entry. {error}"))?
             .map(|v| v.value().to_owned()))
+    }
+
+    pub fn write_ecu_flash(&self, image_id: u32, bytes: &[u8]) -> Result<(), String> {
+        let write = self.db.begin_write().map_err(|e| e.to_string())?;
+        write
+            .open_table(ECU_FLASH)
+            .map_err(|e| e.to_string())?
+            .insert(image_id, bytes)
+            .map_err(|e| e.to_string())?;
+        write.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn read_ecu_flash(&self, image_id: u32) -> Result<crate::ByteSource, String> {
+        let read = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = read.open_table(ECU_FLASH).map_err(|e| e.to_string())?;
+        let bytes = table
+            .get(image_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Missing ECU flash bytes for image {image_id}."))?;
+        Ok(crate::ByteSource::from(std::sync::Arc::<[u8]>::from(
+            bytes.value(),
+        )))
     }
 
     pub fn set_zsla_blob(&self, key: &str, blob: Option<&[u8]>) -> Result<(), String> {

@@ -1,0 +1,386 @@
+# Renesas RXv2/RXv3 common variable-length, little-endian encodings.
+define endian=little;
+define alignment=1;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+define register offset=0 size=4 [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    psw fpsw pc
+];
+define register offset=0x60 size=8 [ acc ];
+define bitrange C=psw[0,1] Z=psw[1,1] S=psw[2,1] O=psw[3,1];
+define pcodeop [ rx_fadd rx_fsub rx_fmul rx_fdiv rx_itof rx_ftoi ];
+
+define token prefix(8)
+    op = (0,7)
+    branch_class = (3,7)
+    short_disp = (0,2)
+    mov_class = (6,7)
+    mov_width = (4,5)
+    mov_dst = (2,3)
+    mov_src = (0,1)
+    mv_direction = (3,3)
+    mv_disp_top = (0,2)
+;
+define token second(8)
+    ext = (0,7)
+    ext_code = (2,7)
+    ext_mode = (0,1)
+    ext_li = (2,3)
+    mv_disp_mid = (7,7)
+    mv_hi = (4,6)
+    mv_disp_lo = (3,3)
+    mv_lo = (0,2)
+    ext_hi = (4,7)
+    ext_top = (4,7)
+    range_first = (4,7)
+    range_last = (0,3)
+    ext_lo = (0,3)
+    reg_in_second = (0,3)
+    imm4 = (4,7) hex
+;
+define token operand(8)
+    src = (4,7)
+    dst = (0,3)
+    upper_dest = (4,7)
+    dst_next = (0,3)
+    upper_next = (4,7)
+    upper_last = (4,7)
+    operand_imm_code = (4,7)
+;
+define token byte_data(8)
+    u8 = (0,7) hex
+    s8 = (0,7) signed hex
+;
+define token half_data(16)
+    u16 = (0,15) hex
+    s16 = (0,15) signed hex
+;
+define token three_data(24)
+    s24 = (0,23) signed hex
+;
+define token word_data(32)
+    u32 = (0,31) hex
+;
+
+attach variables [ ext_hi ext_lo reg_in_second src dst upper_dest ] [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+];
+attach variables [ mv_hi mv_lo ] [ r0 r1 r2 r3 r4 r5 r6 r7 ];
+attach variables [ upper_next dst_next ] [ r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 _ ];
+attach values [ short_disp ] [ 8 9 10 3 4 5 6 7 ];
+
+macro rx_nz(result) {
+    local value:4 = result;
+    S = (value s< 0);
+    Z = (value == 0);
+}
+macro rx_floating_result(dest, result, integer_output) {
+    local pair:8 = result;
+    fpsw = (pair >> 32):4;
+    # The destination and integer status remain intact when the FPU takes an exception.
+    if ((fpsw & 0x80) != 0 || (((fpsw >> 2) & (fpsw >> 10) & 0x1f) != 0)) goto <done>;
+    dest = pair:4;
+    S = dest[31,1];
+    Z = ((dest & (0x7fffffff | (integer_output << 31))) == 0);
+    <done>
+}
+macro rx_add(dest, lhs, rhs) {
+    local a:4 = lhs;
+    local b:4 = rhs;
+    local result:4 = a + b;
+    C = carry(a, b);
+    O = scarry(a, b);
+    rx_nz(result);
+    dest = result;
+}
+macro rx_compare(lhs, rhs) {
+    local a:4 = lhs;
+    local b:4 = rhs;
+    local result:4 = a - b;
+    C = (a >= b);
+    O = sborrow(a, b);
+    rx_nz(result);
+}
+macro rx_push(value) {
+    local spill:4 = value;
+    r0 = r0 - 4;
+    *:4 r0 = spill;
+}
+macro rx_pop(dst) {
+    local restored:4 = *:4 r0;
+    r0 = r0 + 4;
+    dst = restored;
+}
+macro rx_fused_result(low, high, value) {
+    local pair:8 = value;
+    low = pair:4;
+    high = (pair >> 32):4;
+}
+macro rx_push_if(first, last, index, value) {
+    if (first > index || last < index) goto <skip>;
+    rx_push(value);
+    <skip>
+}
+macro rx_pop_if(first, last, index, reg) {
+    if (first > index || last < index) goto <skip>;
+    rx_pop(reg);
+    <skip>
+}
+
+rx_rel8: target is s8 [ target = inst_start + s8; ] { export target; }
+rx_rel16: target is s16 [ target = inst_start + s16; ] { export target; }
+rx_rel24: target is s24 [ target = inst_start + s24; ] { export target; }
+rx_rel3: target is short_disp [ target = inst_start + short_disp; ] { export target; }
+
+:nop is op=3 { }
+:mov.l "#"imm4, ext_lo is op=0x66 ; imm4 & ext_lo { ext_lo = imm4; }
+:mov.l "#"u8, ext_lo is op=0x75 ; ext_top=4 & ext_lo ; u8 { ext_lo = u8; }
+
+
+# MOV.L immediate extension length follows the LI field.
+:mov.l "#"s8, ext_hi is op=0xfb ; ext_mode=2 & ext_li=1 & ext_hi ; s8 { ext_hi = s8; }
+:mov.l "#"s16, ext_hi is op=0xfb ; ext_mode=2 & ext_li=2 & ext_hi ; s16 { ext_hi = s16; }
+:mov.l "#"s24, ext_hi is op=0xfb ; ext_mode=2 & ext_li=3 & ext_hi ; s24 { ext_hi = s24; }
+:mov.l "#"u32, ext_hi is op=0xfb ; ext_mode=2 & ext_li=0 & ext_hi ; u32 { ext_hi = u32; }
+
+# Register and indirect MOV forms with scaled displacement.
+:mov.b ext_hi, ext_lo is mov_class=3 & mov_width=0 & mov_src=3 & mov_dst=3 ; ext_hi & ext_lo { ext_lo = sext(ext_hi:1); }
+:mov.b """["ext_hi"]", ext_lo is mov_class=3 & mov_width=0 & mov_dst=3 & mov_src=0 ; ext_hi & ext_lo { ext_lo = sext(*:1 (ext_hi)); }
+:mov.b ext_lo, """["ext_hi"]" is mov_class=3 & mov_width=0 & mov_dst=0 & mov_src=3 ; ext_hi & ext_lo { *:1 (ext_hi) = ext_lo:1; }
+:mov.b u8"["ext_hi"]", ext_lo is mov_class=3 & mov_width=0 & mov_dst=3 & mov_src=1 ; ext_hi & ext_lo ; u8 { ext_lo = sext(*:1 (ext_hi + (u8 * 1))); }
+:mov.b ext_lo, u8"["ext_hi"]" is mov_class=3 & mov_width=0 & mov_dst=1 & mov_src=3 ; ext_hi & ext_lo ; u8 { *:1 (ext_hi + (u8 * 1)) = ext_lo:1; }
+:mov.b u16"["ext_hi"]", ext_lo is mov_class=3 & mov_width=0 & mov_dst=3 & mov_src=2 ; ext_hi & ext_lo ; u16 { ext_lo = sext(*:1 (ext_hi + (u16 * 1))); }
+:mov.b ext_lo, u16"["ext_hi"]" is mov_class=3 & mov_width=0 & mov_dst=2 & mov_src=3 ; ext_hi & ext_lo ; u16 { *:1 (ext_hi + (u16 * 1)) = ext_lo:1; }
+:mov.w ext_hi, ext_lo is mov_class=3 & mov_width=1 & mov_src=3 & mov_dst=3 ; ext_hi & ext_lo { ext_lo = sext(ext_hi:2); }
+:mov.w """["ext_hi"]", ext_lo is mov_class=3 & mov_width=1 & mov_dst=3 & mov_src=0 ; ext_hi & ext_lo { ext_lo = sext(*:2 (ext_hi)); }
+:mov.w ext_lo, """["ext_hi"]" is mov_class=3 & mov_width=1 & mov_dst=0 & mov_src=3 ; ext_hi & ext_lo { *:2 (ext_hi) = ext_lo:2; }
+:mov.w u8"["ext_hi"]", ext_lo is mov_class=3 & mov_width=1 & mov_dst=3 & mov_src=1 ; ext_hi & ext_lo ; u8 { ext_lo = sext(*:2 (ext_hi + (u8 * 2))); }
+:mov.w ext_lo, u8"["ext_hi"]" is mov_class=3 & mov_width=1 & mov_dst=1 & mov_src=3 ; ext_hi & ext_lo ; u8 { *:2 (ext_hi + (u8 * 2)) = ext_lo:2; }
+:mov.w u16"["ext_hi"]", ext_lo is mov_class=3 & mov_width=1 & mov_dst=3 & mov_src=2 ; ext_hi & ext_lo ; u16 { ext_lo = sext(*:2 (ext_hi + (u16 * 2))); }
+:mov.w ext_lo, u16"["ext_hi"]" is mov_class=3 & mov_width=1 & mov_dst=2 & mov_src=3 ; ext_hi & ext_lo ; u16 { *:2 (ext_hi + (u16 * 2)) = ext_lo:2; }
+:mov.l ext_hi, ext_lo is mov_class=3 & mov_width=2 & mov_src=3 & mov_dst=3 ; ext_hi & ext_lo { ext_lo = ext_hi; }
+:mov.l """["ext_hi"]", ext_lo is mov_class=3 & mov_width=2 & mov_dst=3 & mov_src=0 ; ext_hi & ext_lo { ext_lo = *:4 (ext_hi); }
+:mov.l ext_lo, """["ext_hi"]" is mov_class=3 & mov_width=2 & mov_dst=0 & mov_src=3 ; ext_hi & ext_lo { *:4 (ext_hi) = ext_lo:4; }
+:mov.l u8"["ext_hi"]", ext_lo is mov_class=3 & mov_width=2 & mov_dst=3 & mov_src=1 ; ext_hi & ext_lo ; u8 { ext_lo = *:4 (ext_hi + (u8 * 4)); }
+:mov.l ext_lo, u8"["ext_hi"]" is mov_class=3 & mov_width=2 & mov_dst=1 & mov_src=3 ; ext_hi & ext_lo ; u8 { *:4 (ext_hi + (u8 * 4)) = ext_lo:4; }
+:mov.l u16"["ext_hi"]", ext_lo is mov_class=3 & mov_width=2 & mov_dst=3 & mov_src=2 ; ext_hi & ext_lo ; u16 { ext_lo = *:4 (ext_hi + (u16 * 4)); }
+:mov.l ext_lo, u16"["ext_hi"]" is mov_class=3 & mov_width=2 & mov_dst=2 & mov_src=3 ; ext_hi & ext_lo ; u16 { *:4 (ext_hi + (u16 * 4)) = ext_lo:4; }
+
+# Compact register/memory transfers use low registers and a five-bit displacement.
+:mov.b disp"["mv_hi"]", mv_lo is mov_class=2 & mov_width=0 & mv_direction=1 & mv_disp_top ; mv_disp_mid & mv_hi & mv_disp_lo & mv_lo [
+    disp = ((mv_disp_top << 2) | (mv_disp_mid << 1) | mv_disp_lo) * 1;
+] {
+    mv_lo = sext(*:1 (mv_hi + disp));
+}
+:mov.b mv_lo, disp"["mv_hi"]" is mov_class=2 & mov_width=0 & mv_direction=0 & mv_disp_top ; mv_disp_mid & mv_hi & mv_disp_lo & mv_lo [
+    disp = ((mv_disp_top << 2) | (mv_disp_mid << 1) | mv_disp_lo) * 1;
+] {
+    *:1 (mv_hi + disp) = mv_lo:1;
+}
+:mov.w disp"["mv_hi"]", mv_lo is mov_class=2 & mov_width=1 & mv_direction=1 & mv_disp_top ; mv_disp_mid & mv_hi & mv_disp_lo & mv_lo [
+    disp = ((mv_disp_top << 2) | (mv_disp_mid << 1) | mv_disp_lo) * 2;
+] {
+    mv_lo = sext(*:2 (mv_hi + disp));
+}
+:mov.w mv_lo, disp"["mv_hi"]" is mov_class=2 & mov_width=1 & mv_direction=0 & mv_disp_top ; mv_disp_mid & mv_hi & mv_disp_lo & mv_lo [
+    disp = ((mv_disp_top << 2) | (mv_disp_mid << 1) | mv_disp_lo) * 2;
+] {
+    *:2 (mv_hi + disp) = mv_lo:2;
+}
+:mov.l disp"["mv_hi"]", mv_lo is mov_class=2 & mov_width=2 & mv_direction=1 & mv_disp_top ; mv_disp_mid & mv_hi & mv_disp_lo & mv_lo [
+    disp = ((mv_disp_top << 2) | (mv_disp_mid << 1) | mv_disp_lo) * 4;
+] {
+    mv_lo = *:4 (mv_hi + disp);
+}
+:mov.l mv_lo, disp"["mv_hi"]" is mov_class=2 & mov_width=2 & mv_direction=0 & mv_disp_top ; mv_disp_mid & mv_hi & mv_disp_lo & mv_lo [
+    disp = ((mv_disp_top << 2) | (mv_disp_mid << 1) | mv_disp_lo) * 4;
+] {
+    *:4 (mv_hi + disp) = mv_lo:4;
+}
+
+# Arithmetic and logical instructions.
+:add "#"imm4, ext_lo is op=0x62 ; imm4 & ext_lo { rx_add(ext_lo, ext_lo, imm4); }
+:sub "#"imm4, ext_lo is op=0x60 ; imm4 & ext_lo { rx_compare(ext_lo, imm4); ext_lo = ext_lo - imm4; }
+:cmp "#"imm4, ext_lo is op=0x61 ; imm4 & ext_lo { rx_compare(ext_lo, imm4); }
+:mul "#"imm4, ext_lo is op=0x63 ; imm4 & ext_lo { ext_lo = ext_lo * imm4; }
+:and "#"imm4, ext_lo is op=0x64 ; imm4 & ext_lo { ext_lo = ext_lo & imm4; rx_nz(ext_lo); }
+:or "#"imm4, ext_lo is op=0x65 ; imm4 & ext_lo { ext_lo = ext_lo | imm4; rx_nz(ext_lo); }
+:add ext_hi, ext_lo is op=0x4b ; ext_hi & ext_lo { rx_add(ext_lo, ext_lo, ext_hi); }
+:sub ext_hi, ext_lo is op=0x43 ; ext_hi & ext_lo { rx_compare(ext_lo, ext_hi); ext_lo = ext_lo - ext_hi; }
+:cmp ext_hi, ext_lo is op=0x47 ; ext_hi & ext_lo { rx_compare(ext_lo, ext_hi); }
+:mul ext_hi, ext_lo is op=0x4f ; ext_hi & ext_lo { ext_lo = ext_lo * ext_hi; }
+:and ext_hi, ext_lo is op=0x53 ; ext_hi & ext_lo { ext_lo = ext_lo & ext_hi; rx_nz(ext_lo); }
+:or ext_hi, ext_lo is op=0x57 ; ext_hi & ext_lo { ext_lo = ext_lo | ext_hi; rx_nz(ext_lo); }
+:sub dst, src, ext_lo is op=0xff ; ext_top=0 & ext_lo ; src & dst { rx_compare(src, dst); ext_lo = src - dst; }
+:add dst, src, ext_lo is op=0xff ; ext_top=2 & ext_lo ; src & dst { rx_add(ext_lo, src, dst); }
+:mul dst, src, ext_lo is op=0xff ; ext_top=3 & ext_lo ; src & dst { ext_lo = src * dst; }
+:and dst, src, ext_lo is op=0xff ; ext_top=4 & ext_lo ; src & dst { ext_lo = src & dst; rx_nz(ext_lo); }
+:or dst, src, ext_lo is op=0xff ; ext_top=5 & ext_lo ; src & dst { ext_lo = src | dst; rx_nz(ext_lo); }
+
+# Products and quotients from the two-register longword forms.
+:emul src, dst is op=0xfc ; ext=0x1b ; src & dst & dst!=15 & dst_next {
+    local product:8 = sext(src) * sext(dst);
+    rx_fused_result(dst, dst_next, product);
+}
+:emulu src, dst is op=0xfc ; ext=0x1f ; src & dst & dst!=15 & dst_next {
+    local product:8 = zext(src) * zext(dst);
+    rx_fused_result(dst, dst_next, product);
+}
+:div src, dst is op=0xfc ; ext=0x23 ; src & dst {
+    O = (src == 0) || ((dst == 0x80000000) && (src == 0xffffffff));
+    if (O != 0) goto <done>;
+    dst = dst s/ src;
+    <done>
+}
+:divu src, dst is op=0xfc ; ext=0x27 ; src & dst {
+    O = (src == 0);
+    if (O != 0) goto <done>;
+    dst = dst / src;
+    <done>
+}
+
+# Program flow and the R0 system stack.
+:bra.s rx_rel3 is branch_class=1 & rx_rel3 { goto rx_rel3; }
+:bra.b rx_rel8 is op=0x2e ; rx_rel8 { goto rx_rel8; }
+:bra.w rx_rel16 is op=0x38 ; rx_rel16 { goto rx_rel16; }
+:bra.a rx_rel24 is op=0x4 ; rx_rel24 { goto rx_rel24; }
+:beq.b rx_rel8 is op=0x20 ; rx_rel8 { if (Z != 0) goto rx_rel8; }
+:beq.s rx_rel3 is branch_class=2 & rx_rel3 { if (Z != 0) goto rx_rel3; }
+:beq.w rx_rel16 is op=0x3a ; rx_rel16 { if (Z != 0) goto rx_rel16; }
+:bne.b rx_rel8 is op=0x21 ; rx_rel8 { if (Z == 0) goto rx_rel8; }
+:bne.s rx_rel3 is branch_class=3 & rx_rel3 { if (Z == 0) goto rx_rel3; }
+:bne.w rx_rel16 is op=0x3b ; rx_rel16 { if (Z == 0) goto rx_rel16; }
+:bgeu.b rx_rel8 is op=0x22 ; rx_rel8 { if (C != 0) goto rx_rel8; }
+:bltu.b rx_rel8 is op=0x23 ; rx_rel8 { if (C == 0) goto rx_rel8; }
+:bgtu.b rx_rel8 is op=0x24 ; rx_rel8 { if ((C != 0) && (Z == 0)) goto rx_rel8; }
+:bleu.b rx_rel8 is op=0x25 ; rx_rel8 { if ((C == 0) || (Z != 0)) goto rx_rel8; }
+:bpz.b rx_rel8 is op=0x26 ; rx_rel8 { if (S == 0) goto rx_rel8; }
+:bn.b rx_rel8 is op=0x27 ; rx_rel8 { if (S != 0) goto rx_rel8; }
+:bge.b rx_rel8 is op=0x28 ; rx_rel8 { if (S == O) goto rx_rel8; }
+:blt.b rx_rel8 is op=0x29 ; rx_rel8 { if (S != O) goto rx_rel8; }
+:bgt.b rx_rel8 is op=0x2a ; rx_rel8 { if ((S == O) && (Z == 0)) goto rx_rel8; }
+:ble.b rx_rel8 is op=0x2b ; rx_rel8 { if ((S != O) || (Z != 0)) goto rx_rel8; }
+:bo.b rx_rel8 is op=0x2c ; rx_rel8 { if (O != 0) goto rx_rel8; }
+:bno.b rx_rel8 is op=0x2d ; rx_rel8 { if (O == 0) goto rx_rel8; }
+
+:bra.l ext_lo is op=0x7f ; ext_top=4 & ext_lo {
+    local dest:4 = inst_start + ext_lo;
+    goto [dest];
+}
+:jmp ext_lo is op=0x7f ; ext_top=0 & ext_lo { goto [ext_lo]; }
+:jsr ext_lo is op=0x7f ; ext_top=1 & ext_lo {
+    local dest:4 = ext_lo;
+    rx_push(inst_next);
+    call [dest];
+}
+:bsr.w rx_rel16 is op=0x39 ; rx_rel16 { rx_push(inst_next); call rx_rel16; }
+:bsr.a rx_rel24 is op=0x05 ; rx_rel24 { rx_push(inst_next); call rx_rel24; }
+:bsr.l ext_lo is op=0x7f ; ext_top=5 & ext_lo {
+    local dest:4 = inst_start + ext_lo;
+    rx_push(inst_next);
+    call [dest];
+}
+:rts is op=0x02 { rx_pop(pc); return [pc]; }
+:push.l ext_lo is op=0x7e ; ext_top=0xA & ext_lo { rx_push(ext_lo); }
+:pop ext_lo is op=0x7e ; ext_top=0xB & ext_lo { rx_pop(ext_lo); }
+
+macro rx_push_range(first, last) {
+    rx_push_if(first, last, 15, r15);
+    rx_push_if(first, last, 14, r14);
+    rx_push_if(first, last, 13, r13);
+    rx_push_if(first, last, 12, r12);
+    rx_push_if(first, last, 11, r11);
+    rx_push_if(first, last, 10, r10);
+    rx_push_if(first, last, 9, r9);
+    rx_push_if(first, last, 8, r8);
+    rx_push_if(first, last, 7, r7);
+    rx_push_if(first, last, 6, r6);
+    rx_push_if(first, last, 5, r5);
+    rx_push_if(first, last, 4, r4);
+    rx_push_if(first, last, 3, r3);
+    rx_push_if(first, last, 2, r2);
+    rx_push_if(first, last, 1, r1);
+}
+
+macro rx_pop_range(first, last) {
+    rx_pop_if(first, last, 1, r1);
+    rx_pop_if(first, last, 2, r2);
+    rx_pop_if(first, last, 3, r3);
+    rx_pop_if(first, last, 4, r4);
+    rx_pop_if(first, last, 5, r5);
+    rx_pop_if(first, last, 6, r6);
+    rx_pop_if(first, last, 7, r7);
+    rx_pop_if(first, last, 8, r8);
+    rx_pop_if(first, last, 9, r9);
+    rx_pop_if(first, last, 10, r10);
+    rx_pop_if(first, last, 11, r11);
+    rx_pop_if(first, last, 12, r12);
+    rx_pop_if(first, last, 13, r13);
+    rx_pop_if(first, last, 14, r14);
+    rx_pop_if(first, last, 15, r15);
+}
+
+:pushm ext_hi"-"ext_lo is op=0x6e ; ext_hi & ext_lo & range_first!=0 & range_first & range_last {
+    rx_push_range(range_first, range_last);
+}
+:popm ext_hi"-"ext_lo is op=0x6f ; ext_hi & ext_lo & range_first!=0 & range_first & range_last {
+    rx_pop_range(range_first, range_last);
+}
+
+:rtsd "#"size is op=0x67 ; u8 [ size = u8 * 4; ] {
+    r0 = r0 + size;
+    rx_pop(pc);
+    return [pc];
+}
+:rtsd "#"size, ext_hi"-"ext_lo is op=0x3f ; ext_hi & ext_lo & range_first!=0 & range_first & range_last ; u8 [
+    size = u8 * 4;
+] {
+    r0 = r0 + size - ((range_last - range_first + 1) * 4);
+    rx_pop_range(range_first, range_last);
+    rx_pop(pc);
+    return [pc];
+}
+
+
+# Single-precision floating-point and integer conversions.
+:fsub src, dst is op=0xfc ; ext=0x83 ; src & dst {
+    rx_floating_result(dst, rx_fsub(fpsw, dst, src), 0);
+}
+:fsub "#"u32, dst is op=0xfd ; ext=0x72 ; operand_imm_code=0 & dst ; u32 {
+    rx_floating_result(dst, rx_fsub(fpsw, dst, u32), 0);
+}
+:fadd src, dst is op=0xfc ; ext=0x8b ; src & dst {
+    rx_floating_result(dst, rx_fadd(fpsw, dst, src), 0);
+}
+:fadd "#"u32, dst is op=0xfd ; ext=0x72 ; operand_imm_code=2 & dst ; u32 {
+    rx_floating_result(dst, rx_fadd(fpsw, dst, u32), 0);
+}
+:fmul src, dst is op=0xfc ; ext=0x8f ; src & dst {
+    rx_floating_result(dst, rx_fmul(fpsw, dst, src), 0);
+}
+:fmul "#"u32, dst is op=0xfd ; ext=0x72 ; operand_imm_code=3 & dst ; u32 {
+    rx_floating_result(dst, rx_fmul(fpsw, dst, u32), 0);
+}
+:fdiv src, dst is op=0xfc ; ext=0x93 ; src & dst {
+    rx_floating_result(dst, rx_fdiv(fpsw, dst, src), 0);
+}
+:fdiv "#"u32, dst is op=0xfd ; ext=0x72 ; operand_imm_code=4 & dst ; u32 {
+    rx_floating_result(dst, rx_fdiv(fpsw, dst, u32), 0);
+}
+:fsub dst, src, ext_lo is op=0xff ; ext_top=0x8 & ext_lo ; src & dst {
+    rx_floating_result(ext_lo, rx_fsub(fpsw, src, dst), 0);
+}
+:fadd dst, src, ext_lo is op=0xff ; ext_top=0xa & ext_lo ; src & dst {
+    rx_floating_result(ext_lo, rx_fadd(fpsw, src, dst), 0);
+}
+:fmul dst, src, ext_lo is op=0xff ; ext_top=0xb & ext_lo ; src & dst {
+    rx_floating_result(ext_lo, rx_fmul(fpsw, src, dst), 0);
+}
+
+:itof src, dst is op=0xfc ; ext=0x47 ; src & dst {
+    rx_floating_result(dst, rx_itof(fpsw, src, 0), 0);
+}
+:ftoi src, dst is op=0xfc ; ext=0x97 ; src & dst {
+    rx_floating_result(dst, rx_ftoi(fpsw, src, 0), 1);
+}

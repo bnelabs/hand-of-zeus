@@ -2784,8 +2784,12 @@ pub(crate) fn run_emulate_workspace(
     address: u64,
     args: EmulateArgs,
 ) -> ToolResult {
+    let is_ecu = ws.ecu_ipc_graph().is_some();
+    if is_ecu && (args.load_dependencies || !args.modules.is_empty()) {
+        return Err("ECU emulation uses the selected core from the assembled project.".into());
+    }
     // Preserve Win64 multi-module SEH/loader behavior whenever Win64 loader flags are requested.
-    if args.load_dependencies || !args.modules.is_empty() || ws.images().count() <= 1 {
+    if !is_ecu && (args.load_dependencies || !args.modules.is_empty() || ws.images().count() <= 1) {
         return run_emulate(document, address, args);
     }
     let mut regs = BTreeMap::new();
@@ -2799,22 +2803,35 @@ pub(crate) fn run_emulate_workspace(
         mem.push((addr, bytes));
     }
     let max_steps = args.max_steps.unwrap_or(50_000).clamp(1, 2_000_000);
-    let primary = &ws.primary().analysis;
-    let extra: Vec<&zeus_analysis::analysis::Analysis> = ws
-        .images()
-        .filter(|img| img.meta.id != ws.primary_id())
-        .map(|img| &img.analysis)
-        .collect();
-    let res = emulate_workspace_function(
-        primary,
-        &extra,
-        ws.slot_bindings(),
-        ws.stub_redirects(),
-        address,
-        &regs,
-        &mem,
-        max_steps,
-    )?;
+    let res = if is_ecu {
+        let (image_id, entry) = ws.resolve_location(&args.location)?;
+        let image = ws
+            .image(image_id)
+            .ok_or("The selected ECU core is unavailable.")?;
+        let space = ws.ecu_address_space(image_id)?;
+        zeus_dynamic::emu::emulate_analysis_with_hooks(
+            &image.analysis,
+            entry,
+            &regs,
+            &mem,
+            max_steps,
+            false,
+            |emu| emu.set_address_space(space),
+            |_| (),
+        )?
+        .0
+    } else {
+        emulate_workspace_function(
+            &ws.primary().analysis,
+            &ws.extra_analyses(),
+            ws.slot_bindings(),
+            ws.stub_redirects(),
+            address,
+            &regs,
+            &mem,
+            max_steps,
+        )?
+    };
     let mut result = json!({
         "stop_reason": res.stop_reason,
         "return_value": format!("0x{:X}", res.return_value),

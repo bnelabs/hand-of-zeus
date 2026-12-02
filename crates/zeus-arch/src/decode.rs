@@ -80,6 +80,9 @@ impl Decoder {
             | Architecture::TriCore
             | Architecture::PowerPcVle
             | Architecture::Rh850
+            | Architecture::Hcs12
+            | Architecture::C166
+            | Architecture::Rx
             | Architecture::S390x => 2,
             Architecture::X86
             | Architecture::X86_64

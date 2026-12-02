@@ -3788,7 +3788,7 @@ mod tests {
 
     #[test]
     fn all_raw_processor_modes_decode_an_instruction() {
-        let fixtures: [(Architecture, &[u8], &str); 30] = [
+        let fixtures: [(Architecture, &[u8], &str); 33] = [
             (Architecture::Arm64, &[0xc0, 0x03, 0x5f, 0xd6], "ret"),
             (Architecture::Arm, &[0x1e, 0xff, 0x2f, 0xe1], "bx"),
             (Architecture::Thumb, &[0x70, 0x47], "bx"),
@@ -3823,6 +3823,9 @@ mod tests {
             (Architecture::CellSpu, &[0x35, 0x00, 0x00, 0x00], "bi"),
             (Architecture::PowerPcVle, &[0x00, 0x04], "se_blr"),
             (Architecture::Rh850, &[0x7F, 0x00], "jmp"),
+            (Architecture::Hcs12, &[0x3d], "rts"),
+            (Architecture::C166, &[0xcb, 0x00], "ret"),
+            (Architecture::Rx, &[0x02], "rts"),
         ];
         assert_eq!(
             fixtures.map(|(architecture, _, _)| architecture),

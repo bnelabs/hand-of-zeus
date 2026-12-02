@@ -1,7 +1,7 @@
 use crate::{
     ByteSource,
     arch::{Endian, Layout, Section},
-    mapping::MemoryBank,
+    mapping::{MemoryBank, set_tricore_ovc},
     patch::PatchLayer,
 };
 use serde::{Deserialize, Serialize};
@@ -109,7 +109,7 @@ impl AddressSpace {
         let segments = Self::segments_for_layout(0, None, layout);
         let mut active_banks = BTreeMap::new();
         for bank in &layout.banks {
-            if bank.active {
+            if bank.active && !bank.redirects_tricore_data() {
                 active_banks.insert((bank.virtual_base, bank.size), bank.id);
             }
         }
@@ -201,7 +201,7 @@ impl AddressSpace {
     }
 
     pub fn add_bank(&mut self, bank: MemoryBank) {
-        if bank.active {
+        if bank.active && !bank.redirects_tricore_data() {
             for existing in &mut self.banks {
                 if existing.virtual_base == bank.virtual_base && existing.size == bank.size {
                     existing.active = false;
@@ -214,6 +214,11 @@ impl AddressSpace {
     }
 
     pub fn switch_bank(&mut self, virtual_base: u64, bank_id: u16) -> Result<(), String> {
+        if self.banks.iter().any(|bank| {
+            bank.virtual_base == virtual_base && bank.id == bank_id && bank.redirects_tricore_data()
+        }) {
+            return self.set_tricore_ovc(bank_id, true);
+        }
         let target = self
             .banks
             .iter()
@@ -223,7 +228,10 @@ impl AddressSpace {
                 format!("No memory bank {bank_id} mapped at virtual base 0x{virtual_base:X}.")
             })?;
         for bank in &mut self.banks {
-            if bank.virtual_base == target.0 && bank.size == target.1 {
+            if !bank.redirects_tricore_data()
+                && bank.virtual_base == target.0
+                && bank.size == target.1
+            {
                 bank.active = bank.id == bank_id;
             }
         }
@@ -232,10 +240,32 @@ impl AddressSpace {
     }
 
     pub fn active_bank_at(&self, address: u64) -> Option<&MemoryBank> {
+        self.ovc_bank_at(address)
+            .or_else(|| self.active_code_bank_at(address))
+    }
+
+    pub fn active_code_bank_at(&self, address: u64) -> Option<&MemoryBank> {
         self.banks.iter().rev().find(|bank| {
-            bank.contains_virtual(address)
+            !bank.redirects_tricore_data()
+                && bank.contains_virtual(address)
                 && self.active_banks.get(&(bank.virtual_base, bank.size)) == Some(&bank.id)
         })
+    }
+
+    pub fn set_tricore_ovc(&mut self, block: u16, enabled: bool) -> Result<(), String> {
+        set_tricore_ovc(&mut self.banks, block, enabled)
+    }
+
+    fn ovc_bank_at(&self, address: u64) -> Option<&MemoryBank> {
+        self.banks.iter().find(|bank| {
+            bank.active && bank.redirects_tricore_data() && bank.contains_virtual(address)
+        })
+    }
+
+    pub fn tricore_data_address(&self, address: u64) -> u64 {
+        self.ovc_bank_at(address)
+            .and_then(|bank| bank.virtual_to_linear(address))
+            .unwrap_or(address)
     }
 
     fn read_bank_slice(&self, bank: &MemoryBank, delta: usize, length: usize) -> Option<Vec<u8>> {
@@ -331,11 +361,72 @@ impl AddressSpace {
         if length == 0 {
             return Some(Vec::new());
         }
-        if let Some(bank) = self.active_bank_at(address) {
+        if length == 1 {
+            return match self.ovc_bank_at(address) {
+                Some(bank) => self.read_bank_slice(bank, (address - bank.virtual_base) as usize, 1),
+                None => self.read_virtual_without_ovc(address, 1),
+            };
+        }
+        let end = address.checked_add(length as u64)?;
+        let mut cursor = address;
+        let mut data = Vec::new();
+        while cursor < end {
+            let (chunk, boundary) = if let Some(bank) = self.ovc_bank_at(cursor) {
+                let boundary = end.min(bank.virtual_base.saturating_add(bank.size));
+                let offset = (cursor - bank.virtual_base) as usize;
+                (
+                    self.read_bank_slice(bank, offset, (boundary - cursor) as usize)?,
+                    boundary,
+                )
+            } else {
+                let mapped_end =
+                    self.active_code_bank_at(cursor)
+                        .map(|bank| bank.virtual_base.saturating_add(bank.size))
+                        .or_else(|| {
+                            self.banks.iter().find_map(|bank| {
+                                (!bank.redirects_tricore_data() && bank.contains_linear(cursor))
+                                    .then(|| {
+                                        bank.linear_base
+                                            .unwrap_or_default()
+                                            .saturating_add(bank.size)
+                                    })
+                            })
+                        })
+                        .or_else(|| self.segment_at(cursor).map(Segment::end))?;
+                let boundary = self
+                    .banks
+                    .iter()
+                    .filter(|b| b.active && b.redirects_tricore_data() && b.virtual_base > cursor)
+                    .map(|b| b.virtual_base)
+                    .fold(end.min(mapped_end), u64::min);
+                (
+                    self.read_virtual_without_ovc(cursor, (boundary - cursor) as usize)?,
+                    boundary,
+                )
+            };
+            if cursor == address && boundary == end {
+                return Some(chunk);
+            }
+            data.extend(chunk);
+            cursor = boundary;
+        }
+        Some(data)
+    }
+
+    /// Fetch the original code view, including executable banks and patches.
+    pub fn read_virtual_without_ovc(&self, address: u64, length: usize) -> Option<Vec<u8>> {
+        if length == 0 {
+            return Some(Vec::new());
+        }
+        if let Some(bank) = self.active_code_bank_at(address) {
             let delta = usize::try_from(address - bank.virtual_base).ok()?;
             return self.read_bank_slice(bank, delta, length);
         }
-        if let Some(bank) = self.banks.iter().find(|bank| bank.contains_linear(address)) {
+        if let Some(bank) = self
+            .banks
+            .iter()
+            .find(|bank| !bank.redirects_tricore_data() && bank.contains_linear(address))
+        {
             let linear_base = bank.linear_base?;
             let delta = usize::try_from(address - linear_base).ok()?;
             return self.read_bank_slice(bank, delta, length);

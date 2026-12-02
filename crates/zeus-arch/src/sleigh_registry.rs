@@ -21,6 +21,9 @@ const HEXAGON_SLASPEC: &str = include_str!("../specs/hexagon.slaspec");
 const WASM_SLASPEC: &str = include_str!("../specs/wasm.slaspec");
 const CELLSPU_SLASPEC: &str = include_str!("../specs/cellspu.slaspec");
 const RH850_SLASPEC: &str = include_str!("../specs/rh850.slaspec");
+const HCS12_SLASPEC: &str = include_str!("../specs/hcs12.slaspec");
+const C166_SLASPEC: &str = include_str!("../specs/c166.slaspec");
+const RX_SLASPEC: &str = include_str!("../specs/rx.slaspec");
 
 fn compile_builtin(name: &str, src: &str) -> SleighEngine {
     SleighEngine::from_slaspec(src)
@@ -47,6 +50,9 @@ pub fn engine_for(arch: Architecture) -> Option<&'static SleighEngine> {
     static WASM: OnceLock<SleighEngine> = OnceLock::new();
     static CELLSPU: OnceLock<SleighEngine> = OnceLock::new();
     static RH850: OnceLock<SleighEngine> = OnceLock::new();
+    static HCS12: OnceLock<SleighEngine> = OnceLock::new();
+    static C166: OnceLock<SleighEngine> = OnceLock::new();
+    static RX: OnceLock<SleighEngine> = OnceLock::new();
     match arch {
         Architecture::Ebpf => Some(EBPF.get_or_init(|| compile_builtin("eBPF", EBPF_SLASPEC))),
         Architecture::Mos6502 => {
@@ -89,6 +95,9 @@ pub fn engine_for(arch: Architecture) -> Option<&'static SleighEngine> {
             Some(CELLSPU.get_or_init(|| compile_builtin("CellSpu", CELLSPU_SLASPEC)))
         }
         Architecture::Rh850 => Some(RH850.get_or_init(|| compile_builtin("RH850", RH850_SLASPEC))),
+        Architecture::Hcs12 => Some(HCS12.get_or_init(|| compile_builtin("HCS12", HCS12_SLASPEC))),
+        Architecture::C166 => Some(C166.get_or_init(|| compile_builtin("C166", C166_SLASPEC))),
+        Architecture::Rx => Some(RX.get_or_init(|| compile_builtin("RX", RX_SLASPEC))),
         _ => None,
     }
 }
@@ -120,6 +129,9 @@ mod tests {
             Architecture::CellSpu,
             Architecture::PowerPcVle,
             Architecture::Rh850,
+            Architecture::Hcs12,
+            Architecture::C166,
+            Architecture::Rx,
         ];
         for arch in archs {
             let eng = engine_for(arch).expect("registered SLEIGH engine");
@@ -127,6 +139,52 @@ mod tests {
                 !eng.spec.tables.is_empty(),
                 "{arch:?} has empty SLEIGH tables"
             );
+        }
+    }
+
+    #[test]
+    fn automotive_widths_stop_at_the_next_instruction() {
+        // RH850 and HCS12 encodings from Ghidra. C166 and RX from the vendor manuals.
+        type Vector<'a> = (Architecture, &'a [u8], &'a [(usize, &'a str)]);
+        let vectors: &[Vector<'_>] = &[
+            (
+                Architecture::Rh850,
+                &[0x26, 0x06, 0x00, 0x40, 0, 0, 0x06, 0x50],
+                &[(6, "mov"), (2, "mov")],
+            ),
+            (
+                Architecture::Hcs12,
+                &[0xcc, 0x12, 0x34, 0x18, 0x10, 0x3d],
+                &[(3, "ldd"), (2, "idiv"), (1, "rts")],
+            ),
+            (
+                Architecture::C166,
+                &[0xe6, 0xf4, 0x34, 0x12, 0xcb, 0x00],
+                &[(4, "mov"), (2, "ret")],
+            ),
+            (
+                Architecture::Rx,
+                &[
+                    0x66, 0x31, 0x75, 0x42, 0x7f, 0xfb, 0x32, 0x78, 0x56, 0x34, 0x12, 0x02,
+                ],
+                &[(2, "mov.l"), (3, "mov.l"), (6, "mov.l"), (1, "rts")],
+            ),
+        ];
+        for &(arch, bytes, expected) in vectors {
+            let engine = engine_for(arch).unwrap();
+            let mut offset = 0;
+            for &(size, mnemonic) in expected {
+                let decoded = engine
+                    .decode(&bytes[offset..], 0x1000 + offset as u64, None, 0)
+                    .unwrap_or_else(|| panic!("{arch:?} failed at offset {offset}"));
+                assert_eq!(
+                    (usize::from(decoded.size), decoded.mnemonic.as_str()),
+                    (size, mnemonic),
+                    "{arch:?}"
+                );
+                offset += size;
+            }
+            assert_eq!(offset, bytes.len());
         }
     }
 }

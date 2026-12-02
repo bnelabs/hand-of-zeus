@@ -106,6 +106,7 @@ pub struct Workspace {
     next_id: u32,
     next_managed_id: u32,
     images: BTreeMap<u32, MountedImage>,
+    pub(crate) ecu: Option<crate::ecu_workspace::SocMetadata>,
     cross_xrefs: Vec<CrossImageXref>,
     cross_xref_set: std::collections::BTreeSet<CrossXrefKey>,
     slot_bindings: BTreeMap<u64, u64>,
@@ -188,6 +189,7 @@ impl Workspace {
             next_id: 2,
             next_managed_id: 1,
             images,
+            ecu: None,
             cross_xrefs: Vec::new(),
             cross_xref_set: std::collections::BTreeSet::new(),
             slot_bindings: BTreeMap::new(),
@@ -415,9 +417,25 @@ impl Workspace {
             dependencies: analysis.layout.libraries.clone(),
             is_primary: false,
         };
+        let is_ecu = matches!(meta.origin, ImageOrigin::EcuFlash);
         self.images.insert(id, MountedImage { meta, analysis });
-        self.resolve_import_links();
+        if !is_ecu {
+            self.resolve_import_links();
+        }
         Ok(id)
+    }
+
+    fn restore_ecu_image(&mut self, db: &ZeusDb, meta: &MountedImageMeta) -> Result<(), String> {
+        let analysis = crate::ecu_workspace::read_flash_analysis(db, meta, &mut |_| {})?;
+        self.next_id = self.next_id.max(meta.id.saturating_add(1));
+        self.images.insert(
+            meta.id,
+            MountedImage {
+                meta: meta.clone(),
+                analysis,
+            },
+        );
+        Ok(())
     }
 
     pub fn mount_file(&mut self, path: &Path, preferred_base: Option<u64>) -> Result<u32, String> {
@@ -804,6 +822,12 @@ impl Workspace {
 
     pub fn read_virtual(&self, va: u64, len: usize) -> Option<Vec<u8>> {
         let image = self.image_at(va)?;
+        if image.meta.origin == ImageOrigin::EcuFlash {
+            return self
+                .ecu_address_space(image.meta.id)
+                .ok()?
+                .read_virtual(va, len);
+        }
         let section = image.analysis.layout.section(va)?;
         let delta = usize::try_from(va - section.address).ok()?;
         let payload = &image.analysis.bytes[image.analysis.layout.slice.clone()];
@@ -828,10 +852,16 @@ impl Workspace {
             return Ok((id, addr));
         }
         if let Some((img_name, sym)) = trimmed.split_once('!') {
-            if let Some(img) = self.image_by_name(img_name)
-                && let Some(addr) = find_symbol_in_analysis(&img.analysis, sym)
-            {
-                return Ok((img.meta.id, addr));
+            if let Some(img) = self.image_by_name(img_name) {
+                let address = sym
+                    .strip_prefix("0x")
+                    .or_else(|| sym.strip_prefix("0X"))
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .filter(|&addr| img.analysis.layout.section(addr).is_some())
+                    .or_else(|| find_symbol_in_analysis(&img.analysis, sym));
+                if let Some(address) = address {
+                    return Ok((img.meta.id, address));
+                }
             }
             return Err(format!("Symbol '{sym}' not found in '{img_name}'."));
         }
@@ -845,6 +875,9 @@ impl Workspace {
 
     /// Link PE IAT/forwarders, ELF GOT/PLT, Mach-O GOT/stubs, and direct cross-image calls.
     pub fn resolve_import_links(&mut self) {
+        if self.primary().meta.origin == ImageOrigin::EcuFlash {
+            return;
+        }
         let ids: Vec<u32> = self.images.keys().copied().collect();
         if ids.len() < 2 {
             return;
@@ -2142,6 +2175,7 @@ impl Workspace {
 
     /// Persist workspace manifest, cross-image xrefs, slot/stub bindings, and managed bridges into `.zeusdb`.
     pub fn persist_to_zeusdb(&self, db: &ZeusDb) -> Result<(), String> {
+        crate::ecu_workspace::persist_ecu_state(db, self)?;
         let manifest_json = serde_json::to_string(&self.manifest()).map_err(|e| e.to_string())?;
         let xrefs_json = serde_json::to_string(&self.cross_xrefs).map_err(|e| e.to_string())?;
         let bindings_json = serde_json::to_string(&PersistedBindings {
@@ -2297,6 +2331,17 @@ impl Workspace {
         self.apk_path = manifest.apk_path.clone();
         self.apk_abi = manifest.apk_abi.clone();
         self.search_dirs = manifest.search_dirs.clone();
+        self.ecu = crate::ecu_workspace::read_ecu_state(&db)?;
+        if let Some(primary) = manifest
+            .images
+            .iter()
+            .find(|meta| meta.id == manifest.primary_id && meta.origin == ImageOrigin::EcuFlash)
+        {
+            if self.primary().analysis.hash != primary.sha256 || self.primary_id != primary.id {
+                return Err("ECU workspace root does not match the stored primary core.".into());
+            }
+            self.primary_mut().meta = primary.clone();
+        }
 
         let mut dsc_sessions: BTreeMap<PathBuf, crate::dsc_loader::DscSession> = BTreeMap::new();
         let mut apk_cache: BTreeMap<(PathBuf, String), Vec<zeus_formats::apk::ApkNativeLib>> =
@@ -2307,6 +2352,7 @@ impl Workspace {
                 continue;
             }
             match &meta.origin {
+                ImageOrigin::EcuFlash => self.restore_ecu_image(&db, meta)?,
                 ImageOrigin::File { path } => {
                     let target_base = meta.preferred_base.wrapping_add_signed(meta.slide);
                     let _ = self.mount_file(path, Some(target_base));
@@ -2381,8 +2427,17 @@ impl Workspace {
             let xrefs: Vec<CrossImageXref> = serde_json::from_str(&raw_xrefs)
                 .map_err(|e| format!("Corrupt workspace cross-xrefs in .zeusdb: {e}"))?;
             for xref in xrefs {
-                self.add_cross_xref(xref);
+                if self.ecu.is_none() || xref.kind != CrossXrefKind::SocIpc {
+                    self.add_cross_xref(xref);
+                }
             }
+        }
+        if self.ecu.is_some() {
+            self.cross_xrefs
+                .retain(|xref| xref.kind != CrossXrefKind::SocIpc);
+            self.cross_xref_set
+                .retain(|key| key.4 != CrossXrefKind::SocIpc);
+            self.restore_ecu_ipc();
         }
         if let Some(raw_bindings) = db.get_kv(WORKSPACE_BINDINGS_KEY)? {
             let bindings: PersistedBindings = serde_json::from_str(&raw_bindings)

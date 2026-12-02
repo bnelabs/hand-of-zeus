@@ -2,7 +2,11 @@
 
 use super::databases::parse_num_u64;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 use zeus_core::arch::Endian;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -62,6 +66,17 @@ impl A2lDataType {
         }
     }
 
+    fn alignment_keyword(self) -> &'static str {
+        match self {
+            Self::U8 | Self::I8 => "ALIGNMENT_BYTE",
+            Self::U16 | Self::I16 => "ALIGNMENT_WORD",
+            Self::U32 | Self::I32 => "ALIGNMENT_LONG",
+            Self::U64 | Self::I64 => "ALIGNMENT_INT64",
+            Self::F32 => "ALIGNMENT_FLOAT32_IEEE",
+            Self::F64 => "ALIGNMENT_FLOAT64_IEEE",
+        }
+    }
+
     pub fn limits(self) -> [f64; 2] {
         match self {
             Self::U8 => [0.0, f64::from(u8::MAX)],
@@ -78,6 +93,10 @@ impl A2lDataType {
     }
 
     pub fn decode(self, bytes: &[u8], endian: Endian) -> Option<f64> {
+        self.decode_masked(bytes, endian, None)
+    }
+
+    pub fn decode_masked(self, bytes: &[u8], endian: Endian, mask: Option<u64>) -> Option<f64> {
         let bytes = bytes.get(..self.width())?;
         let mut word = [0; 8];
         let raw = match endian {
@@ -90,6 +109,18 @@ impl A2lDataType {
                 u64::from_be_bytes(word)
             }
         };
+        if let Some(mask) = mask {
+            let full = u64::MAX >> (64 - bytes.len() * 8);
+            if mask != full {
+                if mask == 0
+                    || mask & !full != 0
+                    || !matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64)
+                {
+                    return None;
+                }
+                return Some(((raw & mask) >> mask.trailing_zeros()) as f64);
+            }
+        }
         let value = match self {
             Self::U8 | Self::U16 | Self::U32 | Self::U64 => raw as f64,
             Self::I8 => f64::from(raw as i8),
@@ -106,6 +137,8 @@ impl A2lDataType {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct A2lCompuMethod {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub unit: String,
     pub coeffs: Option<[f64; 6]>,
     pub vtab: BTreeMap<i64, String>,
@@ -117,18 +150,26 @@ pub struct A2lCompuMethod {
     pub coeffs_linear: Option<[f64; 2]>,
     #[serde(default)]
     pub compu_tab_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct A2lCompuVtab {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub pairs: BTreeMap<i64, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<(f64, f64, String)>,
     pub default_value: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct A2lCompuTab {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub conversion_type: String,
     pub pairs: Vec<(f64, f64)>,
     pub default_value: Option<f64>,
@@ -146,7 +187,13 @@ pub struct A2lLayoutField {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct A2lRecordLayout {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub fields: Vec<A2lLayoutField>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alignments: BTreeMap<String, u16>,
+    #[serde(default)]
+    pub unmodeled_storage: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -162,6 +209,8 @@ pub struct A2lAxisDescription {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct A2lCharacteristic {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub description: String,
     pub kind: String,
     pub address: u64,
@@ -176,11 +225,15 @@ pub struct A2lCharacteristic {
     pub byte_order: Option<Endian>,
     #[serde(default)]
     pub address_extension: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_mask: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct A2lAxisPts {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub address: u64,
     pub max_pts: u32,
     pub compu_method: String,
@@ -195,6 +248,8 @@ pub struct A2lAxisPts {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct A2lMeasurement {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub datatype: String,
     pub address: u64,
     pub compu_method: String,
@@ -206,6 +261,17 @@ pub struct A2lMeasurement {
     pub byte_order: Option<Endian>,
     #[serde(default)]
     pub address_extension: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bit_mask: Option<u64>,
+    #[serde(default)]
+    pub non_scalar_storage: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct A2lModuleDefaults {
+    pub byte_order: Option<Endian>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alignments: BTreeMap<String, u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -223,18 +289,92 @@ pub struct A2lDatabase {
     pub record_layouts: Vec<A2lRecordLayout>,
     #[serde(default)]
     pub byte_order: Option<Endian>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alignments: BTreeMap<String, u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modules: BTreeMap<String, A2lModuleDefaults>,
 }
 
 impl A2lDatabase {
     pub fn record_layout(&self, name: &str) -> Option<&A2lRecordLayout> {
-        self.record_layouts
-            .iter()
-            .find(|layout| layout.name == name)
+        unique(
+            self.record_layouts
+                .iter()
+                .filter(|layout| layout.name == name),
+        )
+    }
+
+    pub fn record_layout_in(&self, module: Option<&str>, name: &str) -> Option<&A2lRecordLayout> {
+        unique(
+            self.record_layouts
+                .iter()
+                .filter(|layout| layout.name == name && layout.module.as_deref() == module),
+        )
     }
 
     pub fn compu_method(&self, name: &str) -> Option<&A2lCompuMethod> {
-        self.compu_methods.iter().find(|method| method.name == name)
+        unique(
+            self.compu_methods
+                .iter()
+                .filter(|method| method.name == name),
+        )
     }
+
+    pub fn compu_method_in(&self, module: Option<&str>, name: &str) -> Option<&A2lCompuMethod> {
+        unique(
+            self.compu_methods
+                .iter()
+                .filter(|method| method.name == name && method.module.as_deref() == module),
+        )
+    }
+
+    pub fn axis_pts_in(&self, module: Option<&str>, name: &str) -> Option<&A2lAxisPts> {
+        unique(
+            self.axis_pts
+                .iter()
+                .filter(|axis| axis.name == name && axis.module.as_deref() == module),
+        )
+    }
+
+    pub fn byte_order_in(&self, module: Option<&str>) -> Option<Endian> {
+        match module {
+            Some(name) => self.modules.get(name)?.byte_order,
+            None => self.byte_order,
+        }
+    }
+
+    /// Compute the next aligned field address in a direct record layout.
+    pub fn align_field(
+        &self,
+        layout: &A2lRecordLayout,
+        datatype: A2lDataType,
+        address: u64,
+    ) -> Option<u64> {
+        let key = datatype.alignment_keyword();
+        let defaults = match layout.module.as_deref() {
+            Some(module) => self.modules.get(module).map(|module| &module.alignments),
+            None => Some(&self.alignments),
+        };
+        let alignment = u64::from(
+            layout
+                .alignments
+                .get(key)
+                .copied()
+                .or_else(|| defaults.and_then(|defaults| defaults.get(key).copied()))
+                .unwrap_or(1),
+        );
+        let remainder = address.checked_rem(alignment)?;
+        address.checked_add(if remainder == 0 {
+            0
+        } else {
+            alignment - remainder
+        })
+    }
+}
+
+fn unique<T>(mut choices: impl Iterator<Item = T>) -> Option<T> {
+    let choice = choices.next()?;
+    choices.next().is_none().then_some(choice)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -299,13 +439,39 @@ pub fn convert_raw_to_physical(
     raw: f64,
     limits: Option<[f64; 2]>,
 ) -> Option<A2lPhysicalValue> {
+    convert(db, db.compu_method(method_name), method_name, raw, limits)
+}
+
+pub fn convert_raw_to_physical_in(
+    db: &A2lDatabase,
+    module: Option<&str>,
+    method_name: &str,
+    raw: f64,
+    limits: Option<[f64; 2]>,
+) -> Option<A2lPhysicalValue> {
+    convert(
+        db,
+        db.compu_method_in(module, method_name),
+        method_name,
+        raw,
+        limits,
+    )
+}
+
+fn convert(
+    db: &A2lDatabase,
+    method: Option<&A2lCompuMethod>,
+    method_name: &str,
+    raw: f64,
+    limits: Option<[f64; 2]>,
+) -> Option<A2lPhysicalValue> {
     if !raw.is_finite() {
         return None;
     }
     if matches!(method_name, "" | "NO_COMPU_METHOD") {
         return Some(A2lPhysicalValue::Number(raw));
     }
-    let method = db.compu_method(method_name)?;
+    let method = method?;
     let conversion = match method.conversion_type.as_str() {
         "" if method.coeffs.is_some() => "RAT_FUNC",
         "" if !method.vtab.is_empty() => "TAB_VERB",
@@ -319,14 +485,21 @@ pub fn convert_raw_to_physical(
             a.mul_add(raw, b)
         }
         "RAT_FUNC" => inverse_rational(raw, method.coeffs?, limits)?,
+        "FORM" => evaluate_formula(method.formula.as_deref()?, raw)?,
         "TAB_VERB" => {
             let key = integer_key(raw);
-            let table = method
-                .compu_tab_ref
-                .as_ref()
-                .and_then(|name| db.compu_vtabs.iter().find(|table| table.name == *name));
-            let text = if let Some(table) = table {
-                key.and_then(|key| table.pairs.get(&key))
+            let text = if let Some(name) = &method.compu_tab_ref {
+                let table = unique(
+                    db.compu_vtabs
+                        .iter()
+                        .filter(|table| table.name == *name && table.module == method.module),
+                )?;
+                let range = table.ranges.partition_point(|range| range.0 <= raw);
+                let range = range.checked_sub(1).and_then(|i| table.ranges.get(i));
+                range
+                    .filter(|range| raw <= range.1)
+                    .map(|range| &range.2)
+                    .or_else(|| key.and_then(|key| table.pairs.get(&key)))
                     .or(table.default_value.as_ref())
             } else {
                 key.and_then(|key| method.vtab.get(&key))
@@ -335,7 +508,11 @@ pub fn convert_raw_to_physical(
         }
         "TAB_NOINTP" | "TAB_INTP" => {
             let name = method.compu_tab_ref.as_ref()?;
-            let table = db.compu_tabs.iter().find(|table| table.name == *name)?;
+            let table = unique(db.compu_tabs.iter().filter(|table| {
+                table.name == *name
+                    && table.module == method.module
+                    && table.conversion_type == conversion
+            }))?;
             let raw = if raw == 0.0 { 0.0 } else { raw };
             match table.pairs.binary_search_by(|(x, _)| x.total_cmp(&raw)) {
                 Ok(i) => table.pairs[i].1,
@@ -350,6 +527,83 @@ pub fn convert_raw_to_physical(
         _ => return None,
     };
     value.is_finite().then_some(A2lPhysicalValue::Number(value))
+}
+
+fn evaluate_formula(formula: &str, raw: f64) -> Option<f64> {
+    if formula.len() > 4096 {
+        return None;
+    }
+    let mut source = formula;
+    let value = expression(&mut source, raw, 0, 0)?;
+    (source.trim().is_empty() && value.is_finite()).then_some(value)
+}
+
+fn expression(source: &mut &str, raw: f64, minimum_precedence: u8, depth: u8) -> Option<f64> {
+    if depth >= 32 {
+        return None;
+    }
+    *source = source.trim_start();
+    let mut value = match source.as_bytes().first().copied() {
+        Some(operator @ (b'+' | b'-')) => {
+            *source = &source[1..];
+            let operand = expression(source, raw, 3, depth + 1)?;
+            if operator == b'-' { -operand } else { operand }
+        }
+        Some(b'(') => {
+            *source = &source[1..];
+            let inner = expression(source, raw, 0, depth + 1)?;
+            *source = source.trim_start().strip_prefix(')')?;
+            inner
+        }
+        Some(b'X') if source.starts_with("X1") => {
+            *source = &source[2..];
+            raw
+        }
+        _ => formula_number(source)?,
+    };
+    loop {
+        *source = source.trim_start();
+        let operator = source.as_bytes().first().copied();
+        let precedence = match operator {
+            Some(b'+' | b'-') => 1,
+            Some(b'*' | b'/') => 2,
+            _ => break,
+        };
+        if precedence < minimum_precedence {
+            break;
+        }
+        *source = &source[1..];
+        let rhs = expression(source, raw, precedence + 1, depth + 1)?;
+        value = match operator {
+            Some(b'+') => value + rhs,
+            Some(b'-') => value - rhs,
+            Some(b'*') => value * rhs,
+            Some(b'/') => value / rhs,
+            _ => unreachable!(),
+        };
+    }
+    value.is_finite().then_some(value)
+}
+
+fn formula_number(source: &mut &str) -> Option<f64> {
+    let bytes = source.as_bytes();
+    let mut end = bytes
+        .iter()
+        .take_while(|b| b.is_ascii_digit() || **b == b'.')
+        .count();
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        end += 1;
+        if matches!(bytes.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        end += bytes[end..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+    }
+    let value = source[..end].parse().ok()?;
+    *source = &source[end..];
+    Some(value)
 }
 
 #[derive(Clone)]
@@ -444,7 +698,7 @@ fn unescape(value: &str) -> String {
     out
 }
 
-fn block<'a>(tokens: &mut Tokens<'a>, tag: &str) -> Result<Vec<Token<'a>>, String> {
+fn block<'a>(tokens: &mut Tokens<'a>, tag: &str, collect: bool) -> Result<Vec<Token<'a>>, String> {
     let mut names = vec![tag.to_owned()];
     let mut fields = Vec::new();
     while let Some(token) = tokens.next() {
@@ -460,8 +714,10 @@ fn block<'a>(tokens: &mut Tokens<'a>, tag: &str) -> Result<Vec<Token<'a>>, Strin
                     return Ok(fields);
                 }
             }
-            fields.extend([token, name]);
-        } else {
+            if collect {
+                fields.extend([token, name]);
+            }
+        } else if collect {
             fields.push(token);
         }
     }
@@ -513,20 +769,67 @@ fn address_extension(fields: &[Token<'_>]) -> Option<u8> {
     u8::try_from(parse_num_u64(option(fields, "ECU_ADDRESS_EXTENSION")?)?).ok()
 }
 
-fn record_layout(fields: &[Token<'_>]) -> Option<A2lRecordLayout> {
+fn bit_mask(fields: &[Token<'_>]) -> Option<u64> {
+    option(fields, "BIT_MASK").map(|value| parse_num_u64(value).unwrap_or_default())
+}
+
+const ALIGNMENTS: &[&str] = &[
+    "ALIGNMENT_BYTE",
+    "ALIGNMENT_WORD",
+    "ALIGNMENT_LONG",
+    "ALIGNMENT_INT64",
+    "ALIGNMENT_FLOAT32_IEEE",
+    "ALIGNMENT_FLOAT64_IEEE",
+    "ALIGNMENT_FLOAT16_IEEE",
+];
+
+fn alignments(fields: &[Token<'_>]) -> BTreeMap<String, u16> {
+    ALIGNMENTS
+        .iter()
+        .filter_map(|&key| Some((key.to_owned(), option(fields, key)?.parse::<u16>().ok()?)))
+        .collect()
+}
+
+fn record_layout(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lRecordLayout> {
     let name = value(fields, 0)?.to_owned();
     let mut layout = Vec::new();
-    for (i, field) in fields.iter().enumerate().skip(1) {
-        let kind = field.value.as_ref();
-        let indexed =
-            kind == "FNC_VALUES" || matches!(kind, "AXIS_PTS_X" | "AXIS_PTS_Y" | "AXIS_PTS_Z");
-        if !indexed && !matches!(kind, "NO_AXIS_PTS_X" | "NO_AXIS_PTS_Y" | "NO_AXIS_PTS_Z") {
+    let mut unmodeled_storage = false;
+    let mut i = 1;
+    while let Some(kind) = value(fields, i) {
+        if ALIGNMENTS.contains(&kind) {
+            value(fields, i + 1)?.parse::<u16>().ok()?;
+            i += 2;
             continue;
         }
+        let indexed = matches!(
+            kind,
+            "FNC_VALUES" | "AXIS_PTS_X" | "AXIS_PTS_Y" | "AXIS_PTS_Z"
+        );
+        if !indexed
+            && !matches!(
+                kind,
+                "NO_AXIS_PTS_X" | "NO_AXIS_PTS_Y" | "NO_AXIS_PTS_Z" | "RESERVED"
+            )
+        {
+            unmodeled_storage = true;
+            break;
+        }
+        let ty = value(fields, i + 2)?;
+        let datatype = if kind == "RESERVED" {
+            match ty {
+                "BYTE" => A2lDataType::U8,
+                "WORD" => A2lDataType::U16,
+                "LONG" => A2lDataType::U32,
+                "INT64" => A2lDataType::U64,
+                _ => return None,
+            }
+        } else {
+            A2lDataType::from_asap2(ty)?
+        };
         layout.push(A2lLayoutField {
             kind: kind.to_owned(),
             position: value(fields, i + 1)?.parse().ok()?,
-            datatype: A2lDataType::from_asap2(value(fields, i + 2)?)?,
+            datatype,
             index_mode: indexed
                 .then(|| value(fields, i + 3).map(str::to_owned))
                 .flatten(),
@@ -534,15 +837,22 @@ fn record_layout(fields: &[Token<'_>]) -> Option<A2lRecordLayout> {
                 .then(|| value(fields, i + 4).map(str::to_owned))
                 .flatten(),
         });
+        i += if indexed { 5 } else { 3 };
     }
     layout.sort_by_key(|field| field.position);
+    unmodeled_storage |= layout
+        .windows(2)
+        .any(|pair| pair[0].position == pair[1].position);
     Some(A2lRecordLayout {
         name,
+        module: module.map(str::to_owned),
         fields: layout,
+        alignments: alignments(fields),
+        unmodeled_storage,
     })
 }
 
-fn characteristic(fields: &[Token<'_>]) -> Option<A2lCharacteristic> {
+fn characteristic(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lCharacteristic> {
     let [lower_limit, upper_limit] = limits(fields, 7)?;
     let mut axes = Vec::new();
     for (i, pair) in fields.windows(2).enumerate() {
@@ -570,6 +880,7 @@ fn characteristic(fields: &[Token<'_>]) -> Option<A2lCharacteristic> {
         .collect();
     Some(A2lCharacteristic {
         name: value(fields, 0)?.to_owned(),
+        module: module.map(str::to_owned),
         description: value(fields, 1)?.to_owned(),
         kind: value(fields, 2)?.to_owned(),
         address: parse_num_u64(value(fields, 3)?)?,
@@ -581,6 +892,7 @@ fn characteristic(fields: &[Token<'_>]) -> Option<A2lCharacteristic> {
         axes,
         byte_order: byte_order(fields),
         address_extension: address_extension(fields),
+        bit_mask: bit_mask(fields),
     })
 }
 
@@ -593,7 +905,7 @@ fn coefficients<const N: usize>(fields: &[Token<'_>], key: &str) -> Option<[f64;
     Some(coefficients)
 }
 
-fn compu_method(fields: &[Token<'_>]) -> Option<A2lCompuMethod> {
+fn compu_method(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lCompuMethod> {
     let first = value(fields, 3)?;
     let second = fields.get(4);
     let (format, unit) = if let Some(unit) = second.filter(|token| token.quoted) {
@@ -603,6 +915,7 @@ fn compu_method(fields: &[Token<'_>]) -> Option<A2lCompuMethod> {
     };
     Some(A2lCompuMethod {
         name: value(fields, 0)?.to_owned(),
+        module: module.map(str::to_owned),
         unit,
         coeffs: coefficients(fields, "COEFFS"),
         vtab: BTreeMap::new(),
@@ -610,6 +923,10 @@ fn compu_method(fields: &[Token<'_>]) -> Option<A2lCompuMethod> {
         format,
         coeffs_linear: coefficients(fields, "COEFFS_LINEAR"),
         compu_tab_ref: option(fields, "COMPU_TAB_REF").map(str::to_owned),
+        formula: fields
+            .windows(3)
+            .find(|parts| parts[0].is("/begin") && parts[1].is("FORMULA") && parts[2].quoted)
+            .map(|parts| parts[2].value.to_string()),
     })
 }
 
@@ -618,22 +935,50 @@ fn table_pairs<'t, 'a>(fields: &'t [Token<'a>]) -> Option<&'t [Token<'a>]> {
     fields.get(4..4usize.checked_add(count.checked_mul(2)?)?)
 }
 
-fn compu_vtab(fields: &[Token<'_>]) -> Option<A2lCompuVtab> {
+fn compu_vtab(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lCompuVtab> {
     let tokens = table_pairs(fields)?;
     let mut pairs = BTreeMap::new();
     for pair in tokens.as_chunks::<2>().0 {
         let raw = number(&pair[0].value)?;
         let key = integer_key(raw).filter(|key| *key as f64 == raw)?;
-        pairs.insert(key, pair[1].value.to_string());
+        if pairs.insert(key, pair[1].value.to_string()).is_some() {
+            return None;
+        }
     }
     Some(A2lCompuVtab {
         name: value(fields, 0)?.to_owned(),
+        module: module.map(str::to_owned),
         pairs,
+        ranges: Vec::new(),
         default_value: option(&fields[4 + tokens.len()..], "DEFAULT_VALUE").map(str::to_owned),
     })
 }
 
-fn compu_tab(fields: &[Token<'_>]) -> Option<A2lCompuTab> {
+fn compu_vtab_range(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lCompuVtab> {
+    let count = value(fields, 2)?.parse::<usize>().ok()?;
+    let end = 3usize.checked_add(count.checked_mul(3)?)?;
+    let mut ranges = Vec::new();
+    for [low, high, label] in fields.get(3..end)?.as_chunks::<3>().0 {
+        let (low, high) = (number(&low.value)?, number(&high.value)?);
+        if low > high {
+            return None;
+        }
+        ranges.push((low, high, label.value.to_string()));
+    }
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return None;
+    }
+    Some(A2lCompuVtab {
+        name: value(fields, 0)?.to_owned(),
+        module: module.map(str::to_owned),
+        pairs: BTreeMap::new(),
+        ranges,
+        default_value: option(&fields[end..], "DEFAULT_VALUE").map(str::to_owned),
+    })
+}
+
+fn compu_tab(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lCompuTab> {
     let tokens = table_pairs(fields)?;
     let mut pairs = Vec::new();
     for pair in tokens.as_chunks::<2>().0 {
@@ -641,9 +986,12 @@ fn compu_tab(fields: &[Token<'_>]) -> Option<A2lCompuTab> {
         pairs.push((if raw == 0.0 { 0.0 } else { raw }, number(&pair[1].value)?));
     }
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    pairs.dedup_by(|a, b| a.0 == b.0);
+    if pairs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
     Some(A2lCompuTab {
         name: value(fields, 0)?.to_owned(),
+        module: module.map(str::to_owned),
         conversion_type: value(fields, 2)?.to_owned(),
         pairs,
         default_value: option(&fields[4 + tokens.len()..], "DEFAULT_VALUE_NUMERIC")
@@ -651,9 +999,10 @@ fn compu_tab(fields: &[Token<'_>]) -> Option<A2lCompuTab> {
     })
 }
 
-fn axis_pts(fields: &[Token<'_>]) -> Option<A2lAxisPts> {
+fn axis_pts(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lAxisPts> {
     Some(A2lAxisPts {
         name: value(fields, 0)?.to_owned(),
+        module: module.map(str::to_owned),
         address: parse_num_u64(value(fields, 2)?)?,
         record_layout: value(fields, 4)?.to_owned(),
         compu_method: value(fields, 6)?.to_owned(),
@@ -663,10 +1012,11 @@ fn axis_pts(fields: &[Token<'_>]) -> Option<A2lAxisPts> {
     })
 }
 
-fn measurement(fields: &[Token<'_>]) -> Option<A2lMeasurement> {
+fn measurement(fields: &[Token<'_>], module: Option<&str>) -> Option<A2lMeasurement> {
     let address = option(fields, "ECU_ADDRESS").and_then(parse_num_u64);
     Some(A2lMeasurement {
         name: value(fields, 0)?.to_owned(),
+        module: module.map(str::to_owned),
         datatype: value(fields, 2)?.to_owned(),
         compu_method: value(fields, 3)?.to_owned(),
         address: address.unwrap_or(0),
@@ -674,6 +1024,10 @@ fn measurement(fields: &[Token<'_>]) -> Option<A2lMeasurement> {
         limits: limits(fields, 6),
         byte_order: byte_order(fields),
         address_extension: address_extension(fields),
+        bit_mask: bit_mask(fields),
+        non_scalar_storage: fields.windows(2).any(|parts| {
+            parts[0].is("/begin") && matches!(parts[1].value.as_ref(), "BIT_OPERATION" | "VIRTUAL")
+        }),
     })
 }
 
@@ -681,72 +1035,109 @@ fn measurement(fields: &[Token<'_>]) -> Option<A2lMeasurement> {
 pub fn parse_a2l(text: &str) -> Result<A2lDatabase, String> {
     let mut db = A2lDatabase::default();
     let mut tokens = Tokens(text.trim_start_matches('\u{feff}'));
-    let mut recognized = false;
+    parse_a2l_scope(&mut db, &mut tokens, None, None)?;
+    if db.characteristics.is_empty()
+        && db.axis_pts.is_empty()
+        && db.measurements.is_empty()
+        && db.compu_methods.is_empty()
+        && db.compu_vtabs.is_empty()
+        && db.compu_tabs.is_empty()
+        && db.record_layouts.is_empty()
+    {
+        return Err("No supported A2L measurement or calibration records found.".into());
+    }
+    for method in &mut db.compu_methods {
+        if method.conversion_type == "TAB_VERB"
+            && let Some(name) = &method.compu_tab_ref
+            && let Some(table) = unique(
+                db.compu_vtabs
+                    .iter()
+                    .filter(|table| table.name == *name && table.module == method.module),
+            )
+        {
+            method.vtab.clone_from(&table.pairs);
+        }
+    }
+    Ok(db)
+}
+
+fn parse_a2l_scope(
+    db: &mut A2lDatabase,
+    tokens: &mut Tokens<'_>,
+    enclosing: Option<&str>,
+    module: Option<&str>,
+) -> Result<(), String> {
     while let Some(token) = tokens.next() {
+        if token.is("/end") {
+            let tag = tokens.next().ok_or("Missing A2L block name.")?;
+            return if Some(tag.value.as_ref()) == enclosing {
+                Ok(())
+            } else {
+                Err(format!("Mismatched A2L block end: {}.", tag.value))
+            };
+        }
         if !token.is("/begin") {
             continue;
         }
         let tag = tokens.next().ok_or("Missing A2L block name.")?;
         let kind = tag.value.as_ref();
-        if kind == "PROJECT" {
-            if let Some(name) = tokens.next() {
-                db.project_name = name.value.into_owned();
-            }
+        if kind == "PROJECT" && enclosing.is_none() {
+            let name = tokens.next().filter(|t| !t.value.starts_with('/'));
+            db.project_name = name.ok_or("Missing A2L project name.")?.value.into_owned();
+            parse_a2l_scope(db, tokens, Some("PROJECT"), None)?;
             continue;
         }
-        if !matches!(
+        if kind == "MODULE" && module.is_none() {
+            let name = tokens.next().filter(|t| !t.value.starts_with('/'));
+            let name = name.ok_or("Missing A2L module name.")?.value;
+            if db.modules.contains_key(name.as_ref()) {
+                return Err(format!("Duplicate A2L module name: {name}."));
+            }
+            db.modules
+                .insert(name.to_string(), A2lModuleDefaults::default());
+            parse_a2l_scope(db, tokens, Some("MODULE"), Some(&name))?;
+            continue;
+        }
+        let supported = matches!(
             kind,
             "CHARACTERISTIC"
                 | "AXIS_PTS"
                 | "MEASUREMENT"
                 | "COMPU_METHOD"
                 | "COMPU_VTAB"
+                | "COMPU_VTAB_RANGE"
                 | "COMPU_TAB"
                 | "RECORD_LAYOUT"
                 | "MOD_COMMON"
-        ) {
-            continue;
-        }
-        let fields = block(&mut tokens, kind)?;
-        let before = db.characteristics.len()
-            + db.axis_pts.len()
-            + db.measurements.len()
-            + db.compu_methods.len()
-            + db.compu_vtabs.len()
-            + db.compu_tabs.len()
-            + db.record_layouts.len();
+        );
+        let fields = block(tokens, kind, supported)?;
         match kind {
-            "CHARACTERISTIC" => db.characteristics.extend(characteristic(&fields)),
-            "AXIS_PTS" => db.axis_pts.extend(axis_pts(&fields)),
-            "MEASUREMENT" => db.measurements.extend(measurement(&fields)),
-            "COMPU_METHOD" => db.compu_methods.extend(compu_method(&fields)),
-            "COMPU_VTAB" => db.compu_vtabs.extend(compu_vtab(&fields)),
-            "COMPU_TAB" => db.compu_tabs.extend(compu_tab(&fields)),
-            "RECORD_LAYOUT" => db.record_layouts.extend(record_layout(&fields)),
-            "MOD_COMMON" => db.byte_order = byte_order(&fields).or(db.byte_order),
-            _ => unreachable!(),
-        }
-        let after = db.characteristics.len()
-            + db.axis_pts.len()
-            + db.measurements.len()
-            + db.compu_methods.len()
-            + db.compu_vtabs.len()
-            + db.compu_tabs.len()
-            + db.record_layouts.len();
-        recognized |= after > before;
-    }
-    if !recognized {
-        return Err("No supported A2L measurement or calibration records found.".into());
-    }
-    for method in &mut db.compu_methods {
-        if method.conversion_type == "TAB_VERB"
-            && let Some(name) = &method.compu_tab_ref
-            && let Some(table) = db.compu_vtabs.iter().find(|table| table.name == *name)
-        {
-            method.vtab.clone_from(&table.pairs);
+            "CHARACTERISTIC" => db.characteristics.extend(characteristic(&fields, module)),
+            "AXIS_PTS" => db.axis_pts.extend(axis_pts(&fields, module)),
+            "MEASUREMENT" => db.measurements.extend(measurement(&fields, module)),
+            "COMPU_METHOD" => db.compu_methods.extend(compu_method(&fields, module)),
+            "COMPU_VTAB" => db.compu_vtabs.extend(compu_vtab(&fields, module)),
+            "COMPU_VTAB_RANGE" => db.compu_vtabs.extend(compu_vtab_range(&fields, module)),
+            "COMPU_TAB" => db.compu_tabs.extend(compu_tab(&fields, module)),
+            "RECORD_LAYOUT" => db.record_layouts.extend(record_layout(&fields, module)),
+            "MOD_COMMON" => {
+                let byte_order = byte_order(&fields);
+                let alignments = alignments(&fields);
+                if let Some(defaults) = module.and_then(|name| db.modules.get_mut(name)) {
+                    defaults.byte_order = byte_order.or(defaults.byte_order);
+                    defaults.alignments.extend(alignments);
+                } else {
+                    db.byte_order = byte_order.or(db.byte_order);
+                    db.alignments.extend(alignments);
+                }
+            }
+            _ => {}
         }
     }
-    Ok(db)
+    if let Some(tag) = enclosing {
+        return Err(format!("Unterminated A2L {tag} block."));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -802,8 +1193,15 @@ pub fn synthesize_typed_a2l(project_name: &str, entries: &[A2lExportMap]) -> Str
         "ASAP2_VERSION 1 71\n/begin PROJECT {project} \"Hand-of-Zeus Auto-Synthesized A2L\"\n  /begin MODULE ECU \"\"\n"
     );
     out.push_str("    /begin COMPU_METHOD CM_RAW \"Raw scaling\" IDENTICAL \"%6.2\" \"raw\" /end COMPU_METHOD\n");
+    let mut names = BTreeSet::new();
     for (index, entry) in entries.iter().enumerate() {
-        let name = identifier(&entry.name);
+        let base_name = identifier(&entry.name);
+        let mut name = base_name.clone();
+        let mut suffix = 1;
+        while !names.insert(name.clone()) {
+            name = format!("{base_name}_{suffix}");
+            suffix += 1;
+        }
         let [low, high] = entry.datatype.limits();
         let datatype = entry.datatype.asap2();
         let layout = format!("RL_MAP_{index}");
@@ -819,7 +1217,7 @@ pub fn synthesize_typed_a2l(project_name: &str, entries: &[A2lExportMap]) -> Str
         let _ = writeln!(out, "    /begin RECORD_LAYOUT {layout}");
         let mut position = 1;
         for (axis, letter) in axes.iter().zip(['X', 'Y', 'Z']) {
-            if axis.address.is_none() {
+            if axis.address.is_none() && axis.count_prefix {
                 let _ = writeln!(out, "      NO_AXIS_PTS_{letter} {position} UWORD");
                 position += 1;
             }
@@ -930,7 +1328,7 @@ pub fn synthesize_a2l(
                     .map(|&point_count| A2lExportAxis {
                         point_count,
                         address: None,
-                        count_prefix: false,
+                        count_prefix: true,
                         datatype: None,
                         byte_order: None,
                     })

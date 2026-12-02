@@ -7,9 +7,9 @@ use std::{collections::BTreeMap, path::Path};
 use zeus_analysis::{
     Document,
     ecu::{
-        DiscoveredMap, MapAnnotation, correlate_calibration_capture,
-        discover_calibration_maps_with_helpers, recover_autosar_tables, recover_sda_and_xrefs,
-        run_ecu_triage_with_helpers, scan_ecu_security_markers,
+        MapAnnotation, correlate_calibration_capture, discover_calibration_maps_with_helpers,
+        recover_autosar_tables, recover_sda_and_xrefs, run_ecu_triage_with_helpers,
+        scan_ecu_security_markers,
     },
     ecu_workspace::assemble_flash_project,
     workspace::Workspace,
@@ -720,8 +720,20 @@ pub(crate) fn run_ecu_tool_with_notes(
                 a2l.as_ref(),
                 &helper_addresses(doc, &args)?,
             );
+            let mut unexported = Vec::new();
             if let Some(export_path) = &args.export_a2l_path {
-                let entries: Vec<_> = rep.maps.iter().map(DiscoveredMap::a2l_export).collect();
+                let entries: Vec<_> = rep
+                    .maps
+                    .iter()
+                    .filter_map(|map| {
+                        if map.can_export_a2l() {
+                            Some(map.a2l_export())
+                        } else {
+                            unexported.push(map.address);
+                            None
+                        }
+                    })
+                    .collect();
                 let a2l_text = synthesize_typed_a2l("HOZ_ECU", &entries);
                 std::fs::write(export_path, a2l_text).map_err(|e| {
                     format!("Failed writing synthesized A2L to '{export_path}': {e}")
@@ -754,7 +766,13 @@ pub(crate) fn run_ecu_tool_with_notes(
                 }
             };
             result["a2l_matched"] = json!(rep.a2l_matched);
+            if !rep.ambiguous_a2l_addresses.is_empty() {
+                result["ambiguous_a2l_addresses"] = json!(rep.ambiguous_a2l_addresses);
+            }
             result["exported_a2l"] = json!(args.export_a2l_path);
+            if !unexported.is_empty() {
+                result["unexported_a2l_map_addresses"] = json!(unexported);
+            }
             if args.apply_annotations {
                 result["annotations_applied"] = json!(applied);
             }

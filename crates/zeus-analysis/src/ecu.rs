@@ -5,8 +5,8 @@ mod calibration;
 mod calibration_correlation;
 pub use bsw::{DemDtcEntry, DtcCorrelation, NvMBlockEntry};
 pub use calibration::{
-    CalibrationReport, DiscoveredMap, MapAnnotation, discover_calibration_maps,
-    discover_calibration_maps_with_helpers,
+    CalibrationDiscoverySource, CalibrationReport, DiscoveredMap, MapAnnotation,
+    discover_calibration_maps, discover_calibration_maps_with_helpers,
 };
 
 pub use calibration_correlation::{

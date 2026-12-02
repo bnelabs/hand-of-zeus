@@ -4,10 +4,12 @@ use super::*;
 
 const CONNECT: u8 = 0xff;
 const DISCONNECT: u8 = 0xfe;
+const GET_ID: u8 = 0xfa;
 const SET_MTA: u8 = 0xf6;
 const UPLOAD: u8 = 0xf5;
 const SHORT_UPLOAD: u8 = 0xf4;
 const DOWNLOAD: u8 = 0xf0;
+const DOWNLOAD_NEXT: u8 = 0xef;
 const SHORT_DOWNLOAD: u8 = 0xed;
 const CLEAR_DAQ_LIST: u8 = 0xe3;
 const SET_DAQ_PTR: u8 = 0xe2;
@@ -54,7 +56,7 @@ impl ConnectInfo {
         };
         let max_dto = read_word(data, 4, endian)?;
         (mode & 0x38 == 0
-            && resource & !0x1d == 0
+            && resource & !0x3d == 0
             && protocol == 1
             && transport == 1
             && max_cto >= 8
@@ -114,6 +116,9 @@ impl Xcp {
         if opcode < 0xc0 || (!self.connected && opcode != CONNECT) {
             return;
         }
+        if opcode == DOWNLOAD_NEXT && self.continue_download(packet, events) {
+            return;
+        }
         if let Some(old) = self.pending.take() {
             if matches!(
                 events[old.event].command,
@@ -147,11 +152,78 @@ impl Xcp {
         {
             event.status = CalibrationStatus::Malformed;
         }
+        if opcode == DOWNLOAD
+            && event.status == CalibrationStatus::Unanswered
+            && event.size.is_some_and(|size| event.raw_bytes.len() < size)
+        {
+            event.download_fragments.push(XcpDownloadFragment {
+                timestamp_s: packet.timestamp_s,
+                counter: packet.counter,
+                byte_offset: 0,
+                byte_count: event.raw_bytes.len(),
+            });
+        }
         self.pending = Some(Pending {
             event: events.len(),
             request: data.to_vec(),
         });
         events.push(event);
+    }
+
+    fn download_part<'a>(&self, data: &'a [u8], remaining: usize) -> Option<&'a [u8]> {
+        let ag = usize::from(self.info.ag);
+        let pos = ag.max(2);
+        let capacity = (usize::from(self.info.max_cto).checked_sub(pos)? / ag) * ag;
+        let size = remaining.min(capacity);
+        (size != 0).then_some(())?;
+        data.get(pos..pos + size)
+    }
+
+    fn continue_download(&mut self, packet: Packet<'_>, events: &mut [XcpEvent]) -> bool {
+        let Some(event) = self
+            .pending
+            .as_ref()
+            .map(|pending| &mut events[pending.event])
+        else {
+            return false;
+        };
+        let Some(previous) = event.download_fragments.last() else {
+            return false;
+        };
+        if event.status == CalibrationStatus::Malformed {
+            return true;
+        }
+        let remaining = event
+            .size
+            .unwrap_or_default()
+            .saturating_sub(event.raw_bytes.len());
+        let expected_elements = remaining / usize::from(self.info.ag);
+        let counters_match = previous
+            .counter
+            .zip(packet.counter)
+            .is_none_or(|(last, next)| last.wrapping_add(1) == next);
+        if packet.timestamp_s >= previous.timestamp_s
+            && counters_match
+            && packet
+                .data
+                .get(1)
+                .is_some_and(|&n| usize::from(n) == expected_elements)
+            && (packet.data.len() <= usize::from(self.info.max_cto)
+                || self.link.transport == CalibrationTransport::XcpCan)
+            && let Some(bytes) = self.download_part(packet.data, remaining)
+        {
+            event.download_fragments.push(XcpDownloadFragment {
+                timestamp_s: packet.timestamp_s,
+                counter: packet.counter,
+                byte_offset: event.raw_bytes.len(),
+                byte_count: bytes.len(),
+            });
+            event.raw_bytes.extend_from_slice(bytes);
+        } else {
+            event.status = CalibrationStatus::Malformed;
+            self.mta = None;
+        }
+        true
     }
 
     fn describe(&self, data: &[u8], event: &mut CalibrationEvent) -> Option<()> {
@@ -176,18 +248,20 @@ impl Xcp {
                 let size = count * ag;
                 event.set_address(address);
                 event.size = Some(size);
-                if matches!(event.command, DOWNLOAD | SHORT_DOWNLOAD) {
-                    let pos = if short { 8 } else { 2usize.max(ag) };
-                    if pos + size > usize::from(self.info.max_cto) {
+                if event.command == DOWNLOAD {
+                    event.raw_bytes = self.download_part(data, size)?.to_vec();
+                } else if event.command == SHORT_DOWNLOAD {
+                    if 8 + size > usize::from(self.info.max_cto) {
                         return None;
                     }
-                    event.raw_bytes = data.get(pos..pos + size)?.to_vec();
+                    event.raw_bytes = data.get(8..8 + size)?.to_vec();
                 } else if size > usize::from(self.info.max_cto).saturating_sub(ag)
                     && (short || !self.info.block_upload)
                 {
                     return None;
                 }
             }
+            DOWNLOAD_NEXT => return None,
             SET_DAQ_PTR => event.set_daq_pointer(Some(DaqPointer {
                 list: read_word(data, 2, endian)?,
                 odt: *data.get(4)?,
@@ -250,9 +324,18 @@ impl Xcp {
             return;
         };
         let event = &mut events[pending.event];
-        if packet.timestamp_s < event.timestamp_s {
+        let last_request = event
+            .download_fragments
+            .last()
+            .map_or(event.timestamp_s, |fragment| fragment.timestamp_s);
+        if packet.timestamp_s < last_request {
             self.pending = Some(pending);
             return;
+        }
+        if !event.download_fragments.is_empty() {
+            // The slave can have received some fragments even when the
+            // transfer failed. Only a complete positive reply fixes the MTA.
+            self.mta = None;
         }
         let error = match packet.data {
             [0xfe, code, ..] => Some((*code, error_name(*code))),
@@ -284,6 +367,11 @@ impl Xcp {
         match event.command {
             CONNECT => {
                 let info = ConnectInfo::read(response)?;
+                self.mta = None;
+                self.daq = Daq::default();
+                self.timestamp_mode = None;
+                self.daq_key = 0;
+                self.min_daq = 0;
                 self.connected = true;
                 self.info = info;
                 event.byte_order = info.endian;
@@ -298,6 +386,13 @@ impl Xcp {
                 self.timestamp_mode = None;
                 self.daq_key = 0;
                 self.min_daq = 0;
+            }
+            GET_ID => {
+                // Identifiers transferred by UPLOAD have a target-managed
+                // transfer address that is absent from the protocol reply.
+                if response.get(1)? & 1 == 0 {
+                    self.mta = None;
+                }
             }
             SET_MTA => self.mta = event.memory_address(),
             UPLOAD | SHORT_UPLOAD => {
@@ -318,9 +413,13 @@ impl Xcp {
                     .and_then(|a| a.advance((requested / ag) as u32));
             }
             DOWNLOAD | SHORT_DOWNLOAD => {
+                let size = event.size?;
+                if event.raw_bytes.len() != size {
+                    return None;
+                }
                 self.mta = event
                     .memory_address()
-                    .and_then(|a| a.advance((event.size? / ag) as u32));
+                    .and_then(|a| a.advance((size / ag) as u32));
             }
             SET_DAQ_PTR => {
                 let pointer = DaqPointer {
@@ -405,7 +504,7 @@ impl Xcp {
             }
             // Commands which may repurpose or move the pointer without an
             // address in this decoder invalidate it for future observations.
-            0xfa | 0xf3 | 0xef | 0xee | 0xd7 | 0xc8..=0xd2 => self.mta = None,
+            0xf3 | 0xee | 0xd7 | 0xc8..=0xd2 => self.mta = None,
             _ => {}
         }
         Some(true)
@@ -484,10 +583,12 @@ fn command_name(command: u8) -> &'static str {
     match command {
         CONNECT => "CONNECT",
         DISCONNECT => "DISCONNECT",
+        GET_ID => "GET_ID",
         SET_MTA => "SET_MTA",
         UPLOAD => "UPLOAD",
         SHORT_UPLOAD => "SHORT_UPLOAD",
         DOWNLOAD => "DOWNLOAD",
+        DOWNLOAD_NEXT => "DOWNLOAD_NEXT",
         SHORT_DOWNLOAD => "SHORT_DOWNLOAD",
         CLEAR_DAQ_LIST => "CLEAR_DAQ_LIST",
         SET_DAQ_PTR => "SET_DAQ_PTR",

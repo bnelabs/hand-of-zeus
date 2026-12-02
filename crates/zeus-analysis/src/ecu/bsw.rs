@@ -332,7 +332,7 @@ pub(super) fn scan_bsw(
             continue;
         }
         let bytes = section.bytes(&analysis.bytes[analysis.layout.slice.clone()]);
-        let size = bytes.len().min(4 * 1024 * 1024);
+        let size = bytes.len();
         let mut offset = 0;
         while offset + 24 <= size {
             let table_va = section.address + offset as u64;

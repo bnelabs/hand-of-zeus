@@ -96,6 +96,16 @@ pub struct CalibrationEvent {
     pub odt_entry: Option<u8>,
     pub bit_offset: Option<u8>,
     pub mta_index: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub download_fragments: Vec<XcpDownloadFragment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct XcpDownloadFragment {
+    pub timestamp_s: f64,
+    pub counter: Option<u16>,
+    pub byte_offset: usize,
+    pub byte_count: usize,
 }
 
 pub type XcpEvent = CalibrationEvent;
@@ -211,6 +221,7 @@ impl CalibrationEvent {
             odt_entry: None,
             bit_offset: None,
             mta_index: None,
+            download_fragments: Vec::new(),
         }
     }
 

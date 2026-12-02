@@ -7,12 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use zeus_core::arch::Endian;
 use zeus_firmware::automotive::{
     A2lDataType, A2lDatabase, A2lPhysicalValue, BusCapture, CalibrationLink, CalibrationStatus,
-    convert_raw_to_physical,
+    convert_raw_to_physical_in,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationA2lMatch {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
     pub kind: String,
     pub address: u64,
     pub datatype: Option<A2lDataType>,
@@ -25,6 +27,8 @@ pub struct CalibrationA2lMatch {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationCell {
     pub map_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2l_module: Option<String>,
     pub map_address: u64,
     pub cell_address: u64,
     pub x_idx: usize,
@@ -85,23 +89,26 @@ impl Observation<'_> {
         start: u64,
         datatype: A2lDataType,
         endian: Endian,
+        bit_mask: Option<u64>,
     ) -> Option<f64> {
         if self.bit || self.status != CalibrationStatus::Acknowledged {
             return None;
         }
         let offset = usize::try_from(address.checked_sub(start)?).ok()?;
-        datatype.decode(self.raw.get(offset..)?, endian)
+        datatype.decode_masked(self.raw.get(offset..)?, endian, bit_mask)
     }
 }
 
 struct A2lObject<'a> {
     name: &'a str,
+    module: Option<&'a str>,
     kind: &'a str,
     address: u64,
     datatype: Option<A2lDataType>,
     compu_method: &'a str,
     limits: Option<[f64; 2]>,
     endian: Option<Endian>,
+    bit_mask: Option<u64>,
 }
 
 type A2lObjects<'a> = BTreeMap<(u8, u64), Vec<A2lObject<'a>>>;
@@ -121,41 +128,51 @@ fn a2l_objects<'a>(analysis: &Analysis, db: &'a A2lDatabase) -> A2lObjects<'a> {
         if m.address == 0 && !m.address_present {
             continue;
         }
+        let module = m.module.as_deref();
         insert(
             m.address_extension,
             m.address,
             A2lObject {
                 name: &m.name,
+                module,
                 kind: "measurement",
                 address: m.address,
-                datatype: A2lDataType::from_asap2(&m.datatype),
+                datatype: (!m.non_scalar_storage)
+                    .then(|| A2lDataType::from_asap2(&m.datatype))
+                    .flatten(),
                 compu_method: &m.compu_method,
                 limits: m.limits,
-                endian: m.byte_order.or(db.byte_order),
+                endian: m.byte_order.or_else(|| db.byte_order_in(module)),
+                bit_mask: m.bit_mask,
             },
         );
     }
     for ch in &db.characteristics {
+        let module = ch.module.as_deref();
         let datatype = db
-            .record_layout(&ch.record_layout)
+            .record_layout_in(module, &ch.record_layout)
+            .filter(|layout| !layout.unmodeled_storage)
             .and_then(|layout| {
-                layout
-                    .fields
-                    .iter()
-                    .find(|field| field.kind == "FNC_VALUES")
-            })
-            .map(|field| field.datatype);
+                let field = layout.fields.first()?;
+                (ch.kind == "VALUE"
+                    && field.kind == "FNC_VALUES"
+                    && field.address_type.as_deref() == Some("DIRECT")
+                    && db.align_field(layout, field.datatype, ch.address) == Some(ch.address))
+                .then_some(field.datatype)
+            });
         insert(
             ch.address_extension,
             ch.address,
             A2lObject {
                 name: &ch.name,
+                module,
                 kind: "characteristic",
                 address: ch.address,
                 datatype,
                 compu_method: &ch.compu_method,
                 limits: Some([ch.lower_limit, ch.upper_limit]),
-                endian: ch.byte_order.or(db.byte_order),
+                endian: ch.byte_order.or_else(|| db.byte_order_in(module)),
+                bit_mask: ch.bit_mask,
             },
         );
     }
@@ -190,7 +207,6 @@ fn match_map<'a>(
         let width = map.element_type.width() as u64;
         let first_cell = (first - lo) / width;
         let last_cell = (last - 1 - lo) / width;
-        let ch = a2l.and_then(|db| db.characteristics.iter().find(|ch| ch.name == map.name));
         for cell in first_cell..=last_cell {
             let i = cell as usize;
             let (x_idx, y_idx, z_idx) = if map.column_major {
@@ -204,20 +220,22 @@ fn match_map<'a>(
                 start,
                 map.element_type,
                 map.byte_order.unwrap_or(obs.endian),
+                None,
             );
             let physical_value = raw_value.and_then(|raw| {
-                let ch = ch?;
-                convert_raw_to_physical(
+                convert_raw_to_physical_in(
                     a2l?,
-                    &ch.compu_method,
+                    map.a2l_module.as_deref(),
+                    map.compu_method.as_deref()?,
                     raw,
-                    Some([ch.lower_limit, ch.upper_limit]),
+                    map.a2l_limits,
                 )
             });
             matches.push((
                 map,
                 CalibrationCell {
                     map_name: map.name.clone(),
+                    a2l_module: map.a2l_module.clone(),
                     map_address: map.address,
                     cell_address,
                     x_idx,
@@ -237,16 +255,18 @@ fn a2l_match(
     object: &A2lObject<'_>,
     raw_value: Option<f64>,
 ) -> CalibrationA2lMatch {
-    let physical_value = raw_value
-        .and_then(|raw| convert_raw_to_physical(db, object.compu_method, raw, object.limits));
+    let physical_value = raw_value.and_then(|raw| {
+        convert_raw_to_physical_in(db, object.module, object.compu_method, raw, object.limits)
+    });
     CalibrationA2lMatch {
         name: object.name.into(),
+        module: object.module.map(str::to_owned),
         kind: object.kind.into(),
         address: object.address,
         datatype: object.datatype,
         compu_method: object.compu_method.into(),
         unit: db
-            .compu_method(object.compu_method)
+            .compu_method_in(object.module, object.compu_method)
             .filter(|cm| !cm.unit.is_empty())
             .map(|cm| cm.unit.clone()),
         raw_value,
@@ -384,28 +404,38 @@ pub(super) fn correlate(
             };
             for (&(_, addr), records) in objects.range(keys) {
                 for record in records {
-                    let raw = (record.kind == "measurement" || maps.is_empty())
-                        .then(|| {
-                            obs.raw_at(
-                                addr,
-                                start,
-                                record.datatype?,
-                                record.endian.unwrap_or(obs.endian),
-                            )
-                        })
-                        .flatten();
+                    let raw = record.datatype.and_then(|datatype| {
+                        obs.raw_at(
+                            addr,
+                            start,
+                            datatype,
+                            record.endian.unwrap_or(obs.endian),
+                            record.bit_mask,
+                        )
+                    });
                     a2l_matches.push(a2l_match(db, record, raw));
                 }
             }
             for (map, cell) in &maps {
-                if let Some(record) = objects
-                    .get(&(0, map.address))
-                    .into_iter()
-                    .flatten()
-                    .find(|record| record.kind == "characteristic" && record.name == map.name)
+                if map.compu_method.is_none() {
+                    continue;
+                }
+                if let Some(record) =
+                    objects
+                        .get(&(0, map.address))
+                        .into_iter()
+                        .flatten()
+                        .find(|record| {
+                            record.kind == "characteristic"
+                                && record.name == map.name
+                                && record.module == map.a2l_module.as_deref()
+                        })
                 {
                     if let Some(existing) = a2l_matches.iter_mut().find(|existing| {
-                        existing.kind == record.kind && existing.name == record.name
+                        existing.kind == record.kind
+                            && existing.name == record.name
+                            && existing.module.as_deref() == record.module
+                            && existing.address == record.address
                     }) {
                         if existing.raw_value.is_none() {
                             *existing = a2l_match(db, record, cell.raw_value);
@@ -413,18 +443,6 @@ pub(super) fn correlate(
                     } else {
                         a2l_matches.push(a2l_match(db, record, cell.raw_value));
                     }
-                }
-            }
-            if obs.ag > 1
-                && obs.extension == 0
-                && a2l_matches.is_empty()
-                && let Some(records) = objects.get(&(0, u64::from(obs.address)))
-            {
-                for record in records {
-                    let raw = record.datatype.and_then(|dtype| {
-                        obs.raw_at(start, start, dtype, record.endian.unwrap_or(obs.endian))
-                    });
-                    a2l_matches.push(a2l_match(db, record, raw));
                 }
             }
         }

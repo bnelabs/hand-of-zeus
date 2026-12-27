@@ -1158,6 +1158,7 @@ impl NativeProcessHandle {
                 return Err(format!("GetThreadContext({tid}) failed"));
             }
             let _ = core::mem::size_of::<CONTEXT>();
+            #[allow(unused_mut)]
             let mut regs = BTreeMap::new();
             #[cfg(target_arch = "x86_64")]
             {
@@ -1309,7 +1310,7 @@ impl NativeProcessHandle {
             {
                 use windows_sys::Win32::Foundation::CloseHandle;
                 use windows_sys::Win32::System::Diagnostics::Debug::{
-                    CONTEXT, GetThreadContext, SetThreadContext,
+                    GetThreadContext, SetThreadContext,
                 };
                 use windows_sys::Win32::System::Threading::{
                     OpenThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
@@ -1331,7 +1332,6 @@ impl NativeProcessHandle {
                 }
                 #[cfg(target_arch = "x86_64")]
                 {
-                    let _ = core::mem::size_of::<CONTEXT>();
                     for (name, slot) in [
                         ("rax", &mut ctx.Rax),
                         ("rbx", &mut ctx.Rbx),

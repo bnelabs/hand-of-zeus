@@ -3,6 +3,7 @@ name = "zeus"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
+repository.workspace = true
 description = "Hand of Zeus (HoZ), a self-contained pure-Rust reverse-engineering suite"
 default-run = "zeus"
 

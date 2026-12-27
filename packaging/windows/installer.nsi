@@ -8,10 +8,10 @@
   !define ARCH "x86_64"
 !endif
 !ifndef BIN_DIR
-  !define BIN_DIR "../../target/release"
+  !define BIN_DIR "..\..\target\release"
 !endif
 !ifndef REPO_ROOT
-  !define REPO_ROOT "../.."
+  !define REPO_ROOT "..\.."
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "Hand-of-Zeus-${VERSION}-windows-${ARCH}-setup.exe"
@@ -31,15 +31,15 @@ RequestExecutionLevel admin
 Unicode True
 SetCompressor /SOLID lzma
 
-!define MUI_ICON "${REPO_ROOT}/assets/hand-of-zeus.ico"
-!define MUI_UNICON "${REPO_ROOT}/assets/hand-of-zeus.ico"
+!define MUI_ICON "${REPO_ROOT}\assets\hand-of-zeus.ico"
+!define MUI_UNICON "${REPO_ROOT}\assets\hand-of-zeus.ico"
 !define MUI_HEADERIMAGE
 !define MUI_HEADERIMAGE_RIGHT
-!define MUI_HEADERIMAGE_BITMAP "${REPO_ROOT}/packaging/windows/header.bmp"
+!define MUI_HEADERIMAGE_BITMAP "${REPO_ROOT}\packaging\windows\header.bmp"
 !define MUI_ABORTWARNING
 
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "${REPO_ROOT}/LICENSE"
+!insertmacro MUI_PAGE_LICENSE "${REPO_ROOT}\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\zeus.exe"
@@ -55,14 +55,14 @@ Section "Hand of Zeus Core" SecCore
   SetRegView 64
   SetOutPath "$INSTDIR"
 
-  File "${BIN_DIR}/zeus.exe"
-  File "${BIN_DIR}/zeus-headless.exe"
-  File "${BIN_DIR}/zeus-stub.exe"
-  File "${BIN_DIR}/zeus-sync.exe"
-  File "${REPO_ROOT}/assets/hand-of-zeus.ico"
-  File "${REPO_ROOT}/LICENSE"
-  File "${REPO_ROOT}/CREDITS.md"
-  File "${REPO_ROOT}/README.md"
+  File "${BIN_DIR}\zeus.exe"
+  File "${BIN_DIR}\zeus-headless.exe"
+  File "${BIN_DIR}\zeus-stub.exe"
+  File "${BIN_DIR}\zeus-sync.exe"
+  File "${REPO_ROOT}\assets\hand-of-zeus.ico"
+  File "${REPO_ROOT}\LICENSE"
+  File "${REPO_ROOT}\CREDITS.md"
+  File "${REPO_ROOT}\README.md"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 

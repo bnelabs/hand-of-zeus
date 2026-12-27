@@ -50,43 +50,43 @@ jobs:
           echo "is_tag=$is_tag" >> "$GITHUB_OUTPUT"
 
   build-macos:
-    name: macOS (${{ matrix.arch }})
+    name: macOS (arm64 + x86_64)
     needs: meta
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchains (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-macos-${{ matrix.target }}
+          key: release-macos-universal
+          cache-on-failure: true
 
-      - name: Build .app bundle, .dmg, and .tar.gz
+      - name: Build arm64 .app bundle, .dmg, and .tar.gz
         env:
-          ZEUS_TARGET: ${{ matrix.target }}
+          ZEUS_TARGET: aarch64-apple-darwin
           ZEUS_VERSION: ${{ needs.meta.outputs.version }}
           ZEUS_DMG: "1"
-          ZEUS_OUT_DIR: dist/macos-${{ matrix.arch }}
+          ZEUS_OUT_DIR: dist/macos
+        run: ./package-macos.sh
+
+      - name: Build x86_64 .app bundle, .dmg, and .tar.gz
+        env:
+          ZEUS_TARGET: x86_64-apple-darwin
+          ZEUS_VERSION: ${{ needs.meta.outputs.version }}
+          ZEUS_DMG: "1"
+          ZEUS_OUT_DIR: dist/macos
         run: ./package-macos.sh
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-macos-${{ matrix.arch }}
-          path: dist/macos-${{ matrix.arch }}/*
+          name: dist-macos
+          path: dist/macos/*
 
   build-linux:
     name: Linux (${{ matrix.arch }} · deb/rpm/arch/tar.gz)
@@ -170,6 +170,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: release-windows-${{ matrix.target }}
+          cache-on-failure: true
 
       - name: Build release binaries
         run: |

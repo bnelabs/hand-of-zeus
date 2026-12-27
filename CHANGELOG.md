@@ -8,6 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.5.5] - 2026-12-27
+
+Added opt-in, SHA-256-verified self-update support for CLI and desktop UI with no background network calls.
+
+### Added
+- **CLI self-updater:** Added `zeus update` and `zeus-headless update` with `--check`, `--yes`/`-y`, `--force`, `--source auto|github|gitlab`, and `--json`.
+- **Desktop GUI update dialog:** Added **Help → Check for Updates…** and a Command Palette entry running checks and downloads on a background worker, with mirror selection (`Auto` / `GitHub` / `GitLab`), scrollable release notes, and copyable install commands for system packages.
+- **Verified transport & mirror fallback:** Added `zeus_core::updater` with OS-native HTTPS tools (`curl` / `fetch` / `wget` on Unix, `curl.exe` / PowerShell on Windows), strict HTTPS host allowlisting, automatic GitHub → GitLab fallback, mandatory `SHA256SUMS.txt` verification, and atomic executable replacement for portable installs (zero new third-party dependencies).
+
+---
+
 ## [0.5.4.1] - 2026-12-27
 
 Patch release addressing macOS bundle opening, desktop drag-and-drop, and UI color palette issues.

@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 text = Path("Cargo.toml").read_text(encoding="utf-8")
 m = re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.MULTILINE)
-print(m.group(1) if m else "0.5.4")
+print(m.group(1) if m else "0.5.5")
 ')}
 
 if [ -n "$cargo_target" ]; then

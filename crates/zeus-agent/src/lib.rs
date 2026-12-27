@@ -25,6 +25,7 @@ mod sweep;
 mod tee_tools;
 mod telecom_tools;
 pub mod triage;
+mod update_cli;
 mod verify;
 
 use serde_json::{Value, json};
@@ -77,7 +78,8 @@ pub const CLI_USAGE: &str = "\
        zeus debug info
        zeus debug gdb HOST:PORT [--regs] [--mem HEX:LEN] [--step] [--endian little|big]
        zeus plugin <list|install|enable|disable|verify|sign|run> ...
-       zeus sync [--listen 127.0.0.1:23457] [--token SECRET] [--persist-dir DIR] [--self-test]";
+       zeus sync [--listen 127.0.0.1:23457] [--token SECRET] [--persist-dir DIR] [--self-test]
+       zeus update [--check] [--yes] [--force] [--source auto|github|gitlab] [--json]";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ToolProfileSet {
@@ -537,7 +539,7 @@ pub fn dispatch(command: &str, args: impl Iterator<Item = OsString>) -> Option<E
         "--mcp-http" => Some(run_mcp_http(args)),
         "inspect" | "triage" | "decompile" | "certify" | "index" | "sweep" | "compare"
         | "tools" | "tool" | "mcp" | "run" | "report" | "export-c" | "ecu" | "iot" | "telecom"
-        | "tee" | "metadata" | "siggen" | "pack" | "debug" | "sync" | "plugin" => {
+        | "tee" | "metadata" | "siggen" | "pack" | "debug" | "sync" | "plugin" | "update" => {
             Some(cli(command, args))
         }
         _ => None,
@@ -883,6 +885,7 @@ fn cli_result(command: &str, args: impl Iterator<Item = OsString>) -> Result<Cli
         "telecom" => telecom_tools::run_telecom_cli(args),
         "tee" => tee_tools::run_tee_cli(args),
         "plugin" => run_plugin_cli(args),
+        "update" => update_cli::run_update_cli(args),
         _ => Err(CLI_USAGE.into()),
     }
 }

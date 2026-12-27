@@ -20,7 +20,7 @@ The codebase does not depend on external disassembly engines. It is designed for
 
 ## Download & Install
 
-Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, **Windows (`x86_64`, `arm64`)**, and **FreeBSD (`amd64`)** are attached to the `v0.5.4.1` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (mirrored on [GitLab](https://gitlab.com/bnelabs/hand-of-zeus/-/releases/v0.5.4.1)) along with `SHA256SUMS.txt`.
+Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, **Windows (`x86_64`, `arm64`)**, and **FreeBSD (`amd64`)** are attached to the `v0.5.5` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (mirrored on [GitLab](https://gitlab.com/bnelabs/hand-of-zeus/-/releases/v0.5.5)) along with `SHA256SUMS.txt`.
 
 | Platform | Architectures | Artifacts |
 |---|---|---|
@@ -31,11 +31,11 @@ Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64
 | **Windows** | `x86_64`, `arm64` | `-setup.exe` installer, portable `.zip` |
 | **FreeBSD** | `amd64` | `.pkg`, portable `.tar.xz` |
 
-Verify downloaded packages with `sha256sum -c SHA256SUMS.txt`. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Verify downloaded packages with `sha256sum -c SHA256SUMS.txt`. Installed copies can check for or apply updates via `zeus update` / `zeus-headless update` or **Help → Check for Updates…** in the desktop UI (opt-in, SHA-256 verified, no background network calls). See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ---
 
-## Scope & Limits (`v0.5.4.1`)
+## Scope & Limits (`v0.5.5`)
 
 See [docs/LIMITS.md](docs/LIMITS.md) for full architecture tiers and boundaries.
 
@@ -103,6 +103,7 @@ zeus telecom baseband-inspect "/path/to/modem.mbn"               # MBN/PIL/Shann
 zeus tee inspect "/path/to/ta-or-applet.cap"                     # OP-TEE, Secure Boot, JavaCard & APDU
 zeus-headless tools                                              # List MCP tool schemas as JSON
 zeus-headless tool zeus_decompile_ssa --args '{"location":"_main","fold_arc":true}' "/path/to/binary"
+zeus update --check                                              # Opt-in release check (GitHub / GitLab)
 ```
 
 ---

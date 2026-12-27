@@ -16,6 +16,7 @@ pub mod project;
 pub mod signal;
 pub mod sync_crypto;
 pub mod undo;
+pub mod updater;
 pub mod workspace;
 
 mod byte_source;

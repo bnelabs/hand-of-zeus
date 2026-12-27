@@ -125,6 +125,10 @@ impl Zeus {
                     }
                 });
                 ui.menu_button("Help", |ui| {
+                    if menu_action(ui, "Check for Updates…", "", true) {
+                        self.open_update_dialog(ctx);
+                    }
+                    ui.separator();
                     if menu_action(ui, "AI access settings…", "", true) {
                         self.assistant_setup.get_or_insert_with(Default::default);
                     }

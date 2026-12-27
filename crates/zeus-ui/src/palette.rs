@@ -206,6 +206,7 @@ enum Action {
     CallPaths,
     EditNote,
     Bookmark,
+    CheckUpdates,
     Assistant,
     View(View),
     Address(u64, Option<View>),
@@ -688,6 +689,7 @@ impl Zeus {
                 Action::OpenFirmware,
                 idle,
             ),
+            ("Check for Updates", "", Action::CheckUpdates, true),
             ("AI access settings", "", Action::Assistant, idle),
             ("Compare files", "", Action::Compare, idle),
             ("Open raw machine code", "", Action::OpenRaw, idle),
@@ -739,6 +741,7 @@ impl Zeus {
             Action::Sample(firmware) => self.open_sample(ctx, firmware),
             Action::Jump => self.open_jump(),
             Action::CallPaths => self.open_call_paths(),
+            Action::CheckUpdates => self.open_update_dialog(ctx),
             Action::Assistant => {
                 self.assistant_setup.get_or_insert_with(Default::default);
             }

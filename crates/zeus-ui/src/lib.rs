@@ -22,6 +22,7 @@ mod pseudocode;
 mod struct_editor;
 mod theme;
 mod tokens;
+mod updater_dialog;
 mod views;
 mod workstation;
 
@@ -33,6 +34,7 @@ use self::firmware_view::FirmwareUi;
 use self::keymap::KeymapPreset;
 use self::palette::CommandPalette;
 use self::theme::*;
+use self::updater_dialog::UpdateDialog;
 use self::workstation::WorkstationState;
 use eframe::egui::{self, Align, Context, Id, Key, Layout, Modifiers, Ui};
 use std::{
@@ -207,6 +209,7 @@ struct Zeus {
     call_path_dialog: Option<CallPathDialog>,
     comparison: Option<ComparisonState>,
     show_capabilities: bool,
+    update_dialog: Option<UpdateDialog>,
     assistant_setup: Option<AssistantSetup>,
     graph: Option<(u64, Result<Graph, &'static str>)>,
     decompile_result: BTreeMap<u64, DecompileResult>,
@@ -265,6 +268,7 @@ impl Zeus {
             call_path_dialog: None,
             comparison: None,
             show_capabilities: false,
+            update_dialog: None,
             assistant_setup: None,
             graph: None,
             decompile_result: BTreeMap::new(),
@@ -2099,6 +2103,7 @@ impl Zeus {
             || self.call_path_dialog.is_some()
             || self.comparison.is_some()
             || self.show_capabilities
+            || self.update_dialog.is_some()
             || self.assistant_setup.is_some()
         {
             if plain(Key::Escape) {
@@ -2107,6 +2112,7 @@ impl Zeus {
                 self.call_path_dialog = None;
                 self.comparison = None;
                 self.show_capabilities = false;
+                self.update_dialog = None;
                 self.assistant_setup = None;
             }
             return;
@@ -2703,6 +2709,7 @@ impl Zeus {
         self.call_paths_window(ctx);
         self.comparison_window(ctx);
         self.capabilities_window(ctx);
+        self.update_dialog_window(ctx);
         self.assistant_window(ctx);
         self.patch_manager_window(ctx);
         self.security_forensics_window(ctx);

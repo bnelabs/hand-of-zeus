@@ -7,6 +7,16 @@ on:
         description: "Release version tag (e.g. v0.5.4)"
         required: true
         default: "v0.5.4"
+      draft:
+        description: "Create or update release as a draft"
+        type: boolean
+        required: false
+        default: false
+      build_linux:
+        description: "Build Linux packages (disable to reuse existing Linux assets on the tag)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -80,6 +90,7 @@ jobs:
   build-linux:
     name: Linux (${{ matrix.arch }} · deb/rpm/arch/tar.gz)
     needs: meta
+    if: ${{ inputs.build_linux != false }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -240,6 +251,13 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [meta, build-macos, build-linux, build-windows, build-freebsd]
+    if: >-
+      always() &&
+      needs.meta.result == 'success' &&
+      needs.build-macos.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-freebsd.result == 'success' &&
+      (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -249,6 +267,16 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Include existing Linux release assets for unified SHA256SUMS
+        if: ${{ inputs.build_linux == false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release download "${{ needs.meta.outputs.tag }}" \
+            -p '*.deb' -p '*.rpm' -p '*.pkg.tar.zst' -p '*-linux-*.tar.gz' \
+            -D dist --clobber
 
       - name: Generate SHA256SUMS.txt
         run: |
@@ -267,5 +295,5 @@ jobs:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: "Hand of Zeus ${{ needs.meta.outputs.tag }}"
           body_path: release-notes.md
-          draft: ${{ needs.meta.outputs.is_tag != 'true' }}
+          draft: ${{ inputs.draft == true }}
           files: dist/*

@@ -2798,6 +2798,195 @@ pub(crate) fn c_preamble_std_prototype(name: &str) -> Option<&'static str> {
         "feof" => "extern int feof(void *);",
         "ferror" => "extern int ferror(void *);",
         "clearerr" => "extern void clearerr(void *);",
+        other => return linux_syscall_signature(other).map(|(proto, _)| proto),
+    })
+}
+
+pub(super) fn linux_syscall_signature(
+    name: &str,
+) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match name {
+        "sys_read" => (
+            "extern int64_t sys_read(int, void *, size_t);",
+            &["int", "void *", "size_t"],
+        ),
+        "sys_write" => (
+            "extern int64_t sys_write(int, const void *, size_t);",
+            &["int", "const void *", "size_t"],
+        ),
+        "sys_open" => (
+            "extern int64_t sys_open(const char *, int, int);",
+            &["const char *", "int", "int"],
+        ),
+        "sys_close" => ("extern int64_t sys_close(int);", &["int"]),
+        "sys_stat" | "sys_lstat" => (
+            match name {
+                "sys_stat" => "extern int64_t sys_stat(const char *, void *);",
+                _ => "extern int64_t sys_lstat(const char *, void *);",
+            },
+            &["const char *", "void *"],
+        ),
+        "sys_fstat" => ("extern int64_t sys_fstat(int, void *);", &["int", "void *"]),
+        "sys_poll" => (
+            "extern int64_t sys_poll(void *, size_t, int);",
+            &["void *", "size_t", "int"],
+        ),
+        "sys_lseek" => (
+            "extern int64_t sys_lseek(int, int64_t, int);",
+            &["int", "int64_t", "int"],
+        ),
+        "sys_mmap" => (
+            "extern int64_t sys_mmap(void *, size_t, int, int, int, int64_t);",
+            &["void *", "size_t", "int", "int", "int", "int64_t"],
+        ),
+        "sys_mprotect" => (
+            "extern int64_t sys_mprotect(void *, size_t, int);",
+            &["void *", "size_t", "int"],
+        ),
+        "sys_munmap" => (
+            "extern int64_t sys_munmap(void *, size_t);",
+            &["void *", "size_t"],
+        ),
+        "sys_brk" => ("extern int64_t sys_brk(void *);", &["void *"]),
+        "sys_rt_sigaction" => (
+            "extern int64_t sys_rt_sigaction(int, const void *, void *, size_t);",
+            &["int", "const void *", "void *", "size_t"],
+        ),
+        "sys_rt_sigprocmask" => (
+            "extern int64_t sys_rt_sigprocmask(int, const void *, void *, size_t);",
+            &["int", "const void *", "void *", "size_t"],
+        ),
+        "sys_rt_sigreturn" => ("extern int64_t sys_rt_sigreturn(void);", &[]),
+        "sys_ioctl" => (
+            "extern int64_t sys_ioctl(int, uint64_t, void *);",
+            &["int", "uint64_t", "void *"],
+        ),
+        "sys_pread64" => (
+            "extern int64_t sys_pread64(int, void *, size_t, int64_t);",
+            &["int", "void *", "size_t", "int64_t"],
+        ),
+        "sys_pwrite64" => (
+            "extern int64_t sys_pwrite64(int, const void *, size_t, int64_t);",
+            &["int", "const void *", "size_t", "int64_t"],
+        ),
+        "sys_writev" => (
+            "extern int64_t sys_writev(int, const void *, int);",
+            &["int", "const void *", "int"],
+        ),
+        "sys_access" => (
+            "extern int64_t sys_access(const char *, int);",
+            &["const char *", "int"],
+        ),
+        "sys_pipe" => ("extern int64_t sys_pipe(int *);", &["int *"]),
+        "sys_sched_yield" => ("extern int64_t sys_sched_yield(void);", &[]),
+        "sys_dup" => ("extern int64_t sys_dup(int);", &["int"]),
+        "sys_dup2" => ("extern int64_t sys_dup2(int, int);", &["int", "int"]),
+        "sys_nanosleep" => (
+            "extern int64_t sys_nanosleep(const void *, void *);",
+            &["const void *", "void *"],
+        ),
+        "sys_getpid" => ("extern int64_t sys_getpid(void);", &[]),
+        "sys_socket" => (
+            "extern int64_t sys_socket(int, int, int);",
+            &["int", "int", "int"],
+        ),
+        "sys_connect" => (
+            "extern int64_t sys_connect(int, const void *, uint32_t);",
+            &["int", "const void *", "uint32_t"],
+        ),
+        "sys_clone" => (
+            "extern int64_t sys_clone(uint64_t, void *, int *, int *, uint64_t);",
+            &["uint64_t", "void *", "int *", "int *", "uint64_t"],
+        ),
+        "sys_fork" => ("extern int64_t sys_fork(void);", &[]),
+        "sys_execve" => (
+            "extern int64_t sys_execve(const char *, const void *, const void *);",
+            &["const char *", "const void *", "const void *"],
+        ),
+        "sys_exit" => ("extern int64_t sys_exit(int);", &["int"]),
+        "sys_wait4" => (
+            "extern int64_t sys_wait4(int, int *, int, void *);",
+            &["int", "int *", "int", "void *"],
+        ),
+        "sys_kill" => ("extern int64_t sys_kill(int, int);", &["int", "int"]),
+        "sys_uname" => ("extern int64_t sys_uname(void *);", &["void *"]),
+        "sys_fcntl" => (
+            "extern int64_t sys_fcntl(int, int, uint64_t);",
+            &["int", "int", "uint64_t"],
+        ),
+        "sys_getcwd" => (
+            "extern int64_t sys_getcwd(char *, size_t);",
+            &["char *", "size_t"],
+        ),
+        "sys_chdir" => ("extern int64_t sys_chdir(const char *);", &["const char *"]),
+        "sys_unlink" => (
+            "extern int64_t sys_unlink(const char *);",
+            &["const char *"],
+        ),
+        "sys_readlink" => (
+            "extern int64_t sys_readlink(const char *, char *, size_t);",
+            &["const char *", "char *", "size_t"],
+        ),
+        "sys_gettimeofday" => (
+            "extern int64_t sys_gettimeofday(void *, void *);",
+            &["void *", "void *"],
+        ),
+        "sys_getuid" => ("extern int64_t sys_getuid(void);", &[]),
+        "sys_getgid" => ("extern int64_t sys_getgid(void);", &[]),
+        "sys_geteuid" => ("extern int64_t sys_geteuid(void);", &[]),
+        "sys_getegid" => ("extern int64_t sys_getegid(void);", &[]),
+        "sys_arch_prctl" => (
+            "extern int64_t sys_arch_prctl(int, uint64_t);",
+            &["int", "uint64_t"],
+        ),
+        "sys_gettid" => ("extern int64_t sys_gettid(void);", &[]),
+        "sys_tkill" => ("extern int64_t sys_tkill(int, int);", &["int", "int"]),
+        "sys_futex" => (
+            "extern int64_t sys_futex(uint32_t *, int, uint32_t, const void *, uint32_t *, uint32_t);",
+            &[
+                "uint32_t *",
+                "int",
+                "uint32_t",
+                "const void *",
+                "uint32_t *",
+                "uint32_t",
+            ],
+        ),
+        "sys_set_tid_address" => ("extern int64_t sys_set_tid_address(int *);", &["int *"]),
+        "sys_clock_gettime" => (
+            "extern int64_t sys_clock_gettime(int, void *);",
+            &["int", "void *"],
+        ),
+        "sys_exit_group" => ("extern int64_t sys_exit_group(int);", &["int"]),
+        "sys_tgkill" => (
+            "extern int64_t sys_tgkill(int, int, int);",
+            &["int", "int", "int"],
+        ),
+        "sys_openat" => (
+            "extern int64_t sys_openat(int, const char *, int, int);",
+            &["int", "const char *", "int", "int"],
+        ),
+        "sys_newfstatat" => (
+            "extern int64_t sys_newfstatat(int, const char *, void *, int);",
+            &["int", "const char *", "void *", "int"],
+        ),
+        "sys_set_robust_list" => (
+            "extern int64_t sys_set_robust_list(void *, size_t);",
+            &["void *", "size_t"],
+        ),
+        "sys_dup3" => (
+            "extern int64_t sys_dup3(int, int, int);",
+            &["int", "int", "int"],
+        ),
+        "sys_pipe2" => ("extern int64_t sys_pipe2(int *, int);", &["int *", "int"]),
+        "sys_prlimit64" => (
+            "extern int64_t sys_prlimit64(int, int, const void *, void *);",
+            &["int", "int", "const void *", "void *"],
+        ),
+        "sys_getrandom" => (
+            "extern int64_t sys_getrandom(void *, size_t, unsigned int);",
+            &["void *", "size_t", "unsigned int"],
+        ),
         _ => return None,
     })
 }

@@ -502,7 +502,7 @@ pub(super) fn try_lift(
                     elem_bytes,
                 },
                 output: None,
-                inputs: vec![],
+                inputs: x86_string_inputs(arch, op, repeat),
                 note: None,
             });
         }
@@ -519,7 +519,7 @@ pub(super) fn try_lift(
                     elem_bytes,
                 },
                 output: None,
-                inputs: vec![],
+                inputs: x86_string_inputs(arch, op, crate::X86Repeat::None),
                 note: None,
             });
         }

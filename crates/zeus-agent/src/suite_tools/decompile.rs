@@ -1314,6 +1314,12 @@ pub(crate) fn decompile_summary_with_mode<'a>(
     {
         blind_spots.push(format!("{n}_unresolved_indirect_branches_not_in_cfg"));
     }
+    if let Some(regs) = partial_reasons
+        .iter()
+        .find_map(|r| r.strip_prefix("unresolved_live_registers:"))
+    {
+        blind_spots.push(format!("unresolved_live_registers_{regs}_zero_initialized"));
+    }
     if analysis.layout.elf_mips16
         && (effective_status != zeus_decompiler::DecompileStatus::Complete || summary.opaque > 0)
     {

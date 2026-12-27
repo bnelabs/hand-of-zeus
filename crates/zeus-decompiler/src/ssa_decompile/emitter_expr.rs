@@ -5010,10 +5010,142 @@ impl<'a> Emitter<'a> {
                 op,
                 repeat,
                 elem_bytes,
-            } => Some((
-                format_x86_string(op, repeat, elem_bytes),
-                LineKind::Statement,
-            )),
+            } => {
+                let format_ptr_arg = |raw: &str, is_const: bool| -> String {
+                    let s = strip_outer_parens(raw);
+                    if s.starts_with('&')
+                        || expr_c_type_with_fields(s, &self.var_c_types, &self.struct_field_types)
+                            .as_deref()
+                            .is_some_and(is_pointer_c_type)
+                    {
+                        s.to_owned()
+                    } else if is_const {
+                        format!("(const void *)(uintptr_t)({s})")
+                    } else {
+                        format!("(void *)(uintptr_t)({s})")
+                    }
+                };
+                let parse_u64_lit = |text: &str| -> Option<u64> {
+                    let t = text.trim().trim_end_matches(['u', 'U', 'l', 'L']);
+                    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                        u64::from_str_radix(hex, 16).ok()
+                    } else {
+                        t.parse::<u64>().ok()
+                    }
+                };
+                let format_fill_arg = |slot: usize| -> String {
+                    let raw = arg(slot);
+                    let s = strip_outer_parens(&raw);
+                    let const_val = if insn.inputs[slot].space == Space::Constant {
+                        Some(insn.inputs[slot].offset)
+                    } else {
+                        parse_u64_lit(s)
+                    };
+                    if let Some(c) = const_val {
+                        if c == 0 {
+                            return "0".to_owned();
+                        }
+                        let b = (c & 0xFF) as u8;
+                        let all_same = (0..elem_bytes).all(|i| ((c >> (i * 8)) & 0xFF) as u8 == b);
+                        if elem_bytes == 1 || all_same {
+                            return format!("0x{b:02X}");
+                        }
+                        return format!("(int)({s} & 0xFF)");
+                    }
+                    if elem_bytes == 1 {
+                        format!("(int){s}")
+                    } else {
+                        format!("(int)({s} & 0xFF)")
+                    }
+                };
+                let format_count_arg = |slot: usize| -> String {
+                    let raw = arg(slot);
+                    let s = strip_outer_parens(&raw);
+                    let const_val = if insn.inputs[slot].space == Space::Constant {
+                        Some(insn.inputs[slot].offset)
+                    } else {
+                        parse_u64_lit(s)
+                    };
+                    if let Some(c) = const_val {
+                        let total = c.saturating_mul(u64::from(elem_bytes));
+                        if total < 16 {
+                            total.to_string()
+                        } else {
+                            format!("0x{total:X}")
+                        }
+                    } else if elem_bytes == 1 {
+                        s.to_owned()
+                    } else if s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+                        format!("{s} * {elem_bytes}")
+                    } else {
+                        format!("({s}) * {elem_bytes}")
+                    }
+                };
+                let rendered = match (op, repeat, insn.inputs.len()) {
+                    (zeus_ir::X86StringOp::Stos, zeus_ir::X86Repeat::Rep, 3..) => {
+                        self.record_called_extern("memset", "void *");
+                        format!(
+                            "memset({}, {}, {});",
+                            format_ptr_arg(&arg(0), false),
+                            format_fill_arg(1),
+                            format_count_arg(2)
+                        )
+                    }
+                    (zeus_ir::X86StringOp::Movs, zeus_ir::X86Repeat::Rep, 3..) => {
+                        self.record_called_extern("memcpy", "void *");
+                        format!(
+                            "memcpy({}, {}, {});",
+                            format_ptr_arg(&arg(0), false),
+                            format_ptr_arg(&arg(1), true),
+                            format_count_arg(2)
+                        )
+                    }
+                    (
+                        zeus_ir::X86StringOp::Cmps,
+                        zeus_ir::X86Repeat::Repe | zeus_ir::X86Repeat::Repne,
+                        3..,
+                    ) => {
+                        self.record_called_extern("memcmp", "int");
+                        format!(
+                            "memcmp({}, {}, {});",
+                            format_ptr_arg(&arg(0), true),
+                            format_ptr_arg(&arg(1), true),
+                            format_count_arg(2)
+                        )
+                    }
+                    (
+                        zeus_ir::X86StringOp::Scas,
+                        zeus_ir::X86Repeat::Repe | zeus_ir::X86Repeat::Repne,
+                        3..,
+                    ) => {
+                        self.record_called_extern("memchr", "void *");
+                        format!(
+                            "memchr({}, {}, {});",
+                            format_ptr_arg(&arg(0), true),
+                            format_fill_arg(1),
+                            format_count_arg(2)
+                        )
+                    }
+                    (zeus_ir::X86StringOp::Stos, zeus_ir::X86Repeat::None, 2..) => {
+                        self.record_called_extern("memset", "void *");
+                        format!(
+                            "memset({}, {}, {elem_bytes});",
+                            format_ptr_arg(&arg(0), false),
+                            format_fill_arg(1)
+                        )
+                    }
+                    (zeus_ir::X86StringOp::Movs, zeus_ir::X86Repeat::None, 2..) => {
+                        self.record_called_extern("memcpy", "void *");
+                        format!(
+                            "memcpy({}, {}, {elem_bytes});",
+                            format_ptr_arg(&arg(0), false),
+                            format_ptr_arg(&arg(1), true)
+                        )
+                    }
+                    _ => format_x86_string(op, repeat, elem_bytes),
+                };
+                Some((rendered, LineKind::Statement))
+            }
             Op::Unimplemented | Op::Opaque => {
                 let note = insn.note.clone().unwrap_or_else(|| "op".into());
                 let tag = if insn.op == Op::Opaque {
@@ -5159,10 +5291,40 @@ impl<'a> Emitter<'a> {
                 } else {
                     None
                 };
+                let syscall_sig = linux_syscall_signature(mapped_name);
                 let args: Vec<String> = (0..insn.inputs.len())
                     .map(|slot| {
                         let a = strip_outer_parens(&arg(slot)).to_owned();
-                        if mapped_name.starts_with("__builtin_bswap") {
+                        if let Some((_, param_tys)) = syscall_sig
+                            && let Some(&pty) = param_tys.get(slot)
+                        {
+                            let expr_ty = expr_c_type_with_fields(
+                                &a,
+                                &self.var_c_types,
+                                &self.struct_field_types,
+                            );
+                            let is_ptr = a.starts_with('&')
+                                || expr_ty.as_deref().is_some_and(is_pointer_c_type);
+                            if pty.ends_with('*') {
+                                if a == "0" {
+                                    "NULL".to_owned()
+                                } else if is_ptr {
+                                    if matches!(pty, "void *" | "const void *")
+                                        || expr_ty.as_deref() == Some(pty)
+                                    {
+                                        a
+                                    } else {
+                                        format!("({pty})({a})")
+                                    }
+                                } else {
+                                    format!("({pty})(uintptr_t)({a})")
+                                }
+                            } else if is_ptr {
+                                format!("({pty})(uintptr_t)({a})")
+                            } else {
+                                a
+                            }
+                        } else if mapped_name.starts_with("__builtin_bswap") {
                             cast_ptr_to_uintptr(&a, &self.var_c_types)
                         } else if mapped_name == "memset" && slot == 0 {
                             if expr_c_type_with_fields(
@@ -5206,7 +5368,9 @@ impl<'a> Emitter<'a> {
                         }
                     })
                     .collect();
-                if let Some(ret_ty) = match mapped_name {
+                if syscall_sig.is_some() {
+                    self.record_called_extern(mapped_name, "int64_t");
+                } else if let Some(ret_ty) = match mapped_name {
                     "abs" => Some("int"),
                     "labs" => Some("long"),
                     "llabs" => Some("long long"),

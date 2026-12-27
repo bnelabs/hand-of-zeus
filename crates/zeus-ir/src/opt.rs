@@ -472,6 +472,48 @@ fn simplify_x86_conditions(func: &mut ZirFunction) -> usize {
                     index += 1;
                     continue;
                 }
+                (
+                    F::Decrement,
+                    C::Equal
+                    | C::NotEqual
+                    | C::Less
+                    | C::LessOrEqual
+                    | C::Greater
+                    | C::GreaterOrEqual,
+                ) if rhs.space == Space::Constant => {
+                    let Some((operation, swap)) = condition.subtraction_comparison() else {
+                        index += 1;
+                        continue;
+                    };
+                    (operation, swap, None)
+                }
+                (
+                    F::Increment,
+                    C::Equal
+                    | C::NotEqual
+                    | C::Less
+                    | C::LessOrEqual
+                    | C::Greater
+                    | C::GreaterOrEqual,
+                ) if rhs.space == Space::Constant && rhs.offset == 1 => {
+                    let Some((operation, swap)) = condition.subtraction_comparison() else {
+                        index += 1;
+                        continue;
+                    };
+                    let bits = u32::from(lhs.size.clamp(1, 8)) * 8;
+                    let neg1 = VarNode::constant(u64::MAX >> (64 - bits), lhs.size);
+                    let insn = &mut func.blocks[block].insns[index];
+                    insn.op = operation;
+                    insn.inputs = if swap {
+                        vec![neg1, lhs]
+                    } else {
+                        vec![lhs, neg1]
+                    };
+                    insn.note = None;
+                    changed += 1;
+                    index += 1;
+                    continue;
+                }
                 (F::Increment | F::Decrement, C::Equal | C::NotEqual | C::Sign | C::NotSign) => {
                     let (cmp_op, swap_zero) = match condition {
                         C::Equal => (Op::Eq, false),
@@ -4235,5 +4277,129 @@ mod tests {
             .collect();
         assert_eq!(subs.len(), 2);
         assert_eq!(subs[1].inputs[0], VarNode::constant(10, 4));
+    }
+
+    #[test]
+    fn dec_and_inc_flags_fold_signed_and_equality_conditions() {
+        use crate::x86::{Condition as C, FlagOperation as F};
+
+        for (cond, expected_op, expected_swap) in [
+            (C::Equal, Op::Eq, false),
+            (C::NotEqual, Op::Ne, false),
+            (C::Less, Op::SLt, false),
+            (C::LessOrEqual, Op::SLe, false),
+            (C::Greater, Op::SLt, true),
+            (C::GreaterOrEqual, Op::SLe, true),
+        ] {
+            let v = VarNode::temp(1, 4).with_version(1);
+            let flags = VarNode::reg("rflags", 8).with_version(1);
+            let out = VarNode::temp(2, 1).with_version(1);
+            let mut dec_fn = ZirFunction {
+                name: "dec_cmp".into(),
+                architecture: zeus_core::arch::Architecture::X86_64,
+                entry: 0,
+                is_ssa: true,
+                blocks: vec![ZirBlock {
+                    id: 0,
+                    start_address: 0x1000,
+                    predecessors: vec![],
+                    successors: vec![],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1000,
+                            op: Op::X86Flags(F::Decrement),
+                            output: Some(flags.clone()),
+                            inputs: vec![
+                                v.clone(),
+                                VarNode::constant(1, 4),
+                                VarNode::constant(0, 8),
+                            ],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1002,
+                            op: Op::X86Condition(cond),
+                            output: Some(out.clone()),
+                            inputs: vec![flags.clone()],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1004,
+                            op: Op::Return,
+                            output: None,
+                            inputs: vec![out.clone()],
+                            note: None,
+                        },
+                    ],
+                }],
+            };
+            optimize(&mut dec_fn);
+            let cmp = dec_fn.blocks[0]
+                .insns
+                .iter()
+                .find(|i| i.output.as_ref() == Some(&out))
+                .expect("comparison insn");
+            assert_eq!(cmp.op, expected_op, "dec cond={cond:?}");
+            let expected_inputs = if expected_swap {
+                vec![VarNode::constant(1, 4), v.clone()]
+            } else {
+                vec![v.clone(), VarNode::constant(1, 4)]
+            };
+            assert_eq!(cmp.inputs, expected_inputs, "dec cond={cond:?}");
+
+            let mut inc_fn = ZirFunction {
+                name: "inc_cmp".into(),
+                architecture: zeus_core::arch::Architecture::X86_64,
+                entry: 0,
+                is_ssa: true,
+                blocks: vec![ZirBlock {
+                    id: 0,
+                    start_address: 0x2000,
+                    predecessors: vec![],
+                    successors: vec![],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x2000,
+                            op: Op::X86Flags(F::Increment),
+                            output: Some(flags.clone()),
+                            inputs: vec![
+                                v.clone(),
+                                VarNode::constant(1, 4),
+                                VarNode::constant(0, 8),
+                            ],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x2002,
+                            op: Op::X86Condition(cond),
+                            output: Some(out.clone()),
+                            inputs: vec![flags],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x2004,
+                            op: Op::Return,
+                            output: None,
+                            inputs: vec![out.clone()],
+                            note: None,
+                        },
+                    ],
+                }],
+            };
+            optimize(&mut inc_fn);
+            let inc_cmp = inc_fn.blocks[0]
+                .insns
+                .iter()
+                .find(|i| i.output.as_ref() == Some(&out))
+                .expect("inc comparison insn");
+            assert_eq!(inc_cmp.op, expected_op, "inc cond={cond:?}");
+            let neg1 = VarNode::constant(u32::MAX as u64, 4);
+            let expected_inc_inputs = if expected_swap {
+                vec![neg1, v]
+            } else {
+                vec![v, neg1]
+            };
+            assert_eq!(inc_cmp.inputs, expected_inc_inputs, "inc cond={cond:?}");
+        }
     }
 }

@@ -9400,6 +9400,8 @@ pub fn decompile_ssa_with_options(
     // Declare any referenced unmapped live-in hardware registers or TLS bases (`fs_base`, `rax`, `xmm0`, ...)
     let mut unmapped_regs: Vec<String> = Vec::new();
     let mut unmapped_simd_regs: Vec<String> = Vec::new();
+    let mut unresolved_live_regs: Vec<String> = Vec::new();
+    let mut unresolved_live_simd_regs: Vec<String> = Vec::new();
     let mut std_stream_globals: Vec<String> = Vec::new();
     let mut ext_data_globals: Vec<String> = Vec::new();
     for ident in &used_idents {
@@ -9413,8 +9415,17 @@ pub fn decompile_ssa_with_options(
                 || ident.starts_with("arg_stack_")
             {
                 seen_decl.insert(ident.clone());
+                let is_unresolved_live_reg =
+                    is_unmapped_live_in_reg_ident_for_arch(ident, zir.architecture)
+                        && !matches!(ident.as_str(), "fs_base" | "gs_base" | "tp");
                 if is_simd_reg_ident(ident) {
-                    unmapped_simd_regs.push(ident.clone());
+                    if is_unresolved_live_reg {
+                        unresolved_live_simd_regs.push(ident.clone());
+                    } else {
+                        unmapped_simd_regs.push(ident.clone());
+                    }
+                } else if is_unresolved_live_reg {
+                    unresolved_live_regs.push(ident.clone());
                 } else {
                     unmapped_regs.push(ident.clone());
                 }
@@ -9523,13 +9534,25 @@ pub fn decompile_ssa_with_options(
     }
     unmapped_regs.sort();
     unmapped_simd_regs.sort();
-    for (decl_ty, list) in [
-        ("uintptr_t", &unmapped_regs),
-        ("unsigned __int128", &unmapped_simd_regs),
+    unresolved_live_regs.sort();
+    unresolved_live_simd_regs.sort();
+    for (decl_ty, list, suffix) in [
+        ("uintptr_t", &unmapped_regs, ""),
+        ("unsigned __int128", &unmapped_simd_regs, ""),
+        (
+            "uintptr_t",
+            &unresolved_live_regs,
+            " /* unresolved live-in register */",
+        ),
+        (
+            "unsigned __int128",
+            &unresolved_live_simd_regs,
+            " /* unresolved live-in register */",
+        ),
     ] {
         for chunk in list.chunks(10) {
             let decl_line = format!(
-                "{decl_ty} {};",
+                "{decl_ty} {};{suffix}",
                 chunk
                     .iter()
                     .map(|r| format!("{r} = 0"))
@@ -9552,6 +9575,20 @@ pub fn decompile_ssa_with_options(
                     },
                 },
             });
+        }
+    }
+    if !unresolved_live_regs.is_empty() || !unresolved_live_simd_regs.is_empty() {
+        let mut all_unresolved = unresolved_live_regs;
+        all_unresolved.extend(unresolved_live_simd_regs);
+        all_unresolved.sort();
+        all_unresolved.dedup();
+        let tag = format!("unresolved_live_registers:{}", all_unresolved.join(","));
+        match &mut partial_reason {
+            Some(existing) if !existing.is_empty() => {
+                existing.push_str("; ");
+                existing.push_str(&tag);
+            }
+            _ => partial_reason = Some(tag),
         }
     }
     if !rodata_decls.is_empty() || !declarations.is_empty() {

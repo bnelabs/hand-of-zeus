@@ -869,6 +869,243 @@ fn attach_xtensa_windowed_calls(
     }
 }
 
+fn linux_x86_64_syscall(nr: u64) -> Option<(&'static str, usize)> {
+    Some(match nr {
+        0 => ("read", 3),
+        1 => ("write", 3),
+        2 => ("open", 3),
+        3 => ("close", 1),
+        4 => ("stat", 2),
+        5 => ("fstat", 2),
+        6 => ("lstat", 2),
+        7 => ("poll", 3),
+        8 => ("lseek", 3),
+        9 => ("mmap", 6),
+        10 => ("mprotect", 3),
+        11 => ("munmap", 2),
+        12 => ("brk", 1),
+        13 => ("rt_sigaction", 4),
+        14 => ("rt_sigprocmask", 4),
+        15 => ("rt_sigreturn", 0),
+        16 => ("ioctl", 3),
+        17 => ("pread64", 4),
+        18 => ("pwrite64", 4),
+        20 => ("writev", 3),
+        21 => ("access", 2),
+        22 => ("pipe", 1),
+        24 => ("sched_yield", 0),
+        32 => ("dup", 1),
+        33 => ("dup2", 2),
+        35 => ("nanosleep", 2),
+        39 => ("getpid", 0),
+        41 => ("socket", 3),
+        42 => ("connect", 3),
+        56 => ("clone", 5),
+        57 => ("fork", 0),
+        59 => ("execve", 3),
+        60 => ("exit", 1),
+        61 => ("wait4", 4),
+        62 => ("kill", 2),
+        63 => ("uname", 1),
+        72 => ("fcntl", 3),
+        79 => ("getcwd", 2),
+        80 => ("chdir", 1),
+        87 => ("unlink", 1),
+        89 => ("readlink", 3),
+        96 => ("gettimeofday", 2),
+        102 => ("getuid", 0),
+        104 => ("getgid", 0),
+        107 => ("geteuid", 0),
+        108 => ("getegid", 0),
+        158 => ("arch_prctl", 2),
+        186 => ("gettid", 0),
+        200 => ("tkill", 2),
+        202 => ("futex", 6),
+        218 => ("set_tid_address", 1),
+        228 => ("clock_gettime", 2),
+        231 => ("exit_group", 1),
+        234 => ("tgkill", 3),
+        257 => ("openat", 4),
+        262 => ("newfstatat", 4),
+        273 => ("set_robust_list", 2),
+        292 => ("dup3", 3),
+        293 => ("pipe2", 2),
+        302 => ("prlimit64", 4),
+        318 => ("getrandom", 3),
+        _ => return None,
+    })
+}
+
+fn linux_arm64_syscall(nr: u64) -> Option<(&'static str, usize)> {
+    Some(match nr {
+        56 => ("openat", 4),
+        57 => ("close", 1),
+        63 => ("read", 3),
+        64 => ("write", 3),
+        93 => ("exit", 1),
+        94 => ("exit_group", 1),
+        98 => ("futex", 6),
+        101 => ("nanosleep", 2),
+        113 => ("clock_gettime", 2),
+        129 => ("kill", 2),
+        131 => ("tgkill", 3),
+        134 => ("rt_sigaction", 4),
+        135 => ("rt_sigprocmask", 4),
+        172 => ("getpid", 0),
+        178 => ("gettid", 0),
+        215 => ("munmap", 2),
+        222 => ("mmap", 6),
+        226 => ("mprotect", 3),
+        _ => return None,
+    })
+}
+
+fn attach_linux_syscall_arguments(code: &mut ZirFunction, convention: CallingConvention) {
+    let is_x64 = convention == CallingConvention::SysVAmd64
+        && code.architecture == zeus_core::arch::Architecture::X86_64;
+    let is_a64 = convention == CallingConvention::Aapcs64
+        && code.architecture == zeus_core::arch::Architecture::Arm64;
+    if !is_x64 && !is_a64 {
+        return;
+    }
+    let has_syscall = code.blocks.iter().flat_map(|b| &b.insns).any(|i| {
+        i.op == Op::CallOther
+            && matches!(
+                i.note.as_deref(),
+                Some("pcodeop:x86_syscall" | "pcodeop:arm64_svc")
+            )
+    });
+    if !has_syscall {
+        return;
+    }
+    let nr_key = if is_x64 {
+        VarNode::reg("rax", 8).base_key()
+    } else {
+        VarNode::reg("x8", 8).base_key()
+    };
+    let ret_name = if is_x64 { "rax" } else { "x0" };
+    let ret_key = VarNode::reg(ret_name, 8).base_key();
+    let arg_regs: &[&str] = if is_x64 {
+        &["rdi", "rsi", "rdx", "r10", "r8", "r9"]
+    } else {
+        &["x0", "x1", "x2", "x3", "x4", "x5"]
+    };
+
+    let mut block_out: Vec<BTreeMap<(Space, u64), u64>> = vec![BTreeMap::new(); code.blocks.len()];
+    let mut block_in: Vec<BTreeMap<(Space, u64), u64>> = vec![BTreeMap::new(); code.blocks.len()];
+    let eval_const = |insn: &ZirInsn, env: &BTreeMap<(Space, u64), u64>| -> Option<u64> {
+        let lookup = |v: &VarNode| -> Option<u64> {
+            if v.space == Space::Constant {
+                Some(v.offset)
+            } else {
+                env.get(&v.base_key()).copied()
+            }
+        };
+        match (insn.op, insn.inputs.as_slice()) {
+            (Op::Copy | Op::ZExt, [a]) => lookup(a),
+            (Op::SExt, [a]) => {
+                let raw = lookup(a)?;
+                let bits = u32::from(a.size.clamp(1, 8)) * 8;
+                if bits >= 64 {
+                    Some(raw)
+                } else {
+                    Some(((raw << (64 - bits)) as i64 >> (64 - bits)) as u64)
+                }
+            }
+            (Op::Xor | Op::Sub, [a, b]) if a == b => Some(0),
+            (Op::Xor, [a, b]) => Some(lookup(a)? ^ lookup(b)?),
+            (Op::Sub, [a, b]) => Some(lookup(a)?.wrapping_sub(lookup(b)?)),
+            (Op::Add, [a, b]) => Some(lookup(a)?.wrapping_add(lookup(b)?)),
+            _ => None,
+        }
+    };
+
+    // Two-pass forward constant propagation across single-predecessor / uniform-predecessor edges.
+    for _pass in 0..2 {
+        for bid in 0..code.blocks.len() {
+            let preds = &code.blocks[bid].predecessors;
+            let mut env = if preds.is_empty() {
+                BTreeMap::new()
+            } else if preds.len() == 1 {
+                block_out.get(preds[0]).cloned().unwrap_or_default()
+            } else {
+                let mut merged = block_out.get(preds[0]).cloned().unwrap_or_default();
+                for &p in &preds[1..] {
+                    let other = block_out.get(p);
+                    merged.retain(|k, v| other.and_then(|m| m.get(k)) == Some(v));
+                }
+                merged
+            };
+            block_in[bid] = env.clone();
+            for insn in &code.blocks[bid].insns {
+                if matches!(insn.op, Op::Call | Op::CallInd | Op::CallOther) {
+                    env.remove(&ret_key);
+                }
+                if let Some(out) = &insn.output {
+                    let k = out.base_key();
+                    if let Some(val) = eval_const(insn, &env) {
+                        env.insert(k, val);
+                    } else {
+                        env.remove(&k);
+                    }
+                }
+            }
+            block_out[bid] = env;
+        }
+    }
+
+    for (bid, block) in code.blocks.iter_mut().enumerate() {
+        let mut env = block_in[bid].clone();
+        for insn in &mut block.insns {
+            if insn.op == Op::CallOther {
+                let matched = match insn.note.as_deref() {
+                    Some("pcodeop:x86_syscall") if is_x64 => env
+                        .get(&nr_key)
+                        .copied()
+                        .map(|nr| (nr, linux_x86_64_syscall(nr))),
+                    Some("pcodeop:arm64_svc")
+                        if is_a64
+                            && insn
+                                .inputs
+                                .first()
+                                .is_some_and(|v| v.space == Space::Constant && v.offset == 0) =>
+                    {
+                        env.get(&nr_key)
+                            .copied()
+                            .map(|nr| (nr, linux_arm64_syscall(nr)))
+                    }
+                    _ => None,
+                };
+                if let Some((nr, resolved)) = matched {
+                    if let Some((name, arity)) = resolved {
+                        let count = arity.min(arg_regs.len());
+                        insn.inputs = arg_regs[..count]
+                            .iter()
+                            .map(|&r| VarNode::reg(r, 8))
+                            .collect();
+                        insn.output = Some(VarNode::reg(ret_name, 8));
+                        insn.note = Some(format!("pcodeop:sys_{name}"));
+                    } else if is_x64 {
+                        insn.inputs = vec![VarNode::constant(nr, 8)];
+                        insn.output = Some(VarNode::reg(ret_name, 8));
+                    }
+                }
+            }
+            if matches!(insn.op, Op::Call | Op::CallInd | Op::CallOther) {
+                env.remove(&ret_key);
+            }
+            if let Some(out) = &insn.output {
+                let k = out.base_key();
+                if let Some(val) = eval_const(insn, &env) {
+                    env.insert(k, val);
+                } else {
+                    env.remove(&k);
+                }
+            }
+        }
+    }
+}
+
 impl CallBindings<'_> {
     /// The return value reports whether the SSA stage must resolve a scalar
     /// floating-point return candidate. Declarations require no inference.
@@ -895,6 +1132,7 @@ impl CallBindings<'_> {
         } else {
             attach_call_arguments_with_varargs(code, gp, self.arities, &legacy_variadic);
         }
+        attach_linux_syscall_arguments(code, self.convention);
         let declared = self.layouts.get(&address);
         let floating = floating_registers(self.convention);
         let fp_result = zeus_types::float_return_register(self.convention);

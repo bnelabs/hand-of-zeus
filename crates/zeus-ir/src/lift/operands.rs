@@ -881,3 +881,24 @@ pub(super) fn parse_x86_string_op(mnem: &str) -> Option<(crate::X86StringOp, u8)
         _ => None,
     }
 }
+
+pub(super) fn x86_string_inputs(
+    arch: Architecture,
+    op: crate::X86StringOp,
+    repeat: crate::X86Repeat,
+) -> Vec<VarNode> {
+    use crate::X86StringOp::*;
+    let (dst, src, acc, cnt, width) = match arch {
+        Architecture::X86_64 => ("rdi", "rsi", "rax", "rcx", 8),
+        _ => ("edi", "esi", "eax", "ecx", 4),
+    };
+    let mut inputs = match op {
+        Stos | Scas => vec![VarNode::reg(dst, width), VarNode::reg(acc, width)],
+        Movs | Cmps => vec![VarNode::reg(dst, width), VarNode::reg(src, width)],
+        Lods => vec![VarNode::reg(src, width)],
+    };
+    if repeat != crate::X86Repeat::None {
+        inputs.push(VarNode::reg(cnt, width));
+    }
+    inputs
+}

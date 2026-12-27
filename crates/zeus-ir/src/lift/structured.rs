@@ -977,7 +977,7 @@ fn lift_x86_structured(
                 elem_bytes,
             },
             output: None,
-            inputs: vec![],
+            inputs: super::x86_string_inputs(arch, str_op, repeat),
             note: None,
         });
         return true;

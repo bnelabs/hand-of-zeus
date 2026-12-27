@@ -2896,9 +2896,13 @@ fn mips16e_unmodeled_micromips_and_empty_body_never_report_complete() {
     )
     .expect("decompile micromips");
     assert_eq!(umips_res.status, DecompileStatus::Partial);
-    assert_eq!(
-        umips_res.budget_reason.as_deref(),
-        Some("micromips_ase_unsupported")
+    assert!(
+        umips_res
+            .budget_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("micromips_ase_unsupported")),
+        "expected micromips_ase_unsupported reason, got {:?}",
+        umips_res.budget_reason
     );
 
     // 3. Empty body without return instruction reports Partial
@@ -5652,5 +5656,142 @@ fn thumb_preindex_writeback_advances_loop_pointer() {
             || text.contains("p = p + 1")
             || text.contains("arg0 = arg0 + 1"),
         "pre-indexed writeback ldrb.w [r0, #1]! must advance pointer in loop:\n{text}"
+    );
+}
+
+#[test]
+fn x86_rep_stos_syscall_dec_flags_and_unresolved_live_reg_status() {
+    use zeus_core::arch::{Endian, RawOptions};
+
+    // 1. rep stosd with stack buffer (&local), eax=0, ecx=0x26 -> memset(&..., 0, 0x98);
+    //    sub rsp, 0xa8; lea rdi, [rsp+0x8]; xor eax, eax; mov ecx, 0x26; rep stosd; add rsp, 0xa8; ret
+    let rep_stos_code: &[u8] = &[
+        0x48, 0x81, 0xec, 0xa8, 0x00, 0x00, 0x00, // sub rsp, 0xa8
+        0x48, 0x8d, 0x7c, 0x24, 0x08, // lea rdi, [rsp+0x8]
+        0x31, 0xc0, // xor eax, eax
+        0xb9, 0x26, 0x00, 0x00, 0x00, // mov ecx, 0x26
+        0xf3, 0xab, // rep stosd
+        0x48, 0x81, 0xc4, 0xa8, 0x00, 0x00, 0x00, // add rsp, 0xa8
+        0xc3, // ret
+    ];
+    let analysis_stos = Analysis::analyze(
+        Arc::from(rep_stos_code),
+        None,
+        Some(RawOptions {
+            architecture: Architecture::X86_64,
+            base: 0x401000,
+            endian: Some(Endian::Little),
+        }),
+    )
+    .unwrap();
+    let res_stos = decompile_ssa(&analysis_stos, 0x401000, None).expect("decompile rep stosd");
+    let text_stos = res_stos.pseudocode.text("sub_401000");
+    assert!(
+        text_stos.contains("memset(") && text_stos.contains("0x98"),
+        "expected memset with folded size 0x98:\n{text_stos}"
+    );
+    assert!(
+        !text_stos.contains("rcx = 0")
+            && !text_stos.contains("rdi = 0")
+            && !text_stos.contains("al = 0"),
+        "rep stosd must not emit zeroed register stubs:\n{text_stos}"
+    );
+
+    // 2. Constant-rax rt_sigprocmask syscall (rax=14, rdi=1, rsi=0, rdx=0, r10=8)
+    let sys_code: &[u8] = &[
+        0xbf, 0x01, 0x00, 0x00, 0x00, // mov edi, 1
+        0x31, 0xf6, // xor esi, esi
+        0x31, 0xd2, // xor edx, edx
+        0x41, 0xba, 0x08, 0x00, 0x00, 0x00, // mov r10d, 8
+        0xb8, 0x0e, 0x00, 0x00, 0x00, // mov eax, 14
+        0x0f, 0x05, // syscall
+        0xc3, // ret
+    ];
+    let analysis_sys = Analysis::analyze(
+        Arc::from(sys_code),
+        None,
+        Some(RawOptions {
+            architecture: Architecture::X86_64,
+            base: 0x402000,
+            endian: Some(Endian::Little),
+        }),
+    )
+    .unwrap();
+    let res_sys = decompile_ssa(&analysis_sys, 0x402000, None).expect("decompile syscall");
+    let text_sys = res_sys.pseudocode.text("sub_402000");
+    assert!(
+        text_sys.contains("sys_rt_sigprocmask("),
+        "expected resolved sys_rt_sigprocmask call:\n{text_sys}"
+    );
+    assert!(
+        text_sys.contains("extern int64_t sys_rt_sigprocmask("),
+        "expected typed sys_rt_sigprocmask extern prototype:\n{text_sys}"
+    );
+    assert!(
+        !text_sys.contains("x86_syscall("),
+        "resolved syscall must not remain raw x86_syscall:\n{text_sys}"
+    );
+
+    // 3. dec eax; jle -> folded signed comparison without x86_dec_flags / x86_le
+    let dec_code: &[u8] = &[
+        0x89, 0xf8, // mov eax, edi
+        0xff, 0xc8, // dec eax
+        0x7e, 0x06, // jle +6 -> 0x40300c
+        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0xc3, // ret
+        0x31, 0xc0, // xor eax, eax
+        0xc3, // ret
+    ];
+    let analysis_dec = Analysis::analyze(
+        Arc::from(dec_code),
+        None,
+        Some(RawOptions {
+            architecture: Architecture::X86_64,
+            base: 0x403000,
+            endian: Some(Endian::Little),
+        }),
+    )
+    .unwrap();
+    let res_dec = decompile_ssa(&analysis_dec, 0x403000, None).expect("decompile dec/jle");
+    let text_dec = res_dec.pseudocode.text("sub_403000");
+    assert!(
+        !text_dec.contains("x86_dec_flags") && !text_dec.contains("x86_le"),
+        "dec/jle must fold away x86_dec_flags and x86_le:\n{text_dec}"
+    );
+
+    // 4. Unresolved live-in register forces DecompileStatus::Partial with explicit comment
+    let unresolved_rep: &[u8] = &[
+        0xf3, 0xab, // rep stosd with unresolved rdi, eax, rcx
+        0xc3, // ret
+    ];
+    let analysis_unres = Analysis::analyze(
+        Arc::from(unresolved_rep),
+        None,
+        Some(RawOptions {
+            architecture: Architecture::X86_64,
+            base: 0x404000,
+            endian: Some(Endian::Little),
+        }),
+    )
+    .unwrap();
+    let res_unres =
+        decompile_ssa(&analysis_unres, 0x404000, None).expect("decompile unresolved rep");
+    let text_unres = res_unres.pseudocode.text("sub_404000");
+    assert_eq!(
+        res_unres.status,
+        DecompileStatus::Partial,
+        "unresolved live-in registers must force Partial status:\n{text_unres}"
+    );
+    assert!(
+        res_unres
+            .budget_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("unresolved_live_registers:")),
+        "expected unresolved_live_registers reason, got {:?}",
+        res_unres.budget_reason
+    );
+    assert!(
+        text_unres.contains("/* unresolved live-in register */"),
+        "expected inline provenance comment:\n{text_unres}"
     );
 }

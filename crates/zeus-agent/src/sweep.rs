@@ -36,7 +36,7 @@ use zeus_firmware::Mapping;
 
 const DEFAULT_DEADLINE_MS: u64 = 5_000;
 const HUGE_FN_BYTES: u64 = 32_768;
-const SWEEP_USAGE: &str = "Usage: zeus sweep [--workers auto|N] [--deadline-ms MS] [--output OUT.tsv] [--emit-code] [--store DIR] [--cache] [--force] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] INPUT";
+const SWEEP_USAGE: &str = "Usage: zeus sweep [--workers auto|N] [--deadline-ms MS] [--output OUT.tsv] [--emit-code] [--lazy] [--store DIR] [--cache] [--force] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] INPUT";
 
 struct SweepConfig {
     workers: usize,
@@ -44,6 +44,7 @@ struct SweepConfig {
     deadline_ms: u64,
     output: Option<PathBuf>,
     emit_code: bool,
+    lazy: bool,
     force: bool,
     help: bool,
     launch: Launch,
@@ -90,6 +91,7 @@ fn parse_sweep_args(args: impl Iterator<Item = OsString>) -> Result<SweepConfig,
     let mut deadline_ms = DEFAULT_DEADLINE_MS;
     let mut output: Option<PathBuf> = None;
     let mut emit_code = false;
+    let mut lazy = false;
     let mut force = false;
     let mut help = false;
     let mut launch_args: Vec<OsString> = Vec::new();
@@ -103,6 +105,8 @@ fn parse_sweep_args(args: impl Iterator<Item = OsString>) -> Result<SweepConfig,
             help = true;
         } else if options && arg == "--emit-code" {
             emit_code = true;
+        } else if options && arg == "--lazy" {
+            lazy = true;
         } else if options && arg == "--force" {
             force = true;
         } else if options && arg == "--workers" && workers_spec.is_none() {
@@ -135,6 +139,7 @@ fn parse_sweep_args(args: impl Iterator<Item = OsString>) -> Result<SweepConfig,
             deadline_ms,
             output,
             emit_code,
+            lazy,
             force,
             help: true,
             launch: Launch::default(),
@@ -154,6 +159,7 @@ fn parse_sweep_args(args: impl Iterator<Item = OsString>) -> Result<SweepConfig,
         deadline_ms,
         output,
         emit_code,
+        lazy,
         force,
         help: false,
         launch,
@@ -221,7 +227,7 @@ fn write_tsv_row(
     .map_err(|e| format!("Failed writing TSV row: {e}"))
 }
 
-fn open_sweep_document(launch: &Launch) -> Result<Document, String> {
+fn open_sweep_document(launch: &Launch, lazy: bool) -> Result<Document, String> {
     if let Some(project_path) = launch.project() {
         let (doc, _) = Document::open_project(project_path, &mut |_| {})?;
         return Ok(doc);
@@ -232,7 +238,11 @@ fn open_sweep_document(launch: &Launch) -> Result<Document, String> {
         firmware: (launch.kind == InputKind::Firmware).then_some(Mapping::Image),
         ..Selection::default()
     };
-    Document::read_lazy(path, selection, true, &mut |_| {})
+    if lazy {
+        Document::read_lazy(path, selection, true, &mut |_| {})
+    } else {
+        Document::read_for_sweep(path, selection, true, &mut |_| {})
+    }
 }
 
 struct HugeGate {
@@ -352,8 +362,18 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let total_start = Instant::now();
-    let mut document = open_sweep_document(&cfg.launch)?;
+    let is_project_input = cfg.launch.project().is_some();
+    let mut document = open_sweep_document(&cfg.launch, cfg.lazy)?;
     let open_ms = total_start.elapsed().as_millis() as u64;
+    let discovery_mode = if is_project_input {
+        "project"
+    } else if cfg.lazy {
+        "lazy"
+    } else if document.analysis.is_fast_lazy() {
+        "fast_embedded"
+    } else {
+        "full"
+    };
 
     let mut store_state: Option<(ZeusStore, StoreHeader)> = None;
     let mut completed_vas = HashSet::new();
@@ -808,6 +828,8 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
         "elapsed_ms": total_start.elapsed().as_millis() as u64,
         "output_tsv": cfg.output.as_ref().map(|p| p.display().to_string()),
         "emit_code": cfg.emit_code,
+        "lazy": cfg.lazy,
+        "discovery_mode": discovery_mode,
         "store": store_dir.as_ref().map(|p| p.display().to_string()),
         "resumed": resumed_count,
         "interrupted": interrupted,
@@ -856,12 +878,128 @@ mod tests {
         assert_eq!(cfg.deadline_ms, 2500);
         assert_eq!(cfg.output.as_deref(), Some(Path::new("/tmp/out.tsv")));
         assert!(cfg.emit_code);
+        assert!(!cfg.lazy);
         assert!(cfg.force);
         assert!(!cfg.help);
         assert_eq!(cfg.launch.input.as_deref(), Some(Path::new("/tmp/bin")));
 
+        let lazy_cfg = parse_sweep_args(
+            vec![
+                OsString::from("--lazy"),
+                OsString::from("--"),
+                OsString::from("/tmp/bin"),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert!(lazy_cfg.lazy);
+
         let help_cfg = parse_sweep_args(vec![OsString::from("--help")].into_iter()).unwrap();
         assert!(help_cfg.help);
+    }
+
+    fn build_synthetic_pie_elf64_x86_64() -> Vec<u8> {
+        let mut buf = vec![0u8; 0x10200];
+        // ELF64 header (ET_DYN, EM_X86_64, entry = 0x1000)
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        buf[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // e_entry
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        let shoff: u64 = 0x10100;
+        buf[40..48].copy_from_slice(&shoff.to_le_bytes()); // e_shoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        buf[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        buf[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
+
+        // Program header: PT_LOAD PF_R|PF_X, offset=0x1000, vaddr=0x1000, filesz=memsz=0xf000
+        let ph = 64usize;
+        buf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        buf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes()); // p_offset
+        buf[ph + 16..ph + 24].copy_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
+        buf[ph + 24..ph + 32].copy_from_slice(&0x1000u64.to_le_bytes()); // p_paddr
+        buf[ph + 32..ph + 40].copy_from_slice(&0xf000u64.to_le_bytes()); // p_filesz
+        buf[ph + 40..ph + 48].copy_from_slice(&0xf000u64.to_le_bytes()); // p_memsz
+        buf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+        // .text at 0x1000:
+        //   0x1000: call 0x1010 (e8 0b 00 00 00); ret (c3)
+        //   0x1010: mov eax, 42 (b8 2a 00 00 00); ret (c3)
+        buf[0x1000..0x1006].copy_from_slice(&[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]);
+        buf[0x1010..0x1016].copy_from_slice(&[0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]);
+
+        // .shstrtab at 0x10000: "\0.text\0.shstrtab\0"
+        let shstrtab = b"\0.text\0.shstrtab\0";
+        buf[0x10000..0x10000 + shstrtab.len()].copy_from_slice(shstrtab);
+
+        // Section headers at 0x10100: [NULL, .text, .shstrtab]
+        let s1 = shoff as usize + 64;
+        buf[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes()); // sh_name = ".text"
+        buf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        buf[s1 + 8..s1 + 16].copy_from_slice(&6u64.to_le_bytes()); // SHF_ALLOC | SHF_EXECINSTR
+        buf[s1 + 16..s1 + 24].copy_from_slice(&0x1000u64.to_le_bytes()); // sh_addr
+        buf[s1 + 24..s1 + 32].copy_from_slice(&0x1000u64.to_le_bytes()); // sh_offset
+        buf[s1 + 32..s1 + 40].copy_from_slice(&0xf000u64.to_le_bytes()); // sh_size
+        buf[s1 + 56..s1 + 64].copy_from_slice(&16u64.to_le_bytes()); // sh_addralign
+
+        let s2 = shoff as usize + 128;
+        buf[s2..s2 + 4].copy_from_slice(&7u32.to_le_bytes()); // sh_name = ".shstrtab"
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        buf[s2 + 24..s2 + 32].copy_from_slice(&0x10000u64.to_le_bytes()); // sh_offset
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes()); // sh_size
+        buf[s2 + 56..s2 + 64].copy_from_slice(&1u64.to_le_bytes()); // sh_addralign
+
+        buf
+    }
+
+    #[test]
+    fn sweep_pie_elf_discovers_all_functions_by_default_and_respects_lazy() {
+        let dir = tempfile::tempdir().unwrap();
+        let elf_path = dir.path().join("synthetic_pie.elf");
+        std::fs::write(&elf_path, build_synthetic_pie_elf64_x86_64()).unwrap();
+
+        let full_args = vec![
+            OsString::from("--workers"),
+            OsString::from("2"),
+            OsString::from("--"),
+            elf_path.as_os_str().to_owned(),
+        ];
+        let CliOutput::Json(full) = run_sweep_cli(full_args.into_iter()).unwrap() else {
+            panic!("expected json summary");
+        };
+        assert_eq!(full["errors"], 0);
+        assert_eq!(full["lazy"], false);
+        assert_eq!(full["discovery_mode"], "full");
+        assert!(
+            full["total_functions"].as_u64().unwrap_or(0) >= 2,
+            "expected full discovery to find entry and callee, got: {full}"
+        );
+
+        let lazy_args = vec![
+            OsString::from("--lazy"),
+            OsString::from("--workers"),
+            OsString::from("2"),
+            OsString::from("--"),
+            elf_path.as_os_str().to_owned(),
+        ];
+        let CliOutput::Json(lazy) = run_sweep_cli(lazy_args.into_iter()).unwrap() else {
+            panic!("expected json summary");
+        };
+        assert_eq!(lazy["errors"], 0);
+        assert_eq!(lazy["lazy"], true);
+        assert_eq!(lazy["discovery_mode"], "lazy");
+        assert_eq!(
+            lazy["total_functions"], 1,
+            "unexpected lazy summary: {lazy}"
+        );
     }
 
     #[test]

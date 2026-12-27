@@ -48,7 +48,7 @@ pub const CLI_USAGE: &str = "\
        zeus decompile [--store DIR] [--cache] [--json] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] INPUT VA
        zeus certify INPUT <VA|all> [--count N] [--steps N] [--workers auto|N] [--json] [--unsafe-host-exec]
        zeus index --output NEW.zeusdb [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]
-       zeus sweep [--workers auto|N] [--deadline-ms MS] [--output OUT.tsv] [--emit-code] [--store DIR] [--cache] [--force] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] INPUT
+       zeus sweep [--workers auto|N] [--deadline-ms MS] [--output OUT.tsv] [--emit-code] [--lazy] [--store DIR] [--cache] [--force] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] INPUT
        zeus compare BEFORE AFTER
        zeus tools [--tools PROFILES]
        zeus tool TOOL [--args JSON] [--file | --project | --firmware] [--raw ARCH:BASE[:ENDIAN]] [--] [INPUT]

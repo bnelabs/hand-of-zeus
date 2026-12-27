@@ -51,6 +51,13 @@ enum Reuse<'a> {
     Project(&'a Path),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FastReadMode {
+    Lazy,
+    ForExport,
+    ForSweep,
+}
+
 impl Document {
     pub fn sample() -> Result<Self, String> {
         Self::builtin(Selection::default(), &mut |_| {})
@@ -255,7 +262,13 @@ impl Document {
         recover_invalid_header: bool,
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
-        Self::read_native_fast(path, selection, recover_invalid_header, false, stage)
+        Self::read_native_fast(
+            path,
+            selection,
+            recover_invalid_header,
+            FastReadMode::Lazy,
+            stage,
+        )
     }
 
     /// Open a native compact-capable ELF/Mach-O/PE with full call-target function boundary
@@ -266,16 +279,41 @@ impl Document {
         recover_invalid_header: bool,
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
-        Self::read_native_fast(path, selection, recover_invalid_header, true, stage)
+        Self::read_native_fast(
+            path,
+            selection,
+            recover_invalid_header,
+            FastReadMode::ForExport,
+            stage,
+        )
+    }
+
+    /// Open a binary for whole-binary sweeping: keeps the low-RSS embedded fast path on
+    /// architectures whose lazy discovery already scans the full image, and runs full
+    /// compact discovery on x86/x86-64/arm64 and other native formats.
+    pub fn read_for_sweep(
+        path: &Path,
+        selection: Selection,
+        recover_invalid_header: bool,
+        stage: &mut dyn FnMut(&'static str),
+    ) -> Result<Self, String> {
+        Self::read_native_fast(
+            path,
+            selection,
+            recover_invalid_header,
+            FastReadMode::ForSweep,
+            stage,
+        )
     }
 
     fn read_native_fast(
         path: &Path,
         selection: Selection,
         recover_invalid_header: bool,
-        for_export: bool,
+        mode: FastReadMode,
         stage: &mut dyn FnMut(&'static str),
     ) -> Result<Self, String> {
+        let for_export = mode == FastReadMode::ForExport;
         if selection.raw.is_none() && matches!(selection.firmware, None | Some(Mapping::Image)) {
             let canon = std::fs::canonicalize(path)
                 .map_err(|error| format!("Could not find {}. {error}", path.display()))?;
@@ -293,55 +331,68 @@ impl Document {
                 if let Ok(mut layout) = binary::parse(&bytes, selection.slice, None)
                     && matches!(layout.format, "ELF" | "Mach-O" | "PE")
                 {
-                    let companion_pdb = if layout.format == "PE" {
-                        zeus_formats::debuginfo::find_companion_pdb(&canon, &layout)
-                    } else {
-                        None
-                    };
-                    if for_export && let Some(pdb_path) = companion_pdb.as_deref() {
-                        let _ = zeus_formats::debuginfo::apply_pdb_file_symbols_only(
-                            &mut layout,
-                            pdb_path,
+                    let sweep_fast_embedded = mode != FastReadMode::ForSweep
+                        || matches!(
+                            layout.architecture,
+                            Architecture::Arm
+                                | Architecture::Thumb
+                                | Architecture::Mips32
+                                | Architecture::Mips64
+                                | Architecture::RiscV32
+                                | Architecture::RiscV64
+                                | Architecture::Xtensa
                         );
-                    }
-                    let payload = &bytes[layout.slice.clone()];
-                    let total_exec_bytes = layout
-                        .sections
-                        .iter()
-                        .filter(|s| s.executable)
-                        .fold(0usize, |acc, s| acc.saturating_add(s.bytes(payload).len()));
-                    let export_eligible = !for_export
-                        || (total_exec_bytes > 32 * 1024
-                            && matches!(
-                                layout.architecture,
-                                Architecture::X86 | Architecture::X86_64 | Architecture::Arm64
-                            )
-                            && layout.mode_spans.is_empty());
-                    if bytes.len() <= LARGE_FILE_BYTES
-                        && total_exec_bytes <= crate::demand::LARGE_CODE_BYTES
-                        && export_eligible
-                    {
-                        stage("fingerprint_file");
-                        let hash = bytes
-                            .sha256()
-                            .map_err(|error| format!("Could not hash the input. {error}"))?;
-                        let title = file_title(&canon);
-                        let mut analysis = if for_export {
-                            Analysis::with_source_for_export(bytes, layout, hash, stage)
+                    if sweep_fast_embedded {
+                        let companion_pdb = if layout.format == "PE" {
+                            zeus_formats::debuginfo::find_companion_pdb(&canon, &layout)
                         } else {
-                            Analysis::with_source_lazy(bytes, layout, hash, stage)
+                            None
                         };
-                        if let Some(pdb_path) = companion_pdb {
-                            analysis = analysis.with_lazy_pdb(pdb_path);
+                        if for_export && let Some(pdb_path) = companion_pdb.as_deref() {
+                            let _ = zeus_formats::debuginfo::apply_pdb_file_symbols_only(
+                                &mut layout,
+                                pdb_path,
+                            );
                         }
-                        return Ok(Self {
-                            title,
-                            path: Some(canon),
-                            sample: None,
-                            analysis: analysis.into(),
-                            firmware: None,
-                            artifact: None,
-                        });
+                        let payload = &bytes[layout.slice.clone()];
+                        let total_exec_bytes = layout
+                            .sections
+                            .iter()
+                            .filter(|s| s.executable)
+                            .fold(0usize, |acc, s| acc.saturating_add(s.bytes(payload).len()));
+                        let export_eligible = !for_export
+                            || (total_exec_bytes > 32 * 1024
+                                && matches!(
+                                    layout.architecture,
+                                    Architecture::X86 | Architecture::X86_64 | Architecture::Arm64
+                                )
+                                && layout.mode_spans.is_empty());
+                        if bytes.len() <= LARGE_FILE_BYTES
+                            && total_exec_bytes <= crate::demand::LARGE_CODE_BYTES
+                            && export_eligible
+                        {
+                            stage("fingerprint_file");
+                            let hash = bytes
+                                .sha256()
+                                .map_err(|error| format!("Could not hash the input. {error}"))?;
+                            let title = file_title(&canon);
+                            let mut analysis = if for_export {
+                                Analysis::with_source_for_export(bytes, layout, hash, stage)
+                            } else {
+                                Analysis::with_source_lazy(bytes, layout, hash, stage)
+                            };
+                            if let Some(pdb_path) = companion_pdb {
+                                analysis = analysis.with_lazy_pdb(pdb_path);
+                            }
+                            return Ok(Self {
+                                title,
+                                path: Some(canon),
+                                sample: None,
+                                analysis: analysis.into(),
+                                firmware: None,
+                                artifact: None,
+                            });
+                        }
                     }
                 }
             } else if !for_export

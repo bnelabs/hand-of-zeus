@@ -20,16 +20,18 @@ The codebase does not depend on external disassembly engines. It is designed for
 
 ## Download & Install
 
-Prebuilt **Linux (`x86_64` and `aarch64`)** packages are attached to the `v0.5.4` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (`.deb`, `.rpm`, `.pkg.tar.zst`, portable `.tar.gz`, and `SHA256SUMS.txt`).
+Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, **Windows (`x86_64`, `arm64`)**, and **FreeBSD (`amd64`)** are attached to the `v0.5.4` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (mirrored on [GitLab](https://gitlab.com/bnelabs/hand-of-zeus/-/releases/v0.5.4)) along with `SHA256SUMS.txt`.
 
-| Platform | Architectures | Artifacts / Packaging |
+| Platform | Architectures | Artifacts |
 |---|---|---|
-| **Linux (Ubuntu / Debian)** | `x86_64` (`amd64`), `aarch64` (`arm64`) | `.deb`, portable `.tar.gz` (attached to `v0.5.4`) |
-| **Linux (Fedora / RHEL)** | `x86_64`, `aarch64` | `.rpm`, portable `.tar.gz` (attached to `v0.5.4`) |
-| **Linux (Arch)** | `x86_64`, `aarch64` | `.pkg.tar.zst` (attached to `v0.5.4`), [`PKGBUILD`](packaging/linux/PKGBUILD) |
-| **macOS / Windows / FreeBSD** | `arm64`, `x86_64`, `amd64` | Build from source with Cargo (no prebuilt `v0.5.4` binaries attached) |
+| **Linux (Ubuntu / Debian)** | `x86_64` (`amd64`), `aarch64` (`arm64`) | `.deb`, portable `.tar.gz` |
+| **Linux (Fedora / RHEL)** | `x86_64`, `aarch64` | `.rpm`, portable `.tar.gz` |
+| **Linux (Arch)** | `x86_64`, `aarch64` | `.pkg.tar.zst`, [`PKGBUILD`](packaging/linux/PKGBUILD) |
+| **macOS** | `arm64`, `x86_64` | `.dmg` (app bundle + CLI tools), `.tar.gz` |
+| **Windows** | `x86_64`, `arm64` | `-setup.exe` installer, portable `.zip` |
+| **FreeBSD** | `amd64` | `.pkg`, portable `.tar.xz` |
 
-Verify downloaded Linux packages with `sha256sum -c SHA256SUMS.txt`. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Verify downloaded packages with `sha256sum -c SHA256SUMS.txt`. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ---
 

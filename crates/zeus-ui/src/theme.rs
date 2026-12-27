@@ -27,48 +27,48 @@ pub struct Palette {
 
 pub const LIGHT: Palette = Palette {
     bar: Color32::WHITE,
-    header: Color32::from_rgb(248, 247, 252),
-    nav: Color32::from_rgb(241, 240, 248),
-    canvas: Color32::from_rgb(250, 250, 253),
+    header: Color32::from_rgb(242, 244, 248),
+    nav: Color32::from_rgb(238, 241, 245),
+    canvas: Color32::from_rgb(246, 248, 250),
     card: Color32::WHITE,
-    selected: Color32::from_rgb(233, 226, 253),
-    hover: Color32::from_rgb(239, 235, 249),
-    rule: Color32::from_rgb(216, 213, 229),
-    faint: Color32::from_rgb(233, 230, 242),
-    fg: Color32::from_rgb(27, 28, 51),
-    soft: Color32::from_rgb(69, 68, 92),
-    muted: Color32::from_rgb(98, 95, 122),
-    accent: Color32::from_rgb(82, 52, 181),
-    blue: Color32::from_rgb(44, 84, 157),
-    teal: Color32::from_rgb(0, 112, 96),
-    warm: Color32::from_rgb(152, 71, 22),
+    selected: Color32::from_rgb(214, 231, 252),
+    hover: Color32::from_rgb(230, 235, 242),
+    rule: Color32::from_rgb(208, 215, 222),
+    faint: Color32::from_rgb(240, 243, 247),
+    fg: Color32::from_rgb(27, 31, 36),
+    soft: Color32::from_rgb(66, 74, 83),
+    muted: Color32::from_rgb(101, 109, 118),
+    accent: Color32::from_rgb(9, 105, 218),
+    blue: Color32::from_rgb(5, 80, 174),
+    teal: Color32::from_rgb(17, 118, 92),
+    warm: Color32::from_rgb(179, 89, 0),
 };
 
 pub const DARK: Palette = Palette {
-    bar: Color32::from_rgb(24, 24, 34),
-    header: Color32::from_rgb(28, 29, 41),
-    nav: Color32::from_rgb(21, 22, 31),
-    canvas: Color32::from_rgb(17, 18, 26),
-    card: Color32::from_rgb(26, 27, 38),
-    selected: Color32::from_rgb(57, 45, 98),
-    hover: Color32::from_rgb(40, 41, 58),
-    rule: Color32::from_rgb(52, 54, 74),
-    faint: Color32::from_rgb(33, 35, 49),
-    fg: Color32::from_rgb(235, 236, 246),
-    soft: Color32::from_rgb(184, 186, 206),
-    muted: Color32::from_rgb(138, 141, 166),
-    accent: Color32::from_rgb(156, 132, 242),
-    blue: Color32::from_rgb(112, 165, 242),
-    teal: Color32::from_rgb(66, 200, 174),
-    warm: Color32::from_rgb(235, 152, 96),
+    bar: Color32::from_rgb(25, 28, 33),
+    header: Color32::from_rgb(28, 31, 37),
+    nav: Color32::from_rgb(22, 24, 28),
+    canvas: Color32::from_rgb(18, 20, 23),
+    card: Color32::from_rgb(31, 35, 42),
+    selected: Color32::from_rgb(33, 52, 78),
+    hover: Color32::from_rgb(40, 46, 56),
+    rule: Color32::from_rgb(48, 54, 65),
+    faint: Color32::from_rgb(25, 28, 34),
+    fg: Color32::from_rgb(230, 234, 240),
+    soft: Color32::from_rgb(176, 184, 196),
+    muted: Color32::from_rgb(122, 132, 146),
+    accent: Color32::from_rgb(88, 166, 255),
+    blue: Color32::from_rgb(121, 192, 255),
+    teal: Color32::from_rgb(63, 185, 148),
+    warm: Color32::from_rgb(227, 160, 82),
 };
 
 #[cfg(not(test))]
-static DARK_MODE: AtomicBool = AtomicBool::new(false);
+static DARK_MODE: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
 thread_local! {
-    static DARK_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DARK_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 pub fn palette() -> &'static Palette {
@@ -87,15 +87,10 @@ pub fn is_dark() -> bool {
 }
 
 pub fn configure(ctx: &egui::Context) {
-    configure_theme(ctx, false);
+    configure_theme(ctx, true);
 }
 
-pub fn configure_theme(ctx: &egui::Context, dark: bool) {
-    #[cfg(not(test))]
-    DARK_MODE.store(dark, Ordering::Relaxed);
-    #[cfg(test)]
-    DARK_MODE.with(|flag| flag.set(dark));
-    let pal = palette();
+fn build_style(pal: &Palette, dark: bool) -> egui::Style {
     let mut style = egui::Style::default();
     style
         .text_styles
@@ -105,13 +100,13 @@ pub fn configure_theme(ctx: &egui::Context, dark: bool) {
         .insert(TextStyle::Button, FontId::proportional(13.0));
     style
         .text_styles
-        .insert(TextStyle::Heading, FontId::proportional(22.0));
+        .insert(TextStyle::Heading, FontId::proportional(20.0));
     style
         .text_styles
         .insert(TextStyle::Monospace, code_font(12.5));
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style.spacing.interact_size.y = 26.0;
+    style.spacing.interact_size.y = 24.0;
     style.spacing.scroll.bar_width = 8.0;
     style.spacing.scroll.floating_width = 4.0;
 
@@ -123,7 +118,7 @@ pub fn configure_theme(ctx: &egui::Context, dark: bool) {
     style.visuals.panel_fill = pal.canvas;
     style.visuals.window_fill = pal.card;
     style.visuals.window_stroke = Stroke::new(1.0_f32, pal.rule);
-    style.visuals.window_corner_radius = CornerRadius::same(12);
+    style.visuals.window_corner_radius = CornerRadius::same(8);
     style.visuals.faint_bg_color = pal.faint;
     style.visuals.extreme_bg_color = pal.card;
     style.visuals.selection.bg_fill = pal.selected;
@@ -142,22 +137,30 @@ pub fn configure_theme(ctx: &egui::Context, dark: bool) {
         widget.weak_bg_fill = bg;
         widget.bg_stroke = Stroke::new(1.0_f32, edge);
         widget.fg_stroke = Stroke::new(1.0_f32, pal.fg);
-        widget.corner_radius = CornerRadius::same(7);
+        widget.corner_radius = CornerRadius::same(6);
         widget.expansion = 0.0;
     }
-    if dark {
-        ctx.set_theme(egui::Theme::Dark);
-        ctx.set_style_of(egui::Theme::Dark, style);
+    style
+}
+
+pub fn configure_theme(ctx: &egui::Context, dark: bool) {
+    #[cfg(not(test))]
+    DARK_MODE.store(dark, Ordering::Relaxed);
+    #[cfg(test)]
+    DARK_MODE.with(|flag| flag.set(dark));
+    ctx.set_style_of(egui::Theme::Dark, build_style(&DARK, true));
+    ctx.set_style_of(egui::Theme::Light, build_style(&LIGHT, false));
+    ctx.set_theme(if dark {
+        egui::ThemePreference::Dark
     } else {
-        ctx.set_theme(egui::Theme::Light);
-        ctx.set_style_of(egui::Theme::Light, style);
-    }
+        egui::ThemePreference::Light
+    });
 }
 
 pub fn surface(fill: Color32) -> egui::Frame {
     egui::Frame::NONE
         .fill(fill)
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(12, 8))
         .stroke(Stroke::new(1.0_f32, palette().rule))
 }
 
@@ -165,26 +168,25 @@ pub fn card_frame(fill: Color32, padding: i8) -> egui::Frame {
     egui::Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, palette().rule))
-        .corner_radius(10)
+        .corner_radius(8)
         .inner_margin(Margin::same(padding))
 }
 
 pub fn primary(ui: &mut Ui, title: &str) -> Response {
-    let pal = palette();
     let accent = if is_dark() {
-        Color32::from_rgb(104, 72, 204)
+        Color32::from_rgb(37, 99, 235)
     } else {
-        pal.accent
+        Color32::from_rgb(9, 105, 218)
     };
     let hovered = if is_dark() {
-        Color32::from_rgb(120, 88, 224)
+        Color32::from_rgb(59, 130, 246)
     } else {
-        Color32::from_rgb(67, 42, 156)
+        Color32::from_rgb(5, 80, 174)
     };
     let active = if is_dark() {
-        Color32::from_rgb(88, 58, 184)
+        Color32::from_rgb(29, 78, 216)
     } else {
-        Color32::from_rgb(56, 33, 133)
+        Color32::from_rgb(3, 61, 139)
     };
     ui.scope(|ui| {
         let widgets = &mut ui.visuals_mut().widgets;
@@ -199,7 +201,7 @@ pub fn primary(ui: &mut Ui, title: &str) -> Response {
         }
         ui.add(
             egui::Button::new(RichText::new(title).strong().color(Color32::WHITE))
-                .min_size(Vec2::new(0.0, 33.0)),
+                .min_size(Vec2::new(0.0, 30.0)),
         )
     })
     .inner
@@ -223,7 +225,7 @@ pub fn tab(ui: &mut Ui, title: &str, selected: bool) -> Response {
             .selected(selected)
             .frame_when_inactive(selected)
             .stroke(Stroke::NONE)
-            .min_size(Vec2::new(0.0, 29.0)),
+            .min_size(Vec2::new(0.0, 27.0)),
     );
     if selected {
         let underline = response.rect.shrink2(Vec2::new(5.0, 0.0));

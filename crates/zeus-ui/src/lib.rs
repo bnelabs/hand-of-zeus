@@ -1376,6 +1376,15 @@ impl Zeus {
         if self.pending.is_some() || !self.allow_change() {
             return;
         }
+        let path = if let Some(resolved) = zeus_core::resolve_bundle_executable(&path) {
+            self.notify(
+                format!("Opened {} → {}", file_title(&path), file_title(&resolved)),
+                false,
+            );
+            resolved
+        } else {
+            path
+        };
         if is_project(&path) {
             self.begin_open(ctx, file_title(&path), move |stage| {
                 open_project(path, stage)
@@ -2408,6 +2417,56 @@ impl Zeus {
     }
 
     fn file_drop(&mut self, ctx: &Context) {
+        let hovered: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .hovered_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect()
+        });
+        if !hovered.is_empty() {
+            let pal = palette();
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("file-drop-overlay"),
+            ));
+            painter.rect_filled(
+                rect,
+                0.0,
+                egui::Color32::from_black_alpha(if theme::is_dark() { 150 } else { 110 }),
+            );
+            let card_size = egui::vec2((rect.width() * 0.55).clamp(280.0, 520.0), 128.0);
+            let card = egui::Rect::from_center_size(rect.center(), card_size);
+            painter.rect(
+                card,
+                10.0,
+                pal.card,
+                egui::Stroke::new(2.0_f32, pal.accent),
+                egui::StrokeKind::Inside,
+            );
+            let label = match hovered.first() {
+                Some(path) if hovered.len() == 1 => {
+                    format!("Drop to open {}", file_title(path))
+                }
+                _ => "Drop file to open in Hand of Zeus".to_string(),
+            };
+            painter.text(
+                card.center() - egui::vec2(0.0, 12.0),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(16.0),
+                pal.fg,
+            );
+            painter.text(
+                card.center() + egui::vec2(0.0, 16.0),
+                egui::Align2::CENTER_CENTER,
+                "Supports executables, macOS .app bundles, firmware images, and projects",
+                egui::FontId::proportional(12.0),
+                pal.muted,
+            );
+        }
         let dropped = ctx.input(|input| {
             input
                 .raw
@@ -2820,10 +2879,13 @@ fn initial() -> Result<(Opened, Option<PathBuf>, Option<PathBuf>), String> {
     }
     let opened = match input {
         Some(path) if firmware.is_none() && is_project(&path) => open_project(path, &mut |_| {})?,
-        Some(path) => Opened {
-            document: Document::open(path, None, None, firmware)?,
-            project: None,
-        },
+        Some(path) => {
+            let resolved = zeus_core::resolve_bundle_executable(&path).unwrap_or(path);
+            Opened {
+                document: Document::open(resolved, None, None, firmware)?,
+                project: None,
+            }
+        }
         None => Opened {
             document: if firmware.is_some() {
                 Document::firmware_sample(FirmwareMapping::Image)?
@@ -2944,6 +3006,7 @@ pub fn run() -> ExitCode {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1350.0, 820.0])
         .with_min_inner_size([930.0, 590.0])
+        .with_drag_and_drop(true)
         .with_active(!capture_mode)
         .with_icon(icon::window())
         .with_app_id("zeus.binary.workspace");
@@ -3637,12 +3700,63 @@ mod tests {
     #[test]
     fn dark_theme_switches_palette_colors() {
         let context = Context::default();
+        configure(&context);
+        assert!(theme::is_dark());
+        assert_eq!(palette().canvas, DARK.canvas);
         configure_theme(&context, false);
         assert_eq!(palette().canvas, LIGHT.canvas);
         configure_theme(&context, true);
         assert_eq!(palette().canvas, DARK.canvas);
         assert_ne!(DARK.canvas, LIGHT.canvas);
-        configure_theme(&context, false);
+    }
+
+    #[test]
+    fn file_drop_renders_hover_overlay_and_opens_dropped_file() {
+        let context = Context::default();
+        let document = Document::sample().unwrap();
+        let mut app = Zeus::new(
+            &context,
+            Opened {
+                document,
+                project: None,
+            },
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let exe_path = dir.path().join("dropped.bin");
+        std::fs::write(&exe_path, [0x7F, b'E', b'L', b'F', 2, 1, 1, 0]).unwrap();
+
+        let hover_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            hovered_files: vec![egui::HoveredFile {
+                path: Some(exe_path.clone()),
+                mime: String::new(),
+            }],
+            ..Default::default()
+        };
+        let _ = context.run(hover_input, |ctx| {
+            app.file_drop(ctx);
+        });
+        assert!(app.pending.is_none());
+
+        let drop_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(exe_path),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = context.run(drop_input, |ctx| {
+            app.file_drop(ctx);
+        });
+        assert!(app.pending.is_some());
     }
 
     #[test]

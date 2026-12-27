@@ -2,7 +2,7 @@
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.5.4"
+  !define VERSION "0.5.4.1"
 !endif
 !ifndef ARCH
   !define ARCH "x86_64"
@@ -42,7 +42,8 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_PAGE_LICENSE "${REPO_ROOT}\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\zeus.exe"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchZeusUnprivileged
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
 !insertmacro MUI_PAGE_FINISH
 
@@ -50,6 +51,10 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+Function LaunchZeusUnprivileged
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\zeus.exe"'
+FunctionEnd
 
 Section "Hand of Zeus Core" SecCore
   SetRegView 64

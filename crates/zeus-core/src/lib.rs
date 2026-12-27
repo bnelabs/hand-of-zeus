@@ -1,7 +1,9 @@
 pub mod aes;
 pub mod arch;
 pub mod avb_crypto;
+pub mod bundle;
 pub mod collab;
+pub use bundle::{is_bundle_dir, resolve_bundle_executable, resolve_input_path};
 pub mod compute;
 pub mod db;
 pub use compute::HostComputeProfile;
@@ -27,7 +29,8 @@ pub const APP_MOTTO: &str = "Written in shadow; read in the light.";
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn read_bounded_file(path: &Path) -> Result<Arc<[u8]>, String> {
-    let metadata = std::fs::metadata(path)
+    let resolved = resolve_input_path(path)?;
+    let metadata = std::fs::metadata(&resolved)
         .map_err(|error| format!("Could not read the file information. {error}"))?;
     if !metadata.is_file() {
         return Err("Select a regular file.".into());
@@ -35,7 +38,8 @@ pub fn read_bounded_file(path: &Path) -> Result<Arc<[u8]>, String> {
     if metadata.len() > MAX_FILE_BYTES as u64 {
         return Err("This file exceeds the 256 MiB input limit.".into());
     }
-    let file = File::open(path).map_err(|error| format!("Could not open the file. {error}"))?;
+    let file =
+        File::open(&resolved).map_err(|error| format!("Could not open the file. {error}"))?;
     let mut data = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut data)

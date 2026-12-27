@@ -103,7 +103,7 @@ impl ByteSource {
 
     #[allow(unsafe_code)]
     pub fn open_with_inline_limit(path: &Path, inline_limit: usize) -> io::Result<Self> {
-        let (file, before, len) = open_validated_regular_file(path)?;
+        let (target, file, before, len) = open_validated_regular_file(path)?;
 
         let source = if len == 0 {
             Self::from(Arc::from(&[][..]))
@@ -119,13 +119,13 @@ impl ByteSource {
                 file: Arc::new(Mutex::new(file)),
             })
         };
-        verify_unchanged(path, &before, source.len(), len)?;
+        verify_unchanged(&target, &before, source.len(), len)?;
         Ok(source)
     }
 
     /// Open using an explicit private disk snapshot when truncation-resilient backing is needed.
     pub fn open_snapshot(path: &Path) -> io::Result<Self> {
-        let (file, before, len) = open_validated_regular_file(path)?;
+        let (target, file, before, len) = open_validated_regular_file(path)?;
         let source = if len <= OWNED_FILE_LIMIT {
             let mut data = Vec::with_capacity(len);
             (&file).take(before.len() + 1).read_to_end(&mut data)?;
@@ -137,7 +137,7 @@ impl ByteSource {
             }
             Self::map_snapshot(snapshot)?
         };
-        verify_unchanged(path, &before, source.len(), len)?;
+        verify_unchanged(&target, &before, source.len(), len)?;
         Ok(source)
     }
 
@@ -372,15 +372,27 @@ impl fmt::Debug for ByteSource {
     }
 }
 
-fn open_validated_regular_file(path: &Path) -> io::Result<(File, std::fs::Metadata, usize)> {
+fn open_validated_regular_file(
+    path: &Path,
+) -> io::Result<(std::path::PathBuf, File, std::fs::Metadata, usize)> {
     // Check before opening to avoid blocking on non-regular inputs such as pipes.
-    if !path.metadata()?.is_file() {
+    let meta = path.metadata()?;
+    let target = if meta.is_file() {
+        path.to_path_buf()
+    } else if meta.is_dir() {
+        crate::bundle::resolve_bundle_executable(path).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Select a regular file or macOS bundle (.app, .framework, .kext, .xpc, .appex, .bundle).",
+            )
+        })?
+    } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Select a regular file.",
+            "Select a regular file or macOS bundle (.app, .framework, .kext, .xpc, .appex, .bundle).",
         ));
-    }
-    let file = File::open(path)?;
+    };
+    let file = File::open(&target)?;
     let before = file.metadata()?;
     if !before.is_file() {
         return Err(io::Error::new(
@@ -397,7 +409,7 @@ fn open_validated_regular_file(path: &Path) -> io::Result<(File, std::fs::Metada
                 "File exceeds the addressable image size.",
             )
         })?;
-    Ok((file, before, len))
+    Ok((target, file, before, len))
 }
 
 fn verify_unchanged(

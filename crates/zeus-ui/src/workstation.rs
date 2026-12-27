@@ -191,7 +191,7 @@ pub(super) struct WorkstationState {
 impl Default for WorkstationState {
     fn default() -> Self {
         Self {
-            dark_theme: false,
+            dark_theme: true,
             split_view: false,
             use_ssa_decompiler: true,
             graph_zoom: 1.0,
@@ -612,7 +612,7 @@ impl Zeus {
                     for y in 0..map.side {
                         for x in 0..map.side {
                             let color = match map.cells[y * map.side + x] {
-                                ByteClass::Zero => Color32::from_rgb(20, 22, 34),
+                                ByteClass::Zero => Color32::from_rgb(20, 22, 26),
                                 ByteClass::AsciiText => palette().teal,
                                 ByteClass::LowBinary => palette().blue,
                                 ByteClass::HighEntropyOrBinary => palette().warm,

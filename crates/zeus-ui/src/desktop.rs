@@ -7,22 +7,22 @@ use eframe::egui::{
 impl Zeus {
     pub(super) fn command_bar(&mut self, ctx: &Context, document: &Document) {
         egui::TopBottomPanel::top("menu")
-            .exact_height(50.0)
-            .frame(bar_frame(palette().bar, 7))
+            .exact_height(42.0)
+            .frame(bar_frame(palette().bar, 6))
             .show(ctx, |ui| self.main_menu(ui, ctx));
         let document_height = if !document.image_only() && document.analysis.layout.slices.len() > 1
         {
-            84.0
+            76.0
         } else {
-            72.0
+            64.0
         };
         egui::TopBottomPanel::top("document")
             .exact_height(document_height)
-            .frame(bar_frame(palette().header, 10))
+            .frame(bar_frame(palette().header, 8))
             .show(ctx, |ui| self.document_bar(ui, ctx, document));
         egui::TopBottomPanel::top("workspace-tabs")
-            .exact_height(42.0)
-            .frame(bar_frame(palette().bar, 6))
+            .exact_height(36.0)
+            .frame(bar_frame(palette().bar, 5))
             .show(ctx, |ui| self.workspace_tabs(ui, ctx, document));
     }
 
@@ -138,7 +138,7 @@ impl Zeus {
                     if ui
                         .add_enabled_ui(available, |ui| primary(ui, "Open file…"))
                         .inner
-                        .on_hover_text("Open an executable, firmware image, package, or project")
+                        .on_hover_text("Open an executable, macOS .app bundle, firmware image, or project (or drag & drop)")
                         .clicked()
                     {
                         self.choose_binary(ctx, false);

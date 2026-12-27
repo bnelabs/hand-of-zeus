@@ -8,6 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.5.4.1] - 2026-12-27
+
+Patch release addressing macOS bundle opening, desktop drag-and-drop, and UI color palette issues.
+
+### Added
+- **macOS bundle resolution:** Opening or dragging `.app`, `.framework`, `.kext`, `.xpc`, `.appex`, `.bundle`, `.plugin`, `.saver`, `.qlgenerator`, `.prefpane`, `.driver`, `.dext`, and `.systemextension` directories now resolves the inner executable from `Info.plist` (`CFBundleExecutable`, XML and `bplist00`) with stem and Mach-O magic fallback scanning and path-traversal checks.
+- **Drag-and-drop overlay:** Hovering a file over the desktop window now displays a foreground drop-zone overlay.
+
+### Changed
+- **Desktop theme & chrome:** Switched default theme to dark mode with neutral obsidian/graphite surfaces and steel-blue accents (plus a slate/cobalt light palette), locked `egui::ThemePreference` to the selected app theme to prevent OS dark-mode mismatches, and tightened top toolbar and tab bar heights.
+- **Crate version metadata:** `Cargo.toml` uses `0.5.4+1` (3-part SemVer with build metadata); release tags, installers, and packages use `v0.5.4.1` / `0.5.4.1`.
+
+### Fixed
+- **Viewport drag-and-drop:** Explicitly enabled `.with_drag_and_drop(true)` on the desktop window viewport.
+- **Windows post-install drag-and-drop:** Updated the NSIS installer finish page to launch `zeus.exe` through `explorer.exe` so Explorer drag-and-drop is not blocked by installer elevation (UIPI).
+
+---
+
 ## [0.5.4] - 2026-12-26
 
 Initial public release of Hand of Zeus (`HoZ`): a source-available, self-contained reverse-engineering toolkit covering static analysis, SSA-based C11 decompilation, firmware and protocol inspection, managed-code recovery, bounded emulation and differential verification, desktop UI, and MCP integration.

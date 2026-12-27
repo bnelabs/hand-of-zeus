@@ -630,6 +630,7 @@ pub(super) fn collect_stack_buffer_slots(
         .filter(|(off, _)| *off < 0)
         .map(|(off, _)| *off)
         .collect();
+    let mut max_direct_bytes: BTreeMap<i64, usize> = BTreeMap::new();
     for block in &zir.blocks {
         for insn in &block.insns {
             if let Some(out) = &insn.output
@@ -642,13 +643,43 @@ pub(super) fn collect_stack_buffer_slots(
             }
             for node in insn.inputs.iter().chain(insn.output.iter()) {
                 if node.space == Space::Stack && (node.offset as i64) < 0 {
-                    sorted_offs.insert(node.offset as i64);
+                    let off = node.offset as i64;
+                    sorted_offs.insert(off);
+                    max_direct_bytes
+                        .entry(off)
+                        .and_modify(|cur| *cur = (*cur).max(usize::from(node.size)))
+                        .or_insert_with(|| usize::from(node.size));
                 }
+            }
+            if insn.op == Op::Store
+                && insn.inputs.len() >= 2
+                && insn.inputs[0].space == Space::Stack
+                && (insn.inputs[0].offset as i64) < 0
+            {
+                let off = insn.inputs[0].offset as i64;
+                let sz = usize::from(insn.inputs[1].size);
+                max_direct_bytes
+                    .entry(off)
+                    .and_modify(|cur| *cur = (*cur).max(sz))
+                    .or_insert(sz);
+            } else if insn.op == Op::Load
+                && let Some(ptr) = insn.inputs.first()
+                && ptr.space == Space::Stack
+                && (ptr.offset as i64) < 0
+                && let Some(out) = &insn.output
+            {
+                let off = ptr.offset as i64;
+                let sz = usize::from(out.size);
+                max_direct_bytes
+                    .entry(off)
+                    .and_modify(|cur| *cur = (*cur).max(sz))
+                    .or_insert(sz);
             }
         }
     }
 
     let mut buffer_offs: BTreeSet<i64> = BTreeSet::new();
+    let mut call_escaped_offs: BTreeSet<i64> = BTreeSet::new();
     let stack_base_of = |v: &VarNode| -> Option<i64> {
         if v.space == Space::Stack && (v.offset as i64) < 0 {
             Some(v.offset as i64)
@@ -664,6 +695,20 @@ pub(super) fn collect_stack_buffer_slots(
     for block in &zir.blocks {
         for insn in &block.insns {
             match insn.op {
+                Op::Call | Op::CallInd => {
+                    for inp in insn.inputs.iter().skip(1) {
+                        if let Some(off) = stack_base_of(inp) {
+                            call_escaped_offs.insert(off);
+                        }
+                    }
+                }
+                Op::CallOther | Op::X86String { .. } => {
+                    for inp in &insn.inputs {
+                        if let Some(off) = stack_base_of(inp) {
+                            call_escaped_offs.insert(off);
+                        }
+                    }
+                }
                 Op::Add | Op::Sub if insn.inputs.len() >= 2 => {
                     if let Some(off) = stack_base_of(&insn.inputs[0])
                         && insn.inputs[1].space != Space::Constant
@@ -699,6 +744,16 @@ pub(super) fn collect_stack_buffer_slots(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    for off in call_escaped_offs {
+        if let Some(next) = sorted_offs.range((off + 1)..0).next().copied() {
+            let span = usize::try_from(next.saturating_sub(off)).unwrap_or(0);
+            let min_scalar = max_direct_bytes.get(&off).copied().unwrap_or(8).max(8);
+            if span > min_scalar {
+                buffer_offs.insert(off);
             }
         }
     }

@@ -3114,7 +3114,7 @@ where
     calls.classify_prototypes(&lifted, library, conv);
     prune_noreturn_fallthrough(&mut lifted, &calls.noreturn, &protected_calls);
     drop(_t_cg);
-    let debug_void: BTreeSet<_> = std::iter::once(function.start)
+    let mut debug_void: BTreeSet<_> = std::iter::once(function.start)
         .chain(calls.arities.keys().copied())
         .chain(calls.signatures.keys().copied())
         .filter(|address| {
@@ -3122,10 +3122,16 @@ where
                 && !calls.signatures.contains_key(address))
                 || (*address != function.start
                     && !calls.layouts.contains_key(address)
-                    && calls
+                    && (calls
                         .signatures
                         .get(address)
-                        .is_some_and(|sig| *sig.return_type == TypeKind::Void))
+                        .is_some_and(|sig| *sig.return_type == TypeKind::Void)
+                        || (!calls.signatures.contains_key(address)
+                            && analysis
+                                .interproc_summaries
+                                .as_deref()
+                                .and_then(|m| m.get(address))
+                                .is_some_and(|s| !s.returns_value))))
         })
         .collect();
     for address in &debug_void {
@@ -3240,6 +3246,19 @@ where
         && known_signature.is_none()
         && !root_debug_void
         && !crate::automotive_abi::result_registers(arch).is_empty();
+    let callee_writes_float_return = |body: &ZirFunction| -> bool {
+        let Some(fp_reg) = zeus_types::float_return_register(conv) else {
+            return false;
+        };
+        let floating = zeus_types::floating_registers(conv);
+        body.blocks.iter().flat_map(|b| &b.insns).any(|i| {
+            i.output
+                .as_ref()
+                .and_then(|o| o.name.as_deref())
+                .is_some_and(|n| n == fp_reg || floating.contains(&n))
+        })
+    };
+    let mut inferred_void_callees: Vec<u64> = Vec::new();
     let _t_callees = StageTimer::enter(function.start, "callee_ssa_opt");
     for (&address, body) in &mut calls.bodies {
         if is_cancelled(cancel) {
@@ -3251,9 +3270,40 @@ where
         }
         bindings.prepare(address, body, false);
         to_ssa(body);
+        if address != function.start
+            && !calls.signatures.contains_key(&address)
+            && !calls.layouts.contains_key(&address)
+            && !debug_void.contains(&address)
+            && !callee_writes_float_return(body)
+            && native_abi::is_void_clobbered_or_uninit_return(body, conv)
+        {
+            inferred_void_callees.push(address);
+        }
         optimize(body);
     }
     drop(_t_callees);
+    if !inferred_void_callees.is_empty() {
+        for addr in &inferred_void_callees {
+            calls.inferred_layouts.remove(addr);
+            calls.layouts.remove(addr);
+        }
+        debug_void.extend(inferred_void_callees);
+    }
+    let bindings = CallBindings {
+        convention: conv,
+        is_darwin,
+        layouts: uefi_entry_layouts.as_ref().unwrap_or(&calls.layouts),
+        stack_arguments: &calls.stack_arguments,
+        regparm_regs: &calls.regparm_regs,
+        arities: uefi_entry_arities.as_ref().unwrap_or(&calls.arities),
+        variadic: &calls.variadic,
+        fixed_vararg_arities: &fixed_vararg_arities,
+        sret_x8: &calls.sret_x8,
+        go_write_barriers: &calls.go_write_barriers,
+        debug_void: &debug_void,
+        vararg_hints: &vararg_hints,
+        indirect_call_arities: &uefi_ind_arities,
+    };
     let before = lifted.instruction_count();
     let zir_lines = if !emit_stage_lines || for_export || is_sweep {
         Vec::new()

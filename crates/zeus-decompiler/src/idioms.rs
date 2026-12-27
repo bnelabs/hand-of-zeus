@@ -899,13 +899,17 @@ pub(crate) fn try_format_compound_assign(
         Op::LShr | Op::AShr => ">>=",
         _ => return None,
     };
-    if let (Some(elem), Some(delta)) = (ptr_elem_bytes, parse_c_int_lit(rhs))
-        && matches!(op, Op::Add | Op::Sub)
+    if matches!(op, Op::Add | Op::Sub)
+        && let Some(elem) = ptr_elem_bytes
         && elem > 1
-        && delta > 0
-        && delta % u128::from(elem) == 0
     {
-        return Some(format!("{dst} {sym} {};", delta / u128::from(elem)));
+        if let Some(delta) = parse_c_int_lit(rhs)
+            && delta > 0
+            && delta % u128::from(elem) == 0
+        {
+            return Some(format!("{dst} {sym} {};", delta / u128::from(elem)));
+        }
+        return None;
     }
     Some(format!("{dst} {sym} {rhs};"))
 }

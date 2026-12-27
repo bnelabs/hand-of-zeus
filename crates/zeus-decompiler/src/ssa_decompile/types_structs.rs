@@ -10767,16 +10767,10 @@ pub(super) fn reconcile_stmt_override(
             cur = format!("{lhs} = ({norm})((uintptr_t)({lhs}) {bin_op} {r_int});");
         } else if is_pointer_c_type(&lhs_ty)
             && matches!(cop, "+=" | "-=")
+            && pointer_elem_size(&lhs_ty).is_none()
             && !matches!(
                 normalize_c_type(&lhs_ty).as_str(),
-                "uint8_t *"
-                    | "int8_t *"
-                    | "char *"
-                    | "const uint8_t *"
-                    | "const int8_t *"
-                    | "const char *"
-                    | "void *"
-                    | "const void *"
+                "void *" | "const void *"
             )
         {
             let bin_op = &cop[..1];

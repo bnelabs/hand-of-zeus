@@ -4646,7 +4646,7 @@ fn prepare_cand_c(
                 if seen_ext_data.insert(gname.clone()) {
                     let _ = writeln!(
                         top_defs,
-                        "uint8_t *__hoz_g_{gname} = NULL;\n#define {gname} ((const {elem_ty} *)__hoz_g_{gname})"
+                        "uint8_t *__hoz_g_{gname} = NULL;\n#define {gname} (*(const {elem_ty} (*)[{cap}])__hoz_g_{gname})"
                     );
                     native_global_binds.push(NativeGlobalBind {
                         sym: gname,
@@ -4780,7 +4780,7 @@ fn prepare_cand_c(
                                 !is_got_slot && section_is_writable_data(analysis, va);
                             let _ = writeln!(
                                 top_defs,
-                                "uint8_t *__hoz_g_{bind_name} = NULL;\n#define {bind_name} (({elem_ty} *)__hoz_g_{bind_name})"
+                                "uint8_t *__hoz_g_{bind_name} = NULL;\n#define {bind_name} (*({elem_ty} (*)[{cnt}])__hoz_g_{bind_name})"
                             );
                             native_global_binds.push(NativeGlobalBind {
                                 sym: bind_name,
@@ -4847,9 +4847,10 @@ fn prepare_cand_c(
                                 "    static uint64_t g_{hex}[{cnt}] = {{ (uint64_t)(uintptr_t){arr_name} }};"
                             );
                         } else {
+                            let got_bytes_len = cnt.saturating_mul(8).max(1);
                             let _ = writeln!(
                                 body_buf,
-                                "    static uint64_t __hoz_gp_{hex}[{cnt}] = {{ (uint64_t)(uintptr_t){arr_name} }};\n    #define g_{hex} ((uint8_t *)__hoz_gp_{hex})"
+                                "    static uint64_t __hoz_gp_{hex}[{cnt}] = {{ (uint64_t)(uintptr_t){arr_name} }};\n    #define g_{hex} (*(uint8_t (*)[{got_bytes_len}])__hoz_gp_{hex})"
                             );
                         }
                         continue;
@@ -9341,12 +9342,22 @@ fn certify_one_function(
     if is_zero_effect_unresolved_stub {
         blind_spots.push("unresolved_return_register".into());
     }
-    if prepared.has_unmodeled_intrinsic || missing_return {
+    let has_raw_va_jump = c_body.contains("((void (*)(void))(uintptr_t)0x");
+    let has_direct_syscall = c_body.contains("extern int64_t sys_")
+        || c_body.contains("x86_syscall(")
+        || c_body.contains("arm64_svc(");
+    if prepared.has_unmodeled_intrinsic || missing_return || has_raw_va_jump || has_direct_syscall {
         if prepared.has_unmodeled_intrinsic {
             blind_spots.push("unmodeled_decompiler_intrinsic".into());
         }
         if missing_return {
             blind_spots.push("missing_return_in_non_void_body".into());
+        }
+        if has_raw_va_jump {
+            blind_spots.push("raw_va_external_jump_unmodeled".into());
+        }
+        if has_direct_syscall {
+            blind_spots.push("direct_kernel_syscall".into());
         }
         return unchecked_early(
             va_str,
@@ -11248,7 +11259,7 @@ uint64_t sub_7C3B0(uint32_t arg0) {
         assert!(
             relro_prep
                 .cand_src
-                .contains("#define g_E0FC0 ((const uint8_t *)__hoz_g_g_E0FC0)")
+                .contains("#define g_E0FC0 (*(const uint8_t (*)[64])__hoz_g_g_E0FC0)")
         );
         assert!(
             relro_prep
@@ -11830,5 +11841,134 @@ int main(void) { int64_t x = 1; int64_t y = bump_ptr(&x, 2); return (int)(mix_ar
                 "{label}: {rep:?}"
             );
         }
+    }
+
+    #[test]
+    fn certify_preserves_array_lvalue_macro_for_rodata_and_marks_raw_va_or_syscall_unchecked() {
+        let mut layout = zeus_core::arch::Layout::new(
+            "ELF",
+            Architecture::X86_64,
+            zeus_core::arch::Endian::Little,
+            64,
+        );
+        let mut bytes = vec![0u8; 0x3000];
+        // .text at 0x1000: mov eax, edi; ret
+        bytes[0..3].copy_from_slice(&[0x89, 0xf8, 0xc3]);
+        // .rodata at 0x2000: 16 bytes
+        bytes[0x1000..0x1008].copy_from_slice(&8u64.to_le_bytes());
+        layout.slice = 0..bytes.len();
+        layout.entry = Some(0x1000);
+        layout.sections.push(zeus_core::arch::Section {
+            group: "Memory".into(),
+            name: ".text".into(),
+            address: 0x1000,
+            size: 0x100,
+            offset: 0,
+            file_size: 0x100,
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        layout.sections.push(zeus_core::arch::Section {
+            group: "Memory".into(),
+            name: ".rodata".into(),
+            address: 0x2000,
+            size: 0x1000,
+            offset: 0x1000,
+            file_size: 0x1000,
+            executable: false,
+            writable: false,
+            data: None,
+        });
+        let analysis = Analysis::with_layout(Arc::from(bytes), layout, &mut |_| {});
+
+        // 1. Array-lvalue macro for rodata global allows unary `&g_2000` under gcc -std=c11.
+        let c_body = "\
+#include <stdint.h>
+uint64_t sub_1000(int32_t arg0) {
+    #define g_2000 (*(const uint8_t (*)[4096])0x2000ULL)
+    if (arg0 < 0 || *(uint64_t *)(&g_2000) <= (uint64_t)arg0) return 0;
+    return (uint64_t)arg0;
+}";
+        let sig = parse_c_signature(c_body).expect("parse sig");
+        let prep = prepare_cand_c(&analysis, c_body, &sig, true);
+        assert!(
+            prep.cand_src
+                .contains("#define g_2000 (*(const uint8_t (*)[4096])__hoz_g_g_2000)"),
+            "expected array-lvalue macro:\n{}",
+            prep.cand_src
+        );
+        let gcc_ok = Command::new("gcc")
+            .args(["-std=c11", "-fsyntax-only", "-x", "c", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(prep.cand_src.as_bytes())?;
+                }
+                child.wait_with_output()
+            })
+            .expect("run gcc");
+        assert!(
+            gcc_ok.status.success(),
+            "expected gcc -std=c11 -fsyntax-only to succeed:\n{}\n{}",
+            String::from_utf8_lossy(&gcc_ok.stderr),
+            prep.cand_src
+        );
+
+        // 2. Verify raw-VA jump and direct kernel syscall functions compile-check as Unchecked.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = r#"
+#include <stdint.h>
+#include <sys/syscall.h>
+__attribute__((noinline)) long sys_wrapper(int fd) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(SYS_close), "D"(fd) : "rcx", "r11", "memory");
+    return r;
+}
+int main(void) { return (int)sys_wrapper(-1); }
+"#;
+        let c_path = dir.path().join("sys.c");
+        let bin_path = dir.path().join("sys.elf");
+        std::fs::write(&c_path, src).expect("write c");
+        let st = Command::new("gcc")
+            .args([
+                "-O2",
+                c_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("compile sys");
+        assert!(st.success());
+        let sys_bytes = std::fs::read(&bin_path).expect("read elf");
+        let sys_analysis = Analysis::analyze(Arc::from(sys_bytes), None, None).expect("analyze");
+        let rep = certify_analysis(
+            &sys_analysis,
+            Some(&bin_path),
+            None,
+            "sys_wrapper",
+            4,
+            DEFAULT_MAX_STEPS,
+            1,
+            false,
+            OracleMode::Auto,
+            None,
+            DEFAULT_TIMEOUT_MS,
+        )
+        .expect("certify sys_wrapper");
+        assert_eq!(rep.compile_failed, 0, "{rep:?}");
+        assert_eq!(rep.differs, 0, "{rep:?}");
+        assert_eq!(rep.unchecked, 1, "{rep:?}");
+        assert!(
+            rep.functions[0]
+                .blind_spots
+                .iter()
+                .any(|b| b == "direct_kernel_syscall"),
+            "{rep:?}"
+        );
     }
 }

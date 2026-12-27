@@ -5795,3 +5795,175 @@ fn x86_rep_stos_syscall_dec_flags_and_unresolved_live_reg_status() {
         "expected inline provenance comment:\n{text_unres}"
     );
 }
+
+#[test]
+fn typed_scalar_pointer_step_stays_scaled_and_void_tail_callee_propagates() {
+    use zeus_core::arch::{Endian, RawOptions};
+
+    // 1. uint32_t * scan loop (add rax, 4) must keep scaled `p += 1;` and never rewrite to byte add.
+    let wcschr_like: &[u8] = &[
+        0x8b, 0x17, // mov edx, [rdi]
+        0x48, 0x89, 0xf8, // mov rax, rdi
+        0x39, 0xd6, // cmp esi, edx
+        0x75, 0x0e, // jne +0x0e -> 0x401019
+        0xc3, // ret
+        0x8b, 0x50, 0x04, // mov edx, [rax + 4]
+        0x48, 0x83, 0xc0, 0x04, // add rax, 4
+        0x39, 0xf2, // cmp edx, esi
+        0x74, 0x04, // je +0x04 -> 0x40101d
+        0x85, 0xd2, // test edx, edx
+        0x75, 0xf1, // jne -0x0f -> 0x40100a
+        0xc3, // ret
+    ];
+    let analysis_ptr = Analysis::analyze(
+        Arc::from(wcschr_like),
+        None,
+        Some(RawOptions {
+            architecture: Architecture::X86_64,
+            base: 0x401000,
+            endian: Some(Endian::Little),
+        }),
+    )
+    .unwrap();
+    let res_ptr = decompile_ssa(&analysis_ptr, 0x401000, None).expect("decompile scan loop");
+    let text_ptr = res_ptr.pseudocode.text("sub_401000");
+    assert!(
+        !text_ptr.contains("((uint8_t *)p + (1))") && !text_ptr.contains("((uint8_t *)(p) + (1))"),
+        "uint32_t * step must not be corrupted into byte addition of 1:\n{text_ptr}"
+    );
+    assert!(
+        text_ptr.contains("p += 1;"),
+        "expected scaled pointer increment `p += 1;`:\n{text_ptr}"
+    );
+
+    // 2. reconcile_stmt_override preserves byte-offset rewrite for unknown-size struct pointers,
+    //    and leaves scaled scalar-pointer compound increments untouched.
+    let mut vars = BTreeMap::new();
+    vars.insert("s".to_owned(), "struct Node *".to_owned());
+    vars.insert("p".to_owned(), "uint32_t *".to_owned());
+    assert_eq!(
+        super::types_structs::reconcile_stmt_override(
+            "s += 0x18;",
+            zeus_ir::Op::Add,
+            &vars,
+            &BTreeMap::new(),
+            "void",
+            &BTreeSet::new(),
+        )
+        .as_deref(),
+        Some("s = (struct Node *)((uint8_t *)(s) + (0x18));")
+    );
+    assert_eq!(
+        super::types_structs::reconcile_stmt_override(
+            "p += 1;",
+            zeus_ir::Op::Add,
+            &vars,
+            &BTreeMap::new(),
+            "void",
+            &BTreeSet::new(),
+        ),
+        None
+    );
+
+    // 3. Stripped void callee (side effects, uninitialized rax) tail-called by wrapper -> wrapper infers void.
+    let tail_void_code: &[u8] = &[
+        // 0x402000: wrapper(rdi) -> calls 0x402020(*rdi); tail-jumps 0x402020(*(rdi+8))
+        0x53, // push rbx
+        0x48, 0x89, 0xfb, // mov rbx, rdi
+        0x48, 0x8b, 0x3f, // mov rdi, [rdi]
+        0xe8, 0x14, 0x00, 0x00, 0x00, // call 0x402020
+        0x48, 0x8b, 0x7b, 0x08, // mov rdi, [rbx + 8]
+        0x5b, // pop rbx
+        0xe9, 0x0a, 0x00, 0x00, 0x00, // jmp 0x402020
+        // padding to 0x402020 (current offset = 0x16 -> 10 nops)
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        // 0x402020: void callee(rdi) { if (rdi) *(uint64_t *)rdi = 0; }
+        0x48, 0x85, 0xff, // test rdi, rdi
+        0x74, 0x07, // je +7 -> 0x40202c
+        0x48, 0xc7, 0x07, 0x00, 0x00, 0x00, 0x00, // mov qword ptr [rdi], 0
+        0xc3, // ret
+    ];
+    let mut tv_layout =
+        zeus_core::arch::Layout::new("Raw", Architecture::X86_64, Endian::Little, 64);
+    tv_layout.slice = 0..tail_void_code.len();
+    tv_layout.entry = Some(0x402000);
+    tv_layout.function_starts = vec![0x402000, 0x402020];
+    tv_layout.sections.push(zeus_core::arch::Section {
+        group: "Memory".into(),
+        name: ".text".into(),
+        address: 0x402000,
+        size: tail_void_code.len() as u64,
+        offset: 0,
+        file_size: tail_void_code.len(),
+        executable: true,
+        writable: false,
+        data: None,
+    });
+    let analysis_tv = Analysis::with_layout(Arc::from(tail_void_code), tv_layout, &mut |_| {});
+    let res_tv = decompile_ssa(&analysis_tv, 0x402000, None).expect("decompile void wrapper");
+    let text_tv = res_tv.pseudocode.text("sub_402000");
+    assert!(
+        res_tv.signature.starts_with("void "),
+        "wrapper tail-calling inferred void callee must infer void:\n{text_tv}"
+    );
+    assert!(
+        !text_tv.contains("return sub_402020"),
+        "wrapper must not return result of void callee:\n{text_tv}"
+    );
+}
+
+#[test]
+fn escaped_multi_word_stack_slot_is_sized_before_adjacent_local() {
+    use zeus_core::arch::{Endian, Layout, Section};
+
+    // 0x403000:
+    //   sub rsp, 0x38
+    //   mov [rsp+0x10], rdi          ; adjacent local at -0x28
+    //   mov qword ptr [rsp], 1       ; escaped 16-byte struct at -0x38 (span to -0x28 = 16)
+    //   mov rdi, rsp
+    //   call 0x403040
+    //   mov rax, [rsp]
+    //   add rax, [rsp+0x10]
+    //   add rsp, 0x38
+    //   ret
+    let code: &[u8] = &[
+        0x48, 0x83, 0xec, 0x38, // sub rsp, 0x38
+        0x48, 0x89, 0x7c, 0x24, 0x10, // mov [rsp+0x10], rdi
+        0x48, 0xc7, 0x04, 0x24, 0x01, 0x00, 0x00, 0x00, // mov qword ptr [rsp], 1
+        0x48, 0x89, 0xe7, // mov rdi, rsp
+        0xe8, 0x27, 0x00, 0x00, 0x00, // call 0x403040 (next pc=0x403019, rel=0x27)
+        0x48, 0x8b, 0x04, 0x24, // mov rax, [rsp]
+        0x48, 0x03, 0x44, 0x24, 0x10, // add rax, [rsp+0x10]
+        0x48, 0x83, 0xc4, 0x38, // add rsp, 0x38
+        0xc3, // ret
+        // pad 0x403027..0x403040 (25 bytes)
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        // 0x403040: callee(rdi) { [rdi] = 0; [rdi+8] = 0; }
+        0x48, 0xc7, 0x07, 0x00, 0x00, 0x00, 0x00, // mov qword ptr [rdi], 0
+        0x48, 0xc7, 0x47, 0x08, 0x00, 0x00, 0x00, 0x00, // mov qword ptr [rdi+8], 0
+        0xc3, // ret
+    ];
+    let mut layout = Layout::new("Raw", Architecture::X86_64, Endian::Little, 64);
+    layout.slice = 0..code.len();
+    layout.entry = Some(0x403000);
+    layout.function_starts = vec![0x403000, 0x403040];
+    layout.sections.push(Section {
+        group: "Memory".into(),
+        name: ".text".into(),
+        address: 0x403000,
+        size: code.len() as u64,
+        offset: 0,
+        file_size: code.len(),
+        executable: true,
+        writable: false,
+        data: None,
+    });
+    let analysis = Analysis::with_layout(Arc::from(code), layout, &mut |_| {});
+    let res = decompile_ssa(&analysis, 0x403000, None).expect("decompile escaped stack slot");
+    let text = res.pseudocode.text("sub_403000");
+    assert!(
+        text.contains("local_38[16]"),
+        "expected escaped 16-byte stack slot to be sized as uint8_t local_38[16]:\n{text}"
+    );
+}

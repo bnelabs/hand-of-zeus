@@ -1,0 +1,2474 @@
+define endian=little;
+define alignment=2;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=4 [
+    d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15
+    a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15
+    psw pcxi fcx lcx
+];
+define pcodeop [
+    tricore_svlcx tricore_rslcx tricore_save_upper tricore_restore_upper
+    tricore_mfcr tricore_mtcr tricore_crc32 tricore_crcn
+    tricore_isync tricore_dsync tricore_disable tricore_enable
+    tricore_dvstep tricore_dvstep_unsigned tricore_dvadj
+    tricore_q_result tricore_q_status
+    tricore_fadd tricore_fsub tricore_fmul tricore_fdiv tricore_fmadd tricore_fmsub
+    tricore_fcmp tricore_ftoi tricore_ftoiz tricore_ftou tricore_ftouz tricore_itof tricore_utof
+    tricore_df_result tricore_df_status
+    tricore_pack tricore_unpack tricore_syscall tricore_trapv tricore_trapsv tricore_wait
+    tricore_disable_save tricore_restore_ie
+];
+
+# 16-bit instructions have bit 0 == 0
+define token op16(16)
+    w16 = (0,15) hex
+    op16_opc = (0,7)
+    s_op6 = (0,5)
+    s_scale = (6,7) hex
+    s_pair_even = (8,8)
+    s_pair_name = (9,11)
+    s_pair_low = (9,11)
+    s_pair_high = (9,11)
+
+    s_a = (8,11)
+    s_b = (12,15)
+    s_c4 = (12,15) signed hex
+    s_u4 = (12,15) hex
+    s_off4 = (8,11)
+    s_disp4 = (8,11)
+    s_disp8 = (8,15) signed hex
+    s_imm8 = (8,15) hex
+;
+
+# 32-bit instructions have bit 0 == 1
+define token op32(32)
+    w32 = (0,31) hex
+    op32_opc = (0,7)
+    f_a = (8,11)
+    f_b = (12,15)
+    f_d = (24,27)
+    f_c = (28,31)
+    f_rr_op = (16,27)
+    f_rrr_op = (16,23)
+    f_rrrw_op = (21,23)
+    f_dextr_op = (16,22)
+    f_op2_8 = (20,27)
+    f_op2_7 = (21,27)
+    f_op2_6 = (22,27)
+    f_op2_21 = (21,22)
+    f_imm16 = (12,27) hex
+    f_simm16 = (12,27) signed hex
+    f_imm9 = (12,20) hex
+    f_simm9 = (12,20) signed hex
+    f_off10lo = (16,21)
+    f_off10hi = (28,31) signed
+    f_mem_kind = (22,25)
+    f_mem_mode = (26,27)
+    f_abs18_top = (12,15)
+    f_abs18_mid = (22,25)
+    f_abs18_mode = (26,27)
+    f_bol_lo = (22,27) signed
+    f_bol_mid = (16,21)
+    f_bol_hi = (28,31)
+    f_pos = (23,27) hex
+    f_simm4 = (12,15) signed hex
+    f_u4 = (12,15) hex
+
+    f_pos4 = (12,15)
+    f_width = (16,20) hex
+    f_rel24_hi = (8,15) signed
+    f_abs24_hi = (8,15)
+    f_addr24_lo = (16,31)
+    f_disp15 = (16,30) signed hex
+    f_op_b1 = (31,31)
+    f_scale_op = (18,27)
+    bpair_even = (12,12)
+    bpair_low = (13,15)
+    bpair_high = (13,15)
+    apair_low = (9,11)
+    apair_high = (9,11)
+    f_stbit = (8,10)
+    f_stbit_value = (11,11)
+
+    ea_even = (8,8)
+    ea_name = (9,11)
+    ea_low = (9,11)
+    ea_high = (9,11)
+    eb_even = (12,12)
+    eb_name = (13,15)
+    eb_low = (13,15)
+    eb_high = (13,15)
+    ed_even = (24,24)
+    ed_name = (25,27)
+    ed_low = (25,27)
+    ed_high = (25,27)
+    ec_even = (28,28)
+    ec_name = (29,31)
+    ec_low = (29,31)
+    ec_high = (29,31)
+    q_shift = (16,17) hex
+    q_mul = (18,27)
+    q_mac = (18,23)
+;
+
+define token op16_addr(16)
+    sa_a = (8,11)
+    sa_b = (12,15)
+;
+define token op32_addr(32)
+    fa_a = (8,11)
+    fa_b = (12,15)
+    fa_c = (28,31)
+;
+
+attach variables [ s_a s_b f_a f_b f_c f_d ] [
+    d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15
+];
+attach variables [ sa_a sa_b fa_a fa_b fa_c ] [
+    a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15
+];
+attach names [ ea_name eb_name ed_name ec_name ] [ "e0" "e2" "e4" "e6" "e8" "e10" "e12" "e14" ];
+attach variables [ ea_low eb_low ed_low ec_low ] [ d0 d2 d4 d6 d8 d10 d12 d14 ];
+attach variables [ ea_high eb_high ed_high ec_high ] [ d1 d3 d5 d7 d9 d11 d13 d15 ];
+
+attach names [ s_pair_name ] [ "e0" "e2" "e4" "e6" "e8" "e10" "e12" "e14" ];
+attach variables [ s_pair_low ] [ d0 d2 d4 d6 d8 d10 d12 d14 ];
+attach variables [ s_pair_high ] [ d1 d3 d5 d7 d9 d11 d13 d15 ];
+
+attach variables [ apair_low bpair_low ] [ a0 a2 a4 a6 a8 a10 a12 a14 ];
+attach variables [ apair_high bpair_high ] [ a1 a3 a5 a7 a9 a11 a13 a15 ];
+
+macro tc_select(dst, condition, yes, no) {
+    local select_mask:4 = 0 - zext(condition);
+    dst = (yes & select_mask) | (no & ~select_mask);
+}
+
+macro tc_split(low, high, value) {
+    local pair_bits:8 = value;
+    low = pair_bits:4;
+    high = (pair_bits >> 32):4;
+}
+
+macro tc_flags(overflow, advanced) {
+    local v:1 = overflow;
+    local av:1 = advanced;
+    psw[30,1] = v;
+    psw[29,1] = psw[29,1] | v;
+    psw[28,1] = av;
+    psw[27,1] = psw[27,1] | av;
+}
+
+macro tc_flags32(value) {
+    local raw:8 = value;
+    tc_flags((raw s< -0x80000000) || (raw s> 0x7fffffff), ((raw >> 31) ^ (raw >> 30)) & 1);
+}
+
+macro tc_add_flags(dst, lhs, rhs) {
+    local signed_sum:8 = sext(lhs) + sext(rhs);
+    tc_flags32(signed_sum);
+    dst = signed_sum:4;
+}
+
+macro tc_add_carry(dst, lhs, rhs, carry_in) {
+    local left:4 = lhs;
+    local right:4 = rhs;
+    local cin:4 = carry_in;
+    local unsigned_sum:8 = zext(left) + zext(right) + zext(cin);
+    local signed_sum:8 = sext(left) + sext(right) + zext(cin);
+    tc_flags32(signed_sum);
+    psw[31,1] = (unsigned_sum >> 32):1;
+    dst = signed_sum:4;
+}
+
+macro tc_sub_carry(dst, lhs, rhs, carry_in) {
+    local left:4 = lhs;
+    local right:4 = rhs;
+    local cin:4 = carry_in;
+    local not_right:4 = ~right;
+    local unsigned_sum:8 = zext(left) + zext(not_right) + zext(cin);
+    local difference:8 = sext(left) - sext(right) - zext(1:4 - cin);
+    tc_flags32(difference);
+    psw[31,1] = (unsigned_sum >> 32):1;
+    dst = difference:4;
+}
+
+macro tc_cond_add(dst, lhs, rhs, condition) {
+    local delta:4 = rhs;
+    local mask:4 = 0 - zext(condition);
+    tc_add_flags(dst, lhs, delta & mask);
+}
+
+macro tc_cond_sub(dst, lhs, rhs, condition) {
+    local delta:4 = rhs;
+    local mask:4 = 0 - zext(condition);
+    local difference:8 = sext(lhs) - sext(delta & mask);
+    tc_flags32(difference);
+    dst = difference:4;
+}
+
+macro tc_insert(dst, base, value, position, width) {
+    local pos:4 = position;
+    local field_mask:4 = ((1:4 << width) - 1) << pos;
+    dst = (base & ~field_mask) | ((value << pos) & field_mask);
+}
+
+macro tc_shift(dst, source, amount) {
+    local count:4 = amount;
+    if (count s< 0) goto <right>;
+    dst = source << count;
+    goto <done>;
+    <right>
+    dst = source >> (0 - count);
+    <done>
+}
+
+macro tc_fast_call_link() {
+    a10 = a10 - 4;
+    *:4 a10 = a11;
+    a11 = inst_next;
+}
+
+macro tc_fast_return() {
+    a11 = *:4 a10;
+    a10 = a10 + 4;
+    return [d2];
+}
+
+macro tc_clamp(dst, value, minimum, maximum) {
+    local raw:8 = value;
+    local lo:8 = sext(minimum:4);
+    local hi:8 = maximum;
+    local below:8 = zext(raw s< lo);
+    local above:8 = zext(raw s> hi);
+    local clamped:8 = (below * lo) + (above * hi) + ((1 - below - above) * raw);
+    dst = clamped:4;
+}
+
+macro tc_sat_s32(dst, value) {
+    local wide:8 = value;
+    tc_flags32(wide);
+    tc_clamp(dst, wide, -0x80000000, 0x7fffffff);
+}
+
+macro tc_sat_u32(dst, value) {
+    local wide:8 = value;
+    tc_flags((wide s< 0) || (wide s> 0xffffffff), ((wide >> 31) ^ (wide >> 30)) & 1);
+    tc_clamp(dst, wide, 0, 0xffffffff);
+}
+
+macro tc_div_init_signed(low, high, dividend, divisor, shift, min_value) {
+    local a:4 = dividend;
+    local b:4 = divisor;
+    local negative:8 = zext((a s< 0) != (b s< 0));
+    local pad:8 = ((1:8 << shift) - 1) * negative;
+    tc_flags((b == 0) || ((b == 0xffffffff) && (a == min_value)), 0);
+    tc_split(low, high, (sext(a) << shift) | pad);
+}
+
+macro tc_div_init_unsigned(low, high, dividend, divisor, shift) {
+    local wide:8 = zext(dividend) << shift;
+    tc_flags(divisor == 0, 0);
+    tc_split(low, high, wide);
+}
+
+macro tc_fpu(dst, outcome) {
+    local value_and_psw:8 = outcome;
+    psw = (value_and_psw >> 32):4;
+    dst = value_and_psw:4;
+}
+
+tc_pair_src: ed_name is ed_even=0 & ed_name & ed_low & ed_high {
+    local value:8 = zext(ed_low) | (zext(ed_high) << 32);
+    export value;
+}
+
+tc_fp_a: ea_name is ea_even=0 & ea_name & ea_low & ea_high {
+    local value:8 = zext(ea_low) | (zext(ea_high) << 32);
+    export value;
+}
+
+tc_fp_b: eb_name is eb_even=0 & eb_name & eb_low & eb_high {
+    local value:8 = zext(eb_low) | (zext(eb_high) << 32);
+    export value;
+}
+
+# 16-bit Core
+:nop is w16=0x0000 { }
+:ret is w16=0x9000 { tricore_restore_upper(); return [d2]; }
+
+:mov s_a, "#"s_c4 is op16_opc=0x82 & s_a & s_c4 { s_a = sext(s_c4:1); }
+:mov s_a, s_b    is op16_opc=0x02 & s_a & s_b  { s_a = s_b; }
+:mov.d s_a, sa_b is op16_opc=0x80 & s_a & sa_b { s_a = sa_b; }
+:mov.a sa_a, s_b is op16_opc=0x60 & sa_a & s_b { sa_a = s_b; }
+:mov.aa sa_a, sa_b is op16_opc=0x40 & sa_a & sa_b { sa_a = sa_b; }
+
+:mov "d15,#"s_imm8 is op16_opc=0xDA & s_imm8 { d15 = zext(s_imm8:1); }
+:mov.a sa_a, "#"s_u4 is op16_opc=0xA0 & sa_a & s_u4 { sa_a = zext(s_u4:1); }
+:mov s_pair_name, "#"s_c4 is op16_opc=0xD2 & s_pair_even=0 & s_pair_name & s_pair_low & s_pair_high & s_c4 {
+    tc_split(s_pair_low, s_pair_high, sext(s_c4:1));
+}
+
+:add s_a, "d15,"s_b is op16_opc=0x12 & s_a & s_b { tc_add_flags(s_a, d15, s_b); }
+:add s_a, "d15,#"s_c4 is op16_opc=0x92 & s_a & s_c4 { tc_add_flags(s_a, d15, sext(s_c4:1)); }
+:add "d15,"s_a, s_b is op16_opc=0x1A & s_a & s_b { tc_add_flags(d15, s_a, s_b); }
+:add "d15,"s_a, "#"s_c4 is op16_opc=0x9A & s_a & s_c4 { tc_add_flags(d15, s_a, sext(s_c4:1)); }
+:addsc.a sa_a, sa_b, "d15,#"s_scale is s_op6=0x10 & sa_a & sa_b & s_scale { sa_a = sa_b + (d15 << s_scale); }
+
+:cadd s_a, "d15,#"s_c4 is op16_opc=0x8A & s_a & s_c4 { tc_cond_add(s_a, s_a, sext(s_c4:1), d15 != 0); }
+:caddn s_a, "d15,#"s_c4 is op16_opc=0xCA & s_a & s_c4 { tc_cond_add(s_a, s_a, sext(s_c4:1), d15 == 0); }
+:cmov s_a, "d15,"s_b is op16_opc=0x2A & s_a & s_b { tc_select(s_a, d15 != 0, s_b, s_a); }
+:cmovn s_a, "d15,"s_b is op16_opc=0x6A & s_a & s_b { tc_select(s_a, d15 == 0, s_b, s_a); }
+:cmov s_a, "d15,#"s_c4 is op16_opc=0xAA & s_a & s_c4 { tc_select(s_a, d15 != 0, sext(s_c4:1), s_a); }
+:cmovn s_a, "d15,#"s_c4 is op16_opc=0xEA & s_a & s_c4 { tc_select(s_a, d15 == 0, sext(s_c4:1), s_a); }
+
+:add s_a, s_b    is op16_opc=0x42 & s_a & s_b  { s_a = s_a + s_b; }
+:adds s_a, s_b   is op16_opc=0x22 & s_a & s_b  { tc_sat_s32(s_a, sext(s_a) + sext(s_b)); }
+:add s_a, "#"s_c4 is op16_opc=0xC2 & s_a & s_c4 { s_a = s_a + sext(s_c4:1); }
+:add.a sa_a, sa_b is op16_opc=0x30 & sa_a & sa_b { sa_a = sa_a + sa_b; }
+:add.a sa_a, "#"s_c4 is op16_opc=0xB0 & sa_a & s_c4 { sa_a = sa_a + sext(s_c4:1); }
+:sub.a "a10,#"s_imm8 is op16_opc=0x20 & s_imm8 { a10 = a10 - zext(s_imm8:1); }
+:sub s_a, s_b    is op16_opc=0xA2 & s_a & s_b  { s_a = s_a - s_b; }
+:subs s_a, s_b   is op16_opc=0x62 & s_a & s_b  { tc_sat_s32(s_a, sext(s_a) - sext(s_b)); }
+:mul s_a, s_b    is op16_opc=0xE2 & s_a & s_b {
+    local product:8 = sext(s_a) * sext(s_b);
+    tc_flags32(product);
+    s_a = product:4;
+}
+:sat.b  s_a is op16_opc=0x32 & s_u4=0 & s_a { tc_clamp(s_a, sext(s_a), -128, 127); }
+:sat.bu s_a is op16_opc=0x32 & s_u4=1 & s_a { tc_clamp(s_a, zext(s_a), 0, 255); }
+:sat.h  s_a is op16_opc=0x32 & s_u4=2 & s_a { tc_clamp(s_a, sext(s_a), -32768, 32767); }
+:sat.hu s_a is op16_opc=0x32 & s_u4=3 & s_a { tc_clamp(s_a, zext(s_a), 0, 65535); }
+:rsub s_a is op16_opc=0x32 & s_a & s_u4=5 { s_a = 0 - s_a; }
+:and s_a, s_b    is op16_opc=0x26 & s_a & s_b  { s_a = s_a & s_b; }
+:or  s_a, s_b    is op16_opc=0xA6 & s_a & s_b  { s_a = s_a | s_b; }
+:xor s_a, s_b    is op16_opc=0xC6 & s_a & s_b  { s_a = s_a ^ s_b; }
+:not s_a         is op16_opc=0x46 & s_a & s_u4=0 { s_a = ~s_a; }
+:eq  "d15,"s_a","s_b is op16_opc=0x3A & s_a & s_b { d15 = zext(s_a == s_b); }
+:lt  "d15,"s_a","s_b is op16_opc=0x7A & s_a & s_b { d15 = zext(s_a s< s_b); }
+:eq  "d15,"s_a",#"s_c4 is op16_opc=0xBA & s_a & s_c4 { d15 = zext(s_a == sext(s_c4:1)); }
+:sh  s_a, "#"s_c4 is op16_opc=0x06 & s_a & s_c4 {
+    local cnt:4 = sext(s_c4:1);
+    if (cnt s< 0) goto <shr>;
+    s_a = s_a << cnt; goto <done>;
+    <shr>
+    s_a = s_a >> (0 - cnt);
+    <done>
+}
+:sha s_a, "#"s_c4 is op16_opc=0x86 & s_a & s_c4 {
+    local cnt:4 = sext(s_c4:1);
+    if (cnt s< 0) goto <shr>;
+    s_a = s_a << cnt; goto <done>;
+    <shr>
+    s_a = s_a s>> (0 - cnt);
+    <done>
+}
+:ld.w s_a, "["sa_b"]" is op16_opc=0x54 & s_a & sa_b { s_a = *:4 sa_b; }
+:ld.w s_a, "["sa_b"+]" is op16_opc=0x44 & s_a & sa_b { s_a = *:4 sa_b; sa_b = sa_b + 4; }
+:st.w "["sa_b"],"s_a is op16_opc=0x74 & s_a & sa_b { *:4 sa_b = s_a; }
+:st.w "["sa_b"+],"s_a is op16_opc=0x64 & s_a & sa_b { *:4 sa_b = s_a; sa_b = sa_b + 4; }
+:ld.w "d15,["sa_b"]"offset is op16_opc=0x4C & sa_b & s_off4 [ offset = s_off4 * 4; ] { d15 = *:4 (sa_b + offset); }
+:st.w "["sa_b"]"offset",d15" is op16_opc=0x6C & sa_b & s_off4 [ offset = s_off4 * 4; ] { *:4 (sa_b + offset) = d15; }
+:ld.w "d15,[a10]+"offset is op16_opc=0x58 & s_imm8 [ offset = s_imm8 * 4; ] { d15 = *:4 (a10 + offset); }
+:st.w "[a10]+"offset",d15" is op16_opc=0x78 & s_imm8 [ offset = s_imm8 * 4; ] { *:4 (a10 + offset) = d15; }
+:ld.bu s_a, "["sa_b"]" is op16_opc=0x14 & s_a & sa_b { s_a = zext(*:1 sa_b); }
+:ld.bu s_a, "["sa_b"+]" is op16_opc=0x04 & s_a & sa_b { s_a = zext(*:1 sa_b); sa_b = sa_b + 1; }
+:st.b "["sa_b"],"s_a is op16_opc=0x34 & s_a & sa_b { *:1 sa_b = s_a:1; }
+:st.b "["sa_b"+],"s_a is op16_opc=0x24 & s_a & sa_b { *:1 sa_b = s_a:1; sa_b = sa_b + 1; }
+:ld.h s_a, "["sa_b"]" is op16_opc=0x94 & s_a & sa_b { s_a = sext(*:2 sa_b); }
+:st.h "["sa_b"],"s_a is op16_opc=0xB4 & s_a & sa_b { *:2 sa_b = s_a:2; }
+:ld.a sa_a, "["sa_b"]" is op16_opc=0xD4 & sa_a & sa_b { sa_a = *:4 sa_b; }
+:st.a "["sa_b"],"sa_a is op16_opc=0xF4 & sa_a & sa_b { *:4 sa_b = sa_a; }
+
+:ld.w s_a, "[a15]"off is op16_opc=0x48 & s_a & s_u4 [ off = s_u4 * 4; ] { s_a = *:4 (a15 + off); }
+:st.w "[a15]"off, s_a is op16_opc=0x68 & s_a & s_u4 [ off = s_u4 * 4; ] { *:4 (a15 + off) = s_a; }
+:ld.h s_a, "["sa_b"+]" is op16_opc=0x84 & s_a & sa_b { s_a = sext(*:2 sa_b); sa_b = sa_b + 2; }
+:st.h "["sa_b"+]", s_a is op16_opc=0xA4 & s_a & sa_b { *:2 sa_b = s_a:2; sa_b = sa_b + 2; }
+:ld.h s_a, "[a15]"off is op16_opc=0x88 & s_a & s_u4 [ off = s_u4 * 2; ] { s_a = sext(*:2 (a15 + off)); }
+:st.h "[a15]"off, s_a is op16_opc=0xA8 & s_a & s_u4 [ off = s_u4 * 2; ] { *:2 (a15 + off) = s_a:2; }
+:ld.bu s_a, "[a15]"s_u4 is op16_opc=0x08 & s_a & s_u4 { s_a = zext(*:1 (a15 + s_u4)); }
+:st.b "[a15]"s_u4, s_a is op16_opc=0x28 & s_a & s_u4 { *:1 (a15 + s_u4) = s_a:1; }
+:ld.bu "d15,["sa_b"]"s_off4 is op16_opc=0x0C & sa_b & s_off4 { d15 = zext(*:1 (sa_b + s_off4)); }
+:st.b "["sa_b"]"s_off4",d15" is op16_opc=0x2C & sa_b & s_off4 { *:1 (sa_b + s_off4) = d15:1; }
+:ld.h "d15,["sa_b"]"off is op16_opc=0x8C & sa_b & s_off4 [ off = s_off4 * 2; ] { d15 = sext(*:2 (sa_b + off)); }
+:st.h "["sa_b"]"off",d15" is op16_opc=0xAC & sa_b & s_off4 [ off = s_off4 * 2; ] { *:2 (sa_b + off) = d15:2; }
+:ld.a sa_a, "[a15]"off is op16_opc=0xC8 & sa_a & s_u4 [ off = s_u4 * 4; ] { sa_a = *:4 (a15 + off); }
+:st.a "[a15]"off, sa_a is op16_opc=0xE8 & sa_a & s_u4 [ off = s_u4 * 4; ] { *:4 (a15 + off) = sa_a; }
+:ld.a "a15,["sa_b"]"off is op16_opc=0xCC & sa_b & s_off4 [ off = s_off4 * 4; ] { a15 = *:4 (sa_b + off); }
+:st.a "["sa_b"]"off",a15" is op16_opc=0xEC & sa_b & s_off4 [ off = s_off4 * 4; ] { *:4 (sa_b + off) = a15; }
+:ld.a "a15,[a10]"off is op16_opc=0xD8 & s_imm8 [ off = s_imm8 * 4; ] { a15 = *:4 (a10 + off); }
+:st.a "[a10]"off",a15" is op16_opc=0xF8 & s_imm8 [ off = s_imm8 * 4; ] { *:4 (a10 + off) = a15; }
+
+tc_j16: tgt is s_disp8 [ tgt = inst_start + (s_disp8 * 2); ] { export tgt; }
+tc_j4: tgt is s_disp4 [ tgt = inst_start + (s_disp4 * 2); ] { export tgt; }
+tc_loop16: tgt is s_disp4 [ tgt = inst_start + ((s_disp4 - 16) * 2); ] { export tgt; }
+tc_j4_far: tgt is s_disp4 [ tgt = inst_start + ((s_disp4 + 16) * 2); ] { export tgt; }
+:fret is w16=0x7000 { tc_fast_return(); }
+
+:j tc_j16 is op16_opc=0x3C & tc_j16 { goto tc_j16; }
+:call tc_j16 is op16_opc=0x5C & tc_j16 { tricore_save_upper(); a11 = inst_next; call tc_j16; }
+:ji "["sa_a"]" is op16_opc=0xDC & sa_a & s_u4=0 { local target:4 = sa_a & 0xfffffffe; goto [target]; }
+:jz "d15,"tc_j16 is op16_opc=0x6E & tc_j16 { if (d15 == 0) goto tc_j16; }
+:jnz "d15,"tc_j16 is op16_opc=0xEE & tc_j16 { if (d15 != 0) goto tc_j16; }
+:jz s_b, tc_j4 is op16_opc=0x76 & s_b & tc_j4 { if (s_b == 0) goto tc_j4; }
+:jnz s_b, tc_j4 is op16_opc=0xF6 & s_b & tc_j4 { if (s_b != 0) goto tc_j4; }
+:jz.a sa_b, tc_j4 is op16_opc=0xBC & sa_b & tc_j4 { if (sa_b == 0) goto tc_j4; }
+:jnz.a sa_b, tc_j4 is op16_opc=0x7C & sa_b & tc_j4 { if (sa_b != 0) goto tc_j4; }
+:jeq "d15,"s_b, tc_j4 is op16_opc=0x3E & s_b & tc_j4 { if (d15 == s_b) goto tc_j4; }
+:jne "d15,"s_b, tc_j4 is op16_opc=0x7E & s_b & tc_j4 { if (d15 != s_b) goto tc_j4; }
+:jeq "d15,#"s_c4, tc_j4 is op16_opc=0x1E & s_c4 & tc_j4 { if (d15 == sext(s_c4:1)) goto tc_j4; }
+:jne "d15,#"s_c4, tc_j4 is op16_opc=0x5E & s_c4 & tc_j4 { if (d15 != sext(s_c4:1)) goto tc_j4; }
+:jeq "d15,"s_b, tc_j4_far is op16_opc=0xBE & s_b & tc_j4_far { if (d15 == s_b) goto tc_j4_far; }
+:jne "d15,"s_b, tc_j4_far is op16_opc=0xFE & s_b & tc_j4_far { if (d15 != s_b) goto tc_j4_far; }
+:jeq "d15,#"s_c4, tc_j4_far is op16_opc=0x9E & s_c4 & tc_j4_far { if (d15 == sext(s_c4:1)) goto tc_j4_far; }
+:jne "d15,#"s_c4, tc_j4_far is op16_opc=0xDE & s_c4 & tc_j4_far { if (d15 != sext(s_c4:1)) goto tc_j4_far; }
+
+:jz.t "d15,#"s_u4","tc_j4 is op16_opc=0x2E & s_u4 & tc_j4 {
+    if (((d15 >> s_u4) & 1) == 0) goto tc_j4;
+}
+:jnz.t "d15,#"s_u4","tc_j4 is op16_opc=0xAE & s_u4 & tc_j4 {
+    if (((d15 >> s_u4) & 1) != 0) goto tc_j4;
+}
+:loop sa_b, tc_loop16 is op16_opc=0xFC & sa_b & tc_loop16 {
+    local initial:4 = sa_b;
+    sa_b = sa_b - 1;
+    if (initial != 0) goto tc_loop16;
+}
+:jlez s_b, tc_j4 is op16_opc=0x8E & s_b & tc_j4 {
+    if (s_b s<= 0) goto tc_j4;
+}
+:bisr "#"s_imm8 is op16_opc=0xE0 & s_imm8 {
+    tricore_svlcx();
+    tricore_enable();
+}
+
+tc_bol16: off is f_bol_lo & f_bol_mid & f_bol_hi [ off = (f_bol_lo << 10) | (f_bol_hi << 6) | f_bol_mid; ] { export off; }
+tc_bo10: off is f_off10hi & f_off10lo [ off = (f_off10hi << 6) | f_off10lo; ] { export off; }
+tc_bo_addr: "["fa_b"]"tc_bo10 is fa_b & f_mem_mode=2 & tc_bo10 {
+    local addr:4 = fa_b + tc_bo10;
+    export addr;
+}
+tc_bo_addr: "["fa_b"+]"tc_bo10 is fa_b & f_mem_mode=0 & tc_bo10 {
+    local addr:4 = fa_b;
+    fa_b = addr + tc_bo10;
+    export addr;
+}
+tc_bo_addr: "[+"fa_b"]"tc_bo10 is fa_b & f_mem_mode=1 & tc_bo10 {
+    fa_b = fa_b + tc_bo10;
+    export fa_b;
+}
+# Address-pair modes keep the base word intact and update the low half of the index word.
+macro tc_reverse16(dst, src) {
+    local bits:4 = src;
+    bits = ((bits & 0x5555) << 1) | ((bits >> 1) & 0x5555);
+    bits = ((bits & 0x3333) << 2) | ((bits >> 2) & 0x3333);
+    bits = ((bits & 0x0f0f) << 4) | ((bits >> 4) & 0x0f0f);
+    dst = ((bits & 0xff) << 8) | (bits >> 8);
+}
+
+tc_bo_pair: "["bpair_low"/"bpair_high"+r]" is bpair_even=0 & bpair_low & bpair_high & f_mem_mode=0 & f_off10hi=0 & f_off10lo=0 {
+    local index:4 = bpair_high & 0xFFFF;
+    local increment:4 = bpair_high >> 16;
+    local address:4 = bpair_low + index;
+    local reverse_index:4;
+    local reverse_increment:4;
+    local next_index:4;
+    tc_reverse16(reverse_index, index);
+    tc_reverse16(reverse_increment, increment);
+    tc_reverse16(next_index, (reverse_index + reverse_increment) & 0xffff);
+    bpair_high = (bpair_high & 0xFFFF0000) | next_index;
+    export address;
+}
+
+tc_bo_pair: "["bpair_low"/"bpair_high"+c]"tc_bo10 is bpair_even=0 & bpair_low & bpair_high & f_mem_mode=1 & tc_bo10 {
+    local index:4 = bpair_high & 0xFFFF;
+    local length:4 = bpair_high >> 16;
+    local address:4 = bpair_low + index;
+    local next_index:4 = index + tc_bo10;
+    if (next_index s< 0) goto <wrap_low>;
+    if (next_index < length) goto <writeback>;
+    next_index = next_index - length;
+    goto <writeback>;
+    <wrap_low>
+    next_index = next_index + length;
+    <writeback>
+    bpair_high = (bpair_high & 0xFFFF0000) | (next_index & 0xFFFF);
+    export address;
+}
+
+tc_abs18: addr is f_abs18_top & f_abs18_mid & f_bol_hi & f_off10lo [
+    addr = (f_abs18_top << 28) | (f_abs18_mid << 10) | (f_bol_hi << 6) | f_off10lo;
+] { export addr; }
+
+# 32-bit Core
+:mov f_c, "#"f_simm16   is op32_opc=0x3B & f_c & f_a=0 & f_simm16 { f_c = sext(f_simm16:2); }
+:mov.u f_c, "#"f_imm16  is op32_opc=0xBB & f_c & f_a=0 & f_imm16  { f_c = zext(f_imm16:2); }
+:movh f_c, "#"f_imm16   is op32_opc=0x7B & f_c & f_a=0 & f_imm16  { f_c = zext(f_imm16:2) << 16; }
+:movh.a fa_c, "#"f_imm16 is op32_opc=0x91 & fa_c & f_a=0 & f_imm16 { fa_c = zext(f_imm16:2) << 16; }
+:addih.a fa_c, fa_a, "#"f_imm16 is op32_opc=0x11 & fa_c & fa_a & f_imm16 { fa_c = fa_a + (zext(f_imm16:2) << 16); }
+:add.a fa_c, fa_a, fa_b is op32_opc=0x01 & f_op2_8=0x01 & fa_c & fa_a & fa_b { fa_c = fa_a + fa_b; }
+:sub.a fa_c, fa_a, fa_b is op32_opc=0x01 & f_op2_8=0x02 & fa_c & fa_a & fa_b { fa_c = fa_a - fa_b; }
+:mov.a fa_c, f_b is op32_opc=0x01 & f_rr_op=0x630 & f_a=0 & fa_c & f_b { fa_c = f_b; }
+:mov.d f_c, fa_b is op32_opc=0x01 & f_rr_op=0x4C0 & f_a=0 & f_c & fa_b { f_c = fa_b; }
+:mov.aa fa_c, fa_b is op32_opc=0x01 & f_rr_op=0 & f_a=0 & fa_c & fa_b { fa_c = fa_b; }
+:mov f_c, f_b is op32_opc=0x0B & f_rr_op=0x1F0 & f_a=0 & f_c & f_b { f_c = f_b; }
+:mov ec_name, "#"f_simm16 is op32_opc=0xFB & f_a=0 & ec_even=0 & ec_name & ec_low & ec_high & f_simm16 {
+    tc_split(ec_low, ec_high, sext(f_simm16:2));
+}
+:mov ec_name, f_b is op32_opc=0x0B & f_rr_op=0x800 & f_a=0 & ec_even=0 & ec_name & ec_low & ec_high & f_b {
+    tc_split(ec_low, ec_high, sext(f_b));
+}
+:mov ec_name, f_a, f_b is op32_opc=0x0B & f_rr_op=0x810 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    tc_split(ec_low, ec_high, (zext(f_a) << 32) | zext(f_b));
+}
+:addih f_c, f_a, "#"f_imm16 is op32_opc=0x9B & f_c & f_a & f_imm16 { f_c = f_a + (zext(f_imm16:2) << 16); }
+
+:lea fa_a, tc_abs18 is op32_opc=0xC5 & f_abs18_mode=0 & fa_a & tc_abs18 {
+    fa_a = tc_abs18;
+}
+:lea fa_a, "["fa_b"]"tc_bo10 is op32_opc=0x49 & f_op2_6=0x28 & fa_a & fa_b & tc_bo10 {
+    fa_a = fa_b + tc_bo10;
+}
+:lea fa_a, "["fa_b"]"tc_bol16 is op32_opc=0xD9 & fa_a & fa_b & tc_bol16 {
+    fa_a = fa_b + tc_bol16;
+}
+:addi f_c, f_a, "#"f_simm16 is op32_opc=0x1B & f_c & f_a & f_simm16 { f_c = f_a + sext(f_simm16:2); }
+:add  f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x00 & f_c & f_a & f_b { f_c = f_a + f_b; }
+:sub  f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x08 & f_c & f_a & f_b { f_c = f_a - f_b; }
+:adds f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x020 & f_c & f_a & f_b { tc_sat_s32(f_c, sext(f_a) + sext(f_b)); }
+:adds.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x030 & f_c & f_a & f_b { tc_sat_u32(f_c, zext(f_a) + zext(f_b)); }
+:subs f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x0A0 & f_c & f_a & f_b { tc_sat_s32(f_c, sext(f_a) - sext(f_b)); }
+:subs.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x0B0 & f_c & f_a & f_b { tc_sat_u32(f_c, zext(f_a) - zext(f_b)); }
+:adds f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=2 & f_c & f_a & f_simm9 {
+    tc_sat_s32(f_c, sext(f_a) + sext(f_simm9:2));
+}
+:adds.u f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=3 & f_c & f_a & f_simm9 {
+    local imm:4 = sext(f_simm9:2);
+    tc_sat_u32(f_c, zext(f_a) + zext(imm));
+}
+:add f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0 & f_c & f_a & f_simm9 {
+    tc_add_flags(f_c, f_a, sext(f_simm9:2));
+}
+:addx f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x040 & f_c & f_a & f_b { tc_add_carry(f_c, f_a, f_b, 0); }
+:addx f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=4 & f_c & f_a & f_simm9 {
+    tc_add_carry(f_c, f_a, sext(f_simm9:2), 0);
+}
+:addc f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x050 & f_c & f_a & f_b {
+    tc_add_carry(f_c, f_a, f_b, psw >> 31);
+}
+:addc f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=5 & f_c & f_a & f_simm9 {
+    tc_add_carry(f_c, f_a, sext(f_simm9:2), psw >> 31);
+}
+:subx f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x0C0 & f_c & f_a & f_b { tc_sub_carry(f_c, f_a, f_b, 1); }
+:subc f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x0D0 & f_c & f_a & f_b {
+    tc_sub_carry(f_c, f_a, f_b, psw >> 31);
+}
+
+:abss f_c, f_b is op32_opc=0x0B & f_rr_op=0x1D0 & f_a=0 & f_c & f_b {
+    local wide:8 = sext(f_b);
+    local sign:8 = wide s>> 63;
+    tc_sat_s32(f_c, (wide ^ sign) - sign);
+}
+:sat.b f_c, f_a is op32_opc=0x0B & f_rr_op=0x5E0 & f_b=0 & f_c & f_a { tc_clamp(f_c, sext(f_a), -128, 127); }
+:sat.bu f_c, f_a is op32_opc=0x0B & f_rr_op=0x5F0 & f_b=0 & f_c & f_a { tc_clamp(f_c, zext(f_a), 0, 255); }
+:sat.h f_c, f_a is op32_opc=0x0B & f_rr_op=0x7E0 & f_b=0 & f_c & f_a { tc_clamp(f_c, sext(f_a), -32768, 32767); }
+:sat.hu f_c, f_a is op32_opc=0x0B & f_rr_op=0x7F0 & f_b=0 & f_c & f_a { tc_clamp(f_c, zext(f_a), 0, 65535); }
+:rsub f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x08 & f_c & f_a & f_simm9 { f_c = sext(f_simm9:2) - f_a; }
+:eq   f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x10 & f_c & f_a & f_b { f_c = zext(f_a == f_b); }
+:ne   f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x11 & f_c & f_a & f_b { f_c = zext(f_a != f_b); }
+:lt   f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x12 & f_c & f_a & f_b { f_c = zext(f_a s< f_b); }
+:lt.u f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x13 & f_c & f_a & f_b { f_c = zext(f_a < f_b); }
+:ge   f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x14 & f_c & f_a & f_b { f_c = zext(f_a s>= f_b); }
+:ge.u f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x15 & f_c & f_a & f_b { f_c = zext(f_a >= f_b); }
+:eq f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x10 & f_c & f_a & f_simm9 {
+    f_c = zext(f_a == sext(f_simm9:2));
+}
+:ne f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x11 & f_c & f_a & f_simm9 {
+    f_c = zext(f_a != sext(f_simm9:2));
+}
+:lt f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x12 & f_c & f_a & f_simm9 {
+    f_c = zext(f_a s< sext(f_simm9:2));
+}
+:lt.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x13 & f_c & f_a & f_imm9 {
+    f_c = zext(f_a < zext(f_imm9:2));
+}
+:ge f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x14 & f_c & f_a & f_simm9 {
+    f_c = zext(f_a s>= sext(f_simm9:2));
+}
+:ge.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x15 & f_c & f_a & f_imm9 {
+    f_c = zext(f_a >= zext(f_imm9:2));
+}
+:and.eq f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x200 & f_c & f_a & f_b {
+    f_c = f_c & zext(f_a == f_b);
+}
+:and.eq f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x20 & f_c & f_a & f_simm9 {
+    f_c = f_c & zext(f_a == sext(f_simm9:2));
+}
+:and.ne f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x210 & f_c & f_a & f_b {
+    f_c = f_c & zext(f_a != f_b);
+}
+:and.ne f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x21 & f_c & f_a & f_simm9 {
+    f_c = f_c & zext(f_a != sext(f_simm9:2));
+}
+:and.lt f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x220 & f_c & f_a & f_b {
+    f_c = f_c & zext(f_a s< f_b);
+}
+:and.lt f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x22 & f_c & f_a & f_simm9 {
+    f_c = f_c & zext(f_a s< sext(f_simm9:2));
+}
+:and.lt.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x230 & f_c & f_a & f_b {
+    f_c = f_c & zext(f_a < f_b);
+}
+:and.lt.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x23 & f_c & f_a & f_imm9 {
+    f_c = f_c & zext(f_a < zext(f_imm9:2));
+}
+:and.ge f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x240 & f_c & f_a & f_b {
+    f_c = f_c & zext(f_a s>= f_b);
+}
+:and.ge f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x24 & f_c & f_a & f_simm9 {
+    f_c = f_c & zext(f_a s>= sext(f_simm9:2));
+}
+:and.ge.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x250 & f_c & f_a & f_b {
+    f_c = f_c & zext(f_a >= f_b);
+}
+:and.ge.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x25 & f_c & f_a & f_imm9 {
+    f_c = f_c & zext(f_a >= zext(f_imm9:2));
+}
+:or.eq f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x270 & f_c & f_a & f_b {
+    f_c = f_c | zext(f_a == f_b);
+}
+:or.eq f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x27 & f_c & f_a & f_simm9 {
+    f_c = f_c | zext(f_a == sext(f_simm9:2));
+}
+:or.ne f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x280 & f_c & f_a & f_b {
+    f_c = f_c | zext(f_a != f_b);
+}
+:or.ne f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x28 & f_c & f_a & f_simm9 {
+    f_c = f_c | zext(f_a != sext(f_simm9:2));
+}
+:or.lt f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x290 & f_c & f_a & f_b {
+    f_c = f_c | zext(f_a s< f_b);
+}
+:or.lt f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x29 & f_c & f_a & f_simm9 {
+    f_c = f_c | zext(f_a s< sext(f_simm9:2));
+}
+:or.lt.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x2A0 & f_c & f_a & f_b {
+    f_c = f_c | zext(f_a < f_b);
+}
+:or.lt.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x2A & f_c & f_a & f_imm9 {
+    f_c = f_c | zext(f_a < zext(f_imm9:2));
+}
+:or.ge f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x2B0 & f_c & f_a & f_b {
+    f_c = f_c | zext(f_a s>= f_b);
+}
+:or.ge f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x2B & f_c & f_a & f_simm9 {
+    f_c = f_c | zext(f_a s>= sext(f_simm9:2));
+}
+:or.ge.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x2C0 & f_c & f_a & f_b {
+    f_c = f_c | zext(f_a >= f_b);
+}
+:or.ge.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x2C & f_c & f_a & f_imm9 {
+    f_c = f_c | zext(f_a >= zext(f_imm9:2));
+}
+:sh.eq f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x370 & f_c & f_a & f_b {
+    f_c = (f_c << 1) | zext(f_a == f_b);
+}
+:sh.eq f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x37 & f_c & f_a & f_simm9 {
+    f_c = (f_c << 1) | zext(f_a == sext(f_simm9:2));
+}
+:sh.ne f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x380 & f_c & f_a & f_b {
+    f_c = (f_c << 1) | zext(f_a != f_b);
+}
+:sh.ne f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x38 & f_c & f_a & f_simm9 {
+    f_c = (f_c << 1) | zext(f_a != sext(f_simm9:2));
+}
+:sh.lt f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x390 & f_c & f_a & f_b {
+    f_c = (f_c << 1) | zext(f_a s< f_b);
+}
+:sh.lt f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x39 & f_c & f_a & f_simm9 {
+    f_c = (f_c << 1) | zext(f_a s< sext(f_simm9:2));
+}
+:sh.lt.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x3A0 & f_c & f_a & f_b {
+    f_c = (f_c << 1) | zext(f_a < f_b);
+}
+:sh.lt.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x3A & f_c & f_a & f_imm9 {
+    f_c = (f_c << 1) | zext(f_a < zext(f_imm9:2));
+}
+:sh.ge f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x3B0 & f_c & f_a & f_b {
+    f_c = (f_c << 1) | zext(f_a s>= f_b);
+}
+:sh.ge f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x3B & f_c & f_a & f_simm9 {
+    f_c = (f_c << 1) | zext(f_a s>= sext(f_simm9:2));
+}
+:sh.ge.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x3C0 & f_c & f_a & f_b {
+    f_c = (f_c << 1) | zext(f_a >= f_b);
+}
+:sh.ge.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x3C & f_c & f_a & f_imm9 {
+    f_c = (f_c << 1) | zext(f_a >= zext(f_imm9:2));
+}
+:xor.eq f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x2F0 & f_c & f_a & f_b {
+    f_c = f_c ^ zext(f_a == f_b);
+}
+:xor.eq f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x2F & f_c & f_a & f_simm9 {
+    f_c = f_c ^ zext(f_a == sext(f_simm9:2));
+}
+:xor.ne f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x300 & f_c & f_a & f_b {
+    f_c = f_c ^ zext(f_a != f_b);
+}
+:xor.ne f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x30 & f_c & f_a & f_simm9 {
+    f_c = f_c ^ zext(f_a != sext(f_simm9:2));
+}
+:xor.lt f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x310 & f_c & f_a & f_b {
+    f_c = f_c ^ zext(f_a s< f_b);
+}
+:xor.lt f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x31 & f_c & f_a & f_simm9 {
+    f_c = f_c ^ zext(f_a s< sext(f_simm9:2));
+}
+:xor.lt.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x320 & f_c & f_a & f_b {
+    f_c = f_c ^ zext(f_a < f_b);
+}
+:xor.lt.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x32 & f_c & f_a & f_imm9 {
+    f_c = f_c ^ zext(f_a < zext(f_imm9:2));
+}
+:xor.ge f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x330 & f_c & f_a & f_b {
+    f_c = f_c ^ zext(f_a s>= f_b);
+}
+:xor.ge f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x33 & f_c & f_a & f_simm9 {
+    f_c = f_c ^ zext(f_a s>= sext(f_simm9:2));
+}
+:xor.ge.u f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x340 & f_c & f_a & f_b {
+    f_c = f_c ^ zext(f_a >= f_b);
+}
+:xor.ge.u f_c, f_a, "#"f_imm9 is op32_opc=0x8B & f_op2_7=0x34 & f_c & f_a & f_imm9 {
+    f_c = f_c ^ zext(f_a >= zext(f_imm9:2));
+}
+macro tc_abs_lane8(dst, a_lane, b_lane) {
+    local diff:4 = sext(a_lane) - sext(b_lane);
+    if (diff s>= 0) goto <done>;
+    diff = 0 - diff;
+    <done>
+    dst = diff:1;
+}
+macro tc_abs_lane16(dst, a_lane, b_lane) {
+    local diff:4 = sext(a_lane) - sext(b_lane);
+    if (diff s>= 0) goto <done>;
+    diff = 0 - diff;
+    <done>
+    dst = diff:2;
+}
+macro tc_abs_lane16_sat(dst, a_lane, b_lane) {
+    local diff:4 = sext(a_lane) - sext(b_lane);
+    if (diff s>= 0) goto <check>;
+    diff = 0 - diff;
+    <check>
+    if (diff s<= 0x7fff) goto <done>;
+    diff = 0x7fff;
+    <done>
+    dst = diff:2;
+}
+:absdif f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x0E0 & f_c & f_a & f_b {
+    local diff:8 = sext(f_a) - sext(f_b);
+    if (diff s>= 0) goto <pos>;
+    diff = 0 - diff;
+    <pos>
+    tc_flags32(diff);
+    f_c = diff:4;
+}
+:absdif f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x0E & f_c & f_a & f_simm9 {
+    local diff:8 = sext(f_a) - sext(f_simm9:2);
+    if (diff s>= 0) goto <pos>;
+    diff = 0 - diff;
+    <pos>
+    tc_flags32(diff);
+    f_c = diff:4;
+}
+:absdifs f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x0F0 & f_c & f_a & f_b {
+    local diff:8 = sext(f_a) - sext(f_b);
+    if (diff s>= 0) goto <pos>;
+    diff = 0 - diff;
+    <pos>
+    tc_sat_s32(f_c, diff);
+}
+:absdifs f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x0F & f_c & f_a & f_simm9 {
+    local diff:8 = sext(f_a) - sext(f_simm9:2);
+    if (diff s>= 0) goto <pos>;
+    diff = 0 - diff;
+    <pos>
+    tc_sat_s32(f_c, diff);
+}
+:absdif.b f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x4E0 & f_c & f_a & f_b {
+    local r0:1; tc_abs_lane8(r0, f_a[0,8], f_b[0,8]);
+    local r1:1; tc_abs_lane8(r1, f_a[8,8], f_b[8,8]);
+    local r2:1; tc_abs_lane8(r2, f_a[16,8], f_b[16,8]);
+    local r3:1; tc_abs_lane8(r3, f_a[24,8], f_b[24,8]);
+    f_c = (zext(r3) << 24) | (zext(r2) << 16) | (zext(r1) << 8) | zext(r0);
+}
+:absdif.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x6E0 & f_c & f_a & f_b {
+    local r0:2; tc_abs_lane16(r0, f_a[0,16], f_b[0,16]);
+    local r1:2; tc_abs_lane16(r1, f_a[16,16], f_b[16,16]);
+    f_c = (zext(r1) << 16) | zext(r0);
+}
+:absdifs.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x6F0 & f_c & f_a & f_b {
+    local r0:2; tc_abs_lane16_sat(r0, f_a[0,16], f_b[0,16]);
+    local r1:2; tc_abs_lane16_sat(r1, f_a[16,16], f_b[16,16]);
+    f_c = (zext(r1) << 16) | zext(r0);
+}
+:eq.a f_c, fa_a, fa_b is op32_opc=0x01 & f_rr_op=0x400 & f_c & fa_a & fa_b {
+    f_c = zext(fa_a == fa_b);
+}
+:ne.a f_c, fa_a, fa_b is op32_opc=0x01 & f_rr_op=0x410 & f_c & fa_a & fa_b {
+    f_c = zext(fa_a != fa_b);
+}
+:lt.a f_c, fa_a, fa_b is op32_opc=0x01 & f_rr_op=0x420 & f_c & fa_a & fa_b {
+    f_c = zext(fa_a < fa_b);
+}
+:ge.a f_c, fa_a, fa_b is op32_opc=0x01 & f_rr_op=0x430 & f_c & fa_a & fa_b {
+    f_c = zext(fa_a >= fa_b);
+}
+
+:min  f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x18 & f_c & f_a & f_b {
+    if (f_a s< f_b) goto <min_a>;
+    f_c = f_b; goto <min_done>;
+    <min_a>
+    f_c = f_a;
+    <min_done>
+}
+:min.u f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x19 & f_c & f_a & f_b {
+    if (f_a < f_b) goto <minu_a>;
+    f_c = f_b; goto <minu_done>;
+    <minu_a>
+    f_c = f_a;
+    <minu_done>
+}
+:max  f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x1A & f_c & f_a & f_b {
+    if (f_a s> f_b) goto <max_a>;
+    f_c = f_b; goto <max_done>;
+    <max_a>
+    f_c = f_a;
+    <max_done>
+}
+:max.u f_c, f_a, f_b is op32_opc=0x0B & f_op2_8=0x1B & f_c & f_a & f_b {
+    if (f_a > f_b) goto <maxu_a>;
+    f_c = f_b; goto <maxu_done>;
+    <maxu_a>
+    f_c = f_a;
+    <maxu_done>
+}
+:sel  f_c, f_d, f_a, f_b is op32_opc=0x2B & f_rrr_op=0x40 & f_c & f_d & f_a & f_b {
+    if (f_d != 0) goto <sel_t>;
+    f_c = f_b; goto <sel_done>;
+    <sel_t>
+    f_c = f_a;
+    <sel_done>
+}
+:seln f_c, f_d, f_a, f_b is op32_opc=0x2B & f_rrr_op=0x50 & f_c & f_d & f_a & f_b {
+    if (f_d == 0) goto <seln_t>;
+    f_c = f_b; goto <seln_done>;
+    <seln_t>
+    f_c = f_a;
+    <seln_done>
+}
+:cadd f_c, f_d, f_a, f_b is op32_opc=0x2B & f_rrr_op=0x00 & f_c & f_d & f_a & f_b {
+    tc_cond_add(f_c, f_a, f_b, f_d != 0);
+}
+:caddn f_c, f_d, f_a, f_b is op32_opc=0x2B & f_rrr_op=0x10 & f_c & f_d & f_a & f_b {
+    tc_cond_add(f_c, f_a, f_b, f_d == 0);
+}
+:csub f_c, f_d, f_a, f_b is op32_opc=0x2B & f_rrr_op=0x20 & f_c & f_d & f_a & f_b {
+    tc_cond_sub(f_c, f_a, f_b, f_d != 0);
+}
+:csubn f_c, f_d, f_a, f_b is op32_opc=0x2B & f_rrr_op=0x30 & f_c & f_d & f_a & f_b {
+    tc_cond_sub(f_c, f_a, f_b, f_d == 0);
+}
+:cadd f_c, f_d, f_a, "#"f_simm9 is op32_opc=0xAB & f_rrrw_op=0 & f_c & f_d & f_a & f_simm9 {
+    tc_cond_add(f_c, f_a, sext(f_simm9:2), f_d != 0);
+}
+:caddn f_c, f_d, f_a, "#"f_simm9 is op32_opc=0xAB & f_rrrw_op=1 & f_c & f_d & f_a & f_simm9 {
+    tc_cond_add(f_c, f_a, sext(f_simm9:2), f_d == 0);
+}
+:sel f_c, f_d, f_a, "#"f_simm9 is op32_opc=0xAB & f_rrrw_op=4 & f_c & f_d & f_a & f_simm9 {
+    tc_select(f_c, f_d != 0, f_a, sext(f_simm9:2));
+}
+:seln f_c, f_d, f_a, "#"f_simm9 is op32_opc=0xAB & f_rrrw_op=5 & f_c & f_d & f_a & f_simm9 {
+    tc_select(f_c, f_d == 0, f_a, sext(f_simm9:2));
+}
+
+:mul f_c, f_a, f_b is op32_opc=0x73 & f_rr_op=0x00A & f_c & f_a & f_b {
+    local product:8 = sext(f_a) * sext(f_b);
+    tc_flags32(product);
+    f_c = product:4;
+}
+:mul f_c, f_a, "#"f_simm9 is op32_opc=0x53 & f_op2_7=1 & f_c & f_a & f_simm9 {
+    local imm:4 = sext(f_simm9:2);
+    local product:8 = sext(f_a) * sext(imm);
+    tc_flags32(product);
+    f_c = product:4;
+}
+:madd f_c, f_d, f_a, f_b is op32_opc=0x03 & f_rrr_op=0x0A & f_c & f_a & f_b & f_d {
+    local result:8 = sext(f_d) + (sext(f_a) * sext(f_b));
+    tc_flags32(result);
+    f_c = result:4;
+}
+:msub f_c, f_d, f_a, f_b is op32_opc=0x23 & f_rrr_op=0x0A & f_c & f_a & f_b & f_d {
+    local result:8 = sext(f_d) - (sext(f_a) * sext(f_b));
+    tc_flags32(result);
+    f_c = result:4;
+}
+:extr.u f_c, f_a, "#"f_pos", #"f_width is op32_opc=0x37 & f_b=0 & f_op2_21=3 & f_c & f_a & f_pos & f_width {
+    local mask:4 = (1 << f_width) - 1;
+    f_c = (f_a >> f_pos) & mask;
+}
+:extr f_c, f_a, "#"f_pos", #"f_width is op32_opc=0x37 & f_b=0 & f_op2_21=2 & f_c & f_a & f_pos & f_width {
+    local sh_l:4 = 32 - f_width;
+    local sh_r:4 = 32 - f_width;
+    f_c = ((f_a >> f_pos) << sh_l) s>> sh_r;
+}
+:insert f_c, f_a, f_b, "#"f_pos", #"f_width is op32_opc=0x37 & f_op2_21=0 & f_c & f_a & f_b & f_pos & f_width {
+    local mask:4 = ((1 << f_width) - 1) << f_pos;
+    f_c = (f_a & (~mask)) | ((f_b << f_pos) & mask);
+}
+:insert f_c, f_a, f_b, f_d, "#"f_width is op32_opc=0x57 & f_rrrw_op=0 & f_c & f_a & f_b & f_d & f_width {
+    tc_insert(f_c, f_a, f_b, f_d & 31, f_width);
+}
+:insert f_c, f_a, "#"f_u4, "#"f_pos", #"f_width is op32_opc=0xB7 & f_op2_21=0 & f_c & f_a & f_u4 & f_pos & f_width {
+    tc_insert(f_c, f_a, zext(f_u4:1), f_pos, f_width);
+}
+:insert f_c, f_a, "#"f_u4, f_d, "#"f_width is op32_opc=0xD7 & f_rrrw_op=0 & f_c & f_a & f_u4 & f_d & f_width {
+    tc_insert(f_c, f_a, zext(f_u4:1), f_d & 31, f_width);
+}
+:insert f_c, f_a, "#"f_u4, ed_name is op32_opc=0x97 & f_rrr_op=0 & f_c & f_a & f_u4 & ed_even=0 & ed_name & ed_low & ed_high {
+    tc_insert(f_c, f_a, zext(f_u4:1), ed_low & 31, ed_high & 31);
+}
+
+:dextr f_c, f_a, f_b, "#"f_pos is op32_opc=0x77 & f_dextr_op=0 & f_c & f_a & f_b & f_pos {
+    local sh:4 = f_pos;
+    if (sh == 0) goto <zero_sh>;
+    f_c = (f_a << sh) | (f_b >> (32 - sh));
+    goto <done>;
+    <zero_sh>
+    f_c = f_a;
+    <done>
+}
+:extr f_c, f_a, ed_name is op32_opc=0x17 & f_rrr_op=0x40 & f_b=0 & f_c & f_a & ed_even=0 & ed_name & ed_low & ed_high {
+    local width:4 = ed_high & 31;
+    local field:4 = (f_a >> (ed_low & 31)) << (32 - width);
+    f_c = field s>> (32 - width);
+}
+:extr.u f_c, f_a, ed_name is op32_opc=0x17 & f_rrr_op=0x60 & f_b=0 & f_c & f_a & ed_even=0 & ed_name & ed_low & ed_high {
+    local mask:4 = (1 << (ed_high & 31)) - 1;
+    f_c = (f_a >> (ed_low & 31)) & mask;
+}
+:extr f_c, f_a, f_d, "#"f_width is op32_opc=0x57 & f_rrrw_op=2 & f_b=0 & f_c & f_a & f_d & f_width {
+    local field:4 = (f_a >> (f_d & 31)) << (32 - f_width);
+    f_c = field s>> (32 - f_width);
+}
+:extr.u f_c, f_a, f_d, "#"f_width is op32_opc=0x57 & f_rrrw_op=3 & f_b=0 & f_c & f_a & f_d & f_width {
+    f_c = (f_a >> (f_d & 31)) & ((1 << f_width) - 1);
+}
+:insert f_c, f_a, f_b, ed_name is op32_opc=0x17 & f_rrr_op=0 & f_c & f_a & f_b & ed_even=0 & ed_name & ed_low & ed_high {
+    local pos:4 = ed_low & 31;
+    local mask:4 = ((1 << (ed_high & 31)) - 1) << pos;
+    f_c = (f_a & ~mask) | ((f_b << pos) & mask);
+}
+:dextr f_c, f_a, f_b, f_d is op32_opc=0x17 & f_rrr_op=0x80 & f_c & f_a & f_b & f_d {
+    local pair_bits:8 = (zext(f_a) << 32) | zext(f_b);
+    f_c = ((pair_bits << (f_d & 31)) >> 32):4;
+}
+:nop is w32=0x0000000D { }
+:fret is w32=0x00C0000D { tc_fast_return(); }
+:rfe is w16=0x8000 { tricore_restore_upper(); return [d2]; }
+
+# The headless machine runs with on-chip debug events disabled.
+:debug is op16_opc=0x00 & s_b=0xA { }
+:debug is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x04 & f_c=0 { }
+:rfm is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x05 & f_c=0 { return [a11]; }
+:svlcx is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x08 & f_c=0 { tricore_svlcx(); }
+:rslcx is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x09 & f_c=0 { tricore_rslcx(); }
+:ret   is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x06 & f_c=0 { tricore_restore_upper(); return [d2]; }
+:rfe   is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x07 & f_c=0 { tricore_restore_upper(); return [d2]; }
+:isync is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x13 & f_c=0 { tricore_isync(); }
+:dsync is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x12 & f_c=0 { tricore_dsync(); }
+:disable is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x0D & f_c=0 { tricore_disable(); }
+:enable is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x0C & f_c=0 { tricore_enable(); }
+:restore f_a is op32_opc=0x0D & f_a & f_b=0 & f_off10lo=0 & f_op2_6=0x0E & f_c=0 { tricore_restore_ie(f_a); }
+:disable f_a is op32_opc=0x0D & f_a & f_b=0 & f_off10lo=0 & f_op2_6=0x0F & f_c=0 { f_a = tricore_disable_save(); }
+:trapv is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x14 & f_c=0 {
+    if (psw[30,1] == 0) goto <done>;
+    tricore_trapv();
+    <done>
+}
+:trapsv is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x15 & f_c=0 {
+    if (psw[29,1] == 0) goto <done>;
+    tricore_trapsv();
+    <done>
+}
+:wait is op32_opc=0x0D & f_a=0 & f_b=0 & f_off10lo=0 & f_op2_6=0x16 & f_c=0 { tricore_wait(); }
+:bisr "#"f_imm9 is op32_opc=0xAD & f_a=0 & f_op2_7=0x00 & f_c=0 & f_imm9 {
+    tricore_svlcx();
+    tricore_enable();
+}
+:syscall "#"f_imm9 is op32_opc=0xAD & f_a=0 & f_op2_7=0x04 & f_c=0 & f_imm9 {
+    tricore_syscall(zext(f_imm9:2));
+}
+:rstv is op32_opc=0x2F & f_a=0 & f_b=0 & f_imm16=0 & f_c=0 {
+    psw = psw & 0x07ffffff;
+}
+:mfcr f_c, "#"f_imm16 is op32_opc=0x4D & f_c & f_a=0 & f_imm16 { f_c = tricore_mfcr(zext(f_imm16:2)); }
+:mtcr "#"f_imm16", "f_a is op32_opc=0xCD & f_c=0 & f_a & f_imm16 { tricore_mtcr(zext(f_imm16:2), f_a); }
+:sha  f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x01 & f_c & f_a & f_b {
+    local cnt:4 = ((f_b & 63) << 26) s>> 26;
+    if (cnt s< 0) goto <sha_r>;
+    f_c = f_a << cnt; goto <sha_d>;
+    <sha_r>
+    f_c = f_a s>> (0 - cnt);
+    <sha_d>
+}
+:sha f_c, f_a, "#"f_simm9 is op32_opc=0x8F & f_op2_7=1 & f_c & f_a & f_simm9 {
+    local cnt:4 = ((f_simm9 & 63) << 26) s>> 26;
+    if (cnt s< 0) goto <right>;
+    f_c = f_a << cnt;
+    goto <done>;
+    <right>
+    f_c = f_a s>> (0 - cnt);
+    <done>
+}
+:sh f_c, f_a, f_b is op32_opc=0x0F & f_rr_op=0x000 & f_c & f_a & f_b {
+    local count:4 = (f_b << 26) s>> 26;
+    tc_shift(f_c, f_a, count);
+}
+:sh f_c, f_a, "#"f_simm9 is op32_opc=0x8F & f_op2_7=0 & f_c & f_a & f_simm9 {
+    local immediate:4 = zext(f_simm9:2);
+    local count:4 = (immediate << 26) s>> 26;
+    tc_shift(f_c, f_a, count);
+}
+:clz f_c, f_a is op32_opc=0x0F & f_rr_op=0x1B0 & f_b=0 & f_c & f_a { f_c = lzcount(f_a); }
+:clo f_c, f_a is op32_opc=0x0F & f_rr_op=0x1C0 & f_b=0 & f_c & f_a { f_c = lzcount(~f_a); }
+:cls f_c, f_a is op32_opc=0x0F & f_rr_op=0x1D0 & f_b=0 & f_c & f_a {
+    f_c = lzcount(f_a ^ (f_a s>> 31)) - 1;
+}
+
+:and  f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x08 & f_c & f_a & f_b { f_c = f_a & f_b; }
+:or   f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x0A & f_c & f_a & f_b { f_c = f_a | f_b; }
+:xor  f_c, f_a, f_b is op32_opc=0x0F & f_op2_8=0x0C & f_c & f_a & f_b { f_c = f_a ^ f_b; }
+:xnor f_c, f_a, f_b is op32_opc=0x0F & f_rr_op=0x0D0 & f_c & f_a & f_b { f_c = ~(f_a ^ f_b); }
+:crc32 f_c, f_b, f_a is op32_opc=0x4B & f_rr_op=0x030 & f_c & f_a & f_b { f_c = tricore_crc32(f_b, f_a); }
+:andi f_c, f_a, "#"f_imm9 is op32_opc=0x8F & f_op2_7=0x08 & f_c & f_a & f_imm9 { f_c = f_a & zext(f_imm9:2); }
+:ori  f_c, f_a, "#"f_imm9 is op32_opc=0x8F & f_op2_7=0x0A & f_c & f_a & f_imm9 { f_c = f_a | zext(f_imm9:2); }
+:xori f_c, f_a, "#"f_imm9 is op32_opc=0x8F & f_op2_7=0x0C & f_c & f_a & f_imm9 { f_c = f_a ^ zext(f_imm9:2); }
+:xnor f_c, f_a, "#"f_imm9 is op32_opc=0x8F & f_op2_7=0x0D & f_c & f_a & f_imm9 { f_c = ~(f_a ^ zext(f_imm9:2)); }
+
+:andn f_c, f_a, f_b is op32_opc=0x0F & f_rr_op=0x0E0 & f_c & f_a & f_b { f_c = f_a & ~f_b; }
+:orn f_c, f_a, f_b is op32_opc=0x0F & f_rr_op=0x0F0 & f_c & f_a & f_b { f_c = f_a | ~f_b; }
+:nor f_c, f_a, f_b is op32_opc=0x0F & f_rr_op=0x0B0 & f_c & f_a & f_b { f_c = ~(f_a | f_b); }
+:nand f_c, f_a, f_b is op32_opc=0x0F & f_rr_op=0x090 & f_c & f_a & f_b { f_c = ~(f_a & f_b); }
+:andn f_c, f_a, "#"f_imm9 is op32_opc=0x8F & f_op2_7=0x0E & f_c & f_a & f_imm9 { f_c = f_a & ~zext(f_imm9:2); }
+:orn f_c, f_a, "#"f_imm9 is op32_opc=0x8F & f_op2_7=0x0F & f_c & f_a & f_imm9 { f_c = f_a | ~zext(f_imm9:2); }
+:nor f_c, f_a, "#"f_imm9 is op32_opc=0x8F & f_op2_7=0x0B & f_c & f_a & f_imm9 { f_c = ~(f_a | zext(f_imm9:2)); }
+:nand f_c, f_a, "#"f_imm9 is op32_opc=0x8F & f_op2_7=0x09 & f_c & f_a & f_imm9 { f_c = ~(f_a & zext(f_imm9:2)); }
+
+:ld.w f_a, "["fa_b"]"tc_bol16 is op32_opc=0x19 & f_a & fa_b & tc_bol16 {
+    f_a = *:4 (fa_b + tc_bol16);
+}
+:st.w "["fa_b"]"tc_bol16","f_a is op32_opc=0x59 & f_a & fa_b & tc_bol16 {
+    *:4 (fa_b + tc_bol16) = f_a;
+}
+:ld.b f_a, "["fa_b"]"tc_bol16 is op32_opc=0x79 & f_a & fa_b & tc_bol16 {
+    f_a = sext(*:1 (fa_b + tc_bol16));
+}
+:ld.bu f_a, "["fa_b"]"tc_bol16 is op32_opc=0x39 & f_a & fa_b & tc_bol16 {
+    f_a = zext(*:1 (fa_b + tc_bol16));
+}
+:ld.h f_a, "["fa_b"]"tc_bol16 is op32_opc=0xC9 & f_a & fa_b & tc_bol16 {
+    f_a = sext(*:2 (fa_b + tc_bol16));
+}
+:ld.hu f_a, "["fa_b"]"tc_bol16 is op32_opc=0xB9 & f_a & fa_b & tc_bol16 {
+    f_a = zext(*:2 (fa_b + tc_bol16));
+}
+:st.b "["fa_b"]"tc_bol16","f_a is op32_opc=0xE9 & f_a & fa_b & tc_bol16 {
+    *:1 (fa_b + tc_bol16) = f_a:1;
+}
+:st.h "["fa_b"]"tc_bol16","f_a is op32_opc=0xF9 & f_a & fa_b & tc_bol16 {
+    *:2 (fa_b + tc_bol16) = f_a:2;
+}
+:ld.a fa_a, "["fa_b"]"tc_bol16 is op32_opc=0x99 & fa_a & fa_b & tc_bol16 {
+    fa_a = *:4 (fa_b + tc_bol16);
+}
+:addsc.a fa_c, fa_b, f_a, "#"q_shift is op32_opc=0x01 & f_scale_op=0x180 & fa_c & fa_b & f_a & q_shift {
+    fa_c = fa_b + (f_a << q_shift);
+}
+:addsc.at fa_c, fa_b, f_a is op32_opc=0x01 & f_rr_op=0x620 & fa_c & fa_b & f_a {
+    fa_c = (fa_b + (f_a >> 3)) & 0xfffffffc;
+}
+
+:st.a "["fa_b"]"tc_bol16","fa_a is op32_opc=0xB5 & fa_a & fa_b & tc_bol16 {
+    *:4 (fa_b + tc_bol16) = fa_a;
+}
+
+# BO base, pre-increment and post-increment encodings.
+:ld.b f_a, tc_bo_addr is op32_opc=0x09 & f_mem_kind=0 & f_a & tc_bo_addr { f_a = sext(*:1 tc_bo_addr); }
+:ld.bu f_a, tc_bo_addr is op32_opc=0x09 & f_mem_kind=1 & f_a & tc_bo_addr { f_a = zext(*:1 tc_bo_addr); }
+:ld.h f_a, tc_bo_addr is op32_opc=0x09 & f_mem_kind=2 & f_a & tc_bo_addr { f_a = sext(*:2 tc_bo_addr); }
+:ld.hu f_a, tc_bo_addr is op32_opc=0x09 & f_mem_kind=3 & f_a & tc_bo_addr { f_a = zext(*:2 tc_bo_addr); }
+:ld.w f_a, tc_bo_addr is op32_opc=0x09 & f_mem_kind=4 & f_a & tc_bo_addr { f_a = *:4 tc_bo_addr; }
+:ld.a fa_a, tc_bo_addr is op32_opc=0x09 & f_mem_kind=6 & fa_a & tc_bo_addr { fa_a = *:4 tc_bo_addr; }
+:st.b tc_bo_addr, f_a is op32_opc=0x89 & f_mem_kind=0 & f_a & tc_bo_addr { *:1 tc_bo_addr = f_a:1; }
+:st.h tc_bo_addr, f_a is op32_opc=0x89 & f_mem_kind=2 & f_a & tc_bo_addr { *:2 tc_bo_addr = f_a:2; }
+:st.w tc_bo_addr, f_a is op32_opc=0x89 & f_mem_kind=4 & f_a & tc_bo_addr { *:4 tc_bo_addr = f_a; }
+:st.a tc_bo_addr, fa_a is op32_opc=0x89 & f_mem_kind=6 & fa_a & tc_bo_addr { *:4 tc_bo_addr = fa_a; }
+
+# LD.D/ST.D have BO and ABS encodings. The two constituent D registers are the storage.
+:ld.d ea_name, tc_bo_addr is op32_opc=0x09 & f_mem_kind=5 & ea_even=0 & ea_name & ea_low & ea_high & tc_bo_addr {
+    tc_split(ea_low, ea_high, *:8 tc_bo_addr);
+}
+:st.d tc_bo_addr, ea_name is op32_opc=0x89 & f_mem_kind=5 & ea_even=0 & ea_name & ea_low & ea_high & tc_bo_addr {
+    local value:8 = zext(ea_low) | (zext(ea_high) << 32);
+    *:8 tc_bo_addr = value;
+}
+:ld.d ea_name, tc_abs18 is op32_opc=0x85 & f_abs18_mode=1 & ea_even=0 & ea_name & ea_low & ea_high & tc_abs18 {
+    tc_split(ea_low, ea_high, *:8 tc_abs18);
+}
+:st.d tc_abs18, ea_name is op32_opc=0xA5 & f_abs18_mode=1 & ea_even=0 & ea_name & ea_low & ea_high & tc_abs18 {
+    local value:8 = zext(ea_low) | (zext(ea_high) << 32);
+    *:8 tc_abs18 = value;
+}
+
+:ld.b f_a, tc_abs18 is op32_opc=0x05 & f_abs18_mode=0 & f_a & tc_abs18 { f_a = sext(*:1 tc_abs18); }
+:ld.bu f_a, tc_abs18 is op32_opc=0x05 & f_abs18_mode=1 & f_a & tc_abs18 { f_a = zext(*:1 tc_abs18); }
+:ld.h f_a, tc_abs18 is op32_opc=0x05 & f_abs18_mode=2 & f_a & tc_abs18 { f_a = sext(*:2 tc_abs18); }
+:ld.hu f_a, tc_abs18 is op32_opc=0x05 & f_abs18_mode=3 & f_a & tc_abs18 { f_a = zext(*:2 tc_abs18); }
+:ld.w f_a, tc_abs18 is op32_opc=0x85 & f_abs18_mode=0 & f_a & tc_abs18 { f_a = *:4 tc_abs18; }
+:ld.a fa_a, tc_abs18 is op32_opc=0x85 & f_abs18_mode=2 & fa_a & tc_abs18 { fa_a = *:4 tc_abs18; }
+:ld.q f_a, tc_abs18 is op32_opc=0x45 & f_abs18_mode=0 & f_a & tc_abs18 { f_a = zext(*:2 tc_abs18) << 16; }
+:st.b tc_abs18, f_a is op32_opc=0x25 & f_abs18_mode=0 & f_a & tc_abs18 { *:1 tc_abs18 = f_a:1; }
+:st.h tc_abs18, f_a is op32_opc=0x25 & f_abs18_mode=2 & f_a & tc_abs18 { *:2 tc_abs18 = f_a:2; }
+:st.w tc_abs18, f_a is op32_opc=0xA5 & f_abs18_mode=0 & f_a & tc_abs18 { *:4 tc_abs18 = f_a; }
+:st.a tc_abs18, fa_a is op32_opc=0xA5 & f_abs18_mode=2 & fa_a & tc_abs18 { *:4 tc_abs18 = fa_a; }
+:st.q tc_abs18, f_a is op32_opc=0x65 & f_abs18_mode=0 & f_a & tc_abs18 { *:2 tc_abs18 = (f_a >> 16):2; }
+:ld.b f_a, tc_bo_pair is op32_opc=0x29 & f_mem_kind=0 & f_a & tc_bo_pair { f_a = sext(*:1 tc_bo_pair); }
+:ld.bu f_a, tc_bo_pair is op32_opc=0x29 & f_mem_kind=1 & f_a & tc_bo_pair { f_a = zext(*:1 tc_bo_pair); }
+:ld.h f_a, tc_bo_pair is op32_opc=0x29 & f_mem_kind=2 & f_a & tc_bo_pair { f_a = sext(*:2 tc_bo_pair); }
+:ld.hu f_a, tc_bo_pair is op32_opc=0x29 & f_mem_kind=3 & f_a & tc_bo_pair { f_a = zext(*:2 tc_bo_pair); }
+:ld.w f_a, tc_bo_pair is op32_opc=0x29 & f_mem_kind=4 & f_a & tc_bo_pair { f_a = *:4 tc_bo_pair; }
+:ld.a fa_a, tc_bo_pair is op32_opc=0x29 & f_mem_kind=6 & fa_a & tc_bo_pair { fa_a = *:4 tc_bo_pair; }
+:ld.q f_a, tc_bo_pair is op32_opc=0x29 & f_mem_kind=8 & f_a & tc_bo_pair { f_a = zext(*:2 tc_bo_pair) << 16; }
+:st.b tc_bo_pair, f_a is op32_opc=0xA9 & f_mem_kind=0 & f_a & tc_bo_pair { *:1 tc_bo_pair = f_a:1; }
+:st.h tc_bo_pair, f_a is op32_opc=0xA9 & f_mem_kind=2 & f_a & tc_bo_pair { *:2 tc_bo_pair = f_a:2; }
+:st.w tc_bo_pair, f_a is op32_opc=0xA9 & f_mem_kind=4 & f_a & tc_bo_pair { *:4 tc_bo_pair = f_a; }
+:st.a tc_bo_pair, fa_a is op32_opc=0xA9 & f_mem_kind=6 & fa_a & tc_bo_pair { *:4 tc_bo_pair = fa_a; }
+:st.q tc_bo_pair, f_a is op32_opc=0xA9 & f_mem_kind=8 & f_a & tc_bo_pair { *:2 tc_bo_pair = (f_a >> 16):2; }
+
+:ld.q f_a, tc_bo_addr is op32_opc=0x09 & f_mem_kind=8 & f_a & tc_bo_addr {
+    f_a = zext(*:2 tc_bo_addr) << 16;
+}
+:st.q tc_bo_addr, f_a is op32_opc=0x89 & f_mem_kind=8 & f_a & tc_bo_addr {
+    *:2 tc_bo_addr = (f_a >> 16):2;
+}
+:ld.da apair_low, tc_bo_addr is op32_opc=0x09 & f_mem_kind=7 & ea_even=0 & apair_low & apair_high & tc_bo_addr {
+    tc_split(apair_low, apair_high, *:8 tc_bo_addr);
+}
+:st.da tc_bo_addr, apair_low is op32_opc=0x89 & f_mem_kind=7 & ea_even=0 & apair_low & apair_high & tc_bo_addr {
+    local pair:8 = zext(apair_low) | (zext(apair_high) << 32);
+    *:8 tc_bo_addr = pair;
+}
+:ld.da apair_low, tc_abs18 is op32_opc=0x85 & f_abs18_mode=3 & ea_even=0 & apair_low & apair_high & tc_abs18 {
+    tc_split(apair_low, apair_high, *:8 tc_abs18);
+}
+:st.da tc_abs18, apair_low is op32_opc=0xA5 & f_abs18_mode=3 & ea_even=0 & apair_low & apair_high & tc_abs18 {
+    local pair:8 = zext(apair_low) | (zext(apair_high) << 32);
+    *:8 tc_abs18 = pair;
+}
+
+# These read-modify-write instructions execute as one instruction in the offline machine.
+macro tc_update_word(address, old, source, mask) {
+    *:4 address = (old & ~mask) | (source & mask);
+}
+macro tc_swap_word(reg, address) {
+    local old:4 = *:4 address;
+    *:4 address = reg;
+    reg = old;
+}
+macro tc_compare_swap(reg, expected, address) {
+    local old:4 = *:4 address;
+    local replacement:4;
+    tc_select(replacement, old == expected, reg, old);
+    *:4 address = replacement;
+    reg = old;
+}
+macro tc_swap_masked(reg, mask, address) {
+    local old:4 = *:4 address;
+    tc_update_word(address, old, reg, mask);
+    reg = old;
+}
+
+:swap.w tc_bo_addr, f_a is op32_opc=0x49 & f_mem_kind=0 & f_a & tc_bo_addr { tc_swap_word(f_a, tc_bo_addr); }
+:swap.w tc_bo_pair, f_a is op32_opc=0x69 & f_mem_kind=0 & f_a & tc_bo_pair { tc_swap_word(f_a, tc_bo_pair); }
+:swap.w tc_abs18, f_a is op32_opc=0xE5 & f_abs18_mode=0 & f_a & tc_abs18 { tc_swap_word(f_a, tc_abs18); }
+:ldmst tc_bo_addr, ea_name is op32_opc=0x49 & f_mem_kind=1 & ea_even=0 & ea_name & ea_low & ea_high & tc_bo_addr {
+    local old:4 = *:4 tc_bo_addr;
+    tc_update_word(tc_bo_addr, old, ea_low, ea_high);
+}
+:ldmst tc_bo_pair, ea_name is op32_opc=0x69 & f_mem_kind=1 & ea_even=0 & ea_name & ea_low & ea_high & tc_bo_pair {
+    local old:4 = *:4 tc_bo_pair;
+    tc_update_word(tc_bo_pair, old, ea_low, ea_high);
+}
+:ldmst tc_abs18, ea_name is op32_opc=0xE5 & f_abs18_mode=1 & ea_even=0 & ea_name & ea_low & ea_high & tc_abs18 {
+    local old:4 = *:4 tc_abs18;
+    tc_update_word(tc_abs18, old, ea_low, ea_high);
+}
+:cmpswap.w tc_bo_addr, ea_name is op32_opc=0x49 & f_mem_kind=3 & ea_even=0 & ea_name & ea_low & ea_high & tc_bo_addr {
+    tc_compare_swap(ea_low, ea_high, tc_bo_addr);
+}
+:cmpswap.w tc_bo_pair, ea_name is op32_opc=0x69 & f_mem_kind=3 & ea_even=0 & ea_name & ea_low & ea_high & tc_bo_pair {
+    tc_compare_swap(ea_low, ea_high, tc_bo_pair);
+}
+:swapmsk.w tc_bo_addr, ea_name is op32_opc=0x49 & f_mem_kind=2 & ea_even=0 & ea_name & ea_low & ea_high & tc_bo_addr {
+    tc_swap_masked(ea_low, ea_high, tc_bo_addr);
+}
+:swapmsk.w tc_bo_pair, ea_name is op32_opc=0x69 & f_mem_kind=2 & ea_even=0 & ea_name & ea_low & ea_high & tc_bo_pair {
+    tc_swap_masked(ea_low, ea_high, tc_bo_pair);
+}
+:st.t tc_abs18, "#"f_stbit, "#"f_stbit_value is op32_opc=0xD5 & f_abs18_mode=0 & f_stbit & f_stbit_value & tc_abs18 {
+    local bit_mask:1 = 1 << f_stbit;
+    local old:1 = *:1 tc_abs18;
+    *:1 tc_abs18 = (old & ~bit_mask) | ((f_stbit_value:1) << f_stbit);
+}
+
+tc_j32: tgt is f_rel24_hi & f_addr24_lo [ tgt = inst_start + (((f_rel24_hi << 16) | f_addr24_lo) * 2); ] { export tgt; }
+tc_abs32: tgt is f_abs24_hi & f_addr24_lo [
+    tgt = ((f_abs24_hi & 0xF0) << 24) | ((f_abs24_hi & 0xF) << 17) | (f_addr24_lo << 1);
+] { export tgt; }
+tc_b32: tgt is f_disp15 [ tgt = inst_start + (f_disp15 * 2); ] { export tgt; }
+:j tc_j32    is op32_opc=0x1D & tc_j32 { goto tc_j32; }
+:ja tc_abs32 is op32_opc=0x9D & tc_abs32 { goto tc_abs32; }
+:jl tc_j32   is op32_opc=0x5D & tc_j32 { a11 = inst_next; goto tc_j32; }
+:jla tc_abs32 is op32_opc=0xDD & tc_abs32 { a11 = inst_next; goto tc_abs32; }
+:jli "["fa_a"]" is op32_opc=0x2D & f_addr24_lo=0x20 & f_b=0 & fa_a {
+    a11 = inst_next;
+    local target:4 = fa_a & 0xfffffffe;
+    goto [target];
+}
+:fcall tc_j32 is op32_opc=0x61 & tc_j32 { tc_fast_call_link(); call tc_j32; }
+:fcalla tc_abs32 is op32_opc=0xE1 & tc_abs32 { tc_fast_call_link(); call tc_abs32; }
+:fcalli "["fa_a"]" is op32_opc=0x2D & f_addr24_lo=0x10 & f_b=0 & fa_a {
+    tc_fast_call_link();
+    local target:4 = fa_a & 0xfffffffe;
+    call [target];
+}
+
+:call tc_j32 is op32_opc=0x6D & tc_j32 { tricore_save_upper(); a11 = inst_next; call tc_j32; }
+:calla tc_abs32 is op32_opc=0xED & tc_abs32 { tricore_save_upper(); a11 = inst_next; call tc_abs32; }
+:calli "["fa_a"]" is op32_opc=0x2D & f_addr24_lo=0x00 & f_b=0 & fa_a { tricore_save_upper(); a11 = inst_next; call [fa_a]; }
+:ji "["fa_a"]" is op32_opc=0x2D & f_addr24_lo=0x30 & f_b=0 & fa_a {
+    local target:4 = fa_a & 0xfffffffe;
+    goto [target];
+}
+:jeq f_a, f_b, tc_b32 is op32_opc=0x5F & f_op_b1=0 & f_a & f_b & tc_b32 { if (f_a == f_b) goto tc_b32; }
+:jne f_a, f_b, tc_b32 is op32_opc=0x5F & f_op_b1=1 & f_a & f_b & tc_b32 { if (f_a != f_b) goto tc_b32; }
+:jeq f_a, "#"f_simm4, tc_b32 is op32_opc=0xDF & f_op_b1=0 & f_a & f_simm4 & tc_b32 {
+    if (f_a == sext(f_simm4:1)) goto tc_b32;
+}
+:jne f_a, "#"f_simm4, tc_b32 is op32_opc=0xDF & f_op_b1=1 & f_a & f_simm4 & tc_b32 {
+    if (f_a != sext(f_simm4:1)) goto tc_b32;
+}
+:jlt f_a, f_b, tc_b32 is op32_opc=0x3F & f_op_b1=0 & f_a & f_b & tc_b32 {
+    if (f_a s< f_b) goto tc_b32;
+}
+:jlt.u f_a, f_b, tc_b32 is op32_opc=0x3F & f_op_b1=1 & f_a & f_b & tc_b32 {
+    if (f_a < f_b) goto tc_b32;
+}
+:jge f_a, f_b, tc_b32 is op32_opc=0x7F & f_op_b1=0 & f_a & f_b & tc_b32 {
+    if (f_a s>= f_b) goto tc_b32;
+}
+:jge.u f_a, f_b, tc_b32 is op32_opc=0x7F & f_op_b1=1 & f_a & f_b & tc_b32 {
+    if (f_a >= f_b) goto tc_b32;
+}
+:jlt f_a, "#"f_simm4, tc_b32 is op32_opc=0xBF & f_op_b1=0 & f_a & f_simm4 & tc_b32 {
+    if (f_a s< sext(f_simm4:1)) goto tc_b32;
+}
+:jlt.u f_a, "#"f_u4, tc_b32 is op32_opc=0xBF & f_op_b1=1 & f_a & f_u4 & tc_b32 {
+    if (f_a < f_u4) goto tc_b32;
+}
+:jge f_a, "#"f_simm4, tc_b32 is op32_opc=0xFF & f_op_b1=0 & f_a & f_simm4 & tc_b32 {
+    if (f_a s>= sext(f_simm4:1)) goto tc_b32;
+}
+:jge.u f_a, "#"f_u4, tc_b32 is op32_opc=0xFF & f_op_b1=1 & f_a & f_u4 & tc_b32 {
+    if (f_a >= f_u4) goto tc_b32;
+}
+:jeq.a fa_a, fa_b, tc_b32 is op32_opc=0x7D & f_op_b1=0 & fa_a & fa_b & tc_b32 {
+    if (fa_a == fa_b) goto tc_b32;
+}
+:jne.a fa_a, fa_b, tc_b32 is op32_opc=0x7D & f_op_b1=1 & fa_a & fa_b & tc_b32 {
+    if (fa_a != fa_b) goto tc_b32;
+}
+:jz.a fa_a, tc_b32 is op32_opc=0xBD & f_op_b1=0 & fa_a & f_b=0 & tc_b32 {
+    if (fa_a == 0) goto tc_b32;
+}
+:jnz.a fa_a, tc_b32 is op32_opc=0xBD & f_op_b1=1 & fa_a & f_b=0 & tc_b32 {
+    if (fa_a != 0) goto tc_b32;
+}
+:jnei f_a, f_b, tc_b32 is op32_opc=0x1F & f_op_b1=0 & f_a & f_b & tc_b32 {
+    local taken:1 = f_a != f_b;
+    f_a = f_a + 1;
+    if (taken) goto tc_b32;
+}
+:jned f_a, f_b, tc_b32 is op32_opc=0x1F & f_op_b1=1 & f_a & f_b & tc_b32 {
+    local taken:1 = f_a != f_b;
+    f_a = f_a - 1;
+    if (taken) goto tc_b32;
+}
+:jnei f_a, "#"f_simm4, tc_b32 is op32_opc=0x9F & f_op_b1=0 & f_a & f_simm4 & tc_b32 {
+    local taken:1 = f_a != sext(f_simm4:1);
+    f_a = f_a + 1;
+    if (taken) goto tc_b32;
+}
+:jned f_a, "#"f_simm4, tc_b32 is op32_opc=0x9F & f_op_b1=1 & f_a & f_simm4 & tc_b32 {
+    local taken:1 = f_a != sext(f_simm4:1);
+    f_a = f_a - 1;
+    if (taken) goto tc_b32;
+}
+
+:loop fa_b, tc_b32 is op32_opc=0xFD & f_op_b1=0 & f_a=0 & fa_b & tc_b32 {
+    local initial:4 = fa_b;
+    fa_b = fa_b - 1;
+    if (initial != 0) goto tc_b32;
+}
+:loopu tc_b32 is op32_opc=0xFD & f_op_b1=1 & f_a=0 & f_b=0 & tc_b32 { goto tc_b32; }
+:jz.t f_a, "#"f_pos4, tc_b32 is op32_opc=0x6F & f_op_b1=0 & f_a & f_pos4 & tc_b32 {
+    if (((f_a >> f_pos4) & 1) == 0) goto tc_b32;
+}
+:jnz.t f_a, "#"f_pos4, tc_b32 is op32_opc=0x6F & f_op_b1=1 & f_a & f_pos4 & tc_b32 {
+    if (((f_a >> f_pos4) & 1) != 0) goto tc_b32;
+}
+:jz.t f_a, "#16+"f_pos4, tc_b32 is op32_opc=0xEF & f_op_b1=0 & f_a & f_pos4 & tc_b32 {
+    if (((f_a >> (f_pos4 + 16)) & 1) == 0) goto tc_b32;
+}
+:jnz.t f_a, "#16+"f_pos4, tc_b32 is op32_opc=0xEF & f_op_b1=1 & f_a & f_pos4 & tc_b32 {
+    if (((f_a >> (f_pos4 + 16)) & 1) != 0) goto tc_b32;
+}
+
+:div ec_name, f_a, f_b is op32_opc=0x4B & f_rr_op=0x201 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    local dividend:4 = f_a;
+    local divisor:4 = f_b;
+    local invalid:1 = (divisor == 0) || ((dividend == 0x80000000) && (divisor == 0xffffffff));
+    tc_flags(invalid, 0);
+    if (invalid) goto <overflow>;
+    ec_low = dividend s/ divisor;
+    ec_high = dividend s% divisor;
+    goto <done>;
+    <overflow>
+    tc_select(ec_low, (divisor == 0) && (dividend s< 0), 0x80000000, 0x7fffffff);
+    ec_high = 0;
+    <done>
+}
+:div.u ec_name, f_a, f_b is op32_opc=0x4B & f_rr_op=0x211 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    local dividend:4 = f_a;
+    local divisor:4 = f_b;
+    tc_flags(divisor == 0, 0);
+    if (divisor == 0) goto <overflow>;
+    ec_low = dividend / divisor;
+    ec_high = dividend % divisor;
+    goto <done>;
+    <overflow>
+    ec_low = 0xffffffff;
+    ec_high = 0;
+    <done>
+}
+
+:and.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x87 & f_op2_21=0 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = left & right;
+}
+:or.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x87 & f_op2_21=1 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = left | right;
+}
+:nor.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x87 & f_op2_21=2 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (left | right) ^ 1;
+}
+:andn.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x87 & f_op2_21=3 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = left & (right ^ 1);
+}
+:nand.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x07 & f_op2_21=0 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (left & right) ^ 1;
+}
+:orn.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x07 & f_op2_21=1 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = left | (right ^ 1);
+}
+:xnor.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x07 & f_op2_21=2 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (left ^ right) ^ 1;
+}
+:xor.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x07 & f_op2_21=3 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = left ^ right;
+}
+:sh.and.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x27 & f_op2_21=0 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_c << 1) | (left & right);
+}
+:sh.or.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x27 & f_op2_21=1 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_c << 1) | (left | right);
+}
+:sh.nor.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x27 & f_op2_21=2 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_c << 1) | ((left | right) ^ 1);
+}
+:sh.andn.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x27 & f_op2_21=3 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_c << 1) | (left & (right ^ 1));
+}
+:sh.nand.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0xA7 & f_op2_21=0 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_c << 1) | ((left & right) ^ 1);
+}
+:sh.orn.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0xA7 & f_op2_21=1 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_c << 1) | (left | (right ^ 1));
+}
+:sh.xnor.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0xA7 & f_op2_21=2 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_c << 1) | ((left ^ right) ^ 1);
+}
+:sh.xor.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0xA7 & f_op2_21=3 & f_c & f_a & f_b & f_width & f_pos {
+    local left:4 = (f_a >> f_width) & 1;
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_c << 1) | (left ^ right);
+}
+:ins.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x67 & f_op2_21=0 & f_c & f_a & f_b & f_width & f_pos {
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_a & ~(1:4 << f_width)) | ((right) << f_width);
+}
+:insn.t f_c, f_a, "#"f_width, f_b, "#"f_pos is op32_opc=0x67 & f_op2_21=1 & f_c & f_a & f_b & f_width & f_pos {
+    local right:4 = (f_b >> f_pos) & 1;
+    f_c = (f_a & ~(1:4 << f_width)) | ((right ^ 1) << f_width);
+}
+:imask ec_name, f_b, "#"f_pos, "#"f_width is op32_opc=0x37 & f_a=0 & f_op2_21=1 & ec_even=0 & ec_name & ec_low & ec_high & f_b & f_pos & f_width {
+    local position:4 = f_pos;
+    local value:4 = f_b << position;
+    ec_high = ((1:4 << f_width) - 1) << position;
+    ec_low = value;
+}
+:imask ec_name, f_b, f_d, "#"f_width is op32_opc=0x57 & f_a=0 & f_rrrw_op=1 & ec_even=0 & ec_name & ec_low & ec_high & f_b & f_d & f_width {
+    local position:4 = f_d & 31;
+    local value:4 = f_b << position;
+    ec_high = ((1:4 << f_width) - 1) << position;
+    ec_low = value;
+}
+:imask ec_name, "#"f_u4, "#"f_pos, "#"f_width is op32_opc=0xB7 & f_a=0 & f_op2_21=1 & ec_even=0 & ec_name & ec_low & ec_high & f_u4 & f_pos & f_width {
+    local position:4 = f_pos;
+    local value:4 = zext(f_u4:1) << position;
+    ec_high = ((1:4 << f_width) - 1) << position;
+    ec_low = value;
+}
+:imask ec_name, "#"f_u4, f_d, "#"f_width is op32_opc=0xD7 & f_a=0 & f_rrrw_op=1 & ec_even=0 & ec_name & ec_low & ec_high & f_u4 & f_d & f_width {
+    local position:4 = f_d & 31;
+    local value:4 = zext(f_u4:1) << position;
+    ec_high = ((1:4 << f_width) - 1) << position;
+    ec_low = value;
+}
+
+:parity f_c, f_a is op32_opc=0x4B & f_rr_op=0x020 & f_b=0 & f_c & f_a {
+    local folded:4 = f_a ^ (f_a >> 4);
+    folded = folded ^ (folded >> 2);
+    folded = folded ^ (folded >> 1);
+    f_c = folded & 0x01010101;
+}
+
+macro tc_spread16(dst, src) {
+    local bits:4 = src & 0xffff;
+    bits = (bits | (bits << 8)) & 0x00ff00ff;
+    bits = (bits | (bits << 4)) & 0x0f0f0f0f;
+    bits = (bits | (bits << 2)) & 0x33333333;
+    dst = (bits | (bits << 1)) & 0x55555555;
+}
+macro tc_collect16(dst, src) {
+    local bits:4 = src & 0x55555555;
+    bits = (bits | (bits >> 1)) & 0x33333333;
+    bits = (bits | (bits >> 2)) & 0x0f0f0f0f;
+    bits = (bits | (bits >> 4)) & 0x00ff00ff;
+    dst = (bits | (bits >> 8)) & 0xffff;
+}
+:bmerge f_c, f_a, f_b is op32_opc=0x4B & f_rr_op=0x010 & f_c & f_a & f_b {
+    local even:4;
+    local odd:4;
+    tc_spread16(even, f_b);
+    tc_spread16(odd, f_a);
+    f_c = (odd << 1) | even;
+}
+:bsplit ec_name, f_a is op32_opc=0x4B & f_rr_op=0x090 & f_b=0 & ec_even=0 & ec_name & ec_low & ec_high & f_a {
+    local bits:4 = f_a;
+    tc_collect16(ec_low, bits);
+    tc_collect16(ec_high, bits >> 1);
+}
+
+# Packed signed/unsigned lane arithmetic keeps overflow separate from the packed result.
+macro tc_pack_bytes(dst, w0, w1, w2, w3) {
+    local b0:4 = w0 & 255;
+    local b1:4 = w1 & 255;
+    local b2:4 = w2 & 255;
+    local b3:4 = w3 & 255;
+    dst = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+macro tc_pack_halves(dst, w0, w1) {
+    local lo:4 = w0 & 65535;
+    local hi:4 = w1 & 65535;
+    dst = lo | (hi << 16);
+}
+macro tc_wrap_bytes(dst, w0, w1, w2, w3) {
+    local b0:4 = w0;
+    local b1:4 = w1;
+    local b2:4 = w2;
+    local b3:4 = w3;
+    local overflow:1 = (b0 s< -128) || (b0 s> 127) || (b1 s< -128) || (b1 s> 127)
+        || (b2 s< -128) || (b2 s> 127) || (b3 s< -128) || (b3 s> 127);
+    local av:4 = (b0 ^ (b0 << 1)) | (b1 ^ (b1 << 1)) | (b2 ^ (b2 << 1)) | (b3 ^ (b3 << 1));
+    tc_flags(overflow, (av >> 7) & 1);
+    tc_pack_bytes(dst, b0, b1, b2, b3);
+}
+macro tc_half_flags(w0, w1, lo, hi) {
+    local overflow:1 = (w0 s< lo) || (w0 s> hi) || (w1 s< lo) || (w1 s> hi);
+    local av:4 = (w0 ^ (w0 << 1)) | (w1 ^ (w1 << 1));
+    tc_flags(overflow, (av >> 15) & 1);
+}
+macro tc_sat_halves(dst, low, high, minimum, maximum) {
+    local lower:4 = low;
+    local upper:4 = high;
+    tc_half_flags(lower, upper, minimum, maximum);
+    local lo:4;
+    local hi:4;
+    tc_clamp(lo, sext(lower), minimum, maximum);
+    tc_clamp(hi, sext(upper), minimum, maximum);
+    tc_pack_halves(dst, lo, hi);
+}
+macro tc_abs_lane(out, src) {
+    local lane:4 = src;
+    local sign:4 = lane s>> 31;
+    out = (lane ^ sign) - sign;
+}
+
+:add.b f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x400 & f_c & f_a & f_b {
+    tc_wrap_bytes(f_c, sext(f_a[0,8]) + sext(f_b[0,8]), sext(f_a[8,8]) + sext(f_b[8,8]),
+        sext(f_a[16,8]) + sext(f_b[16,8]), sext(f_a[24,8]) + sext(f_b[24,8]));
+}
+:sub.b f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x480 & f_c & f_a & f_b {
+    tc_wrap_bytes(f_c, sext(f_a[0,8]) - sext(f_b[0,8]), sext(f_a[8,8]) - sext(f_b[8,8]),
+        sext(f_a[16,8]) - sext(f_b[16,8]), sext(f_a[24,8]) - sext(f_b[24,8]));
+}
+:add.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x600 & f_c & f_a & f_b {
+    local lo:4 = sext(f_a[0,16]) + sext(f_b[0,16]);
+    local hi:4 = sext(f_a[16,16]) + sext(f_b[16,16]);
+    tc_half_flags(lo, hi, -32768, 32767);
+    tc_pack_halves(f_c, lo, hi);
+}
+:sub.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x680 & f_c & f_a & f_b {
+    local lo:4 = sext(f_a[0,16]) - sext(f_b[0,16]);
+    local hi:4 = sext(f_a[16,16]) - sext(f_b[16,16]);
+    tc_half_flags(lo, hi, -32768, 32767);
+    tc_pack_halves(f_c, lo, hi);
+}
+:adds.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x620 & f_c & f_a & f_b {
+    local lo:4 = sext(f_a[0,16]) + sext(f_b[0,16]);
+    local hi:4 = sext(f_a[16,16]) + sext(f_b[16,16]);
+    tc_sat_halves(f_c, lo, hi, -32768, 32767);
+}
+:subs.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x6A0 & f_c & f_a & f_b {
+    local lo:4 = sext(f_a[0,16]) - sext(f_b[0,16]);
+    local hi:4 = sext(f_a[16,16]) - sext(f_b[16,16]);
+    tc_sat_halves(f_c, lo, hi, -32768, 32767);
+}
+:adds.hu f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x630 & f_c & f_a & f_b {
+    local lo:4 = zext(f_a[0,16]) + zext(f_b[0,16]);
+    local hi:4 = zext(f_a[16,16]) + zext(f_b[16,16]);
+    tc_sat_halves(f_c, lo, hi, 0, 65535);
+}
+:subs.hu f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x6B0 & f_c & f_a & f_b {
+    local lo:4 = zext(f_a[0,16]) - zext(f_b[0,16]);
+    local hi:4 = zext(f_a[16,16]) - zext(f_b[16,16]);
+    tc_sat_halves(f_c, lo, hi, 0, 65535);
+}
+:abs.b f_c, f_b is op32_opc=0x0B & f_rr_op=0x5C0 & f_c & f_a=0 & f_b {
+    local lane0:4;
+    tc_abs_lane(lane0, sext(f_b[0,8]));
+    local lane1:4;
+    tc_abs_lane(lane1, sext(f_b[8,8]));
+    local lane2:4;
+    tc_abs_lane(lane2, sext(f_b[16,8]));
+    local lane3:4;
+    tc_abs_lane(lane3, sext(f_b[24,8]));
+    tc_wrap_bytes(f_c, lane0, lane1, lane2, lane3);
+}
+:abs.h f_c, f_b is op32_opc=0x0B & f_rr_op=0x7C0 & f_c & f_a=0 & f_b {
+    local lane0:4;
+    tc_abs_lane(lane0, sext(f_b[0,16]));
+    local lane1:4;
+    tc_abs_lane(lane1, sext(f_b[16,16]));
+    tc_half_flags(lane0, lane1, -32768, 32767);
+    tc_pack_halves(f_c, lane0, lane1);
+}
+:abss.h f_c, f_b is op32_opc=0x0B & f_rr_op=0x7D0 & f_c & f_a=0 & f_b {
+    local lane0:4;
+    tc_abs_lane(lane0, sext(f_b[0,16]));
+    local lane1:4;
+    tc_abs_lane(lane1, sext(f_b[16,16]));
+    tc_sat_halves(f_c, lane0, lane1, -32768, 32767);
+}
+:eq.b f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x500 & f_c & f_a & f_b {
+    local lane0:4 = 0 - zext(f_a[0,8] == f_b[0,8]);
+    local lane1:4 = 0 - zext(f_a[8,8] == f_b[8,8]);
+    local lane2:4 = 0 - zext(f_a[16,8] == f_b[16,8]);
+    local lane3:4 = 0 - zext(f_a[24,8] == f_b[24,8]);
+    tc_pack_bytes(f_c, lane0, lane1, lane2, lane3);
+}
+:eq.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x700 & f_c & f_a & f_b {
+    local lane0:4 = 0 - zext(f_a[0,16] == f_b[0,16]);
+    local lane1:4 = 0 - zext(f_a[16,16] == f_b[16,16]);
+    tc_pack_halves(f_c, lane0, lane1);
+}
+:lt.b f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x520 & f_c & f_a & f_b {
+    local lane0:4 = 0 - zext(f_a[0,8] s< f_b[0,8]);
+    local lane1:4 = 0 - zext(f_a[8,8] s< f_b[8,8]);
+    local lane2:4 = 0 - zext(f_a[16,8] s< f_b[16,8]);
+    local lane3:4 = 0 - zext(f_a[24,8] s< f_b[24,8]);
+    tc_pack_bytes(f_c, lane0, lane1, lane2, lane3);
+}
+:lt.bu f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x530 & f_c & f_a & f_b {
+    local lane0:4 = 0 - zext(f_a[0,8] < f_b[0,8]);
+    local lane1:4 = 0 - zext(f_a[8,8] < f_b[8,8]);
+    local lane2:4 = 0 - zext(f_a[16,8] < f_b[16,8]);
+    local lane3:4 = 0 - zext(f_a[24,8] < f_b[24,8]);
+    tc_pack_bytes(f_c, lane0, lane1, lane2, lane3);
+}
+:lt.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x720 & f_c & f_a & f_b {
+    local lane0:4 = 0 - zext(f_a[0,16] s< f_b[0,16]);
+    local lane1:4 = 0 - zext(f_a[16,16] s< f_b[16,16]);
+    tc_pack_halves(f_c, lane0, lane1);
+}
+:lt.hu f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x730 & f_c & f_a & f_b {
+    local lane0:4 = 0 - zext(f_a[0,16] < f_b[0,16]);
+    local lane1:4 = 0 - zext(f_a[16,16] < f_b[16,16]);
+    tc_pack_halves(f_c, lane0, lane1);
+}
+:eqany.b f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x560 & f_c & f_a & f_b {
+    local lane0:4 = zext(f_a[0,8] == f_b[0,8]);
+    local lane1:4 = zext(f_a[8,8] == f_b[8,8]);
+    local lane2:4 = zext(f_a[16,8] == f_b[16,8]);
+    local lane3:4 = zext(f_a[24,8] == f_b[24,8]);
+    f_c = lane0 | lane1 | lane2 | lane3;
+}
+:eqany.b f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x56 & f_c & f_a & f_simm9 {
+    local immediate:2 = f_simm9;
+    local match0:1 = f_a[0,8] == immediate:1;
+    local match1:1 = f_a[8,8] == immediate:1;
+    local match2:1 = f_a[16,8] == immediate:1;
+    local match3:1 = f_a[24,8] == immediate:1;
+    f_c = zext(match0 || match1 || match2 || match3);
+}
+:eqany.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x760 & f_c & f_a & f_b {
+    local lane0:4 = zext(f_a[0,16] == f_b[0,16]);
+    local lane1:4 = zext(f_a[16,16] == f_b[16,16]);
+    f_c = lane0 | lane1;
+}
+:eqany.h f_c, f_a, "#"f_simm9 is op32_opc=0x8B & f_op2_7=0x76 & f_c & f_a & f_simm9 {
+    local immediate:2 = f_simm9;
+    local match0:1 = f_a[0,16] == immediate:2;
+    local match1:1 = f_a[16,16] == immediate:2;
+    f_c = zext(match0 || match1);
+}
+:min.b f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x580 & f_c & f_a & f_b {
+    local lane0:4;
+    tc_select(lane0, f_a[0,8] s< f_b[0,8], zext(f_a[0,8]), zext(f_b[0,8]));
+    local lane1:4;
+    tc_select(lane1, f_a[8,8] s< f_b[8,8], zext(f_a[8,8]), zext(f_b[8,8]));
+    local lane2:4;
+    tc_select(lane2, f_a[16,8] s< f_b[16,8], zext(f_a[16,8]), zext(f_b[16,8]));
+    local lane3:4;
+    tc_select(lane3, f_a[24,8] s< f_b[24,8], zext(f_a[24,8]), zext(f_b[24,8]));
+    tc_pack_bytes(f_c, lane0, lane1, lane2, lane3);
+}
+:min.bu f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x590 & f_c & f_a & f_b {
+    local lane0:4;
+    tc_select(lane0, f_a[0,8] < f_b[0,8], zext(f_a[0,8]), zext(f_b[0,8]));
+    local lane1:4;
+    tc_select(lane1, f_a[8,8] < f_b[8,8], zext(f_a[8,8]), zext(f_b[8,8]));
+    local lane2:4;
+    tc_select(lane2, f_a[16,8] < f_b[16,8], zext(f_a[16,8]), zext(f_b[16,8]));
+    local lane3:4;
+    tc_select(lane3, f_a[24,8] < f_b[24,8], zext(f_a[24,8]), zext(f_b[24,8]));
+    tc_pack_bytes(f_c, lane0, lane1, lane2, lane3);
+}
+:max.b f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x5A0 & f_c & f_a & f_b {
+    local lane0:4;
+    tc_select(lane0, f_a[0,8] s> f_b[0,8], zext(f_a[0,8]), zext(f_b[0,8]));
+    local lane1:4;
+    tc_select(lane1, f_a[8,8] s> f_b[8,8], zext(f_a[8,8]), zext(f_b[8,8]));
+    local lane2:4;
+    tc_select(lane2, f_a[16,8] s> f_b[16,8], zext(f_a[16,8]), zext(f_b[16,8]));
+    local lane3:4;
+    tc_select(lane3, f_a[24,8] s> f_b[24,8], zext(f_a[24,8]), zext(f_b[24,8]));
+    tc_pack_bytes(f_c, lane0, lane1, lane2, lane3);
+}
+:max.bu f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x5B0 & f_c & f_a & f_b {
+    local lane0:4;
+    tc_select(lane0, f_a[0,8] > f_b[0,8], zext(f_a[0,8]), zext(f_b[0,8]));
+    local lane1:4;
+    tc_select(lane1, f_a[8,8] > f_b[8,8], zext(f_a[8,8]), zext(f_b[8,8]));
+    local lane2:4;
+    tc_select(lane2, f_a[16,8] > f_b[16,8], zext(f_a[16,8]), zext(f_b[16,8]));
+    local lane3:4;
+    tc_select(lane3, f_a[24,8] > f_b[24,8], zext(f_a[24,8]), zext(f_b[24,8]));
+    tc_pack_bytes(f_c, lane0, lane1, lane2, lane3);
+}
+:min.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x780 & f_c & f_a & f_b {
+    local lane0:4;
+    tc_select(lane0, f_a[0,16] s< f_b[0,16], zext(f_a[0,16]), zext(f_b[0,16]));
+    local lane1:4;
+    tc_select(lane1, f_a[16,16] s< f_b[16,16], zext(f_a[16,16]), zext(f_b[16,16]));
+    tc_pack_halves(f_c, lane0, lane1);
+}
+:min.hu f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x790 & f_c & f_a & f_b {
+    local lane0:4;
+    tc_select(lane0, f_a[0,16] < f_b[0,16], zext(f_a[0,16]), zext(f_b[0,16]));
+    local lane1:4;
+    tc_select(lane1, f_a[16,16] < f_b[16,16], zext(f_a[16,16]), zext(f_b[16,16]));
+    tc_pack_halves(f_c, lane0, lane1);
+}
+:max.h f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x7A0 & f_c & f_a & f_b {
+    local lane0:4;
+    tc_select(lane0, f_a[0,16] s> f_b[0,16], zext(f_a[0,16]), zext(f_b[0,16]));
+    local lane1:4;
+    tc_select(lane1, f_a[16,16] s> f_b[16,16], zext(f_a[16,16]), zext(f_b[16,16]));
+    tc_pack_halves(f_c, lane0, lane1);
+}
+:max.hu f_c, f_a, f_b is op32_opc=0x0B & f_rr_op=0x7B0 & f_c & f_a & f_b {
+    local lane0:4;
+    tc_select(lane0, f_a[0,16] > f_b[0,16], zext(f_a[0,16]), zext(f_b[0,16]));
+    local lane1:4;
+    tc_select(lane1, f_a[16,16] > f_b[16,16], zext(f_a[16,16]), zext(f_b[16,16]));
+    tc_pack_halves(f_c, lane0, lane1);
+}
+
+macro tc_shift_halves(dst, value, count, arithmetic) {
+    local amount:4 = (count << 27) s>> 27;
+    local lo:4 = value & 0xffff;
+    local hi:4 = value >> 16;
+    if (amount s< 0) goto <right>;
+    lo = lo << amount;
+    hi = hi << amount;
+    goto <done>;
+    <right>
+    amount = 0 - amount;
+    if (arithmetic == 0) goto <logical>;
+    lo = sext(lo:2) s>> amount;
+    hi = sext(hi:2) s>> amount;
+    goto <done>;
+    <logical>
+    lo = lo >> amount;
+    hi = hi >> amount;
+    <done>
+    tc_pack_halves(dst, lo, hi);
+}
+:sh.h f_c, f_a, f_b is op32_opc=0x0F & f_rr_op=0x400 & f_c & f_a & f_b {
+    tc_shift_halves(f_c, f_a, f_b, 0);
+}
+:sha.h f_c, f_a, f_b is op32_opc=0x0F & f_rr_op=0x410 & f_c & f_a & f_b {
+    tc_shift_halves(f_c, f_a, f_b, 1);
+}
+:sh.h f_c, f_a, "#"f_simm9 is op32_opc=0x8F & f_op2_7=0x40 & f_c & f_a & f_simm9 {
+    local count:4 = sext(f_simm9:2);
+    tc_shift_halves(f_c, f_a, count, 0);
+}
+:sha.h f_c, f_a, "#"f_simm9 is op32_opc=0x8F & f_op2_7=0x41 & f_c & f_a & f_simm9 {
+    local count:4 = sext(f_simm9:2);
+    tc_shift_halves(f_c, f_a, count, 1);
+}
+
+macro tc_multiply_half(dst, x, y, scale) {
+    local lhs:4 = sext(x);
+    local rhs:4 = sext(y);
+    local product:4 = (lhs * rhs) << scale;
+    tc_select(dst, (lhs == 0xffff8000) && (rhs == 0xffff8000) && (scale == 1), 0x7fffffff, product);
+}
+macro tc_packed_product(lo, hi, source_a, source_b, lo_a, lo_b, hi_a, hi_b, scale) {
+    local a:4 = source_a;
+    local b:4 = source_b;
+    local a0:2 = (a >> lo_a):2;
+    local b0:2 = (b >> lo_b):2;
+    local a1:2 = (a >> hi_a):2;
+    local b1:2 = (b >> hi_b):2;
+    tc_multiply_half(lo, a0, b0, scale);
+    tc_multiply_half(hi, a1, b1, scale);
+}
+
+:mul.h ec_name, f_a, f_b"ul", "#"q_shift is op32_opc=0xB3 & q_mul=0x18 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 0, 0, 16, 16, q_shift);
+    local av:4 = (lo ^ (lo << 1)) | (hi ^ (hi << 1));
+    psw[28,1] = (av >> 31):1;
+    psw[27,1] = psw[27,1] | psw[28,1];
+    ec_low = lo;
+    ec_high = hi;
+}
+:madd.h ec_name, tc_pair_src, f_a, f_b"ul", "#"q_shift is op32_opc=0x83 & q_mac=0x18 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift & tc_pair_src {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 0, 0, 16, 16, q_shift);
+    local lower:8 = sext(tc_pair_src:4) + sext(lo);
+    local upper:8 = sext((tc_pair_src >> 32):4) + sext(hi);
+    local v:1 = (lower s< -0x80000000) || (lower s> 0x7fffffff)
+        || (upper s< -0x80000000) || (upper s> 0x7fffffff);
+    local av:8 = (lower ^ (lower << 1)) | (upper ^ (upper << 1));
+    tc_flags(v, (av >> 31) & 1);
+    lo = lower:4;
+    hi = upper:4;
+    ec_low = lo;
+    ec_high = hi;
+}
+:msub.h ec_name, tc_pair_src, f_a, f_b"ul", "#"q_shift is op32_opc=0xA3 & q_mac=0x18 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift & tc_pair_src {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 0, 0, 16, 16, q_shift);
+    local lower:8 = sext(tc_pair_src:4) - sext(lo);
+    local upper:8 = sext((tc_pair_src >> 32):4) - sext(hi);
+    local v:1 = (lower s< -0x80000000) || (lower s> 0x7fffffff)
+        || (upper s< -0x80000000) || (upper s> 0x7fffffff);
+    local av:8 = (lower ^ (lower << 1)) | (upper ^ (upper << 1));
+    tc_flags(v, (av >> 31) & 1);
+    lo = lower:4;
+    hi = upper:4;
+    ec_low = lo;
+    ec_high = hi;
+}
+:mul.h ec_name, f_a, f_b"lu", "#"q_shift is op32_opc=0xB3 & q_mul=0x19 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 0, 16, 16, 0, q_shift);
+    local av:4 = (lo ^ (lo << 1)) | (hi ^ (hi << 1));
+    psw[28,1] = (av >> 31):1;
+    psw[27,1] = psw[27,1] | psw[28,1];
+    ec_low = lo;
+    ec_high = hi;
+}
+:madd.h ec_name, tc_pair_src, f_a, f_b"lu", "#"q_shift is op32_opc=0x83 & q_mac=0x19 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift & tc_pair_src {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 0, 16, 16, 0, q_shift);
+    local lower:8 = sext(tc_pair_src:4) + sext(lo);
+    local upper:8 = sext((tc_pair_src >> 32):4) + sext(hi);
+    local v:1 = (lower s< -0x80000000) || (lower s> 0x7fffffff)
+        || (upper s< -0x80000000) || (upper s> 0x7fffffff);
+    local av:8 = (lower ^ (lower << 1)) | (upper ^ (upper << 1));
+    tc_flags(v, (av >> 31) & 1);
+    lo = lower:4;
+    hi = upper:4;
+    ec_low = lo;
+    ec_high = hi;
+}
+:msub.h ec_name, tc_pair_src, f_a, f_b"lu", "#"q_shift is op32_opc=0xA3 & q_mac=0x19 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift & tc_pair_src {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 0, 16, 16, 0, q_shift);
+    local lower:8 = sext(tc_pair_src:4) - sext(lo);
+    local upper:8 = sext((tc_pair_src >> 32):4) - sext(hi);
+    local v:1 = (lower s< -0x80000000) || (lower s> 0x7fffffff)
+        || (upper s< -0x80000000) || (upper s> 0x7fffffff);
+    local av:8 = (lower ^ (lower << 1)) | (upper ^ (upper << 1));
+    tc_flags(v, (av >> 31) & 1);
+    lo = lower:4;
+    hi = upper:4;
+    ec_low = lo;
+    ec_high = hi;
+}
+:mul.h ec_name, f_a, f_b"ll", "#"q_shift is op32_opc=0xB3 & q_mul=0x1A & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 0, 0, 16, 0, q_shift);
+    local av:4 = (lo ^ (lo << 1)) | (hi ^ (hi << 1));
+    psw[28,1] = (av >> 31):1;
+    psw[27,1] = psw[27,1] | psw[28,1];
+    ec_low = lo;
+    ec_high = hi;
+}
+:madd.h ec_name, tc_pair_src, f_a, f_b"ll", "#"q_shift is op32_opc=0x83 & q_mac=0x1A & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift & tc_pair_src {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 0, 0, 16, 0, q_shift);
+    local lower:8 = sext(tc_pair_src:4) + sext(lo);
+    local upper:8 = sext((tc_pair_src >> 32):4) + sext(hi);
+    local v:1 = (lower s< -0x80000000) || (lower s> 0x7fffffff)
+        || (upper s< -0x80000000) || (upper s> 0x7fffffff);
+    local av:8 = (lower ^ (lower << 1)) | (upper ^ (upper << 1));
+    tc_flags(v, (av >> 31) & 1);
+    lo = lower:4;
+    hi = upper:4;
+    ec_low = lo;
+    ec_high = hi;
+}
+:msub.h ec_name, tc_pair_src, f_a, f_b"ll", "#"q_shift is op32_opc=0xA3 & q_mac=0x1A & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift & tc_pair_src {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 0, 0, 16, 0, q_shift);
+    local lower:8 = sext(tc_pair_src:4) - sext(lo);
+    local upper:8 = sext((tc_pair_src >> 32):4) - sext(hi);
+    local v:1 = (lower s< -0x80000000) || (lower s> 0x7fffffff)
+        || (upper s< -0x80000000) || (upper s> 0x7fffffff);
+    local av:8 = (lower ^ (lower << 1)) | (upper ^ (upper << 1));
+    tc_flags(v, (av >> 31) & 1);
+    lo = lower:4;
+    hi = upper:4;
+    ec_low = lo;
+    ec_high = hi;
+}
+:mul.h ec_name, f_a, f_b"uu", "#"q_shift is op32_opc=0xB3 & q_mul=0x1B & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 16, 16, 0, 16, q_shift);
+    local av:4 = (lo ^ (lo << 1)) | (hi ^ (hi << 1));
+    psw[28,1] = (av >> 31):1;
+    psw[27,1] = psw[27,1] | psw[28,1];
+    ec_low = lo;
+    ec_high = hi;
+}
+:madd.h ec_name, tc_pair_src, f_a, f_b"uu", "#"q_shift is op32_opc=0x83 & q_mac=0x1B & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift & tc_pair_src {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 16, 16, 0, 16, q_shift);
+    local lower:8 = sext(tc_pair_src:4) + sext(lo);
+    local upper:8 = sext((tc_pair_src >> 32):4) + sext(hi);
+    local v:1 = (lower s< -0x80000000) || (lower s> 0x7fffffff)
+        || (upper s< -0x80000000) || (upper s> 0x7fffffff);
+    local av:8 = (lower ^ (lower << 1)) | (upper ^ (upper << 1));
+    tc_flags(v, (av >> 31) & 1);
+    lo = lower:4;
+    hi = upper:4;
+    ec_low = lo;
+    ec_high = hi;
+}
+:msub.h ec_name, tc_pair_src, f_a, f_b"uu", "#"q_shift is op32_opc=0xA3 & q_mac=0x1B & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift & tc_pair_src {
+    local lo:4;
+    local hi:4;
+    tc_packed_product(lo, hi, f_a, f_b, 16, 16, 0, 16, q_shift);
+    local lower:8 = sext(tc_pair_src:4) - sext(lo);
+    local upper:8 = sext((tc_pair_src >> 32):4) - sext(hi);
+    local v:1 = (lower s< -0x80000000) || (lower s> 0x7fffffff)
+        || (upper s< -0x80000000) || (upper s> 0x7fffffff);
+    local av:8 = (lower ^ (lower << 1)) | (upper ^ (upper << 1));
+    tc_flags(v, (av >> 31) & 1);
+    lo = lower:4;
+    hi = upper:4;
+    ec_low = lo;
+    ec_high = hi;
+}
+
+# Extended integer multiply and accumulate. All pair writes go to the two D registers.
+:mul ec_name, f_a, f_b is op32_opc=0x73 & f_rr_op=0x06A & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    local product:8 = sext(f_a) * sext(f_b);
+    tc_flags(0, ((product >> 63) ^ (product >> 62)) & 1);
+    tc_split(ec_low, ec_high, product);
+}
+:mul ec_name, f_a, "#"f_simm9 is op32_opc=0x53 & f_op2_7=3 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_simm9 {
+    local imm:4 = sext(f_simm9:2);
+    local product:8 = sext(f_a) * sext(imm);
+    tc_flags(0, ((product >> 63) ^ (product >> 62)) & 1);
+    tc_split(ec_low, ec_high, product);
+}
+:madd ec_name, tc_pair_src, f_a, f_b is op32_opc=0x03 & f_rrr_op=0x6A & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b {
+    local product:8 = sext(f_a) * sext(f_b);
+    local result:8 = tc_pair_src + product;
+    tc_flags(scarry(tc_pair_src, product), ((result >> 63) ^ (result >> 62)) & 1);
+    tc_split(ec_low, ec_high, result);
+}
+:madd ec_name, tc_pair_src, f_a, "#"f_simm9 is op32_opc=0x13 & f_rrrw_op=3 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_simm9 {
+    local imm:4 = sext(f_simm9:2);
+    local product:8 = sext(f_a) * sext(imm);
+    local result:8 = tc_pair_src + product;
+    tc_flags(scarry(tc_pair_src, product), ((result >> 63) ^ (result >> 62)) & 1);
+    tc_split(ec_low, ec_high, result);
+}
+:msub ec_name, tc_pair_src, f_a, f_b is op32_opc=0x23 & f_rrr_op=0x6A & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b {
+    local product:8 = sext(f_a) * sext(f_b);
+    local result:8 = tc_pair_src - product;
+    tc_flags(sborrow(tc_pair_src, product), ((result >> 63) ^ (result >> 62)) & 1);
+    tc_split(ec_low, ec_high, result);
+}
+:msub ec_name, tc_pair_src, f_a, "#"f_simm9 is op32_opc=0x33 & f_rrrw_op=3 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_simm9 {
+    local imm:4 = sext(f_simm9:2);
+    local product:8 = sext(f_a) * sext(imm);
+    local result:8 = tc_pair_src - product;
+    tc_flags(sborrow(tc_pair_src, product), ((result >> 63) ^ (result >> 62)) & 1);
+    tc_split(ec_low, ec_high, result);
+}
+:mul.u ec_name, f_a, f_b is op32_opc=0x73 & f_rr_op=0x068 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    local product:8 = zext(f_a) * zext(f_b);
+    tc_flags(0, ((product >> 63) ^ (product >> 62)) & 1);
+    tc_split(ec_low, ec_high, product);
+}
+:mul.u ec_name, f_a, "#"f_imm9 is op32_opc=0x53 & f_op2_7=2 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_imm9 {
+    local imm:4 = zext(f_imm9:2);
+    local product:8 = zext(f_a) * zext(imm);
+    tc_flags(0, ((product >> 63) ^ (product >> 62)) & 1);
+    tc_split(ec_low, ec_high, product);
+}
+:madd.u ec_name, tc_pair_src, f_a, f_b is op32_opc=0x03 & f_rrr_op=0x68 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b {
+    local product:8 = zext(f_a) * zext(f_b);
+    local result:8 = tc_pair_src + product;
+    tc_flags(carry(tc_pair_src, product), ((result >> 63) ^ (result >> 62)) & 1);
+    tc_split(ec_low, ec_high, result);
+}
+:madd.u ec_name, tc_pair_src, f_a, "#"f_imm9 is op32_opc=0x13 & f_rrrw_op=2 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_imm9 {
+    local imm:4 = zext(f_imm9:2);
+    local product:8 = zext(f_a) * zext(imm);
+    local result:8 = tc_pair_src + product;
+    tc_flags(carry(tc_pair_src, product), ((result >> 63) ^ (result >> 62)) & 1);
+    tc_split(ec_low, ec_high, result);
+}
+:msub.u ec_name, tc_pair_src, f_a, f_b is op32_opc=0x23 & f_rrr_op=0x68 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b {
+    local product:8 = zext(f_a) * zext(f_b);
+    local result:8 = tc_pair_src - product;
+    tc_flags(tc_pair_src < product, ((result >> 63) ^ (result >> 62)) & 1);
+    tc_split(ec_low, ec_high, result);
+}
+:msub.u ec_name, tc_pair_src, f_a, "#"f_imm9 is op32_opc=0x33 & f_rrrw_op=2 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_imm9 {
+    local imm:4 = zext(f_imm9:2);
+    local product:8 = zext(f_a) * zext(imm);
+    local result:8 = tc_pair_src - product;
+    tc_flags(tc_pair_src < product, ((result >> 63) ^ (result >> 62)) & 1);
+    tc_split(ec_low, ec_high, result);
+}
+:madd f_c, f_d, f_a, "#"f_simm9 is op32_opc=0x13 & f_rrrw_op=1 & f_c & f_d & f_a & f_simm9 {
+    local imm:4 = sext(f_simm9:2);
+    local result:8 = sext(f_d) + (sext(f_a) * sext(imm));
+    tc_flags32(result);
+    f_c = result:4;
+}
+:msub f_c, f_d, f_a, "#"f_simm9 is op32_opc=0x33 & f_rrrw_op=1 & f_c & f_d & f_a & f_simm9 {
+    local imm:4 = sext(f_simm9:2);
+    local result:8 = sext(f_d) - (sext(f_a) * sext(imm));
+    tc_flags32(result);
+    f_c = result:4;
+}
+
+# Divide initialization, eight-bit quotient steps, and signed adjustment.
+:dvinit ec_name, f_a, f_b is op32_opc=0x4B & f_rr_op=0x1A0 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    tc_div_init_signed(ec_low, ec_high, f_a, f_b, 0, 0x80000000);
+}
+:dvinit.u ec_name, f_a, f_b is op32_opc=0x4B & f_rr_op=0x0A0 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    tc_div_init_unsigned(ec_low, ec_high, f_a, f_b, 0);
+}
+:dvinit.b ec_name, f_a, f_b is op32_opc=0x4B & f_rr_op=0x5A0 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    tc_div_init_signed(ec_low, ec_high, f_a, f_b, 24, 0xffffff80);
+}
+:dvinit.bu ec_name, f_a, f_b is op32_opc=0x4B & f_rr_op=0x4A0 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    tc_div_init_unsigned(ec_low, ec_high, f_a, f_b, 24);
+}
+:dvinit.h ec_name, f_a, f_b is op32_opc=0x4B & f_rr_op=0x3A0 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    tc_div_init_signed(ec_low, ec_high, f_a, f_b, 16, 0xffff8000);
+}
+:dvinit.hu ec_name, f_a, f_b is op32_opc=0x4B & f_rr_op=0x2A0 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b {
+    tc_div_init_unsigned(ec_low, ec_high, f_a, f_b, 16);
+}
+:dvstep ec_name, tc_pair_src, f_b is op32_opc=0x6B & f_rrr_op=0xF0 & f_a=0 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_b {
+    tc_split(ec_low, ec_high, tricore_dvstep(tc_pair_src, f_b));
+}
+:dvstep.u ec_name, tc_pair_src, f_b is op32_opc=0x6B & f_rrr_op=0xE0 & f_a=0 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_b {
+    tc_split(ec_low, ec_high, tricore_dvstep_unsigned(tc_pair_src, f_b));
+}
+:dvadj ec_name, tc_pair_src, f_b is op32_opc=0x6B & f_rrr_op=0xD0 & f_a=0 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_b {
+    tc_split(ec_low, ec_high, tricore_dvadj(tc_pair_src, f_b));
+}
+
+# Q format. The op2 bits select the multiplicand lanes and accumulator form.
+:mul.q f_c, f_a, f_b"u", "#"q_shift is op32_opc=0x93 & q_mul=0x0 & f_c & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x0, 0:8, 0);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:mul.q f_c, f_a, f_b"l", "#"q_shift is op32_opc=0x93 & q_mul=0x1 & f_c & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x1, 0:8, 0);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:mul.q f_c, f_a, f_b, "#"q_shift is op32_opc=0x93 & q_mul=0x2 & f_c & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x2, 0:8, 0);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:mul.q f_c, f_a"u", f_b"u", "#"q_shift is op32_opc=0x93 & q_mul=0x4 & f_c & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x4, 0:8, 0);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:mul.q f_c, f_a"l", f_b"l", "#"q_shift is op32_opc=0x93 & q_mul=0x5 & f_c & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x5, 0:8, 0);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:mul.q ec_name, f_a, f_b"u", "#"q_shift is op32_opc=0x93 & q_mul=0x18 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x18, 0:8, 0);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x18, 0:8, 0));
+}
+:mul.q ec_name, f_a, f_b"l", "#"q_shift is op32_opc=0x93 & q_mul=0x19 & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x19, 0:8, 0);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x19, 0:8, 0));
+}
+:mul.q ec_name, f_a, f_b, "#"q_shift is op32_opc=0x93 & q_mul=0x1B & ec_even=0 & ec_name & ec_low & ec_high & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x1B, 0:8, 0);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x1B, 0:8, 0));
+}
+:mulr.q f_c, f_a"u", f_b"u", "#"q_shift is op32_opc=0x93 & q_mul=0x6 & f_c & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x6, 0:8, 0);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:mulr.q f_c, f_a"l", f_b"l", "#"q_shift is op32_opc=0x93 & q_mul=0x7 & f_c & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x7, 0:8, 0);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madd.q f_c, f_d, f_a, f_b"u", "#"q_shift is op32_opc=0x43 & q_mac=0x0 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x0, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madd.q f_c, f_d, f_a, f_b"l", "#"q_shift is op32_opc=0x43 & q_mac=0x1 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x1, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madd.q f_c, f_d, f_a, f_b, "#"q_shift is op32_opc=0x43 & q_mac=0x2 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x2, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madd.q f_c, f_d, f_a"u", f_b"u", "#"q_shift is op32_opc=0x43 & q_mac=0x4 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x4, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madd.q f_c, f_d, f_a"l", f_b"l", "#"q_shift is op32_opc=0x43 & q_mac=0x5 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x5, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madd.q ec_name, tc_pair_src, f_a, f_b"u", "#"q_shift is op32_opc=0x43 & q_mac=0x18 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x18, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x18, tc_pair_src, 1));
+}
+:madd.q ec_name, tc_pair_src, f_a, f_b"l", "#"q_shift is op32_opc=0x43 & q_mac=0x19 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x19, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x19, tc_pair_src, 1));
+}
+:madd.q ec_name, tc_pair_src, f_a, f_b, "#"q_shift is op32_opc=0x43 & q_mac=0x1B & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x1B, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x1B, tc_pair_src, 1));
+}
+:madd.q ec_name, tc_pair_src, f_a"u", f_b"u", "#"q_shift is op32_opc=0x43 & q_mac=0x1C & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x1C, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x1C, tc_pair_src, 1));
+}
+:madd.q ec_name, tc_pair_src, f_a"l", f_b"l", "#"q_shift is op32_opc=0x43 & q_mac=0x1D & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x1D, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x1D, tc_pair_src, 1));
+}
+:madds.q f_c, f_d, f_a, f_b"u", "#"q_shift is op32_opc=0x43 & q_mac=0x20 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x20, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madds.q f_c, f_d, f_a, f_b"l", "#"q_shift is op32_opc=0x43 & q_mac=0x21 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x21, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madds.q f_c, f_d, f_a, f_b, "#"q_shift is op32_opc=0x43 & q_mac=0x22 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x22, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madds.q f_c, f_d, f_a"u", f_b"u", "#"q_shift is op32_opc=0x43 & q_mac=0x24 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x24, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madds.q f_c, f_d, f_a"l", f_b"l", "#"q_shift is op32_opc=0x43 & q_mac=0x25 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x25, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:madds.q ec_name, tc_pair_src, f_a, f_b"u", "#"q_shift is op32_opc=0x43 & q_mac=0x38 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x38, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x38, tc_pair_src, 1));
+}
+:madds.q ec_name, tc_pair_src, f_a, f_b"l", "#"q_shift is op32_opc=0x43 & q_mac=0x39 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x39, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x39, tc_pair_src, 1));
+}
+:madds.q ec_name, tc_pair_src, f_a, f_b, "#"q_shift is op32_opc=0x43 & q_mac=0x3B & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x3B, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x3B, tc_pair_src, 1));
+}
+:madds.q ec_name, tc_pair_src, f_a"u", f_b"u", "#"q_shift is op32_opc=0x43 & q_mac=0x3C & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x3C, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x3C, tc_pair_src, 1));
+}
+:madds.q ec_name, tc_pair_src, f_a"l", f_b"l", "#"q_shift is op32_opc=0x43 & q_mac=0x3D & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x3D, tc_pair_src, 1);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x3D, tc_pair_src, 1));
+}
+:maddr.q f_c, f_d, f_a"u", f_b"u", "#"q_shift is op32_opc=0x43 & q_mac=0x6 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x6, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:maddr.q f_c, f_d, f_a"l", f_b"l", "#"q_shift is op32_opc=0x43 & q_mac=0x7 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x7, sext(f_d), 1);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msub.q f_c, f_d, f_a, f_b"u", "#"q_shift is op32_opc=0x63 & q_mac=0x0 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x0, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msub.q f_c, f_d, f_a, f_b"l", "#"q_shift is op32_opc=0x63 & q_mac=0x1 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x1, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msub.q f_c, f_d, f_a, f_b, "#"q_shift is op32_opc=0x63 & q_mac=0x2 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x2, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msub.q f_c, f_d, f_a"u", f_b"u", "#"q_shift is op32_opc=0x63 & q_mac=0x4 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x4, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msub.q f_c, f_d, f_a"l", f_b"l", "#"q_shift is op32_opc=0x63 & q_mac=0x5 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x5, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msub.q ec_name, tc_pair_src, f_a, f_b"u", "#"q_shift is op32_opc=0x63 & q_mac=0x18 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x18, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x18, tc_pair_src, 2));
+}
+:msub.q ec_name, tc_pair_src, f_a, f_b"l", "#"q_shift is op32_opc=0x63 & q_mac=0x19 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x19, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x19, tc_pair_src, 2));
+}
+:msub.q ec_name, tc_pair_src, f_a, f_b, "#"q_shift is op32_opc=0x63 & q_mac=0x1B & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x1B, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x1B, tc_pair_src, 2));
+}
+:msub.q ec_name, tc_pair_src, f_a"u", f_b"u", "#"q_shift is op32_opc=0x63 & q_mac=0x1C & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x1C, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x1C, tc_pair_src, 2));
+}
+:msub.q ec_name, tc_pair_src, f_a"l", f_b"l", "#"q_shift is op32_opc=0x63 & q_mac=0x1D & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x1D, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x1D, tc_pair_src, 2));
+}
+:msubs.q f_c, f_d, f_a, f_b"u", "#"q_shift is op32_opc=0x63 & q_mac=0x20 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x20, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msubs.q f_c, f_d, f_a, f_b"l", "#"q_shift is op32_opc=0x63 & q_mac=0x21 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x21, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msubs.q f_c, f_d, f_a, f_b, "#"q_shift is op32_opc=0x63 & q_mac=0x22 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x22, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msubs.q f_c, f_d, f_a"u", f_b"u", "#"q_shift is op32_opc=0x63 & q_mac=0x24 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x24, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msubs.q f_c, f_d, f_a"l", f_b"l", "#"q_shift is op32_opc=0x63 & q_mac=0x25 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x25, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msubs.q ec_name, tc_pair_src, f_a, f_b"u", "#"q_shift is op32_opc=0x63 & q_mac=0x38 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x38, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x38, tc_pair_src, 2));
+}
+:msubs.q ec_name, tc_pair_src, f_a, f_b"l", "#"q_shift is op32_opc=0x63 & q_mac=0x39 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x39, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x39, tc_pair_src, 2));
+}
+:msubs.q ec_name, tc_pair_src, f_a, f_b, "#"q_shift is op32_opc=0x63 & q_mac=0x3B & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x3B, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x3B, tc_pair_src, 2));
+}
+:msubs.q ec_name, tc_pair_src, f_a"u", f_b"u", "#"q_shift is op32_opc=0x63 & q_mac=0x3C & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x3C, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x3C, tc_pair_src, 2));
+}
+:msubs.q ec_name, tc_pair_src, f_a"l", f_b"l", "#"q_shift is op32_opc=0x63 & q_mac=0x3D & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & f_a & f_b & q_shift {
+    local status:1 = tricore_q_status(f_a, f_b, q_shift, 0x3D, tc_pair_src, 2);
+    tc_flags(status & 1, (status >> 1) & 1);
+    tc_split(ec_low, ec_high, tricore_q_result(f_a, f_b, q_shift, 0x3D, tc_pair_src, 2));
+}
+:msubr.q f_c, f_d, f_a"u", f_b"u", "#"q_shift is op32_opc=0x63 & q_mac=0x6 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x6, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+:msubr.q f_c, f_d, f_a"l", f_b"l", "#"q_shift is op32_opc=0x63 & q_mac=0x7 & f_c & f_d & f_a & f_b & q_shift {
+    local result:8 = tricore_q_result(f_a, f_b, q_shift, 0x7, sext(f_d), 2);
+    tc_flags((result >> 32) & 1, (result >> 33) & 1);
+    f_c = result:4;
+}
+
+# Single-precision FPU operations return the result and the updated PSW.
+:add.f f_c, f_d, f_a is op32_opc=0x6B & f_rrr_op=0x21 & f_c & f_d & f_a & f_b=0 {
+    tc_fpu(f_c, tricore_fadd(psw, f_d, f_a));
+}
+:sub.f f_c, f_d, f_a is op32_opc=0x6B & f_rrr_op=0x31 & f_c & f_d & f_a & f_b=0 {
+    tc_fpu(f_c, tricore_fsub(psw, f_d, f_a));
+}
+:mul.f f_c, f_a, f_b is op32_opc=0x4B & f_rr_op=0x41 & f_c & f_a & f_b {
+    tc_fpu(f_c, tricore_fmul(psw, f_a, f_b));
+}
+:div.f f_c, f_a, f_b is op32_opc=0x4B & f_rr_op=0x51 & f_c & f_a & f_b {
+    tc_fpu(f_c, tricore_fdiv(psw, f_a, f_b));
+}
+:madd.f f_c, f_d, f_a, f_b is op32_opc=0x6B & f_rrr_op=0x61 & f_c & f_d & f_a & f_b {
+    tc_fpu(f_c, tricore_fmadd(psw, f_d, f_a, f_b));
+}
+:msub.f f_c, f_d, f_a, f_b is op32_opc=0x6B & f_rrr_op=0x71 & f_c & f_d & f_a & f_b {
+    tc_fpu(f_c, tricore_fmsub(psw, f_d, f_a, f_b));
+}
+:cmp.f f_c, f_a, f_b is op32_opc=0x4B & f_rr_op=0x1 & f_c & f_a & f_b {
+    tc_fpu(f_c, tricore_fcmp(psw, f_a, f_b));
+}
+:ftoi f_c, f_a is op32_opc=0x4B & f_rr_op=0x101 & f_c & f_a & f_b=0 {
+    tc_fpu(f_c, tricore_ftoi(psw, f_a));
+}
+:ftoiz f_c, f_a is op32_opc=0x4B & f_rr_op=0x131 & f_c & f_a & f_b=0 {
+    tc_fpu(f_c, tricore_ftoiz(psw, f_a));
+}
+:ftou f_c, f_a is op32_opc=0x4B & f_rr_op=0x121 & f_c & f_a & f_b=0 {
+    tc_fpu(f_c, tricore_ftou(psw, f_a));
+}
+:ftouz f_c, f_a is op32_opc=0x4B & f_rr_op=0x171 & f_c & f_a & f_b=0 {
+    tc_fpu(f_c, tricore_ftouz(psw, f_a));
+}
+:itof f_c, f_a is op32_opc=0x4B & f_rr_op=0x141 & f_c & f_a & f_b=0 {
+    tc_fpu(f_c, tricore_itof(psw, f_a));
+}
+:utof f_c, f_a is op32_opc=0x4B & f_rr_op=0x161 & f_c & f_a & f_b=0 {
+    tc_fpu(f_c, tricore_utof(psw, f_a));
+}
+:pack f_c, tc_pair_src, f_a is op32_opc=0x6B & f_rrr_op=0x00 & f_b=0 & f_c & tc_pair_src & f_a {
+    f_c = tricore_pack(psw, tc_pair_src, f_a);
+}
+:unpack ec_name, f_a is op32_opc=0x4B & f_rr_op=0x080 & f_b=0 & ec_even=0 & ec_name & ec_low & ec_high & f_a {
+    tc_split(ec_low, ec_high, tricore_unpack(f_a));
+}
+
+# TC1.8 binary64 results and PSW updates are separate p-code values.
+macro tc_fpu_pair(lo, hi, operation, a, b, c) {
+    local value:8 = tricore_df_result(operation, psw, a, b, c);
+    psw = tricore_df_status(operation, psw, a, b, c);
+    tc_split(lo, hi, value);
+}
+macro tc_fpu_word(dst, operation, a, b) {
+    local value:8 = tricore_df_result(operation, psw, a, b, 0:8);
+    psw = tricore_df_status(operation, psw, a, b, 0:8);
+    dst = value:4;
+}
+:add.df ec_name, tc_pair_src, tc_fp_a is op32_opc=0x6B & f_rrr_op=0x22 & f_b=0 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & tc_fp_a {
+    tc_fpu_pair(ec_low, ec_high, 0:1, tc_pair_src, tc_fp_a, 0:8);
+}
+:sub.df ec_name, tc_pair_src, tc_fp_a is op32_opc=0x6B & f_rrr_op=0x32 & f_b=0 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & tc_fp_a {
+    tc_fpu_pair(ec_low, ec_high, 1:1, tc_pair_src, tc_fp_a, 0:8);
+}
+:mul.df ec_name, tc_fp_a, tc_fp_b is op32_opc=0x4B & f_rr_op=0x042 & ec_even=0 & ec_name & ec_low & ec_high & tc_fp_a & tc_fp_b {
+    tc_fpu_pair(ec_low, ec_high, 2:1, tc_fp_a, tc_fp_b, 0:8);
+}
+:div.df ec_name, tc_fp_a, tc_fp_b is op32_opc=0x4B & f_rr_op=0x052 & ec_even=0 & ec_name & ec_low & ec_high & tc_fp_a & tc_fp_b {
+    tc_fpu_pair(ec_low, ec_high, 3:1, tc_fp_a, tc_fp_b, 0:8);
+}
+:madd.df ec_name, tc_pair_src, tc_fp_a, tc_fp_b is op32_opc=0x6B & f_rrr_op=0x62 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & tc_fp_a & tc_fp_b {
+    tc_fpu_pair(ec_low, ec_high, 4:1, tc_pair_src, tc_fp_a, tc_fp_b);
+}
+:msub.df ec_name, tc_pair_src, tc_fp_a, tc_fp_b is op32_opc=0x6B & f_rrr_op=0x72 & ec_even=0 & ec_name & ec_low & ec_high & tc_pair_src & tc_fp_a & tc_fp_b {
+    tc_fpu_pair(ec_low, ec_high, 5:1, tc_pair_src, tc_fp_a, tc_fp_b);
+}
+:cmp.df f_c, tc_fp_a, tc_fp_b is op32_opc=0x4B & f_rr_op=0x002 & f_c & tc_fp_a & tc_fp_b {
+    tc_fpu_word(f_c, 6:1, tc_fp_a, tc_fp_b);
+}
+:ftodf ec_name, f_a is op32_opc=0x4B & f_rr_op=0x292 & f_b=0 & ec_even=0 & ec_name & ec_low & ec_high & f_a {
+    tc_fpu_pair(ec_low, ec_high, 7:1, f_a, 0:8, 0:8);
+}
+:dftof f_c, tc_fp_a is op32_opc=0x4B & f_rr_op=0x282 & f_b=0 & f_c & tc_fp_a {
+    tc_fpu_word(f_c, 8:1, tc_fp_a, 0:8);
+}
+:dftoi f_c, tc_fp_a is op32_opc=0x4B & f_rr_op=0x102 & f_b=0 & f_c & tc_fp_a {
+    tc_fpu_word(f_c, 9:1, tc_fp_a, 0:8);
+}
+:dftou f_c, tc_fp_a is op32_opc=0x4B & f_rr_op=0x122 & f_b=0 & f_c & tc_fp_a {
+    tc_fpu_word(f_c, 10:1, tc_fp_a, 0:8);
+}
+:itodf ec_name, f_a is op32_opc=0x4B & f_rr_op=0x142 & f_b=0 & ec_even=0 & ec_name & ec_low & ec_high & f_a {
+    tc_fpu_pair(ec_low, ec_high, 11:1, f_a, 0:8, 0:8);
+}
+:utodf ec_name, f_a is op32_opc=0x4B & f_rr_op=0x162 & f_b=0 & ec_even=0 & ec_name & ec_low & ec_high & f_a {
+    tc_fpu_pair(ec_low, ec_high, 12:1, f_a, 0:8, 0:8);
+}
+
+:updfl f_a is op32_opc=0x4B & f_rr_op=0x0C1 & f_b=0 & f_c=0 & f_a {
+    local mask:4 = ((f_a >> 8) & 0xff) << 24;
+    psw = (psw & ~mask) | ((f_a << 24) & mask);
+}

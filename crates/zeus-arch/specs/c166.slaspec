@@ -1,0 +1,400 @@
+# Infineon C166/ST10/XC16x common integer instructions.
+define endian=little;
+define alignment=2;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=2;
+define register offset=0 size=2 [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    dpp0 dpp1 dpp2 dpp3 cp sp psw csp ip mdl mdh mdc syscon ext_base
+];
+define register offset=0x50 size=1 [ ext_count ext_segment ];
+define bitrange E=psw[4,1] Z=psw[3,1] V=psw[2,1] C=psw[1,1] N=psw[0,1] MDRIU=mdc[4,1];
+define pcodeop [ c166_switch_context ];
+
+define token instruction(16)
+    op = (0,7)
+    word = (0,15)
+    relative_op = (0,3)
+    relative_cc = (4,7)
+    relative = (8,15) signed
+    low = (8,11)
+    high = (12,15)
+    byte_source = (8,11)
+    byte_target = (12,15)
+    source_word = (8,11)
+    target_word = (12,15)
+    source_half = (8,8)
+    target_half = (12,12)
+    imm4 = (12,15) hex
+    imm3 = (8,10) hex
+    imm3_mode = (11,11)
+    short_addr = (8,15)
+    segment = (8,15) hex
+    ext_kind = (14,15)
+    ext_range = (12,13)
+;
+define token extension(16)
+    imm16 = (0,15) hex
+    page10 = (0,9) hex
+    page_reserved = (10,15)
+    segment8 = (0,7) hex
+    segment_reserved = (8,15)
+;
+
+attach variables [ low high ] [ r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 ];
+attach variables [ source_word target_word ] [ r0 r0 r1 r1 r2 r2 r3 r3 r4 r4 r5 r5 r6 r6 r7 r7 ];
+attach names [ byte_source byte_target ] [ "rl0" "rh0" "rl1" "rh1" "rl2" "rh2" "rl3" "rh3" "rl4" "rh4" "rl5" "rh5" "rl6" "rh6" "rl7" "rh7" ];
+
+macro c166_byte_read(out, reg, half) {
+    out = (reg >> (half * 8)):1;
+}
+macro c166_byte_write(reg, half, value) {
+    local shift:2 = half * 8;
+    local data:1 = value;
+    reg = (reg & ~(0xff << shift)) | (zext(data) << shift);
+}
+macro c166_tick() {
+    ext_count = ext_count - zext(ext_count != 0);
+}
+macro c166_address(dst, source) {
+    local offset:2 = source;
+    local selector:2 = offset >> 14;
+    local page:2 = (dpp0 * zext(selector == 0)) | (dpp1 * zext(selector == 1))
+                   | (dpp2 * zext(selector == 2)) | (dpp3 * zext(selector == 3));
+    local base:4 = (zext(page & 0x3ff) << 14) | zext(offset & 0x3fff);
+    if (ext_count == 0) goto <done>;
+    if (ext_segment != 0) goto <segment>;
+    base = (zext(ext_base & 0x3ff) << 14) | zext(offset & 0x3fff);
+    goto <done>;
+    <segment>
+    base = (zext(ext_base & 0xff) << 16) | zext(offset);
+    <done>
+    dst = base;
+}
+macro c166_load16(dst, source) {
+    local address:4 = 0;
+    c166_address(address, source);
+    dst = *:2 address;
+}
+macro c166_store16(source, value) {
+    local address:4 = 0;
+    c166_address(address, source);
+    *:2 address = value;
+}
+macro c166_load8(dst, source) {
+    local address:4 = 0;
+    c166_address(address, source);
+    dst = *:1 address;
+}
+macro c166_store8(source, value) {
+    local address:4 = 0;
+    c166_address(address, source);
+    *:1 address = value;
+}
+macro c166_move16(value) {
+    local data:2 = value;
+    E = (data == 0x8000);
+    Z = (data == 0);
+    N = (data s< 0);
+}
+macro c166_move8(value) {
+    local data:1 = value;
+    E = (data == 0x80);
+    Z = (data == 0);
+    N = (data s< 0);
+}
+macro c166_push(value) {
+    sp = sp - 2;
+    *:2 sp = value;
+}
+macro c166_pop(dst) {
+    dst = *:2 sp;
+    sp = sp + 2;
+}
+macro c166_prefix(value, size_flag, count) {
+    ext_base = value;
+    ext_segment = size_flag;
+    ext_count = count + 1;
+}
+
+attach variables [ short_addr ] [
+    dpp0 dpp1 dpp2 dpp3 csp _ mdh mdl cp sp _ _ _ _ _ _
+    _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+    _ _ _ _ _ _ _ mdc psw syscon _ _ _ _ _ _
+];
+c166_short: short_addr is short_addr & (short_addr=0x0 | short_addr=0x1 | short_addr=0x2 | short_addr=0x3 | short_addr=0x4 | short_addr=0x6 | short_addr=0x7 | short_addr=0x8 | short_addr=0x9 | short_addr=0x87 | short_addr=0x88 | short_addr=0x89) { export short_addr; }
+c166_short: low is high=15 & low { export low; }
+
+c166_near: target is imm16 [ target = (inst_start & 0xff0000) | imm16; ] { export target; }
+c166_far: target is segment ; imm16 [ target = (segment << 16) | imm16; ] { export target; }
+c166_rel: target is relative [ target = (inst_start & 0xff0000) | ((inst_next + relative * 2) & 0xffff); ] { export target; }
+
+:nop is word=0x00cc { c166_tick(); }
+:extp low, "#"count is op=0xdc & ext_kind=1 & ext_range & low [ count = ext_range + 1; ] { c166_prefix(low, 0, ext_range); }
+:exts low, "#"count is op=0xdc & ext_kind=0 & ext_range & low [ count = ext_range + 1; ] { c166_prefix(low, 1, ext_range); }
+:extp "#"page10, "#"count is op=0xd7 & ext_kind=1 & ext_range & low=0 ; page10 & page_reserved=0 [ count = ext_range + 1; ] {
+    c166_prefix(page10, 0, ext_range);
+}
+:exts "#"segment8, "#"count is op=0xd7 & ext_kind=0 & ext_range & low=0 ; segment8 & segment_reserved=0 [ count = ext_range + 1; ] {
+    c166_prefix(segment8, 1, ext_range);
+}
+
+:mov high, low is op=0xf0 & high & low { high = low; c166_move16(high); c166_tick(); }
+:mov low, "#"imm4 is op=0xe0 & low & imm4 { low = imm4; c166_move16(low); c166_tick(); }
+:mov "cp,#"imm16 is op=0xe6 & short_addr=0x08 ; imm16 {
+    cp = c166_switch_context(imm16);
+    c166_move16(cp);
+    c166_tick();
+}
+:mov c166_short, "#"imm16 is op=0xe6 & c166_short ; imm16 {
+    c166_short = imm16;
+    c166_move16(imm16);
+    c166_tick();
+}
+:mov high, "["low"]" is op=0xa8 & high & low {
+    c166_load16(high, low); c166_move16(high); c166_tick();
+}
+:mov high, "["low"+]" is op=0x98 & high & low {
+    local data:2 = 0;
+    c166_load16(data, low);
+    low = low + 2;
+    high = data;
+    c166_move16(data); c166_tick();
+}
+:mov "["low"]", high is op=0xb8 & high & low {
+    c166_store16(low, high); c166_move16(high); c166_tick();
+}
+:mov "[-"low"]", high is op=0x88 & high & low {
+    local data:2 = high;
+    low = low - 2;
+    c166_store16(low, data); c166_move16(data); c166_tick();
+}
+:mov high, "["low"+"imm16"]" is op=0xd4 & high & low ; imm16 {
+    c166_load16(high, low + imm16); c166_move16(high); c166_tick();
+}
+:mov "["low"+"imm16"]", high is op=0xc4 & high & low ; imm16 {
+    c166_store16(low + imm16, high); c166_move16(high); c166_tick();
+}
+:mov c166_short, imm16 is op=0xf2 & c166_short ; imm16 {
+    local data:2 = 0;
+    c166_load16(data, imm16);
+    c166_short = data;
+    c166_move16(data); c166_tick();
+}
+:mov imm16, c166_short is op=0xf6 & c166_short ; imm16 {
+    c166_store16(imm16, c166_short);
+    c166_move16(c166_short); c166_tick();
+}
+
+:movb byte_target, byte_source is op=0xf1 & byte_target & byte_source & source_word & target_word & source_half & target_half {
+    local data:1 = 0;
+    c166_byte_read(data, source_word, source_half);
+    c166_byte_write(target_word, target_half, data);
+    c166_move8(data); c166_tick();
+}
+:movb byte_source, "#"imm4 is op=0xe1 & byte_source & source_word & source_half & imm4 {
+    c166_byte_write(source_word, source_half, imm4);
+    c166_move8(imm4); c166_tick();
+}
+:movb byte_target, "["low"]" is op=0xa9 & byte_target & target_word & target_half & low {
+    local data:1 = 0;
+    c166_load8(data, low);
+    c166_byte_write(target_word, target_half, data);
+    c166_move8(data); c166_tick();
+}
+:movb "["low"]", byte_target is op=0xb9 & byte_target & target_word & target_half & low {
+    local data:1 = 0;
+    c166_byte_read(data, target_word, target_half);
+    c166_store8(low, data); c166_move8(data); c166_tick();
+}
+
+macro c166_add(dst, src) {
+    local lhs:2 = dst;
+    local rhs:2 = src;
+    local result:2 = lhs + rhs;
+    V = scarry(lhs, rhs);
+    C = carry(lhs, rhs);
+    E = (rhs == 0x8000);
+    Z = (result == 0);
+    N = (result s< 0);
+    dst = result;
+}
+macro c166_cmp(lhs, rhs) {
+    local left:2 = lhs;
+    local right:2 = rhs;
+    local result:2 = left - right;
+    E = (right == 0x8000);
+    Z = (result == 0);
+    N = (result s< 0);
+    V = sborrow(left, right);
+    C = left < right;
+}
+macro c166_logic(dst, rhs, value) {
+    local right:2 = rhs;
+    local result:2 = value;
+    E = (right == 0x8000);
+    Z = (result == 0);
+    N = (result s< 0);
+    V = 0;
+    C = 0;
+    dst = result;
+}
+
+:add high, low is op=0x00 & high & low { c166_add(high, low); c166_tick(); }
+:sub high, low is op=0x20 & high & low { c166_cmp(high, low); high = high - low; c166_tick(); }
+:cmp high, low is op=0x40 & high & low { c166_cmp(high, low); c166_tick(); }
+:xor high, low is op=0x50 & high & low { c166_logic(high, low, high ^ low); c166_tick(); }
+:and high, low is op=0x60 & high & low { c166_logic(high, low, high & low); c166_tick(); }
+:or high, low is op=0x70 & high & low { c166_logic(high, low, high | low); c166_tick(); }
+:add high, "#"imm3 is op=0x08 & high & imm3_mode=0 & imm3 { c166_add(high, imm3); c166_tick(); }
+:sub high, "#"imm3 is op=0x28 & high & imm3_mode=0 & imm3 { c166_cmp(high, imm3); high = high - imm3; c166_tick(); }
+:cmp high, "#"imm3 is op=0x48 & high & imm3_mode=0 & imm3 { c166_cmp(high, imm3); c166_tick(); }
+:add c166_short, "#"imm16 is op=0x06 & c166_short ; imm16 { c166_add(c166_short, imm16); c166_tick(); }
+:sub c166_short, "#"imm16 is op=0x26 & c166_short ; imm16 { c166_cmp(c166_short, imm16); c166_short = c166_short - imm16; c166_tick(); }
+:cmp c166_short, "#"imm16 is op=0x46 & c166_short ; imm16 { c166_cmp(c166_short, imm16); c166_tick(); }
+:mul high, low is op=0x0b & high & low {
+    local result:4 = sext(high) * sext(low);
+    mdl = result:2;
+    mdh = (result >> 16):2;
+    MDRIU = 1;
+    E = 0;
+    C = 0;
+    V = (result s< -32768) || (result s> 32767);
+    Z = (result == 0);
+    N = (result s< 0);
+    c166_tick();
+}
+:mulu high, low is op=0x1b & high & low {
+    local result:4 = zext(high) * zext(low);
+    mdl = result:2;
+    mdh = (result >> 16):2;
+    MDRIU = 1;
+    E = 0;
+    C = 0;
+    V = result > 0xffff;
+    Z = (result == 0);
+    N = (result s< 0);
+    c166_tick();
+}
+:div low is op=0x4b & low & high {
+    MDRIU = 1;
+    E = 0;
+    C = 0;
+    V = (low == 0) || ((mdl == 0x8000) && (low == 0xffff));
+    c166_tick();
+    if (V != 0) goto <done>;
+    local dividend:4 = sext(mdl);
+    local divisor:4 = sext(low);
+    mdl = (dividend s/ divisor):2;
+    mdh = (dividend s% divisor):2;
+    Z = (mdl == 0);
+    N = (mdl s< 0);
+    <done>
+}
+:divu low is op=0x5b & low & high {
+    MDRIU = 1;
+    E = 0;
+    C = 0;
+    V = (low == 0);
+    c166_tick();
+    if (V != 0) goto <done>;
+    local dividend:4 = zext(mdl);
+    local divisor:4 = zext(low);
+    mdl = (dividend / divisor):2;
+    mdh = (dividend % divisor):2;
+    Z = (mdl == 0);
+    N = (mdl s< 0);
+    <done>
+}
+c166_cc: "cc_uc" is high=0 { local take:1 = 1; export take; }
+c166_rcc: "cc_uc" is relative_cc=0 { local take:1 = 1; export take; }
+c166_cc: "cc_net" is high=1 { local take:1 = (Z | E) == 0; export take; }
+c166_rcc: "cc_net" is relative_cc=1 { local take:1 = (Z | E) == 0; export take; }
+c166_cc: "cc_z" is high=2 { local take:1 = Z != 0; export take; }
+c166_rcc: "cc_z" is relative_cc=2 { local take:1 = Z != 0; export take; }
+c166_cc: "cc_nz" is high=3 { local take:1 = Z == 0; export take; }
+c166_rcc: "cc_nz" is relative_cc=3 { local take:1 = Z == 0; export take; }
+c166_cc: "cc_v" is high=4 { local take:1 = V != 0; export take; }
+c166_rcc: "cc_v" is relative_cc=4 { local take:1 = V != 0; export take; }
+c166_cc: "cc_nv" is high=5 { local take:1 = V == 0; export take; }
+c166_rcc: "cc_nv" is relative_cc=5 { local take:1 = V == 0; export take; }
+c166_cc: "cc_n" is high=6 { local take:1 = N != 0; export take; }
+c166_rcc: "cc_n" is relative_cc=6 { local take:1 = N != 0; export take; }
+c166_cc: "cc_nn" is high=7 { local take:1 = N == 0; export take; }
+c166_rcc: "cc_nn" is relative_cc=7 { local take:1 = N == 0; export take; }
+c166_cc: "cc_c" is high=8 { local take:1 = C != 0; export take; }
+c166_rcc: "cc_c" is relative_cc=8 { local take:1 = C != 0; export take; }
+c166_cc: "cc_nc" is high=9 { local take:1 = C == 0; export take; }
+c166_rcc: "cc_nc" is relative_cc=9 { local take:1 = C == 0; export take; }
+c166_cc: "cc_sgt" is high=10 { local take:1 = (Z | (N ^ V)) == 0; export take; }
+c166_rcc: "cc_sgt" is relative_cc=10 { local take:1 = (Z | (N ^ V)) == 0; export take; }
+c166_cc: "cc_sle" is high=11 { local take:1 = (Z | (N ^ V)) != 0; export take; }
+c166_rcc: "cc_sle" is relative_cc=11 { local take:1 = (Z | (N ^ V)) != 0; export take; }
+c166_cc: "cc_slt" is high=12 { local take:1 = (N ^ V) != 0; export take; }
+c166_rcc: "cc_slt" is relative_cc=12 { local take:1 = (N ^ V) != 0; export take; }
+c166_cc: "cc_sge" is high=13 { local take:1 = (N ^ V) == 0; export take; }
+c166_rcc: "cc_sge" is relative_cc=13 { local take:1 = (N ^ V) == 0; export take; }
+c166_cc: "cc_ugt" is high=14 { local take:1 = (Z | C) == 0; export take; }
+c166_rcc: "cc_ugt" is relative_cc=14 { local take:1 = (Z | C) == 0; export take; }
+c166_cc: "cc_ule" is high=15 { local take:1 = (Z | C) != 0; export take; }
+c166_rcc: "cc_ule" is relative_cc=15 { local take:1 = (Z | C) != 0; export take; }
+
+:jmpr "cc_uc,"c166_rel is relative_op=0xd & relative_cc=0 & c166_rel { c166_tick(); goto c166_rel; }
+:jmpr c166_rcc, c166_rel is relative_op=0xd & c166_rcc & c166_rel {
+    c166_tick();
+    if (c166_rcc) goto c166_rel;
+}
+:jmpa "cc_uc,"c166_near is op=0xea & high=0 & low=0 ; c166_near { c166_tick(); goto c166_near; }
+:jmpa c166_cc, c166_near is op=0xea & low=0 & c166_cc ; c166_near {
+    c166_tick();
+    if (c166_cc) goto c166_near;
+}
+:jmps c166_far is op=0xfa & segment & c166_far { csp = segment; c166_tick(); goto c166_far; }
+:calla c166_cc, c166_near is op=0xca & low=0 & c166_cc ; c166_near {
+    c166_tick();
+    if (!c166_cc) goto <done>;
+    c166_push(inst_next);
+    call c166_near;
+    <done>
+}
+:callr c166_rel is op=0xbb & c166_rel {
+    c166_tick();
+    c166_push(inst_next);
+    call c166_rel;
+}
+:calls c166_far is op=0xda & segment & c166_far {
+    c166_tick();
+    c166_push(inst_start >> 16);
+    c166_push(inst_next);
+    csp = segment;
+    call c166_far;
+}
+:push c166_short is op=0xec & c166_short { c166_push(c166_short); c166_move16(c166_short); c166_tick(); }
+:pop c166_short is op=0xfc & c166_short {
+    local data:2 = 0;
+    c166_pop(data);
+    c166_short = data;
+    c166_move16(data); c166_tick();
+}
+:ret is word=0x00cb { c166_tick(); c166_pop(ip); return [ip]; }
+:rets is word=0x00db {
+    c166_tick();
+    c166_pop(ip);
+    c166_pop(csp);
+    return [ip];
+}
+:reti is word=0x88fb {
+    c166_tick();
+    c166_pop(ip);
+    if ((syscon & 0x800) != 0) goto <psw>;
+    c166_pop(csp);
+    <psw>
+    c166_pop(psw);
+    return [ip];
+}

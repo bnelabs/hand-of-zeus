@@ -1,0 +1,26 @@
+[plugin]
+name = "syscall-annotator"
+version = "1.0.0"
+kind = "ipc"
+entry = "plugin.py"
+role = "analyzer"
+capabilities = ["read_memory", "read_disasm", "write_annotations", "render_ui_panel"]
+description = "Resolves Linux x86_64/ARM64 and macOS syscalls from immediate register setups prior to syscall/svc"
+author = "Hand of Zeus"
+tags = ["syscall", "abi", "annotation"]
+
+[limits]
+max_fuel = 50000000
+max_memory_bytes = 8388608
+max_output_bytes = 1048576
+max_log_lines = 1024
+max_mutations = 4096
+timeout_ms = 5000
+max_ipc_requests = 512
+
+[signature]
+sha256 = "d359d88f1954cc955e572d9eae9d8f95d2d8b2e676c0b03ec99b7c6c1bf19d45"
+package_sha256 = "e205467ad726d609fcf7f0a1f215ef1d53130577aa4511c1d19b672fad4d3dcf"
+signer_id = "hoz-official-v1"
+pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
+signature_hex = "776924bfb750bbb2114c4db7a43f6f83b225ff37080cf6153245409bc4beedc39a4926f88f8a4bc74f4e4130904277ec99c6da140d196c253cd56e3d0ab9f758"

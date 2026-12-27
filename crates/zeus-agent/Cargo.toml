@@ -1,0 +1,35 @@
+[package]
+name = "zeus-agent"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Headless CLI and stdio MCP server for Hand of Zeus"
+
+[features]
+default = []
+yara = ["zeus-analysis/yara"]
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tempfile.workspace = true
+zeus-analysis.workspace = true
+zeus-android.workspace = true
+zeus-arch.workspace = true
+zeus-core.workspace = true
+zeus-decompiler.workspace = true
+zeus-dotnet.workspace = true
+zeus-dynamic.workspace = true
+zeus-firmware.workspace = true
+zeus-formats.workspace = true
+zeus-ir.workspace = true
+zeus-script.workspace = true
+zeus-sleigh.workspace = true
+zeus-types.workspace = true
+
+[dev-dependencies]
+lz4_flex.workspace = true
+
+[lints]
+workspace = true

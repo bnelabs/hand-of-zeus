@@ -1,0 +1,466 @@
+# Bosch GTM (Generic Timer Module) MCS (Multi-Channel Sequencer) v3.x / v4.x 32-bit LE RISC ISA.
+# Found in Infineon AURIX TC3xx/TC4xx EV inverter / motor-control / BMS safety microcontrollers.
+define endian=little;
+define alignment=4;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=4 [
+    r0 r1 r2 r3 r4 r5 r6 r7
+    acb sta strg ctr dtri tbu_ts0 tbu_ts1 mhb
+    tbu_ts2 sp lr pc
+];
+
+define bitrange
+    Z_f=sta[0,1]
+    C_f=sta[1,1]
+    N_f=sta[2,1]
+    V_f=sta[3,1]
+    CWA_f=sta[4,1]
+    IRQ_f=sta[5,1]
+;
+
+define token op32(32)
+    op4     = (28,31) hex
+    sub4    = (24,27) hex
+    reg24   = (24,27)
+    reg20   = (20,23)
+    reg16   = (16,19)
+    sub12   = (12,15) hex
+    sub20   = (20,23) hex
+    imm24   = (0,23) hex
+    imm16   = (0,15) hex
+    simm16  = (0,15) signed hex
+    bitpos5 = (15,19)
+    tgt15   = (0,14) hex
+    shamt5  = (0,4)
+    w32     = (0,31) hex
+;
+
+attach variables [ reg24 reg20 reg16 ] [
+    r0 r1 r2 r3 r4 r5 r6 r7
+    acb sta strg ctr dtri tbu_ts0 tbu_ts1 mhb
+];
+
+macro set_nz(val) {
+    Z_f = (val == 0);
+    N_f = (val s< 0);
+}
+
+macro set_add_flags(res, a, b) {
+    Z_f = (res == 0);
+    N_f = (res s< 0);
+    C_f = carry(a, b);
+    V_f = scarry(a, b);
+}
+
+macro set_sub_flags(res, a, b) {
+    Z_f = (res == 0);
+    N_f = (res s< 0);
+    C_f = (a < b);
+    V_f = sborrow(a, b);
+}
+
+# Branch / memory display targets
+c24_target: tgt is imm24 [ tgt = imm24; ] { export *[ram]:4 tgt; }
+t15_target: tgt is tgt15 [ tgt = tgt15; ] { export *[ram]:4 tgt; }
+m24_addr:   addr is imm24 [ addr = imm24; ] { export *:4 addr; }
+
+# --- 0x0: System, Unconditional Control Flow, Indirect Control Flow & ARU ---
+:NOP is op4=0x0 & sub4=0x0 {
+}
+
+:JMP c24_target is op4=0x0 & sub4=0x1 & c24_target {
+    goto c24_target;
+}
+
+:CALL c24_target is op4=0x0 & sub4=0x2 & c24_target {
+    lr = inst_next;
+    call c24_target;
+}
+
+:RET is op4=0x0 & sub4=0x3 {
+    return [lr];
+}
+
+:JMPI reg16 is op4=0x0 & sub4=0x4 & reg16 {
+    goto [reg16];
+}
+
+:CALLI reg16 is op4=0x0 & sub4=0x5 & reg16 {
+    lr = inst_next;
+    call [reg16];
+}
+
+:WURM reg20, imm16 is op4=0x0 & sub4=0x6 & reg20 & imm16 {
+    local mask:4 = zext(imm16:2);
+    local masked:4 = reg20 & mask;
+    CWA_f = (masked != mask);
+    Z_f = (masked == mask);
+}
+
+:WURMX reg20, reg16 is op4=0x0 & sub4=0x7 & reg20 & reg16 {
+    local masked:4 = reg20 & reg16;
+    CWA_f = (masked != reg16);
+    Z_f = (masked == reg16);
+}
+
+:ARD reg20, reg16 is op4=0x0 & sub4=0x8 & reg20 & reg16 {
+    acb = reg16;
+    reg20 = mhb;
+    set_nz(reg20);
+}
+
+:AWR reg20, reg16 is op4=0x0 & sub4=0x9 & reg20 & reg16 {
+    acb = reg16;
+    mhb = reg20;
+    Z_f = 0;
+}
+
+:NARD reg20, reg16 is op4=0x0 & sub4=0xA & reg20 & reg16 {
+    acb = reg16;
+    reg20 = mhb;
+    set_nz(reg20);
+}
+
+:PUSH reg16 is op4=0x0 & sub4=0xB & reg16 {
+    sp = sp - 4;
+    *:4 sp = reg16;
+}
+
+:POP reg20 is op4=0x0 & sub4=0xC & reg20 {
+    reg20 = *:4 sp;
+    sp = sp + 4;
+}
+
+# --- 0x1..0x7: 24-bit Literal ALU ---
+:MOVL reg24, imm24 is op4=0x1 & reg24 & imm24 {
+    reg24 = imm24:4;
+    set_nz(reg24);
+}
+
+:ADDL reg24, imm24 is op4=0x2 & reg24 & imm24 {
+    local lhs:4 = reg24;
+    local rhs:4 = imm24:4;
+    local res:4 = lhs + rhs;
+    reg24 = res;
+    set_add_flags(res, lhs, rhs);
+}
+
+:SUBL reg24, imm24 is op4=0x3 & reg24 & imm24 {
+    local lhs:4 = reg24;
+    local rhs:4 = imm24:4;
+    local res:4 = lhs - rhs;
+    reg24 = res;
+    set_sub_flags(res, lhs, rhs);
+}
+
+:ANDL reg24, imm24 is op4=0x4 & reg24 & imm24 {
+    reg24 = reg24 & imm24:4;
+    set_nz(reg24);
+}
+
+:ORL reg24, imm24 is op4=0x5 & reg24 & imm24 {
+    reg24 = reg24 | imm24:4;
+    set_nz(reg24);
+}
+
+:XORL reg24, imm24 is op4=0x6 & reg24 & imm24 {
+    reg24 = reg24 ^ imm24:4;
+    set_nz(reg24);
+}
+
+:CMPL reg24, imm24 is op4=0x7 & reg24 & imm24 {
+    local lhs:4 = reg24;
+    local rhs:4 = imm24:4;
+    local res:4 = lhs - rhs;
+    set_sub_flags(res, lhs, rhs);
+}
+
+# --- 0x8..0xB: Direct MCS RAM (MRD/MWR) and AEI Bus/Shared RAM (BRD/BWR) ---
+:MRD reg24, imm24 is op4=0x8 & reg24 & imm24 {
+    local ea:4 = imm24:4;
+    reg24 = *:4 ea;
+    set_nz(reg24);
+}
+
+:MWR reg24, imm24 is op4=0x9 & reg24 & imm24 {
+    local ea:4 = imm24:4;
+    *:4 ea = reg24;
+}
+
+:BRD reg24, imm24 is op4=0xA & reg24 & imm24 {
+    local ea:4 = imm24:4;
+    reg24 = *:4 ea;
+    set_nz(reg24);
+}
+
+:BWR reg24, imm24 is op4=0xB & reg24 & imm24 {
+    local ea:4 = imm24:4;
+    *:4 ea = reg24;
+}
+
+# --- 0xC: Conditional Jumps (24-bit Target) ---
+:JZ c24_target is op4=0xC & sub4=0x0 & c24_target {
+    if (Z_f) goto c24_target;
+}
+
+:JNZ c24_target is op4=0xC & sub4=0x1 & c24_target {
+    if (Z_f == 0) goto c24_target;
+}
+
+:JC c24_target is op4=0xC & sub4=0x2 & c24_target {
+    if (C_f) goto c24_target;
+}
+
+:JNC c24_target is op4=0xC & sub4=0x3 & c24_target {
+    if (C_f == 0) goto c24_target;
+}
+
+:JLT c24_target is op4=0xC & sub4=0x4 & c24_target {
+    if (N_f != V_f) goto c24_target;
+}
+
+:JGE c24_target is op4=0xC & sub4=0x5 & c24_target {
+    if (N_f == V_f) goto c24_target;
+}
+
+:JGT c24_target is op4=0xC & sub4=0x6 & c24_target {
+    if ((Z_f == 0) & (N_f == V_f)) goto c24_target;
+}
+
+:JLE c24_target is op4=0xC & sub4=0x7 & c24_target {
+    if ((Z_f != 0) | (N_f != V_f)) goto c24_target;
+}
+
+# --- 0xD: Bit-Test Jumps, Indirect/Indexed Memory & Bit Operations ---
+:JBC reg20, bitpos5, t15_target is op4=0xD & sub4=0x0 & reg20 & bitpos5 & t15_target {
+    local bit:4 = (reg20 >> bitpos5) & 1;
+    if (bit == 0) goto t15_target;
+}
+
+:JBS reg20, bitpos5, t15_target is op4=0xD & sub4=0x1 & reg20 & bitpos5 & t15_target {
+    local bit:4 = (reg20 >> bitpos5) & 1;
+    if (bit != 0) goto t15_target;
+}
+
+:MRDI reg20, [reg16 + simm16] is op4=0xD & sub4=0x2 & reg20 & reg16 & simm16 {
+    local addr:4 = reg16 + sext(simm16:2);
+    reg20 = *:4 addr;
+    set_nz(reg20);
+}
+
+:MWRI reg20, [reg16 + simm16] is op4=0xD & sub4=0x3 & reg20 & reg16 & simm16 {
+    local addr:4 = reg16 + sext(simm16:2);
+    *:4 addr = reg20;
+}
+
+:BRDI reg20, [reg16 + simm16] is op4=0xD & sub4=0x4 & reg20 & reg16 & simm16 {
+    local addr:4 = reg16 + sext(simm16:2);
+    reg20 = *:4 addr;
+    set_nz(reg20);
+}
+
+:BWRI reg20, [reg16 + simm16] is op4=0xD & sub4=0x5 & reg20 & reg16 & simm16 {
+    local addr:4 = reg16 + sext(simm16:2);
+    *:4 addr = reg20;
+}
+
+:BTS reg20, bitpos5 is op4=0xD & sub4=0x6 & reg20 & bitpos5 {
+    local mask:4 = 1 << bitpos5;
+    reg20 = reg20 | mask;
+}
+
+:BTC reg20, bitpos5 is op4=0xD & sub4=0x7 & reg20 & bitpos5 {
+    local mask:4 = ~(1 << bitpos5);
+    reg20 = reg20 & mask;
+}
+
+:BTT reg20, bitpos5 is op4=0xD & sub4=0x8 & reg20 & bitpos5 {
+    local bit:4 = (reg20 >> bitpos5) & 1;
+    Z_f = (bit == 0);
+}
+
+# --- 0xE: 16-bit Signed Immediate ALU ---
+:MOVSI reg20, simm16 is op4=0xE & sub4=0x0 & reg20 & simm16 {
+    reg20 = sext(simm16:2);
+    set_nz(reg20);
+}
+
+:ADDI reg20, simm16 is op4=0xE & sub4=0x1 & reg20 & simm16 {
+    local lhs:4 = reg20;
+    local rhs:4 = sext(simm16:2);
+    local res:4 = lhs + rhs;
+    reg20 = res;
+    set_add_flags(res, lhs, rhs);
+}
+
+:SUBI reg20, simm16 is op4=0xE & sub4=0x2 & reg20 & simm16 {
+    local lhs:4 = reg20;
+    local rhs:4 = sext(simm16:2);
+    local res:4 = lhs - rhs;
+    reg20 = res;
+    set_sub_flags(res, lhs, rhs);
+}
+
+# --- 0xF: Register-Register ALU & Shifts ---
+:MOV reg20, reg16 is op4=0xF & sub4=0x0 & reg20 & reg16 {
+    reg20 = reg16;
+    set_nz(reg20);
+}
+
+:ADD reg20, reg16 is op4=0xF & sub4=0x1 & reg20 & reg16 {
+    local lhs:4 = reg20;
+    local rhs:4 = reg16;
+    local res:4 = lhs + rhs;
+    reg20 = res;
+    set_add_flags(res, lhs, rhs);
+}
+
+:ADDC reg20, reg16 is op4=0xF & sub4=0x2 & reg20 & reg16 {
+    local lhs:4 = reg20;
+    local rhs:4 = reg16;
+    local cin:4 = zext(C_f);
+    local sum1:4 = lhs + rhs;
+    local res:4 = sum1 + cin;
+    C_f = carry(lhs, rhs) || carry(sum1, cin);
+    Z_f = (res == 0);
+    N_f = (res s< 0);
+    V_f = scarry(lhs, rhs);
+    reg20 = res;
+}
+
+:SUB reg20, reg16 is op4=0xF & sub4=0x3 & reg20 & reg16 {
+    local lhs:4 = reg20;
+    local rhs:4 = reg16;
+    local res:4 = lhs - rhs;
+    reg20 = res;
+    set_sub_flags(res, lhs, rhs);
+}
+
+:SUBC reg20, reg16 is op4=0xF & sub4=0x4 & reg20 & reg16 {
+    local lhs:4 = reg20;
+    local rhs:4 = reg16;
+    local cin:4 = zext(C_f);
+    local diff1:4 = lhs - rhs;
+    local res:4 = diff1 - cin;
+    C_f = (lhs < rhs) || (diff1 < cin);
+    Z_f = (res == 0);
+    N_f = (res s< 0);
+    V_f = sborrow(lhs, rhs);
+    reg20 = res;
+}
+
+:NEG reg20, reg16 is op4=0xF & sub4=0x5 & reg20 & reg16 {
+    local rhs:4 = reg16;
+    local res:4 = 0 - rhs;
+    reg20 = res;
+    set_sub_flags(res, 0:4, rhs);
+}
+
+:MULU reg20, reg16 is op4=0xF & sub4=0x6 & reg20 & reg16 {
+    reg20 = reg20 * reg16;
+    set_nz(reg20);
+}
+
+:MULS reg20, reg16 is op4=0xF & sub4=0x7 & reg20 & reg16 {
+    local sa:8 = sext(reg20);
+    local sb:8 = sext(reg16);
+    local p:8 = sa * sb;
+    reg20 = p:4;
+    set_nz(reg20);
+}
+
+:DIVU reg20, reg16 is op4=0xF & sub4=0x8 & reg20 & reg16 {
+    if (reg16 != 0) goto <divu_ok>;
+    reg20 = 0;
+    set_nz(reg20);
+    goto inst_next;
+<divu_ok>
+    reg20 = reg20 / reg16;
+    set_nz(reg20);
+}
+
+:DIVS reg20, reg16 is op4=0xF & sub4=0x9 & reg20 & reg16 {
+    if (reg16 != 0) goto <divs_ok>;
+    reg20 = 0;
+    set_nz(reg20);
+    goto inst_next;
+<divs_ok>
+    reg20 = reg20 s/ reg16;
+    set_nz(reg20);
+}
+
+:AND reg20, reg16 is op4=0xF & sub4=0xA & reg20 & reg16 {
+    reg20 = reg20 & reg16;
+    set_nz(reg20);
+}
+
+:OR reg20, reg16 is op4=0xF & sub4=0xB & reg20 & reg16 {
+    reg20 = reg20 | reg16;
+    set_nz(reg20);
+}
+
+:XOR reg20, reg16 is op4=0xF & sub4=0xC & reg20 & reg16 {
+    reg20 = reg20 ^ reg16;
+    set_nz(reg20);
+}
+
+:XNOR reg20, reg16 is op4=0xF & sub4=0xD & reg20 & reg16 {
+    reg20 = ~(reg20 ^ reg16);
+    set_nz(reg20);
+}
+
+:CMP reg20, reg16 is op4=0xF & sub4=0xE & reg20 & reg16 {
+    local lhs:4 = reg20;
+    local rhs:4 = reg16;
+    local res:4 = lhs - rhs;
+    set_sub_flags(res, lhs, rhs);
+}
+
+:SHL reg20, reg16 is op4=0xF & sub4=0xF & sub12=0x0 & reg20 & reg16 {
+    local sh:4 = reg16 & 0x1F;
+    reg20 = reg20 << sh;
+    set_nz(reg20);
+}
+
+:SHR reg20, reg16 is op4=0xF & sub4=0xF & sub12=0x1 & reg20 & reg16 {
+    local sh:4 = reg16 & 0x1F;
+    reg20 = reg20 >> sh;
+    set_nz(reg20);
+}
+
+:ASR reg20, reg16 is op4=0xF & sub4=0xF & sub12=0x2 & reg20 & reg16 {
+    local sh:4 = reg16 & 0x1F;
+    reg20 = reg20 s>> sh;
+    set_nz(reg20);
+}
+
+:SHL reg20, shamt5 is op4=0xF & sub4=0xF & sub12=0x3 & reg20 & shamt5 {
+    reg20 = reg20 << shamt5;
+    set_nz(reg20);
+}
+
+:SHR reg20, shamt5 is op4=0xF & sub4=0xF & sub12=0x4 & reg20 & shamt5 {
+    reg20 = reg20 >> shamt5;
+    set_nz(reg20);
+}
+
+:ASR reg20, shamt5 is op4=0xF & sub4=0xF & sub12=0x5 & reg20 & shamt5 {
+    reg20 = reg20 s>> shamt5;
+    set_nz(reg20);
+}
+
+:MINU reg20, reg16 is op4=0xF & sub4=0xF & sub12=0x6 & reg20 & reg16 {
+    if (reg20 <= reg16) goto <min_done>;
+    reg20 = reg16;
+<min_done>
+    set_nz(reg20);
+}
+
+:MAXU reg20, reg16 is op4=0xF & sub4=0xF & sub12=0x7 & reg20 & reg16 {
+    if (reg20 >= reg16) goto <max_done>;
+    reg20 = reg16;
+<max_done>
+    set_nz(reg20);
+}

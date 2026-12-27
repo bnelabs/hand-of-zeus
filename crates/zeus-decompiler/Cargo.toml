@@ -1,0 +1,21 @@
+[package]
+name = "zeus-decompiler"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Pure-Rust pseudocode lifter and multi-stage SSA decompiler for Hand of Zeus"
+
+[dependencies]
+serde.workspace = true
+zeus-analysis.workspace = true
+zeus-arch.workspace = true
+zeus-core.workspace = true
+zeus-formats.workspace = true
+zeus-ir.workspace = true
+zeus-types.workspace = true
+
+[dev-dependencies]
+wasmi.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "zeus-android"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Pure-Rust Android AXML, resources.arsc, DEX/ODEX/VDEX/OAT, Dalvik SSA decompiler, Kotlin metadata, and JNI linker"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zeus-core.workspace = true
+zeus-formats.workspace = true
+zeus-ir.workspace = true
+zeus-types.workspace = true
+
+[lints]
+workspace = true

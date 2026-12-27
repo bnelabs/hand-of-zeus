@@ -1,0 +1,121 @@
+define endian=big;
+define alignment=4;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x0000 size=4 [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+    r32 r33 r34 r35 r36 r37 r38 r39 r40 r41 r42 r43 r44 r45 r46 r47
+    r48 r49 r50 r51 r52 r53 r54 r55 r56 r57 r58 r59 r60 r61 r62 r63
+    r64 r65 r66 r67 r68 r69 r70 r71 r72 r73 r74 r75 r76 r77 r78 r79
+    r80 r81 r82 r83 r84 r85 r86 r87 r88 r89 r90 r91 r92 r93 r94 r95
+    r96 r97 r98 r99 r100 r101 r102 r103 r104 r105 r106 r107 r108 r109 r110 r111
+    r112 r113 r114 r115 r116 r117 r118 r119 r120 r121 r122 r123 r124 r125 r126 r127
+];
+
+define pcodeop [ spu_rdch spu_wrch ];
+
+define token op32(32)
+    w32 = (0,31) hex
+    op11 = (21,31)
+    op9 = (23,31)
+    op8 = (24,31)
+    op7 = (25,31)
+    rb = (14,20)
+    ra = (7,13)
+    ca = (7,13)
+    rt = (0,6)
+    i7 = (14,20) signed hex
+    i7_u = (14,20) hex
+    i10 = (14,23) signed hex
+    i10_u = (14,23) hex
+    i16_s = (7,22) signed hex
+    i16_u = (7,22) hex
+    i18 = (7,24) hex
+;
+
+attach variables [ rt ra rb ] [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+    r32 r33 r34 r35 r36 r37 r38 r39 r40 r41 r42 r43 r44 r45 r46 r47
+    r48 r49 r50 r51 r52 r53 r54 r55 r56 r57 r58 r59 r60 r61 r62 r63
+    r64 r65 r66 r67 r68 r69 r70 r71 r72 r73 r74 r75 r76 r77 r78 r79
+    r80 r81 r82 r83 r84 r85 r86 r87 r88 r89 r90 r91 r92 r93 r94 r95
+    r96 r97 r98 r99 r100 r101 r102 r103 r104 r105 r106 r107 r108 r109 r110 r111
+    r112 r113 r114 r115 r116 r117 r118 r119 r120 r121 r122 r123 r124 r125 r126 r127
+];
+
+# Control / No-ops / Return
+:stop is op11=0x000 { return [r3]; }
+:lnop is op11=0x001 { }
+:nop  is op11=0x201 { }
+:bi ra is op11=0x1A8 & ra=0 { return [r3]; }
+:bi ra is op11=0x1A8 & ra!=0 & ra { local ea:4 = ra & 0xFFFFFFFC; goto [ea]; }
+:bisl rt, ra is op11=0x1A9 & ra & rt { rt = inst_next; local ea:4 = ra & 0xFFFFFFFC; call [ea]; }
+
+spu_rel16: tgt is i16_s [ tgt = inst_start + (i16_s * 4); ] { export tgt; }
+spu_abs16: tgt is i16_u [ tgt = i16_u * 4; ] { export tgt; }
+
+:br   spu_rel16     is op9=0x64 & spu_rel16 { goto spu_rel16; }
+:bra  spu_abs16     is op9=0x60 & spu_abs16 { goto spu_abs16; }
+:brsl rt, spu_rel16 is op9=0x66 & spu_rel16 & rt { rt = inst_next; call spu_rel16; }
+:brasl rt, spu_abs16 is op9=0x62 & spu_abs16 & rt { rt = inst_next; call spu_abs16; }
+:brz  rt, spu_rel16 is op9=0x40 & spu_rel16 & rt { if (rt == 0) goto spu_rel16; }
+:brnz rt, spu_rel16 is op9=0x42 & spu_rel16 & rt { if (rt != 0) goto spu_rel16; }
+:brhz rt, spu_rel16 is op9=0x44 & spu_rel16 & rt { local h:2 = (rt >> 16):2; if (h == 0) goto spu_rel16; }
+:brhnz rt, spu_rel16 is op9=0x46 & spu_rel16 & rt { local h:2 = (rt >> 16):2; if (h != 0) goto spu_rel16; }
+
+# Immediate loads
+:il   rt, i16_s is op9=0x081 & i16_s & rt { rt = i16_s; }
+:ilhu rt, i16_u is op9=0x082 & i16_u & rt { rt = i16_u << 16; }
+:ilh  rt, i16_u is op9=0x083 & i16_u & rt { rt = (i16_u << 16) | i16_u; }
+:iohl rt, i16_u is op9=0x0C1 & i16_u & rt { rt = rt | i16_u; }
+:ila  rt, i18   is op7=0x21  & i18   & rt { rt = i18; }
+
+# Register-register arithmetic, logic, shift, compare
+:a    rt, ra, rb is op11=0x0C0 & rb & ra & rt { rt = ra + rb; }
+:sf   rt, ra, rb is op11=0x040 & rb & ra & rt { rt = rb - ra; }
+:mpy  rt, ra, rb is op11=0x3C4 & rb & ra & rt { rt = sext(ra:2) * sext(rb:2); }
+:mpyu rt, ra, rb is op11=0x3CC & rb & ra & rt { rt = zext(ra:2) * zext(rb:2); }
+:and  rt, ra, rb is op11=0x0C1 & rb & ra & rt { rt = ra & rb; }
+:andc rt, ra, rb is op11=0x2C1 & rb & ra & rt { rt = ra & (~rb); }
+:or   rt, ra, rb is op11=0x041 & rb & ra & rt { rt = ra | rb; }
+:orc  rt, ra, rb is op11=0x2C9 & rb & ra & rt { rt = ra | (~rb); }
+:xor  rt, ra, rb is op11=0x241 & rb & ra & rt { rt = ra ^ rb; }
+:shl  rt, ra, rb is op11=0x05B & rb & ra & rt { rt = ra << (rb & 63); }
+:rotm rt, ra, rb is op11=0x059 & rb & ra & rt { rt = ra >> ((0 - rb) & 63); }
+:shli rt, ra, i7_u is op11=0x07B & i7_u & ra & rt { rt = ra << (i7_u & 63); }
+:rotmi rt, ra, i7  is op11=0x079 & i7   & ra & rt {
+    local sh:4 = (0 - i7) & 63;
+    rt = ra >> sh;
+}
+:ceq  rt, ra, rb is op11=0x3C0 & rb & ra & rt { local c:4 = zext(ra == rb); rt = 0 - c; }
+:cgt  rt, ra, rb is op11=0x240 & rb & ra & rt { local c:4 = zext(ra s> rb); rt = 0 - c; }
+
+# RI10 immediate arithmetic & compare
+:ai   rt, ra, i10 is op8=0x1C & i10 & ra & rt { rt = ra + i10; }
+:sfi  rt, ra, i10 is op8=0x0C & i10 & ra & rt { rt = i10 - ra; }
+:mpyi rt, ra, i10 is op8=0x74 & i10 & ra & rt { rt = sext(ra:2) * sext(i10:2); }
+:andi rt, ra, i10 is op8=0x14 & i10 & ra & rt { rt = ra & i10; }
+:ori  rt, ra, i10 is op8=0x04 & i10 & ra & rt { rt = ra | i10; }
+:xori rt, ra, i10 is op8=0x44 & i10 & ra & rt { rt = ra ^ i10; }
+:ceqi rt, ra, i10 is op8=0x7C & i10 & ra & rt { local c:4 = zext(ra == i10); rt = 0 - c; }
+:cgti rt, ra, i10 is op8=0x4C & i10 & ra & rt { local c:4 = zext(ra s> i10); rt = 0 - c; }
+
+# Local Store loads / stores (preferred slot word at 16-byte aligned EA)
+:lqd  rt, i10"("ra")" is op8=0x34 & i10 & ra & rt { local ea:4 = (ra + (i10 << 4)) & 0xFFFFFFF0; rt = *:4 ea; }
+:stqd rt, i10"("ra")" is op8=0x24 & i10 & ra & rt { local ea:4 = (ra + (i10 << 4)) & 0xFFFFFFF0; *:4 ea = rt; }
+:lqa  rt, spu_abs16   is op9=0x61 & spu_abs16 & rt { rt = *:4 (spu_abs16 & 0xFFFFFFF0); }
+:stqa rt, spu_abs16   is op9=0x41 & spu_abs16 & rt { *:4 (spu_abs16 & 0xFFFFFFF0) = rt; }
+:lqx  rt, ra, rb      is op11=0x1C4 & rb & ra & rt { local ea:4 = (ra + rb) & 0xFFFFFFF0; rt = *:4 ea; }
+:stqx rt, ra, rb      is op11=0x144 & rb & ra & rt { local ea:4 = (ra + rb) & 0xFFFFFFF0; *:4 ea = rt; }
+
+# Rotate left word, floating-point scalar/preferred slot, channels
+:rot  rt, ra, rb   is op11=0x058 & rb & ra & rt { local s:4 = rb & 31; rt = (ra << s) | (ra >> ((32 - s) & 31)); }
+:roti rt, ra, i7_u is op11=0x078 & i7_u & ra & rt { local s:4 = i7_u & 31; rt = (ra << s) | (ra >> ((32 - s) & 31)); }
+:fa   rt, ra, rb   is op11=0x2C4 & rb & ra & rt { rt = ra f+ rb; }
+:fs   rt, ra, rb   is op11=0x2C5 & rb & ra & rt { rt = ra f- rb; }
+:fm   rt, ra, rb   is op11=0x2C6 & rb & ra & rt { rt = ra f* rb; }
+:rdch rt, ca       is op11=0x00D & ca & rt { rt = spu_rdch(ca); }
+:wrch ca, rt       is op11=0x10D & ca & rt { spu_wrch(ca, rt); }

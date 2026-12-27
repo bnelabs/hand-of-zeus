@@ -1,0 +1,148 @@
+define endian=little;
+define alignment=4;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=4 [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+    sa0 lc0
+];
+define register offset=0x90 size=1 [ p0 p1 p2 p3 ];
+
+define token op32(32)
+    w32 = (0,31) hex
+    top8 = (24,31)
+    top9 = (23,31)
+    top11 = (21,31)
+    top16 = (16,31)
+    iclass = (28,31)
+    op24_27 = (24,27)
+    op21_27 = (21,27)
+    op21_23 = (21,23)
+    op13 = (13,13)
+    op5_7 = (5,7)
+    rs = (16,20)
+    rt = (8,12)
+    rd = (0,4)
+    rd5_hi = (5,7)
+    imm_top7 = (16,22)
+    imm_bot9 = (5,13) signed
+    imm_bot9_u = (5,13) hex
+    s10_hi = (13,13)
+    s10_lo = (5,13)
+    u5 = (8,12)
+    u11 = (0,10) hex
+    pu = (8,9)
+    pd = (0,1)
+    pd_cmp = (0,1)
+    rs_hi = (21,27)
+    j22_hi = (16,27) signed
+    j22_mid = (13,13)
+    j22_lo = (1,12)
+    br_sense = (21,21)
+    j15_hi = (22,23) signed
+    j15_mid = (16,20)
+    j15_b7 = (13,13)
+    j15_lo = (1,7)
+    p_br = (8,9)
+    off9_hi = (16,20)
+    off9_lo = (5,10) hex
+    off6_st = (0,5) hex
+    rt_store = (8,12)
+;
+
+attach variables [ rs rt rd rt_store ] [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+];
+attach variables [ pu pd pd_cmp p_br ] [ p0 p1 p2 p3 ];
+
+:nop is top8=0x7F & rs=0 & rt=0 & rd=0 { }
+
+# Returns / Jumps
+:jumpr rs is top11=0x294 & rs & rd=0 & rt=0 {
+    if (rs == r31) goto <ret_lr>;
+    goto [rs];
+    <ret_lr>
+    return [r0];
+}
+:dealloc_return is top16=0x961E & rd=30 & u5=0 {
+    r29 = r30 + 8;
+    r31 = *:4 (r30 + 4);
+    r30 = *:4 r30;
+    return [r0];
+}
+:allocframe "#"u11 is top16=0xA09D & u11 {
+    *:4 (r29 - 8) = r30;
+    *:4 (r29 - 4) = r31;
+    r30 = r29 - 8;
+    r29 = r29 - 8 - (u11 * 8);
+}
+
+# Rd = #s16 (A2_tfrsi: top9=0xF0, s16 = (imm_top7 << 9) | zext(imm_bot9_u))
+:imm_mov rd, imm_top7 is top9=0xF0 & imm_top7 & imm_bot9_u & rd {
+    local v:4 = (imm_top7 << 9) | zext(imm_bot9_u:2);
+    if ((v & 0x8000) == 0) goto <pos>;
+    v = v | 0xFFFF0000;
+    <pos>
+    rd = v;
+}
+
+# Rd = add(Rs, #s16) (A2_addi: iclass=0xB, s16 = (rs_hi << 9) | imm_bot9_u)
+:add rd, rs, rs_hi is iclass=0xB & rs_hi & rs & imm_bot9_u & rd {
+    local v:4 = (rs_hi << 9) | zext(imm_bot9_u:2);
+    if ((v & 0x8000) == 0) goto <pos>;
+    v = v | 0xFFFF0000;
+    <pos>
+    rd = rs + v;
+}
+
+# ALU32 reg-reg (iclass=0xF)
+:add rd, rs, rt is top8=0xF3 & op21_23=0 & rs & rt & op5_7=0 & rd { rd = rs + rt; }
+:sub rd, rt, rs is top8=0xF3 & op21_23=1 & rs & rt & op5_7=0 & rd { rd = rt - rs; }
+:and rd, rs, rt is top8=0xF1 & op21_23=0 & rs & rt & op5_7=0 & rd { rd = rs & rt; }
+:or  rd, rs, rt is top8=0xF1 & op21_23=1 & rs & rt & op5_7=0 & rd { rd = rs | rt; }
+:xor rd, rs, rt is top8=0xF1 & op21_23=3 & rs & rt & op5_7=0 & rd { rd = rs ^ rt; }
+:mpyi rd, rs, rt is top8=0xED & op21_23=0 & rs & rt & op5_7=0 & rd { rd = rs * rt; }
+
+# Compare to predicate (Pd = cmp.eq / cmp.gt / cmp.gtu)
+:cmp.eq pd_cmp, rs, rt  is top8=0xF2 & op21_23=0 & rs & rt & op5_7=0 & pd_cmp { pd_cmp = zext(rs == rt); }
+:cmp.gt pd_cmp, rs, rt  is top8=0xF2 & op21_23=2 & rs & rt & op5_7=0 & pd_cmp { pd_cmp = zext(rs s> rt); }
+:cmp.gtu pd_cmp, rs, rt is top8=0xF2 & op21_23=3 & rs & rt & op5_7=0 & pd_cmp { pd_cmp = zext(rs > rt); }
+
+:cmp.eq pd_cmp, rs, imm_bot9_u is top8=0x75 & op21_23=0 & rs & imm_bot9_u & pd_cmp {
+    local v:4 = zext(imm_bot9_u:2);
+    if ((v & 0x100) == 0) goto <pos>;
+    v = v | 0xFFFFFE00;
+    <pos>
+    pd_cmp = zext(rs == v);
+}
+:cmp.gt pd_cmp, rs, imm_bot9_u is top8=0x75 & op21_23=2 & rs & imm_bot9_u & pd_cmp {
+    local v:4 = zext(imm_bot9_u:2);
+    if ((v & 0x100) == 0) goto <pos>;
+    v = v | 0xFFFFFE00;
+    <pos>
+    pd_cmp = zext(rs s> v);
+}
+
+# Memory Load/Store Word (memw(Rs + #u6_2))
+:memw_ld rd, rs, off9_lo is top8=0x91 & op21_23=4 & rs & off9_lo & rd {
+    rd = *:4 (rs + (off9_lo * 4));
+}
+:memw_st rs, off6_st, rt_store is top8=0xA1 & op21_23=4 & rs & off6_st & rt_store {
+    *:4 (rs + (off6_st * 4)) = rt_store;
+}
+
+# Jump / Call / Conditional Jump
+hx_j22: tgt  is j22_hi & j22_mid & j22_lo [ tgt = inst_start + ((((j22_hi * 8192) | (j22_mid * 4096) | j22_lo)) * 4); ] { export tgt; }
+hx_j15: tgt  is j15_hi & j15_mid & j15_b7 & j15_lo [ tgt = inst_start + (((j15_hi * 8192) | (j15_mid * 256) | (j15_b7 * 128) | j15_lo) * 4); ] { export tgt; }
+
+:jump hx_j22 is iclass=0x5 & op24_27=8 & hx_j22 { goto hx_j22; }
+:call hx_j22 is iclass=0x5 & op24_27=10 & hx_j22 { r31 = inst_next; call hx_j22; }
+:if_jump p_br, hx_j15 is iclass=0x5 & op24_27=12 & br_sense=0 & p_br & hx_j15 {
+    if (p_br != 0) goto hx_j15;
+}
+:if_not_jump p_br, hx_j15 is iclass=0x5 & op24_27=12 & br_sense=1 & p_br & hx_j15 {
+    if (p_br == 0) goto hx_j15;
+}

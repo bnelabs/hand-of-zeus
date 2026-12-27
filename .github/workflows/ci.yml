@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  YRX_REGENERATE_MODULES_RS: "false"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  check:
+    name: Build, Test & Dynamic Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Docs tool-count sync check
+        run: python3 scripts/check-doc-sync.py
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev clang
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -j 2 -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace -j 2
+
+      - name: Build release headless binaries
+        run: |
+          cargo build --release -p zeus --bin zeus-headless --bin zeus-sync --no-default-features -j 2
+          cargo build --release -p zeus-stub --bin zeus-stub -j 2
+
+      - name: Verify live probe, streaming TTD, and signed plugin registry smoke (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/verify_streaming_ttd.py target/release/zeus-headless --steps 200000
+          python3 -B scripts/ci/verify_cross_os_audit.py target/release/zeus-headless
+          for p in plugins/*; do
+            if [ -d "$p" ] && [ -f "$p/zeus-plugin.toml" ]; then
+              target/release/zeus-headless plugin verify "$p" --trusted-keys plugins/TRUSTED_KEYS.toml
+            fi
+          done
+          python3 -B scripts/ci/verify_registry_security.py target/release/zeus-headless
+
+      - name: Verify live zeus-stub, streaming TTD, and signed plugin registry smoke (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -B scripts/ci/verify_streaming_ttd.py target/release/zeus-headless.exe --steps 200000
+          python -B scripts/ci/verify_cross_os_audit.py target/release/zeus-headless.exe
+          Get-ChildItem -Directory plugins | ForEach-Object {
+            if (Test-Path (Join-Path $_.FullName "zeus-plugin.toml")) {
+              & target/release/zeus-headless.exe plugin verify $_.FullName --trusted-keys plugins/TRUSTED_KEYS.toml
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          python -B scripts/ci/verify_registry_security.py target/release/zeus-headless.exe

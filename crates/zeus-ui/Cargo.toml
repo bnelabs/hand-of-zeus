@@ -1,0 +1,39 @@
+[package]
+name = "zeus-ui"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Desktop reverse-engineering workstation UI for Hand of Zeus"
+
+[features]
+default = []
+yara = ["zeus-analysis/yara", "zeus-agent/yara"]
+
+[dependencies]
+eframe.workspace = true
+image.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeus-agent.workspace = true
+zeus-analysis.workspace = true
+zeus-arch.workspace = true
+zeus-core.workspace = true
+zeus-decompiler.workspace = true
+zeus-dynamic.workspace = true
+zeus-firmware.workspace = true
+zeus-formats.workspace = true
+zeus-script.workspace = true
+zeus-types.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+winit.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

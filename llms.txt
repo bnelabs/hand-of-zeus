@@ -1,0 +1,19 @@
+# Hand of Zeus (HoZ) — LLM & Agent Navigation Index
+
+> Source-available reverse-engineering workstation, SSA decompiler, firmware analyzer, dynamic VM/debugger, C11 exporter, and MCP stdio/HTTP server (`18` tools in default `--tools core` profile, `43` total).
+
+## Primary Entry Points
+- [README.md](README.md): Overview, status and limits, capabilities, CLI/MCP quickstart, and build instructions.
+- [AGENTS.md](AGENTS.md): Workspace map, Cargo build/verify rules (`YRX_REGENERATE_MODULES_RS=false`), and MCP contract.
+- [Cargo.toml](Cargo.toml): Workspace manifest (`17` crates).
+- [docs/LIMITS.md](docs/LIMITS.md): Architecture coverage tiers, decompiler/C11 limits, emulator/certify scope, optional `--features yara`, and binary footprint.
+
+## Wiki Documentation (`docs/wiki/`)
+- [docs/wiki/Home.md](docs/wiki/Home.md): Wiki landing page and audience index.
+- [docs/wiki/Architecture.md](docs/wiki/Architecture.md): Pipeline diagram, 17-crate overview, `.zeusdb` storage, and scaling design.
+- [docs/wiki/MCP-and-AI-Agents.md](docs/wiki/MCP-and-AI-Agents.md): Complete 43-tool reference (`44` with `--output-dir`, `--tools core|all` profiles), stdio/HTTP config, pagination, and agent playbooks.
+- [docs/wiki/Apple-Swift-ObjC-and-DSC.md](docs/wiki/Apple-Swift-ObjC-and-DSC.md): Swift 5/6 reflection & async recovery, ObjC ARC folding & block reconstruction, streaming DSC cross-image index.
+- [docs/wiki/Architectures-and-SLEIGH.md](docs/wiki/Architectures-and-SLEIGH.md): Tiered ISA coverage, vector support, ARM/Thumb interworking, Wasm 2.0, and SLEIGH compiler/cache.
+- [docs/wiki/Deobfuscation-Dynamic-and-Debugging.md](docs/wiki/Deobfuscation-Dynamic-and-Debugging.md): MBA/SMT (`smt.rs` + optional Z3), OLLVM, VM devirtualization, W^X unpacker, streaming TTD, `zeus-stub` GDB RSP, dumps, and hypervisor harness.
+- [docs/wiki/Managed-Mobile-and-Firmware.md](docs/wiki/Managed-Mobile-and-Firmware.md): Android multi-DEX/Kotlin/R8/JNI, .NET/NativeAOT/IL2CPP/R2R, firmware unpacking/carving, and IoT/ICS protocol dissectors.
+- [docs/wiki/Plugins-Collaboration-and-Verification.md](docs/wiki/Plugins-Collaboration-and-Verification.md): Rhai/Wasm/IPC plugins (`sdk/python/zeus_plugin_sdk.py`, `sdk/rust/zeus_wasm_sdk.rs`), P-256 signed plugin registry, CRDT `.zeuslog` & `zeus-sync`, `zeus_verify`, and `zeus certify`.

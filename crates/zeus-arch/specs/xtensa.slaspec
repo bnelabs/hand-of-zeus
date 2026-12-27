@@ -1,0 +1,161 @@
+define endian=little;
+define alignment=1;
+define space ram type=ram_space size=4 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=4 [
+    a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15
+    sar
+];
+define pcodeop [ xtensa_entry xtensa_call_win xtensa_retw ];
+
+# 16-bit Narrow instructions (op0 >= 8)
+define token op16(16)
+    n16 = (0,15) hex
+    n_op0 = (0,3)
+    n_t = (4,7)
+    n_s = (8,11)
+    n_r = (12,15)
+    n_imm4 = (4,7)
+    n_imm4hi = (12,15)
+    n_movi_immlo = (12,15)
+    n_movi_hi = (4,6)
+    n_movi_bit7 = (7,7)
+    n_br_m2 = (6,7)
+    n_br_hi = (4,5)
+;
+
+# 24-bit Standard instructions (op0 < 8)
+define token op24(24)
+    w24 = (0,23) hex
+    op0 = (0,3)
+    t = (4,7)
+    s = (8,11)
+    r = (12,15)
+    op1 = (16,19)
+    op2 = (20,23)
+    imm8 = (16,23) hex
+    imm8_s = (16,23) signed hex
+    imm4 = (12,15)
+    imm16 = (8,23) hex
+    off18 = (6,23) signed hex
+    b4 = (4,7)
+    m2 = (6,7)
+    n2 = (4,5)
+    sa_t = (4,7)
+    sa_s = (8,11)
+    imm12_s = (8,11)
+    imm8_lo = (16,23)
+    imm12_bri = (12,23) signed hex
+;
+
+attach variables [ n_t n_s n_r t s r ] [
+    a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15
+];
+
+# 16-bit Narrow (LX)
+:ret.n  is n16=0xF00D { return [a2]; }
+:retw.n is n16=0xF01D { xtensa_retw(); return [a2]; }
+:nop.n  is n16=0xF03D { }
+:mov.n  n_t, n_s is n_op0=0xD & n_r=0 & n_s & n_t { n_t = n_s; }
+:add.n  n_r, n_s, n_t is n_op0=0xA & n_r & n_s & n_t { n_r = n_s + n_t; }
+:addi.n n_r, n_s, n_imm4 is n_op0=0xB & n_r & n_s & n_imm4!=0 & n_imm4 {
+    n_r = n_s + n_imm4;
+}
+:addi.n n_r, n_s, "-1" is n_op0=0xB & n_r & n_s & n_imm4=0 {
+    n_r = n_s - 1;
+}
+:movi.n n_s, n_movi_immlo is n_op0=0xC & n_movi_bit7=0 & n_s & n_movi_hi & n_movi_immlo {
+    local v:4 = (n_movi_hi << 4) | n_movi_immlo;
+    local neg:4 = zext(v >= 96);
+    n_s = v - (neg << 7);
+}
+:l32i.n n_t, n_s, n_imm4hi is n_op0=0x8 & n_t & n_s & n_imm4hi {
+    n_t = *:4 (n_s + (n_imm4hi * 4));
+}
+:s32i.n n_t, n_s, n_imm4hi is n_op0=0x9 & n_t & n_s & n_imm4hi {
+    *:4 (n_s + (n_imm4hi * 4)) = n_t;
+}
+n_br_tgt: tgt is n_br_hi & n_movi_immlo [ tgt = inst_start + 4 + ((n_br_hi * 16) | n_movi_immlo); ] {
+    export tgt;
+}
+:beqz.n n_s, n_br_tgt is n_op0=0xC & n_br_m2=2 & n_s & n_br_tgt {
+    if (n_s == 0) goto n_br_tgt;
+}
+:bnez.n n_s, n_br_tgt is n_op0=0xC & n_br_m2=3 & n_s & n_br_tgt {
+    if (n_s != 0) goto n_br_tgt;
+}
+
+# 24-bit Standard
+:ret  is w24=0x000080 { return [a2]; }
+:retw is w24=0x000090 { xtensa_retw(); return [a2]; }
+:nop  is w24=0x0020F0 { }
+:entry s, imm8_lo is op0=6 & n2=3 & m2=0 & s & imm4 & imm8_lo {
+    local fs:4 = ((imm8_lo << 4) | imm4) * 8;
+    xtensa_entry(fs);
+}
+
+l32r_ea: ea is imm16 [ ea = ((inst_start + 3) & 0xFFFFFFFC) - ((0x10000 - imm16) * 4); ] {
+    export ea;
+}
+:l32r t, l32r_ea is op0=1 & t & l32r_ea { t = *:4 l32r_ea; }
+
+:movi t, imm8_lo is op0=2 & r=0xA & t & imm12_s & imm8_lo {
+    local raw:4 = (imm12_s << 8) | imm8_lo;
+    t = (raw << 20) s>> 20;
+}
+:addi t, s, imm8_s  is op0=2 & r=0xC & t & s & imm8_s { t = s + sext(imm8_s:1); }
+:addmi t, s, imm8_s is op0=2 & r=0xD & t & s & imm8_s { t = s + (sext(imm8_s:1) << 8); }
+
+:l8ui  t, s, imm8 is op0=2 & r=0 & t & s & imm8 { t = zext(*:1 (s + imm8)); }
+:l16ui t, s, imm8 is op0=2 & r=1 & t & s & imm8 { t = zext(*:2 (s + (imm8 * 2))); }
+:l32i  t, s, imm8 is op0=2 & r=2 & t & s & imm8 { t = *:4 (s + (imm8 * 4)); }
+:s8i   t, s, imm8 is op0=2 & r=4 & t & s & imm8 { *:1 (s + imm8) = t:1; }
+:s16i  t, s, imm8 is op0=2 & r=5 & t & s & imm8 { *:2 (s + (imm8 * 2)) = t:2; }
+:s32i  t, s, imm8 is op0=2 & r=6 & t & s & imm8 { *:4 (s + (imm8 * 4)) = t; }
+:l16si t, s, imm8 is op0=2 & r=9 & t & s & imm8 { t = sext(*:2 (s + (imm8 * 2))); }
+
+:and  r, s, t is op0=0 & op2=1 & op1=0 & r & s & t { r = s & t; }
+:or   r, s, t is op0=0 & op2=2 & op1=0 & r & s & t { r = s | t; }
+:xor  r, s, t is op0=0 & op2=3 & op1=0 & r & s & t { r = s ^ t; }
+:add  r, s, t is op0=0 & op2=8 & op1=0 & r & s & t { r = s + t; }
+:addx2 r, s, t is op0=0 & op2=9  & op1=0 & r & s & t { r = (s << 1) + t; }
+:addx4 r, s, t is op0=0 & op2=10 & op1=0 & r & s & t { r = (s << 2) + t; }
+:addx8 r, s, t is op0=0 & op2=11 & op1=0 & r & s & t { r = (s << 3) + t; }
+:sub  r, s, t is op0=0 & op2=12 & op1=0 & r & s & t { r = s - t; }
+:subx2 r, s, t is op0=0 & op2=13 & op1=0 & r & s & t { r = (s << 1) - t; }
+:subx4 r, s, t is op0=0 & op2=14 & op1=0 & r & s & t { r = (s << 2) - t; }
+:subx8 r, s, t is op0=0 & op2=15 & op1=0 & r & s & t { r = (s << 3) - t; }
+:neg  r, t    is op0=0 & op2=6 & op1=0 & r & s=0 & t { r = 0 - t; }
+:mull r, s, t is op0=0 & op2=8 & op1=2 & r & s & t { r = s * t; }
+:slli r, s, sa_t is op0=0 & op1=1 & op2=0 & r & s & sa_t { local sh:4 = 32 - sa_t; r = s << sh; }
+:slli r, s, sa_t is op0=0 & op1=1 & op2=1 & r & s & sa_t { local sh:4 = 16 - sa_t; r = s << sh; }
+:srli r, t, sa_s is op0=0 & op1=1 & op2=4 & r & t & sa_s { r = t >> sa_s; }
+:srai r, t, sa_s is op0=0 & op1=1 & op2=2 & r & t & sa_s { r = t s>> sa_s; }
+:srai r, t, sa_s is op0=0 & op1=1 & op2=3 & r & t & sa_s { local sh:4 = 16 | sa_s; r = t s>> sh; }
+:jx s is op0=0 & op2=0 & op1=0 & r=0 & t=0xA & s { goto [s]; }
+:callx0 s  is op0=0 & op2=0 & op1=0 & r=0 & t=0xC & s { a0 = inst_next; call [s]; }
+:callx4 s  is op0=0 & op2=0 & op1=0 & r=0 & t=0xD & s { local tgt:4 = s; a4 = inst_next; xtensa_call_win(4); call [tgt]; }
+:callx8 s  is op0=0 & op2=0 & op1=0 & r=0 & t=0xE & s { local tgt:4 = s; a8 = inst_next; xtensa_call_win(8); call [tgt]; }
+:callx12 s is op0=0 & op2=0 & op1=0 & r=0 & t=0xF & s { local tgt:4 = s; a12 = inst_next; xtensa_call_win(12); call [tgt]; }
+
+xt_j_tgt: tgt    is off18 [ tgt = inst_start + 4 + off18; ] { export tgt; }
+xt_call_tgt: tgt is off18 [ tgt = ((inst_start + 4) & 0xFFFFFFFC) + (off18 * 4); ] { export tgt; }
+xt_br_tgt: tgt   is imm8_s [ tgt = inst_start + 4 + imm8_s; ] { export tgt; }
+
+:j xt_j_tgt is op0=6 & n2=0 & xt_j_tgt { goto xt_j_tgt; }
+:call0 xt_call_tgt  is op0=5 & n2=0 & xt_call_tgt { a0 = inst_next; call xt_call_tgt; }
+:call4 xt_call_tgt  is op0=5 & n2=1 & xt_call_tgt { a4 = inst_next; xtensa_call_win(4); call xt_call_tgt; }
+:call8 xt_call_tgt  is op0=5 & n2=2 & xt_call_tgt { a8 = inst_next; xtensa_call_win(8); call xt_call_tgt; }
+:call12 xt_call_tgt is op0=5 & n2=3 & xt_call_tgt { a12 = inst_next; xtensa_call_win(12); call xt_call_tgt; }
+:beq  s, t, xt_br_tgt is op0=7 & r=1  & s & t & xt_br_tgt { if (s == t) goto xt_br_tgt; }
+:blt  s, t, xt_br_tgt is op0=7 & r=2  & s & t & xt_br_tgt { if (s s< t) goto xt_br_tgt; }
+:bltu s, t, xt_br_tgt is op0=7 & r=3  & s & t & xt_br_tgt { if (s < t) goto xt_br_tgt; }
+:bne  s, t, xt_br_tgt is op0=7 & r=9  & s & t & xt_br_tgt { if (s != t) goto xt_br_tgt; }
+:bge  s, t, xt_br_tgt is op0=7 & r=10 & s & t & xt_br_tgt { if (s s>= t) goto xt_br_tgt; }
+:bgeu s, t, xt_br_tgt is op0=7 & r=11 & s & t & xt_br_tgt { if (s >= t) goto xt_br_tgt; }
+xt_bri12_tgt: tgt is imm12_bri [ tgt = inst_start + 4 + imm12_bri; ] { export tgt; }
+:beqz s, xt_bri12_tgt is op0=6 & n2=1 & m2=0 & s & xt_bri12_tgt { if (s == 0) goto xt_bri12_tgt; }
+:bnez s, xt_bri12_tgt is op0=6 & n2=1 & m2=1 & s & xt_bri12_tgt { if (s != 0) goto xt_bri12_tgt; }
+:bltz s, xt_bri12_tgt is op0=6 & n2=1 & m2=2 & s & xt_bri12_tgt { if (s s< 0) goto xt_bri12_tgt; }
+:bgez s, xt_bri12_tgt is op0=6 & n2=1 & m2=3 & s & xt_bri12_tgt { if (s s>= 0) goto xt_bri12_tgt; }

@@ -1,0 +1,18 @@
+[package]
+name = "zeus-types"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Pure-Rust C/ABI type system, C header parser, struct/enum layout solver, and DWARF/PDB type importer"
+
+[dependencies]
+flate2.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+zeus-core.workspace = true
+zeus-formats.workspace = true
+
+[lints]
+workspace = true

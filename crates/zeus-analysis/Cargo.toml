@@ -1,0 +1,33 @@
+[package]
+name = "zeus-analysis"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Parallel static analysis, control-flow, cross-references, .zsig signatures, YARA-X, and document workspace"
+
+[features]
+default = []
+yara = ["dep:yara-x"]
+
+[dependencies]
+aho-corasick.workspace = true
+flate2.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+redb.workspace = true
+ruzstd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+yara-x = { workspace = true, optional = true }
+zeus-android.workspace = true
+zeus-arch.workspace = true
+zeus-core.workspace = true
+zeus-dotnet.workspace = true
+zeus-firmware.workspace = true
+zeus-formats.workspace = true
+zeus-ir.workspace = true
+zeus-types.workspace = true
+
+[lints]
+workspace = true

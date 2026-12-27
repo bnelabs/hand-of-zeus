@@ -1,0 +1,410 @@
+define endian=little;
+define alignment=1;
+define space ram type=ram_space size=2 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=1 [ a b c d e h l i r a_ b_ c_ d_ e_ h_ l_ sf zf hf pvf nf cf ];
+define register offset=0x20 size=2 [ sp ix iy ];
+
+define token op8(8)
+    opc = (0,7)
+    top2 = (6,7)
+    dst3 = (3,5)
+    src3 = (0,2)
+    sub3 = (0,2)
+    rst3 = (3,5)
+;
+
+define token data8(8)
+    imm8 = (0,7) hex
+    rel8 = (0,7) signed hex
+;
+
+define token disp_tok(8)
+    disp8 = (0,7) signed hex
+;
+
+define token cb_tok(8)
+    cb_opc = (0,7)
+    cb_top2 = (6,7)
+    cb_bit3 = (3,5)
+    cb_src3 = (0,2)
+;
+
+define token ed_tok(8)
+    ed_opc = (0,7)
+;
+
+define token ix_tok(8)
+    ix_opc = (0,7)
+    ix_top2 = (6,7)
+    ix_dst3 = (3,5)
+    ix_src3 = (0,2)
+;
+
+define token ddcb_tok(8)
+    ddcb_top2 = (6,7)
+    ddcb_bit3 = (3,5)
+    ddcb_src3 = (0,2)
+;
+
+define token op16(16)
+    imm16 = (0,15) hex
+;
+
+attach variables [ dst3 src3 cb_src3 ix_dst3 ix_src3 ] [ b c d e h l _ a ];
+
+macro set_sz(v) {
+    zf = (v == 0);
+    sf = (v s< 0);
+}
+macro get_hl(dst) { dst = (zext(h) << 8) | zext(l); }
+macro set_hl(v) { local val:2 = v; h = (val >> 8):1; l = val:1; }
+macro get_bc(dst) { dst = (zext(b) << 8) | zext(c); }
+macro set_bc(v) { local val:2 = v; b = (val >> 8):1; c = val:1; }
+macro get_de(dst) { dst = (zext(d) << 8) | zext(e); }
+macro set_de(v) { local val:2 = v; d = (val >> 8):1; e = val:1; }
+
+macro push2(hi, lo) {
+    sp = sp - 1; *:1 sp = hi;
+    sp = sp - 1; *:1 sp = lo;
+}
+macro pop2(lo, hi) {
+    lo = *:1 sp; sp = sp + 1;
+    hi = *:1 sp; sp = sp + 1;
+}
+
+macro do_add(v) {
+    local op:1 = v;
+    local sum:2 = zext(a) + zext(op);
+    local res:1 = sum:1;
+    cf = (sum > 0xFF);
+    pvf = (((~(a ^ op)) & (a ^ res)) >> 7) & 1;
+    a = res;
+    set_sz(a);
+    nf = 0;
+}
+macro do_adc(v) {
+    local op:1 = v;
+    local sum:2 = zext(a) + zext(op) + zext(cf);
+    local res:1 = sum:1;
+    cf = (sum > 0xFF);
+    pvf = (((~(a ^ op)) & (a ^ res)) >> 7) & 1;
+    a = res;
+    set_sz(a);
+    nf = 0;
+}
+macro do_sub(v) {
+    local op:1 = v;
+    local res:1 = a - op;
+    cf = (a < op);
+    pvf = (((a ^ op) & (a ^ res)) >> 7) & 1;
+    a = res;
+    set_sz(a);
+    nf = 1;
+}
+macro do_sbc(v) {
+    local op:1 = v;
+    local diff:2 = zext(a) - zext(op) - zext(cf);
+    local res:1 = diff:1;
+    cf = (diff > 0xFF);
+    pvf = (((a ^ op) & (a ^ res)) >> 7) & 1;
+    a = res;
+    set_sz(a);
+    nf = 1;
+}
+macro do_cp(v) {
+    local op:1 = v;
+    local res:1 = a - op;
+    cf = (a < op);
+    pvf = (((a ^ op) & (a ^ res)) >> 7) & 1;
+    set_sz(res);
+    nf = 1;
+}
+
+rel_tgt: target is rel8 [ target = (inst_next + rel8) & 0xFFFF; ] { export target; }
+
+:nop is opc=0x00 { }
+:halt is opc=0x76 { }
+:di is opc=0xF3 { }
+:ei is opc=0xFB { }
+
+# Exchange
+:ex "af,af'" is opc=0x08 { local t:1 = a; a = a_; a_ = t; }
+:ex "de,hl" is opc=0xEB { local th:1 = d; local tl:1 = e; d = h; e = l; h = th; l = tl; }
+:ex "(sp),hl" is opc=0xE3 {
+    local ml:1 = *:1 sp; local mh:1 = *:1 (sp + 1);
+    *:1 sp = l; *:1 (sp + 1) = h;
+    l = ml; h = mh;
+}
+:exx is opc=0xD9 {
+    local t:1 = b; b = b_; b_ = t;
+    t = c; c = c_; c_ = t;
+    t = d; d = d_; d_ = t;
+    t = e; e = e_; e_ = t;
+    t = h; h = h_; h_ = t;
+    t = l; l = l_; l_ = t;
+}
+
+# 16-bit loads & ops
+:ld "bc,"imm16 is opc=0x01 ; imm16 { set_bc(imm16:2); }
+:ld "de,"imm16 is opc=0x11 ; imm16 { set_de(imm16:2); }
+:ld "hl,"imm16 is opc=0x21 ; imm16 { set_hl(imm16:2); }
+:ld "sp,"imm16 is opc=0x31 ; imm16 { sp = imm16:2; }
+:ld "("imm16"),hl" is opc=0x22 ; imm16 { local v:2 = 0; get_hl(v); *:2 imm16:2 = v; }
+:ld "hl,("imm16")" is opc=0x2A ; imm16 { set_hl(*:2 imm16:2); }
+:ld "("imm16"),a" is opc=0x32 ; imm16 { *:1 imm16:2 = a; }
+:ld "a,("imm16")" is opc=0x3A ; imm16 { a = *:1 imm16:2; }
+:ld "(bc),a" is opc=0x02 { local p:2 = 0; get_bc(p); *:1 p = a; }
+:ld "(de),a" is opc=0x12 { local p:2 = 0; get_de(p); *:1 p = a; }
+:ld "a,(bc)" is opc=0x0A { local p:2 = 0; get_bc(p); a = *:1 p; }
+:ld "a,(de)" is opc=0x1A { local p:2 = 0; get_de(p); a = *:1 p; }
+:ld "sp,hl" is opc=0xF9 { get_hl(sp); }
+
+:inc "bc" is opc=0x03 { local v:2 = 0; get_bc(v); set_bc(v + 1); }
+:inc "de" is opc=0x13 { local v:2 = 0; get_de(v); set_de(v + 1); }
+:inc "hl" is opc=0x23 { local v:2 = 0; get_hl(v); set_hl(v + 1); }
+:inc "sp" is opc=0x33 { sp = sp + 1; }
+:dec "bc" is opc=0x0B { local v:2 = 0; get_bc(v); set_bc(v - 1); }
+:dec "de" is opc=0x1B { local v:2 = 0; get_de(v); set_de(v - 1); }
+:dec "hl" is opc=0x2B { local v:2 = 0; get_hl(v); set_hl(v - 1); }
+:dec "sp" is opc=0x3B { sp = sp - 1; }
+
+:add "hl,bc" is opc=0x09 { local x:2=0; local y:2=0; get_hl(x); get_bc(y); local s:4=zext(x)+zext(y); cf=(s > 0xFFFF); set_hl(s:2); nf=0; }
+:add "hl,de" is opc=0x19 { local x:2=0; local y:2=0; get_hl(x); get_de(y); local s:4=zext(x)+zext(y); cf=(s > 0xFFFF); set_hl(s:2); nf=0; }
+:add "hl,hl" is opc=0x29 { local x:2=0; get_hl(x); local s:4=zext(x)+zext(x); cf=(s > 0xFFFF); set_hl(s:2); nf=0; }
+:add "hl,sp" is opc=0x39 { local x:2=0; get_hl(x); local s:4=zext(x)+zext(sp); cf=(s > 0xFFFF); set_hl(s:2); nf=0; }
+
+# 8-bit loads & inc/dec & rotates
+:ld dst3, imm8 is top2=0 & dst3 & src3=6 & dst3!=6 ; imm8 { dst3 = imm8:1; }
+:ld "(hl),"imm8 is opc=0x36 ; imm8 { local p:2 = 0; get_hl(p); *:1 p = imm8:1; }
+:inc dst3 is top2=0 & dst3 & src3=4 & dst3!=6 { dst3 = dst3 + 1; set_sz(dst3); nf = 0; }
+:inc "(hl)" is opc=0x34 { local p:2 = 0; get_hl(p); local v:1 = *:1 p + 1; *:1 p = v; set_sz(v); nf = 0; }
+:dec dst3 is top2=0 & dst3 & src3=5 & dst3!=6 { dst3 = dst3 - 1; set_sz(dst3); nf = 1; }
+:dec "(hl)" is opc=0x35 { local p:2 = 0; get_hl(p); local v:1 = *:1 p - 1; *:1 p = v; set_sz(v); nf = 1; }
+
+:rlca is opc=0x07 { cf = (a >> 7) & 1; a = (a << 1) | cf; nf = 0; hf = 0; }
+:rrca is opc=0x0F { cf = a & 1; a = (a >> 1) | (cf << 7); nf = 0; hf = 0; }
+:rla is opc=0x17 { local nc:1 = (a >> 7) & 1; a = (a << 1) | cf; cf = nc; nf = 0; hf = 0; }
+:rra is opc=0x1F { local nc:1 = a & 1; a = (a >> 1) | (cf << 7); cf = nc; nf = 0; hf = 0; }
+:cpl is opc=0x2F { a = ~a; nf = 1; hf = 1; }
+:scf is opc=0x37 { cf = 1; nf = 0; hf = 0; }
+:ccf is opc=0x3F { cf = cf ^ 1; nf = 0; }
+
+:ld dst3, src3 is top2=1 & dst3!=6 & src3!=6 { dst3 = src3; }
+:ld dst3, "(hl)" is top2=1 & dst3!=6 & src3=6 { local p:2 = 0; get_hl(p); dst3 = *:1 p; }
+:ld "(hl),"src3 is top2=1 & dst3=6 & src3!=6 { local p:2 = 0; get_hl(p); *:1 p = src3; }
+
+# 8-bit ALU
+:add a, src3 is opc>=0x80 & opc<=0x87 & src3!=6 & src3 { do_add(src3); }
+:add a, "(hl)" is opc=0x86 { local p:2 = 0; get_hl(p); do_add(*:1 p); }
+:adc a, src3 is opc>=0x88 & opc<=0x8F & src3!=6 & src3 { do_adc(src3); }
+:adc a, "(hl)" is opc=0x8E { local p:2 = 0; get_hl(p); do_adc(*:1 p); }
+:sub src3 is opc>=0x90 & opc<=0x97 & src3!=6 & src3 { do_sub(src3); }
+:sub "(hl)" is opc=0x96 { local p:2 = 0; get_hl(p); do_sub(*:1 p); }
+:sbc a, src3 is opc>=0x98 & opc<=0x9F & src3!=6 & src3 { do_sbc(src3); }
+:sbc a, "(hl)" is opc=0x9E { local p:2 = 0; get_hl(p); do_sbc(*:1 p); }
+:and src3 is opc>=0xA0 & opc<=0xA7 & src3!=6 & src3 { a = a & src3; set_sz(a); nf = 0; cf = 0; }
+:and "(hl)" is opc=0xA6 { local p:2 = 0; get_hl(p); a = a & *:1 p; set_sz(a); nf = 0; cf = 0; }
+:xor src3 is opc>=0xA8 & opc<=0xAF & src3!=6 & src3 { a = a ^ src3; set_sz(a); nf = 0; cf = 0; }
+:xor "(hl)" is opc=0xAE { local p:2 = 0; get_hl(p); a = a ^ *:1 p; set_sz(a); nf = 0; cf = 0; }
+:or src3 is opc>=0xB0 & opc<=0xB7 & src3!=6 & src3 { a = a | src3; set_sz(a); nf = 0; cf = 0; }
+:or "(hl)" is opc=0xB6 { local p:2 = 0; get_hl(p); a = a | *:1 p; set_sz(a); nf = 0; cf = 0; }
+:cp src3 is opc>=0xB8 & opc<=0xBF & src3!=6 & src3 { do_cp(src3); }
+:cp "(hl)" is opc=0xBE { local p:2 = 0; get_hl(p); do_cp(*:1 p); }
+
+:add a, imm8 is opc=0xC6 ; imm8 { do_add(imm8:1); }
+:adc a, imm8 is opc=0xCE ; imm8 { do_adc(imm8:1); }
+:sub imm8    is opc=0xD6 ; imm8 { do_sub(imm8:1); }
+:sbc a, imm8 is opc=0xDE ; imm8 { do_sbc(imm8:1); }
+:and imm8    is opc=0xE6 ; imm8 { a = a & imm8:1; set_sz(a); nf = 0; cf = 0; }
+:xor imm8    is opc=0xEE ; imm8 { a = a ^ imm8:1; set_sz(a); nf = 0; cf = 0; }
+:or imm8     is opc=0xF6 ; imm8 { a = a | imm8:1; set_sz(a); nf = 0; cf = 0; }
+:cp imm8     is opc=0xFE ; imm8 { do_cp(imm8:1); }
+
+# Control Flow
+:djnz rel_tgt is opc=0x10 ; rel_tgt { b = b - 1; if (b != 0) goto rel_tgt; }
+:jr rel_tgt is opc=0x18 ; rel_tgt { goto rel_tgt; }
+:jr "nz,"rel_tgt is opc=0x20 ; rel_tgt { if (zf == 0) goto rel_tgt; }
+:jr "z,"rel_tgt  is opc=0x28 ; rel_tgt { if (zf != 0) goto rel_tgt; }
+:jr "nc,"rel_tgt is opc=0x30 ; rel_tgt { if (cf == 0) goto rel_tgt; }
+:jr "c,"rel_tgt  is opc=0x38 ; rel_tgt { if (cf != 0) goto rel_tgt; }
+
+:jp imm16 is opc=0xC3 ; imm16 { goto imm16; }
+:jp "nz,"imm16 is opc=0xC2 ; imm16 { if (zf == 0) goto imm16; }
+:jp "z,"imm16  is opc=0xCA ; imm16 { if (zf != 0) goto imm16; }
+:jp "nc,"imm16 is opc=0xD2 ; imm16 { if (cf == 0) goto imm16; }
+:jp "c,"imm16  is opc=0xDA ; imm16 { if (cf != 0) goto imm16; }
+:jp "(hl)" is opc=0xE9 { local p:2 = 0; get_hl(p); goto [p]; }
+
+:call imm16 is opc=0xCD ; imm16 {
+    push2(((inst_next >> 8) & 0xFF):1, (inst_next & 0xFF):1);
+    call imm16;
+}
+:call "nz,"imm16 is opc=0xC4 ; imm16 { if (zf == 0) goto <take>; goto <skip>; <take> push2(((inst_next >> 8) & 0xFF):1, (inst_next & 0xFF):1); call imm16; <skip> }
+:call "z,"imm16  is opc=0xCC ; imm16 { if (zf != 0) goto <take>; goto <skip>; <take> push2(((inst_next >> 8) & 0xFF):1, (inst_next & 0xFF):1); call imm16; <skip> }
+:call "nc,"imm16 is opc=0xD4 ; imm16 { if (cf == 0) goto <take>; goto <skip>; <take> push2(((inst_next >> 8) & 0xFF):1, (inst_next & 0xFF):1); call imm16; <skip> }
+:call "c,"imm16  is opc=0xDC ; imm16 { if (cf != 0) goto <take>; goto <skip>; <take> push2(((inst_next >> 8) & 0xFF):1, (inst_next & 0xFF):1); call imm16; <skip> }
+
+:ret is opc=0xC9 { sp = sp + 2; return [a]; }
+:ret "nz" is opc=0xC0 { if (zf == 0) goto <do_ret>; goto <no_ret>; <do_ret> sp = sp + 2; return [a]; <no_ret> }
+:ret "z"  is opc=0xC8 { if (zf != 0) goto <do_ret>; goto <no_ret>; <do_ret> sp = sp + 2; return [a]; <no_ret> }
+:ret "nc" is opc=0xD0 { if (cf == 0) goto <do_ret>; goto <no_ret>; <do_ret> sp = sp + 2; return [a]; <no_ret> }
+:ret "c"  is opc=0xD8 { if (cf != 0) goto <do_ret>; goto <no_ret>; <do_ret> sp = sp + 2; return [a]; <no_ret> }
+
+rst_tgt: target is rst3 [ target = rst3 * 8; ] { export target; }
+:rst rst_tgt is top2=3 & sub3=7 & rst_tgt {
+    push2(((inst_next >> 8) & 0xFF):1, (inst_next & 0xFF):1);
+    call rst_tgt;
+}
+
+:push "bc" is opc=0xC5 { push2(b, c); }
+:push "de" is opc=0xD5 { push2(d, e); }
+:push "hl" is opc=0xE5 { push2(h, l); }
+:push "af" is opc=0xF5 { local f:1 = (sf<<7)|(zf<<6)|(hf<<4)|(pvf<<2)|(nf<<1)|cf; push2(a, f); }
+:pop "bc" is opc=0xC1 { pop2(c, b); }
+:pop "de" is opc=0xD1 { pop2(e, d); }
+:pop "hl" is opc=0xE1 { pop2(l, h); }
+:pop "af" is opc=0xF1 { local f:1 = 0; pop2(f, a); sf=(f >> 7)&1; zf=(f >> 6)&1; hf=(f >> 4)&1; pvf=(f >> 2)&1; nf=(f >> 1)&1; cf=f&1; }
+
+# I/O
+:out "("imm8"),a" is opc=0xD3 ; imm8 { }
+:in  "a,("imm8")" is opc=0xDB ; imm8 { a = 0; }
+
+# 0xCB Prefix
+:rlc cb_src3 is opc=0xCB ; cb_opc>=0x00 & cb_opc<=0x07 & cb_src3!=6 & cb_src3 { cf=(cb_src3>>7)&1; cb_src3=(cb_src3<<1)|cf; set_sz(cb_src3); nf=0; hf=0; }
+:rrc cb_src3 is opc=0xCB ; cb_opc>=0x08 & cb_opc<=0x0F & cb_src3!=6 & cb_src3 { cf=cb_src3&1; cb_src3=(cb_src3>>1)|(cf<<7); set_sz(cb_src3); nf=0; hf=0; }
+:rl  cb_src3 is opc=0xCB ; cb_opc>=0x10 & cb_opc<=0x17 & cb_src3!=6 & cb_src3 { local nc:1=(cb_src3>>7)&1; cb_src3=(cb_src3<<1)|cf; cf=nc; set_sz(cb_src3); nf=0; hf=0; }
+:rr  cb_src3 is opc=0xCB ; cb_opc>=0x18 & cb_opc<=0x1F & cb_src3!=6 & cb_src3 { local nc:1=cb_src3&1; cb_src3=(cb_src3>>1)|(cf<<7); cf=nc; set_sz(cb_src3); nf=0; hf=0; }
+:sla cb_src3 is opc=0xCB ; cb_opc>=0x20 & cb_opc<=0x27 & cb_src3!=6 & cb_src3 { cf=(cb_src3>>7)&1; cb_src3=cb_src3<<1; set_sz(cb_src3); nf=0; hf=0; }
+:sra cb_src3 is opc=0xCB ; cb_opc>=0x28 & cb_opc<=0x2F & cb_src3!=6 & cb_src3 { cf=cb_src3&1; cb_src3=(cb_src3 s>> 1); set_sz(cb_src3); nf=0; hf=0; }
+:sll cb_src3 is opc=0xCB ; cb_opc>=0x30 & cb_opc<=0x37 & cb_src3!=6 & cb_src3 { cf=(cb_src3>>7)&1; cb_src3=(cb_src3<<1)|1; set_sz(cb_src3); nf=0; hf=0; }
+:srl cb_src3 is opc=0xCB ; cb_opc>=0x38 & cb_opc<=0x3F & cb_src3!=6 & cb_src3 { cf=cb_src3&1; cb_src3=cb_src3>>1; set_sz(cb_src3); nf=0; hf=0; }
+:bit cb_bit3, cb_src3 is opc=0xCB ; cb_top2=1 & cb_bit3 & cb_src3!=6 { zf = (((cb_src3 >> cb_bit3) & 1) == 0); nf = 0; hf = 1; }
+:bit cb_bit3, "(hl)" is opc=0xCB ; cb_top2=1 & cb_bit3 & cb_src3=6 { local p:2=0; get_hl(p); zf = ((((*:1 p) >> cb_bit3) & 1) == 0); nf = 0; hf = 1; }
+:res cb_bit3, cb_src3 is opc=0xCB ; cb_top2=2 & cb_bit3 & cb_src3!=6 { cb_src3 = cb_src3 & (~(1:1 << cb_bit3)); }
+:res cb_bit3, "(hl)" is opc=0xCB ; cb_top2=2 & cb_bit3 & cb_src3=6 { local p:2=0; get_hl(p); *:1 p = (*:1 p) & (~(1:1 << cb_bit3)); }
+:set cb_bit3, cb_src3 is opc=0xCB ; cb_top2=3 & cb_bit3 & cb_src3!=6 { cb_src3 = cb_src3 | (1:1 << cb_bit3); }
+:set cb_bit3, "(hl)" is opc=0xCB ; cb_top2=3 & cb_bit3 & cb_src3=6 { local p:2=0; get_hl(p); *:1 p = (*:1 p) | (1:1 << cb_bit3); }
+
+# 0xED Prefix
+:neg is opc=0xED ; ed_opc=0x44 { local v:1 = a; cf = (v != 0); a = 0 - v; set_sz(a); nf = 1; }
+:retn is opc=0xED ; ed_opc=0x45 { sp = sp + 2; return [a]; }
+:reti is opc=0xED ; ed_opc=0x4D { sp = sp + 2; return [a]; }
+:ld "i,a" is opc=0xED ; ed_opc=0x47 { i = a; }
+:ld "r,a" is opc=0xED ; ed_opc=0x4F { r = a; }
+:ld "a,i" is opc=0xED ; ed_opc=0x57 { a = i; set_sz(a); }
+:ld "a,r" is opc=0xED ; ed_opc=0x5F { a = r; set_sz(a); }
+
+:ld "("imm16"),bc" is opc=0xED ; ed_opc=0x43 ; imm16 { local v:2=0; get_bc(v); *:2 imm16:2 = v; }
+:ld "("imm16"),de" is opc=0xED ; ed_opc=0x53 ; imm16 { local v:2=0; get_de(v); *:2 imm16:2 = v; }
+:ld "("imm16"),sp" is opc=0xED ; ed_opc=0x73 ; imm16 { *:2 imm16:2 = sp; }
+:ld "bc,("imm16")" is opc=0xED ; ed_opc=0x4B ; imm16 { set_bc(*:2 imm16:2); }
+:ld "de,("imm16")" is opc=0xED ; ed_opc=0x5B ; imm16 { set_de(*:2 imm16:2); }
+:ld "sp,("imm16")" is opc=0xED ; ed_opc=0x7B ; imm16 { sp = *:2 imm16:2; }
+
+:adc "hl,bc" is opc=0xED ; ed_opc=0x4A { local x:2=0; local y:2=0; get_hl(x); get_bc(y); local s:4=zext(x)+zext(y)+zext(cf); cf=(s > 0xFFFF); set_hl(s:2); zf=(s:2 == 0); nf=0; }
+:adc "hl,de" is opc=0xED ; ed_opc=0x5A { local x:2=0; local y:2=0; get_hl(x); get_de(y); local s:4=zext(x)+zext(y)+zext(cf); cf=(s > 0xFFFF); set_hl(s:2); zf=(s:2 == 0); nf=0; }
+:sbc "hl,bc" is opc=0xED ; ed_opc=0x42 { local x:2=0; local y:2=0; get_hl(x); get_bc(y); local s:4=zext(x)-zext(y)-zext(cf); cf=(s > 0xFFFF); set_hl(s:2); zf=(s:2 == 0); nf=1; }
+:sbc "hl,de" is opc=0xED ; ed_opc=0x52 { local x:2=0; local y:2=0; get_hl(x); get_de(y); local s:4=zext(x)-zext(y)-zext(cf); cf=(s > 0xFFFF); set_hl(s:2); zf=(s:2 == 0); nf=1; }
+
+:ldi is opc=0xED ; ed_opc=0xA0 {
+    local hl:2=0; local de:2=0; local bc:2=0;
+    get_hl(hl); get_de(de); get_bc(bc);
+    *:1 de = *:1 hl;
+    set_hl(hl + 1); set_de(de + 1); bc = bc - 1; set_bc(bc);
+    pvf = (bc != 0); hf = 0; nf = 0;
+}
+:ldd is opc=0xED ; ed_opc=0xA8 {
+    local hl:2=0; local de:2=0; local bc:2=0;
+    get_hl(hl); get_de(de); get_bc(bc);
+    *:1 de = *:1 hl;
+    set_hl(hl - 1); set_de(de - 1); bc = bc - 1; set_bc(bc);
+    pvf = (bc != 0); hf = 0; nf = 0;
+}
+:ldir is opc=0xED ; ed_opc=0xB0 {
+    local hl:2=0; local de:2=0; local bc:2=0;
+    get_hl(hl); get_de(de); get_bc(bc);
+    <loop>
+    *:1 de = *:1 hl;
+    hl = hl + 1; de = de + 1; bc = bc - 1;
+    if (bc != 0) goto <loop>;
+    set_hl(hl); set_de(de); set_bc(bc);
+    pvf = 0; hf = 0; nf = 0;
+}
+:lddr is opc=0xED ; ed_opc=0xB8 {
+    local hl:2=0; local de:2=0; local bc:2=0;
+    get_hl(hl); get_de(de); get_bc(bc);
+    <loop>
+    *:1 de = *:1 hl;
+    hl = hl - 1; de = de - 1; bc = bc - 1;
+    if (bc != 0) goto <loop>;
+    set_hl(hl); set_de(de); set_bc(bc);
+    pvf = 0; hf = 0; nf = 0;
+}
+
+# 0xDD (IX) and 0xFD (IY) Prefixes
+:ld "ix,"imm16 is opc=0xDD ; ix_opc=0x21 ; imm16 { ix = imm16:2; }
+:ld "iy,"imm16 is opc=0xFD ; ix_opc=0x21 ; imm16 { iy = imm16:2; }
+:ld "ix,("imm16")" is opc=0xDD ; ix_opc=0x2A ; imm16 { ix = *:2 imm16:2; }
+:ld "iy,("imm16")" is opc=0xFD ; ix_opc=0x2A ; imm16 { iy = *:2 imm16:2; }
+:ld "("imm16"),ix" is opc=0xDD ; ix_opc=0x22 ; imm16 { *:2 imm16:2 = ix; }
+:ld "("imm16"),iy" is opc=0xFD ; ix_opc=0x22 ; imm16 { *:2 imm16:2 = iy; }
+:push "ix" is opc=0xDD ; ix_opc=0xE5 { push2((ix >> 8):1, ix:1); }
+:pop  "ix" is opc=0xDD ; ix_opc=0xE1 { local lo:1=0; local hi:1=0; pop2(lo, hi); ix = (zext(hi)<<8)|zext(lo); }
+:push "iy" is opc=0xFD ; ix_opc=0xE5 { push2((iy >> 8):1, iy:1); }
+:pop  "iy" is opc=0xFD ; ix_opc=0xE1 { local lo:1=0; local hi:1=0; pop2(lo, hi); iy = (zext(hi)<<8)|zext(lo); }
+:inc "ix" is opc=0xDD ; ix_opc=0x23 { ix = ix + 1; }
+:dec "ix" is opc=0xDD ; ix_opc=0x2B { ix = ix - 1; }
+:inc "iy" is opc=0xFD ; ix_opc=0x23 { iy = iy + 1; }
+:dec "iy" is opc=0xFD ; ix_opc=0x2B { iy = iy - 1; }
+:add "ix,bc" is opc=0xDD ; ix_opc=0x09 { local y:2=0; get_bc(y); ix = ix + y; }
+:add "ix,de" is opc=0xDD ; ix_opc=0x19 { local y:2=0; get_de(y); ix = ix + y; }
+:add "ix,sp" is opc=0xDD ; ix_opc=0x39 { ix = ix + sp; }
+:add "iy,bc" is opc=0xFD ; ix_opc=0x09 { local y:2=0; get_bc(y); iy = iy + y; }
+:add "iy,de" is opc=0xFD ; ix_opc=0x19 { local y:2=0; get_de(y); iy = iy + y; }
+:add "iy,sp" is opc=0xFD ; ix_opc=0x39 { iy = iy + sp; }
+
+:ld ix_dst3, "(ix+"disp8")" is opc=0xDD ; ix_top2=1 & ix_dst3!=6 & ix_src3=6 ; disp8 { ix_dst3 = *:1 (ix + sext(disp8:1)); }
+:ld "(ix+"disp8"),"ix_src3 is opc=0xDD ; ix_top2=1 & ix_dst3=6 & ix_src3!=6 ; disp8 { *:1 (ix + sext(disp8:1)) = ix_src3; }
+:ld "(ix+"disp8"),"imm8 is opc=0xDD ; ix_opc=0x36 ; disp8 ; imm8 { *:1 (ix + sext(disp8:1)) = imm8:1; }
+:add "a,(ix+"disp8")" is opc=0xDD ; ix_opc=0x86 ; disp8 { do_add(*:1 (ix + sext(disp8:1))); }
+:sub "(ix+"disp8")" is opc=0xDD ; ix_opc=0x96 ; disp8 { do_sub(*:1 (ix + sext(disp8:1))); }
+:cp  "(ix+"disp8")" is opc=0xDD ; ix_opc=0xBE ; disp8 { do_cp(*:1 (ix + sext(disp8:1))); }
+:inc "(ix+"disp8")" is opc=0xDD ; ix_opc=0x34 ; disp8 { local p:2 = ix + sext(disp8:1); local v:1 = *:1 p + 1; *:1 p = v; set_sz(v); nf=0; }
+:dec "(ix+"disp8")" is opc=0xDD ; ix_opc=0x35 ; disp8 { local p:2 = ix + sext(disp8:1); local v:1 = *:1 p - 1; *:1 p = v; set_sz(v); nf=1; }
+
+:ld ix_dst3, "(iy+"disp8")" is opc=0xFD ; ix_top2=1 & ix_dst3!=6 & ix_src3=6 ; disp8 { ix_dst3 = *:1 (iy + sext(disp8:1)); }
+:ld "(iy+"disp8"),"ix_src3 is opc=0xFD ; ix_top2=1 & ix_dst3=6 & ix_src3!=6 ; disp8 { *:1 (iy + sext(disp8:1)) = ix_src3; }
+:ld "(iy+"disp8"),"imm8 is opc=0xFD ; ix_opc=0x36 ; disp8 ; imm8 { *:1 (iy + sext(disp8:1)) = imm8:1; }
+:add "a,(iy+"disp8")" is opc=0xFD ; ix_opc=0x86 ; disp8 { do_add(*:1 (iy + sext(disp8:1))); }
+:sub "(iy+"disp8")" is opc=0xFD ; ix_opc=0x96 ; disp8 { do_sub(*:1 (iy + sext(disp8:1))); }
+:cp  "(iy+"disp8")" is opc=0xFD ; ix_opc=0xBE ; disp8 { do_cp(*:1 (iy + sext(disp8:1))); }
+:jp "(ix)" is opc=0xDD ; ix_opc=0xE9 { goto [ix]; }
+:jp "(iy)" is opc=0xFD ; ix_opc=0xE9 { goto [iy]; }
+
+# 0xDDCB / 0xFDCB indexed bit ops
+:bit ddcb_bit3, "(ix+"disp8")" is opc=0xDD ; cb_opc=0xCB ; disp8 ; ddcb_top2=1 & ddcb_bit3 & ddcb_src3=6 {
+    local v:1 = *:1 (ix + sext(disp8:1));
+    zf = (((v >> ddcb_bit3) & 1) == 0); nf = 0; hf = 1;
+}
+:res ddcb_bit3, "(ix+"disp8")" is opc=0xDD ; cb_opc=0xCB ; disp8 ; ddcb_top2=2 & ddcb_bit3 & ddcb_src3=6 {
+    local p:2 = ix + sext(disp8:1);
+    *:1 p = (*:1 p) & (~(1:1 << ddcb_bit3));
+}
+:set ddcb_bit3, "(ix+"disp8")" is opc=0xDD ; cb_opc=0xCB ; disp8 ; ddcb_top2=3 & ddcb_bit3 & ddcb_src3=6 {
+    local p:2 = ix + sext(disp8:1);
+    *:1 p = (*:1 p) | (1:1 << ddcb_bit3);
+}
+:bit ddcb_bit3, "(iy+"disp8")" is opc=0xFD ; cb_opc=0xCB ; disp8 ; ddcb_top2=1 & ddcb_bit3 & ddcb_src3=6 {
+    local v:1 = *:1 (iy + sext(disp8:1));
+    zf = (((v >> ddcb_bit3) & 1) == 0); nf = 0; hf = 1;
+}
+:res ddcb_bit3, "(iy+"disp8")" is opc=0xFD ; cb_opc=0xCB ; disp8 ; ddcb_top2=2 & ddcb_bit3 & ddcb_src3=6 {
+    local p:2 = iy + sext(disp8:1);
+    *:1 p = (*:1 p) & (~(1:1 << ddcb_bit3));
+}
+:set ddcb_bit3, "(iy+"disp8")" is opc=0xFD ; cb_opc=0xCB ; disp8 ; ddcb_top2=3 & ddcb_bit3 & ddcb_src3=6 {
+    local p:2 = iy + sext(disp8:1);
+    *:1 p = (*:1 p) | (1:1 << ddcb_bit3);
+}

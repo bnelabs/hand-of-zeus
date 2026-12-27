@@ -1,0 +1,211 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zeus-core",
+    "crates/zeus-sleigh",
+    "crates/zeus-formats",
+    "crates/zeus-android",
+    "crates/zeus-dotnet",
+    "crates/zeus-arch",
+    "crates/zeus-ir",
+    "crates/zeus-types",
+    "crates/zeus-firmware",
+    "crates/zeus-analysis",
+    "crates/zeus-decompiler",
+    "crates/zeus-dynamic",
+    "crates/zeus-stub",
+    "crates/zeus-script",
+    "crates/zeus-agent",
+    "crates/zeus-ui",
+    "binaries/zeus",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.5.4"
+edition = "2024"
+license-file = "LICENSE"
+repository = "https://github.com/bnelabs/hand-of-zeus"
+
+[workspace.dependencies]
+aho-corasick = "1.1"
+backhand = { version = "0.25", default-features = false, features = ["gzip", "lz4", "parallel", "error-strings"] }
+bzip2-rs = "0.1"
+cpp_demangle = "0.6"
+crc32fast = "1.5"
+disarm64 = "0.2"
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "accesskit"] }
+flate2 = "1.1"
+getrandom = "0.4"
+gimli = "0.34"
+iced-x86 = "1.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+lz4_flex = "0.14"
+md-5 = "0.11"
+lzma-rs = "0.3"
+memchr = "2"
+memmap2 = "0.9"
+msvc-demangler = "0.11"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "arithmetic"] }
+pdb = "0.8"
+raki = "1.3"
+rayon = "1.12"
+redb = "5.0"
+rhai = { version = "1.27", features = ["sync"] }
+rfd = "0.15.4"
+roxmltree = "0.21"
+rustc-demangle = "0.1"
+rustix = { version = "1.1", features = ["fs"] }
+ruzstd = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+signal-hook = "0.3"
+tempfile = "3"
+wasmi = "2.0"
+wat = "1"
+winit = "0.30.13"
+yara-x = "1.24"
+yaxpeax-arch = "0.3"
+yaxpeax-arm = "0.5"
+
+zeus-core = { path = "crates/zeus-core" }
+zeus-sleigh = { path = "crates/zeus-sleigh" }
+zeus-formats = { path = "crates/zeus-formats" }
+zeus-android = { path = "crates/zeus-android" }
+zeus-dotnet = { path = "crates/zeus-dotnet" }
+zeus-arch = { path = "crates/zeus-arch" }
+zeus-ir = { path = "crates/zeus-ir" }
+zeus-types = { path = "crates/zeus-types" }
+zeus-firmware = { path = "crates/zeus-firmware" }
+zeus-analysis = { path = "crates/zeus-analysis" }
+zeus-decompiler = { path = "crates/zeus-decompiler" }
+zeus-dynamic = { path = "crates/zeus-dynamic" }
+zeus-stub = { path = "crates/zeus-stub" }
+zeus-script = { path = "crates/zeus-script" }
+zeus-agent = { path = "crates/zeus-agent" }
+zeus-ui = { path = "crates/zeus-ui" }
+
+[profile.release]
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
+
+[profile.release.package.rhai]
+opt-level = "z"
+
+[profile.release.package.wasmi]
+opt-level = "z"
+
+[profile.release.package.wast]
+opt-level = "z"
+
+[profile.release.package.egui]
+opt-level = "s"
+
+[profile.release.package.zeus-decompiler]
+opt-level = "s"
+
+[profile.release.package.winit]
+opt-level = "s"
+
+[profile.release.package.x11rb-protocol]
+opt-level = "s"
+
+[profile.release.package.wayland-protocols]
+opt-level = "s"
+
+[profile.release.package.zeus-ui]
+opt-level = "z"
+
+[profile.release.package.zeus-firmware]
+opt-level = "z"
+
+[profile.release.package.zeus-android]
+opt-level = "z"
+
+[profile.release.package.zeus-dotnet]
+opt-level = "z"
+
+[profile.release.package.zeus-dynamic]
+opt-level = "s"
+
+[profile.release.package.zeus-script]
+opt-level = "z"
+
+[profile.release.package.zeus-sleigh]
+opt-level = "z"
+
+[profile.release.package.zeus-agent]
+opt-level = "s"
+
+[profile.release.package.zeus-analysis]
+opt-level = "s"
+
+[profile.release.package.zeus-formats]
+opt-level = "s"
+
+[profile.release.package.zeus-core]
+opt-level = "s"
+
+[profile.release.package.iced-x86]
+opt-level = "s"
+
+[profile.release.package.gimli]
+opt-level = "s"
+
+[profile.release.package.pdb]
+opt-level = "s"
+
+[profile.release.package.backhand]
+opt-level = "s"
+
+[profile.release.package.redb]
+opt-level = "s"
+
+[profile.release.package.serde_json]
+opt-level = "s"
+
+[profile.release.package.disarm64]
+opt-level = "s"
+
+[profile.release.package.yaxpeax-arm]
+opt-level = "s"
+
+[profile.release.package.cpp_demangle]
+opt-level = "z"
+
+[profile.release.package.msvc-demangler]
+opt-level = "z"
+
+[profile.release.package.roxmltree]
+opt-level = "z"
+
+[profile.release.package.bzip2-rs]
+opt-level = "z"
+
+[profile.release.package.ruzstd]
+opt-level = "z"
+
+[profile.release.package.lzma-rs]
+opt-level = "z"
+
+[profile.release.package.lz4_flex]
+opt-level = "z"
+
+[profile.release.package.p256]
+opt-level = "z"
+
+[profile.release.package.raki]
+opt-level = "z"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"

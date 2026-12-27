@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hand of Zeus
+GenericName=Reverse Engineering Suite
+Comment=Written in shadow; read in the light.
+Exec=zeus %f
+Icon=hand-of-zeus
+Terminal=false
+Categories=Development;Debugger;Security;
+Keywords=reverse-engineering;decompiler;disassembler;firmware;debugger;elf;pe;macho;
+StartupWMClass=zeus

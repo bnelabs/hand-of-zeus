@@ -1,0 +1,17 @@
+[package]
+name = "zeus-dotnet"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Pure-Rust .NET ECMA-335 PE/CLI parser, CIL disassembler & SSA C# decompiler, ReadyToRun/NativeAOT, P/Invoke, and Unity IL2CPP reconstructor"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zeus-core.workspace = true
+zeus-formats.workspace = true
+zeus-ir.workspace = true
+zeus-types.workspace = true
+
+[lints]
+workspace = true

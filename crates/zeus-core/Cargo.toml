@@ -1,0 +1,26 @@
+[package]
+name = "zeus-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Core memory model, patching, undo history, and transactional .zeusdb persistence for Hand of Zeus"
+
+[dependencies]
+getrandom.workspace = true
+lz4_flex.workspace = true
+memmap2.workspace = true
+p256.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+signal-hook.workspace = true
+
+[lints]
+workspace = true

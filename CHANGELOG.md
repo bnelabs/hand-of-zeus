@@ -1,0 +1,23 @@
+<p align="center"><img src="assets/hoz-monogram.jpg" alt="HoZ — Hand of Zeus" width="240"></p>
+
+# Changelog
+
+Notable changes to **Hand of Zeus (`HoZ`)** are documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [0.5.4] - 2026-12-26
+
+Initial public release of Hand of Zeus (`HoZ`): a source-available, self-contained reverse-engineering toolkit covering static analysis, SSA-based C11 decompilation, firmware and protocol inspection, managed-code recovery, bounded emulation and differential verification, desktop UI, and MCP integration.
+
+### Highlights
+- **Multi-ISA static analysis & C11 decompilation:** Native decoders and SSA-to-C11 decompilation for `x86`, `x86_64`, `i386` (PIC GOT jump tables, x87 FP), `ARM64` (`arm64e`), `ARMv7`/`Thumb-2` (`IT`-block structuring, flag propagation, extended Thumb-2 lifting), `RISC-V 32/64` (`Zicond`/`Zbb`/`Zba`), `MIPS32/64` (incl. MIPS16e and `$gp`-relative GOT resolution), `AVR`, `Hexagon` (`QDSP6`), `Xtensa` (ESP32 family mask-ROM tables and flash auto-selection), UEFI/PE32+, and WebAssembly 1.0/2.0, plus built-in and external SLEIGH `.slaspec`/`.sla` support.
+- **Explicit provenance & differential verification (`zeus certify`):** Functions report `partial` when opaque instructions, unaccounted bytes, capped bodies, or unresolved indirect branches remain. Independent oracles cover Linux `ET_DYN`/PIE (`--unsafe-host-exec`), QEMU user-mode (`ARM32`/`Thumb-2`, static-PIE, `MIPS`), and sandboxed `wasmi` for WebAssembly; built-in ZIR emulator results are reported separately as `tentative_zir_agrees`.
+- **Deobfuscation & unpacking:** E-graph MBA simplification, bounded `<= 64`-bit CDCL SMT (+ optional external `z3`), OLLVM CFF/BCF unflattening, trace-guided VM devirtualization, PE64/PE32 W^X unpacking with header expansion and on-disk `.idata2` rebuild, and Win64 unpacker stub handling.
+- **Firmware, IoT & ICS dissection:** Recursive unpackers (`SquashFS`, `UBIFS`, `LittleFS v2`, `YAFFS2`, `ext2–4`, `cpio`, `uImage`, `FIT`, `UF2`, `ESP32` NVS) and validated stream carving; Cortex-M vector-table and Thumb discovery; external `FreeRTOS`/`Zephyr`/`ESP32` `.zsigpack` packs; and dissectors for `BLE`, `Zigbee`, `MQTT`, `CoAP` (incl. CBOR), `Modbus`, `6LoWPAN` (reassembly & HC1/IPHC/NHC), key-assisted `Matter` (AES-128-CCM/HKDF/TLV), `BACnet` ASN.1, `DNP3` (CRC/CROB), and `S7comm` (COTP/SZL).
+- **Automotive ECU, telecom & TEE:** DBC/ARXML per-frame CAN signal decoding, AUTOSAR Classic/Adaptive triage, ODX/PDX/CDD and `VBF`/`ODX-F` containers, calibration maps and A2L migration, 3GPP NAS/RRC/NGAP/S1AP/GTP/Diameter/SIP/SS7 header and signaling dissectors, OP-TEE/Secure Boot inspection, GlobalPlatform/JCDK 3.0.x JavaCard `.cap` (`Debug.cap` support), and UICC APDU trace auditing.
+- **Apple, mobile & managed targets:** Swift 5/6 demangling and reflection, ObjC ARC folding and block recovery, bounded streaming `dyld_shared_cache` indexing, Android APK/DEX/OAT/Kotlin/JNI analysis, and .NET CIL/R2R/NativeAOT/IL2CPP recovery.
+- **Desktop UI, plugins, sync & MCP:** Native `egui` workstation (`zeus`), headless CLI and MCP stdio/HTTP server (`zeus-headless`, `43` tools / `44` with `--output-dir`, default `18`-tool `core` profile), P-256-signed Rhai/Wasm/IPC plugins, standalone `zeus-stub` debug agent, and encrypted (`ZENC`) CRDT `zeus-sync`.
+- **Binary footprint:** `zeus-headless` (`--no-default-features`) is `37,041,104 B` (`35.33 MiB`), with companion binaries `zeus-sync` (`972,632 B`) and `zeus-stub` (`704,920 B`), keeping signature and type packs external.

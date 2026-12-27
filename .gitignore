@@ -1,0 +1,9 @@
+/target/
+/shots/
+.DS_Store
+*.swp
+*~
+__pycache__/
+
+# local release artifacts (published via GitHub Releases)
+dist/

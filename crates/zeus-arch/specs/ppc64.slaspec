@@ -1,0 +1,512 @@
+define endian=big;
+define alignment=4;
+define space ram type=ram_space size=8 default;
+define space register type=register_space size=4;
+
+define register offset=0x00 size=8 [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+    lr ctr xer
+    msr srr0 srr1 sprg0 sprg1 sprg2 sprg3 dec tbl tbu hid0 ivpr
+];
+define register offset=0x180 size=4 [ cr ];
+define register offset=0x200 size=16 [
+    v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15
+    v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31
+];
+define register offset=0x400 size=16 [
+    vs0 vs1 vs2 vs3 vs4 vs5 vs6 vs7 vs8 vs9 vs10 vs11 vs12 vs13 vs14 vs15
+    vs16 vs17 vs18 vs19 vs20 vs21 vs22 vs23 vs24 vs25 vs26 vs27 vs28 vs29 vs30 vs31
+];
+define pcodeop [
+    ppc_mfspr ppc_mtspr ppc_sc lzcount
+    vmx_lvx vmx_lvsl vmx_lvsr vmx_stvx vmx_vaddubm vmx_vadduhm vmx_vadduwm
+    vmx_vsububm vmx_vsubuhm vmx_vsubuwm vmx_vxor vmx_vand vmx_vor
+    vmx_vspltisb vmx_vspltish vmx_vspltisw vmx_vspltb vmx_vsplth vmx_vspltw
+    vmx_vperm vmx_vsel vmx_vsldoi vmx_vsumsws
+    vmx_vmaxsb vmx_vmaxsh vmx_vmaxsw vmx_vmaxub vmx_vmaxuh vmx_vmaxuw
+    vmx_vminsb vmx_vminsh vmx_vminsw vmx_vminub vmx_vminuh vmx_vminuw
+    vmx_vcmpequb vmx_vcmpequh vmx_vcmpequw
+    vmx_vcmpgtub vmx_vcmpgtuh vmx_vcmpgtuw
+    vmx_vcmpgtsb vmx_vcmpgtsh vmx_vcmpgtsw
+    vmx_vmrghh vmx_vmrglh vmx_vmrghw vmx_vmrglw vmx_vpkuhum vmx_vpkuwum
+    vsx_lxvw4x vsx_stxvw4x vsx_lxvd2x vsx_stxvd2x vsx_xxspltw vsx_xxpermdi
+];
+
+define token op32(32)
+    w32 = (0,31) hex
+    op = (26,31)
+    rd = (21,25)
+    rs = (21,25)
+    ra = (16,20)
+    rb = (11,15)
+    sh5 = (11,15)
+    sh6_lo = (11,15)
+    sh6_hi = (1,1)
+    rc_bit = (0,0)
+    xo10 = (1,10)
+    xo10_lo = (0,9)
+    vcmp_rc = (10,10)
+    xo11 = (0,10)
+    xo9 = (1,9)
+    xo9_vsx = (2,10)
+    xo8 = (3,10)
+    xo6 = (0,5)
+    xo5 = (1,5)
+    xo5_3 = (3,7)
+    xo10_bit = (10,10)
+    xo4 = (2,5)
+    xo3 = (2,4)
+    tx = (0,0)
+    bx = (1,1)
+    ax = (2,2)
+    dm = (8,9)
+    uim = (16,17)
+    ra_hi = (18,20)
+    shb = (6,9)
+    vd = (21,25)
+    vs = (21,25)
+    va = (16,20)
+    vb = (11,15)
+    vc = (6,10)
+    isel_bc = (6,10)
+    vsd = (21,25)
+    vsa = (16,20)
+    vsb = (11,15)
+    vsimm5 = (16,20) signed
+    vuim5 = (16,20)
+    ds14 = (2,15) signed hex
+    ds_sub = (0,1)
+    simm16 = (0,15) signed hex
+    uimm16 = (0,15) hex
+    bo = (21,25)
+    bi = (16,20)
+    bf = (23,25)
+    l_bit = (21,21)
+    bd14 = (2,15) signed hex
+    aa = (1,1)
+    lk = (0,0)
+    li24 = (2,25) signed hex
+    mb5 = (6,10)
+    me5 = (1,5)
+    mb6 = (5,10)
+    spr = (11,20)
+;
+
+attach variables [ rd rs ra rb ] [
+    r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15
+    r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27 r28 r29 r30 r31
+];
+attach variables [ vd vs va vb vc ] [
+    v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15
+    v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31
+];
+attach variables [ vsd vsa vsb ] [
+    vs0 vs1 vs2 vs3 vs4 vs5 vs6 vs7 vs8 vs9 vs10 vs11 vs12 vs13 vs14 vs15
+    vs16 vs17 vs18 vs19 vs20 vs21 vs22 vs23 vs24 vs25 vs26 vs27 vs28 vs29 vs30 vs31
+];
+
+macro set_cr0(v) {
+    local val:8 = v;
+    local bits:4 = ((val s< 0) << 3) | ((val s> 0) << 2) | ((val == 0) << 1);
+    cr = (cr & 0x0FFFFFFF) | (bits << 28);
+}
+
+macro set_cr_s(field, a, b) {
+    local shift:4 = (7 - field) * 4;
+    local bits:4 = ((a s< b) << 3) | ((a s> b) << 2) | ((a == b) << 1);
+    cr = (cr & (~(0xF << shift))) | (bits << shift);
+}
+
+macro set_cr_u(field, a, b) {
+    local shift:4 = (7 - field) * 4;
+    local bits:4 = ((a < b) << 3) | ((a > b) << 2) | ((a == b) << 1);
+    cr = (cr & (~(0xF << shift))) | (bits << shift);
+}
+
+macro bc_eval(bo_v, bi_v, ok) {
+    local ctr_ok:1 = 1;
+    if ((bo_v & 4) != 0) goto <no_dec>;
+    ctr = ctr - 1;
+    if ((bo_v & 2) != 0) goto <ctr_z>;
+    ctr_ok = (ctr != 0);
+    goto <no_dec>;
+    <ctr_z>
+    ctr_ok = (ctr == 0);
+    <no_dec>
+    local cond_ok:1 = 1;
+    if ((bo_v & 16) != 0) goto <done_cond>;
+    local cbit:1 = ((cr >> (31 - bi_v)) & 1):1;
+    local want:1 = ((bo_v >> 3) & 1):1;
+    cond_ok = (cbit == want);
+    <done_cond>
+    ok = (ctr_ok != 0) & (cond_ok != 0);
+}
+
+macro build_rlw_mask(mb_v, me_v, out) {
+    local left_m:4 = 0xFFFFFFFF >> mb_v;
+    local right_m:4 = 0xFFFFFFFF << (31 - me_v);
+    if (mb_v > me_v) goto <wrap>;
+    out = left_m & right_m;
+    goto <done>;
+    <wrap>
+    out = left_m | right_m;
+    <done>
+}
+
+:nop is w32=0x60000000 { }
+:li rd, simm16        is op=14 & rd & ra=0 & simm16 { rd = sext(simm16:2); }
+:addi rd, ra, simm16  is op=14 & rd & ra!=0 & simm16 { rd = ra + sext(simm16:2); }
+:lis rd, simm16       is op=15 & rd & ra=0 & simm16 { rd = sext(simm16:2) << 16; }
+:addis rd, ra, simm16 is op=15 & rd & ra!=0 & simm16 { rd = ra + (sext(simm16:2) << 16); }
+:addic rd, ra, simm16 is op=12 & rd & ra & simm16 { rd = ra + sext(simm16:2); }
+:addic. rd, ra, simm16 is op=13 & rd & ra & simm16 { rd = ra + sext(simm16:2); set_cr0(rd); }
+:subfic rd, ra, simm16 is op=8 & rd & ra & simm16 { rd = sext(simm16:2) - ra; }
+:mulli rd, ra, simm16 is op=7 & rd & ra & simm16 { rd = ra * sext(simm16:2); }
+:ori ra, rs, uimm16   is op=24 & rs & ra & uimm16 { ra = rs | zext(uimm16:2); }
+:oris ra, rs, uimm16  is op=25 & rs & ra & uimm16 { ra = rs | (zext(uimm16:2) << 16); }
+:xori ra, rs, uimm16  is op=26 & rs & ra & uimm16 { ra = rs ^ zext(uimm16:2); }
+:xoris ra, rs, uimm16 is op=27 & rs & ra & uimm16 { ra = rs ^ (zext(uimm16:2) << 16); }
+:andi. ra, rs, uimm16 is op=28 & rs & ra & uimm16 { ra = rs & zext(uimm16:2); set_cr0(ra); }
+:andis. ra, rs, uimm16 is op=29 & rs & ra & uimm16 { ra = rs & (zext(uimm16:2) << 16); set_cr0(ra); }
+
+# Compares (L=1 => 64-bit, L=0 => 32-bit sign/zero extended)
+:cmpdi bf, ra, simm16  is op=11 & bf & l_bit=1 & ra & simm16 { set_cr_s(bf, ra, sext(simm16:2)); }
+:cmpwi bf, ra, simm16  is op=11 & bf & l_bit=0 & ra & simm16 { set_cr_s(bf, sext(ra:4), sext(simm16:2)); }
+:cmpldi bf, ra, uimm16 is op=10 & bf & l_bit=1 & ra & uimm16 { set_cr_u(bf, ra, zext(uimm16:2)); }
+:cmplwi bf, ra, uimm16 is op=10 & bf & l_bit=0 & ra & uimm16 { set_cr_u(bf, zext(ra:4), zext(uimm16:2)); }
+:cmpd bf, ra, rb  is op=31 & xo10=0 & bf & l_bit=1 & ra & rb { set_cr_s(bf, ra, rb); }
+:cmpw bf, ra, rb  is op=31 & xo10=0 & bf & l_bit=0 & ra & rb { set_cr_s(bf, sext(ra:4), sext(rb:4)); }
+:cmpld bf, ra, rb is op=31 & xo10=32 & bf & l_bit=1 & ra & rb { set_cr_u(bf, ra, rb); }
+:cmplw bf, ra, rb is op=31 & xo10=32 & bf & l_bit=0 & ra & rb { set_cr_u(bf, zext(ra:4), zext(rb:4)); }
+
+# 64-bit & 32-bit Register ALU
+:add rd, ra, rb is op=31 & xo9=266 & rc_bit=0 & rd & ra & rb { rd = ra + rb; }
+:add. rd, ra, rb is op=31 & xo9=266 & rc_bit=1 & rd & ra & rb { rd = ra + rb; set_cr0(rd); }
+:subf rd, ra, rb is op=31 & xo9=40 & rc_bit=0 & rd & ra & rb { rd = rb - ra; }
+:subf. rd, ra, rb is op=31 & xo9=40 & rc_bit=1 & rd & ra & rb { rd = rb - ra; set_cr0(rd); }
+:subfc rd, ra, rb is op=31 & xo9=8 & rc_bit=0 & rd & ra & rb {
+    xer = (xer & (~0x20000000)) | ((rb >= ra) << 29);
+    rd = rb - ra;
+}
+:subfe rd, ra, rb is op=31 & xo9=136 & rc_bit=0 & rd & ra & rb {
+    local ca:8 = (xer >> 29) & 1;
+    local sum:8 = (~ra) + rb + ca;
+    xer = (xer & (~0x20000000)) | (((rb >= ra) | ((rb == ra) & (ca != 0))) << 29);
+    rd = sum;
+}
+:addze rd, ra is op=31 & xo9=202 & rc_bit=0 & rd & ra & rb=0 {
+    local ca:8 = (xer >> 29) & 1;
+    local sum:8 = ra + ca;
+    xer = (xer & (~0x20000000)) | (((ra == 0xFFFFFFFFFFFFFFFF) & (ca != 0)) << 29);
+    rd = sum;
+}
+:addme rd, ra is op=31 & xo9=234 & rc_bit=0 & rd & ra & rb=0 {
+    local ca:8 = (xer >> 29) & 1;
+    local sum:8 = ra + ca - 1;
+    xer = (xer & (~0x20000000)) | (((ra != 0) | (ca != 0)) << 29);
+    rd = sum;
+}
+:neg rd, ra is op=31 & xo9=104 & rc_bit=0 & rd & ra & rb=0 { rd = 0 - ra; }
+:mulld rd, ra, rb is op=31 & xo9=233 & rc_bit=0 & rd & ra & rb { rd = ra * rb; }
+:mullw rd, ra, rb is op=31 & xo9=235 & rc_bit=0 & rd & ra & rb { rd = sext((ra:4 * rb:4)); }
+:mulhwu rd, ra, rb is op=31 & xo9=11 & rc_bit=0 & rd & ra & rb {
+    local p:8 = zext(ra:4) * zext(rb:4);
+    rd = (p >> 32) & 0xFFFFFFFF;
+}
+:mulhw rd, ra, rb is op=31 & xo9=75 & rc_bit=0 & rd & ra & rb {
+    local p:8 = sext(ra:4) * sext(rb:4);
+    rd = sext((p >> 32):4);
+}
+:mulhdu rd, ra, rb is op=31 & xo9=9 & rc_bit=0 & rd & ra & rb { rd = (ra * rb) >> 32; }
+:divd rd, ra, rb is op=31 & xo9=489 & rc_bit=0 & rd & ra & rb { rd = ra s/ rb; }
+:divdu rd, ra, rb is op=31 & xo9=457 & rc_bit=0 & rd & ra & rb { rd = ra / rb; }
+:divw rd, ra, rb is op=31 & xo9=491 & rc_bit=0 & rd & ra & rb { rd = zext(ra:4 s/ rb:4); }
+:divwu rd, ra, rb is op=31 & xo9=459 & rc_bit=0 & rd & ra & rb { rd = zext(ra:4 / rb:4); }
+:and ra, rs, rb is op=31 & xo10=28 & rc_bit=0 & rs & ra & rb { ra = rs & rb; }
+:and. ra, rs, rb is op=31 & xo10=28 & rc_bit=1 & rs & ra & rb { ra = rs & rb; set_cr0(ra); }
+:andc ra, rs, rb is op=31 & xo10=60 & rc_bit=0 & rs & ra & rb { ra = rs & (~rb); }
+:or ra, rs, rb is op=31 & xo10=444 & rc_bit=0 & rs & ra & rb { ra = rs | rb; }
+:or. ra, rs, rb is op=31 & xo10=444 & rc_bit=1 & rs & ra & rb { ra = rs | rb; set_cr0(ra); }
+:orc ra, rs, rb is op=31 & xo10=412 & rc_bit=0 & rs & ra & rb { ra = rs | (~rb); }
+:xor ra, rs, rb is op=31 & xo10=316 & rc_bit=0 & rs & ra & rb { ra = rs ^ rb; }
+:xor. ra, rs, rb is op=31 & xo10=316 & rc_bit=1 & rs & ra & rb { ra = rs ^ rb; set_cr0(ra); }
+:nor ra, rs, rb is op=31 & xo10=124 & rc_bit=0 & rs & ra & rb { ra = ~(rs | rb); }
+:eqv ra, rs, rb is op=31 & xo10=284 & rc_bit=0 & rs & ra & rb { ra = ~(rs ^ rb); }
+:nand ra, rs, rb is op=31 & xo10=476 & rc_bit=0 & rs & ra & rb { ra = ~(rs & rb); }
+:cntlzw ra, rs is op=31 & xo10=26 & rc_bit=0 & rs & ra { ra = zext(lzcount(rs:4)); }
+:cntlzd ra, rs is op=31 & xo10=58 & rc_bit=0 & rs & ra { ra = lzcount(rs); }
+:isel rd, ra, rb, isel_bc is op=31 & xo5=15 & rc_bit=0 & rd & ra!=0 & rb & isel_bc {
+    local cbit:1 = ((cr >> (31 - isel_bc)) & 1):1;
+    if (cbit != 0) goto <take_a>;
+    rd = rb;
+    goto <done>;
+    <take_a>
+    rd = ra;
+    <done>
+}
+:isel rd, "0,"rb, isel_bc is op=31 & xo5=15 & rc_bit=0 & rd & ra=0 & rb & isel_bc {
+    local cbit:1 = ((cr >> (31 - isel_bc)) & 1):1;
+    if (cbit != 0) goto <take_a>;
+    rd = rb;
+    goto <done>;
+    <take_a>
+    rd = 0;
+    <done>
+}
+:extsb ra, rs is op=31 & xo10=954 & rc_bit=0 & rs & ra { ra = sext(rs:1); }
+:extsh ra, rs is op=31 & xo10=922 & rc_bit=0 & rs & ra { ra = sext(rs:2); }
+:extsw ra, rs is op=31 & xo10=986 & rc_bit=0 & rs & ra { ra = sext(rs:4); }
+:slw ra, rs, rb is op=31 & xo10=24 & rc_bit=0 & rs & ra & rb { ra = zext(rs:4 << (rb:4 & 31)); }
+:srw ra, rs, rb is op=31 & xo10=536 & rc_bit=0 & rs & ra & rb { ra = zext(rs:4 >> (rb:4 & 31)); }
+:sraw ra, rs, rb is op=31 & xo10=792 & rc_bit=0 & rs & ra & rb { ra = sext(rs:4 s>> (rb:4 & 31)); }
+:srawi ra, rs, sh5 is op=31 & xo10=824 & rc_bit=0 & rs & ra & sh5 { ra = sext(rs:4 s>> sh5); }
+:srawi. ra, rs, sh5 is op=31 & xo10=824 & rc_bit=1 & rs & ra & sh5 { ra = sext(rs:4 s>> sh5); set_cr0(ra); }
+:sld ra, rs, rb is op=31 & xo10=27 & rc_bit=0 & rs & ra & rb { ra = rs << (rb & 63); }
+:srd ra, rs, rb is op=31 & xo10=539 & rc_bit=0 & rs & ra & rb { ra = rs >> (rb & 63); }
+:srad ra, rs, rb is op=31 & xo10=794 & rc_bit=0 & rs & ra & rb { ra = rs s>> (rb & 63); }
+:sradi ra, rs, sh6_lo is op=31 & xo9=413 & rc_bit=0 & rs & ra & sh6_lo & sh6_hi {
+    local sh:8 = ((sh6_hi << 5) | sh6_lo):8;
+    ra = rs s>> sh;
+}
+
+# 32-bit Rotate left word immediate & mask (rlwinm / rlwimi / rlwnm -> zero-extends low 32 bits into GPR)
+:rlwinm ra, rs, sh5, mb5, me5 is op=21 & rc_bit=0 & rs & ra & sh5 & mb5 & me5 {
+    local v32:4 = rs:4;
+    local rot:4 = (v32 << sh5) | (v32 >> (32 - sh5));
+    local mask:4 = 0; build_rlw_mask(mb5, me5, mask);
+    ra = zext(rot & mask);
+}
+:rlwinm. ra, rs, sh5, mb5, me5 is op=21 & rc_bit=1 & rs & ra & sh5 & mb5 & me5 {
+    local v32:4 = rs:4;
+    local rot:4 = (v32 << sh5) | (v32 >> (32 - sh5));
+    local mask:4 = 0; build_rlw_mask(mb5, me5, mask);
+    local res:4 = rot & mask;
+    ra = zext(res);
+    set_cr0(ra);
+}
+:rlwimi ra, rs, sh5, mb5, me5 is op=20 & rc_bit=0 & rs & ra & sh5 & mb5 & me5 {
+    local v32:4 = rs:4;
+    local rot:4 = (v32 << sh5) | (v32 >> (32 - sh5));
+    local mask:4 = 0; build_rlw_mask(mb5, me5, mask);
+    ra = zext((rot & mask) | (ra:4 & (~mask)));
+}
+:rlwnm ra, rs, rb, mb5, me5 is op=23 & rc_bit=0 & rs & ra & rb & mb5 & me5 {
+    local sh:4 = rb:4 & 31;
+    local v32:4 = rs:4;
+    local rot:4 = (v32 << sh) | (v32 >> (32 - sh));
+    local mask:4 = 0; build_rlw_mask(mb5, me5, mask);
+    ra = zext(rot & mask);
+}
+
+# MD-form 64-bit rotates (op=30): rldicl (xo3=0), rldicr (xo3=1)
+:rldicl ra, rs, sh6_lo, mb6 is op=30 & xo3=0 & rc_bit=0 & rs & ra & sh6_lo & sh6_hi & mb6 {
+    local sh:8 = ((sh6_hi << 5) | sh6_lo):8;
+    local mb_d:8 = ((mb6 & 1) << 5) | (mb6 >> 1);
+    local rot:8 = (rs << sh) | (rs >> (64 - sh));
+    local mask:8 = 0xFFFFFFFFFFFFFFFF >> mb_d;
+    ra = rot & mask;
+}
+:rldicl. ra, rs, sh6_lo, mb6 is op=30 & xo3=0 & rc_bit=1 & rs & ra & sh6_lo & sh6_hi & mb6 {
+    local sh:8 = ((sh6_hi << 5) | sh6_lo):8;
+    local mb_d:8 = ((mb6 & 1) << 5) | (mb6 >> 1);
+    local rot:8 = (rs << sh) | (rs >> (64 - sh));
+    local mask:8 = 0xFFFFFFFFFFFFFFFF >> mb_d;
+    ra = rot & mask;
+    set_cr0(ra);
+}
+:rldicr ra, rs, sh6_lo, mb6 is op=30 & xo3=1 & rc_bit=0 & rs & ra & sh6_lo & sh6_hi & mb6 {
+    local sh:8 = ((sh6_hi << 5) | sh6_lo):8;
+    local me_d:8 = ((mb6 & 1) << 5) | (mb6 >> 1);
+    local rot:8 = (rs << sh) | (rs >> (64 - sh));
+    local mask:8 = 0xFFFFFFFFFFFFFFFF << (63 - me_d);
+    ra = rot & mask;
+}
+
+# Loads & Stores (32-bit & 64-bit DS-form op=58 ld/lwa/ldu, op=62 std/stdu)
+:lwz rd, simm16"("ra")" is op=32 & rd & ra!=0 & simm16 { rd = zext(*:4 (ra + sext(simm16:2))); }
+:lwz rd, simm16"(0)"    is op=32 & rd & ra=0  & simm16 { rd = zext(*:4 (sext(simm16:2))); }
+:lwzu rd, simm16"("ra")" is op=33 & rd & ra!=0 & simm16 { ra = ra + sext(simm16:2); rd = zext(*:4 ra); }
+:lbz rd, simm16"("ra")" is op=34 & rd & ra!=0 & simm16 { rd = zext(*:1 (ra + sext(simm16:2))); }
+:lbz rd, simm16"(0)"    is op=34 & rd & ra=0  & simm16 { rd = zext(*:1 (sext(simm16:2))); }
+:lhz rd, simm16"("ra")" is op=40 & rd & ra!=0 & simm16 { rd = zext(*:2 (ra + sext(simm16:2))); }
+:lha rd, simm16"("ra")" is op=42 & rd & ra!=0 & simm16 { rd = sext(*:2 (ra + sext(simm16:2))); }
+:stw rs, simm16"("ra")" is op=36 & rs & ra!=0 & simm16 { *:4 (ra + sext(simm16:2)) = rs:4; }
+:stw rs, simm16"(0)"    is op=36 & rs & ra=0  & simm16 { *:4 (sext(simm16:2)) = rs:4; }
+:stwu rs, simm16"("ra")" is op=37 & rs & ra!=0 & simm16 { local ea:8 = ra + sext(simm16:2); *:4 ea = rs:4; ra = ea; }
+:stb rs, simm16"("ra")" is op=38 & rs & ra!=0 & simm16 { *:1 (ra + sext(simm16:2)) = rs:1; }
+:sth rs, simm16"("ra")" is op=44 & rs & ra!=0 & simm16 { *:2 (ra + sext(simm16:2)) = rs:2; }
+
+:ld rd, ds14"("ra")"  is op=58 & ds_sub=0 & rd & ra!=0 & ds14 { rd = *:8 (ra + (sext(ds14:2) << 2)); }
+:ldu rd, ds14"("ra")" is op=58 & ds_sub=1 & rd & ra!=0 & ds14 { ra = ra + (sext(ds14:2) << 2); rd = *:8 ra; }
+:lwa rd, ds14"("ra")" is op=58 & ds_sub=2 & rd & ra!=0 & ds14 { rd = sext(*:4 (ra + (sext(ds14:2) << 2))); }
+:std rs, ds14"("ra")" is op=62 & ds_sub=0 & rs & ra!=0 & ds14 { *:8 (ra + (sext(ds14:2) << 2)) = rs; }
+:stdu rs, ds14"("ra")" is op=62 & ds_sub=1 & rs & ra!=0 & ds14 { local ea:8 = ra + (sext(ds14:2) << 2); *:8 ea = rs; ra = ea; }
+:ldx rd, ra, rb  is op=31 & xo10=21  & rd & ra!=0 & rb { rd = *:8 (ra + rb); }
+:stdx rs, ra, rb is op=31 & xo10=149 & rs & ra!=0 & rb { *:8 (ra + rb) = rs; }
+:lwzx rd, ra, rb is op=31 & xo10=23  & rd & ra!=0 & rb { rd = zext(*:4 (ra + rb)); }
+:lwzx rd, "0,"rb is op=31 & xo10=23  & rd & ra=0  & rb { rd = zext(*:4 rb); }
+:stwx rs, ra, rb is op=31 & xo10=151 & rs & ra!=0 & rb { *:4 (ra + rb) = rs:4; }
+:stwx rs, "0,"rb is op=31 & xo10=151 & rs & ra=0  & rb { *:4 rb = rs:4; }
+:lbzx rd, ra, rb is op=31 & xo10=87  & rd & ra!=0 & rb { rd = zext(*:1 (ra + rb)); }
+:lhzx rd, ra, rb is op=31 & xo10=279 & rd & ra!=0 & rb { rd = zext(*:2 (ra + rb)); }
+:lhax rd, ra, rb is op=31 & xo10=343 & rd & ra!=0 & rb { rd = sext(*:2 (ra + rb)); }
+:stbx rs, ra, rb is op=31 & xo10=215 & rs & ra!=0 & rb { *:1 (ra + rb) = rs:1; }
+:sthx rs, ra, rb is op=31 & xo10=407 & rs & ra!=0 & rb { *:2 (ra + rb) = rs:2; }
+
+:mfxer rd   is op=31 & xo10=339 & rd & spr=32  { rd = xer; }
+:mtxer rs   is op=31 & xo10=467 & rs & spr=32  { xer = rs; }
+:mflr rd    is op=31 & xo10=339 & rd & spr=256 { rd = lr; }
+:mtlr rs    is op=31 & xo10=467 & rs & spr=256 { lr = rs; }
+:mfctr rd   is op=31 & xo10=339 & rd & spr=288 { rd = ctr; }
+:mtctr rs   is op=31 & xo10=467 & rs & spr=288 { ctr = rs; }
+:mftbl rd   is op=31 & xo10=339 & rd & spr=392 { rd = tbl; }
+:mttbl rs   is op=31 & xo10=467 & rs & spr=392 { tbl = rs; }
+:mftbu rd   is op=31 & xo10=339 & rd & spr=424 { rd = tbu; }
+:mttbu rs   is op=31 & xo10=467 & rs & spr=424 { tbu = rs; }
+:mfsprg0 rd is op=31 & xo10=339 & rd & spr=520 { rd = sprg0; }
+:mtsprg0 rs is op=31 & xo10=467 & rs & spr=520 { sprg0 = rs; }
+:mfsprg1 rd is op=31 & xo10=339 & rd & spr=552 { rd = sprg1; }
+:mtsprg1 rs is op=31 & xo10=467 & rs & spr=552 { sprg1 = rs; }
+:mfsprg2 rd is op=31 & xo10=339 & rd & spr=584 { rd = sprg2; }
+:mtsprg2 rs is op=31 & xo10=467 & rs & spr=584 { sprg2 = rs; }
+:mfsprg3 rd is op=31 & xo10=339 & rd & spr=616 { rd = sprg3; }
+:mtsprg3 rs is op=31 & xo10=467 & rs & spr=616 { sprg3 = rs; }
+:mfhid0 rd  is op=31 & xo10=339 & rd & spr=543 { rd = hid0; }
+:mthid0 rs  is op=31 & xo10=467 & rs & spr=543 { hid0 = rs; }
+:mfdec rd   is op=31 & xo10=339 & rd & spr=704 { rd = dec; }
+:mtdec rs   is op=31 & xo10=467 & rs & spr=704 { dec = rs; }
+:mfsrr0 rd  is op=31 & xo10=339 & rd & spr=832 { rd = srr0; }
+:mtsrr0 rs  is op=31 & xo10=467 & rs & spr=832 { srr0 = rs; }
+:mfsrr1 rd  is op=31 & xo10=339 & rd & spr=864 { rd = srr1; }
+:mtsrr1 rs  is op=31 & xo10=467 & rs & spr=864 { srr1 = rs; }
+:mfivpr rd  is op=31 & xo10=339 & rd & spr=993 { rd = ivpr; }
+:mtivpr rs  is op=31 & xo10=467 & rs & spr=993 { ivpr = rs; }
+:mfspr rd, spr is op=31 & xo10=339 & rd & spr { rd = ppc_mfspr(spr); }
+:mtspr spr, rs is op=31 & xo10=467 & rs & spr { ppc_mtspr(spr, rs); }
+:mfmsr rd   is op=31 & xo10=83  & rd & ra=0 & rb=0 { rd = msr; }
+:mtmsr rs   is op=31 & xo10=146 & rs & ra=0 & rb=0 { msr = rs; }
+:mtmsrd rs  is op=31 & xo10=178 & rs & ra=0 & rb=0 { msr = rs; }
+:mfcr rd    is op=31 & xo10=19  & rd & ra=0 & rb=0 { rd = zext(cr); }
+:rfi        is op=19 & xo10=50  & rd=0 & ra=0 & rb=0 { msr = srr1; return [r3]; }
+:rfid       is op=19 & xo10=18  & rd=0 & ra=0 & rb=0 { msr = srr1; return [r3]; }
+:isync      is op=19 & xo10=150 & rd=0 & ra=0 & rb=0 { }
+:sync       is op=31 & xo10=598 & rd=0 & ra=0 & rb=0 { }
+:sc         is op=17 { ppc_sc(r0); }
+
+# AltiVec / VMX & VSX (128-bit vector)
+vsr_d: vsd is tx=0 & vsd { export vsd; }
+vsr_d: vd  is tx=1 & vd  { export vd; }
+vsr_a: vsa is ax=0 & vsa { export vsa; }
+vsr_a: va  is ax=1 & va  { export va; }
+vsr_b: vsb is bx=0 & vsb { export vsb; }
+vsr_b: vb  is bx=1 & vb  { export vb; }
+
+:lvx vd, ra, rb     is op=31 & xo10=103 & vd & ra!=0 & rb { vd = vmx_lvx(ra + rb); }
+:lvx vd, "0,"rb     is op=31 & xo10=103 & vd & ra=0  & rb { vd = vmx_lvx(rb); }
+:lvsl vd, ra, rb    is op=31 & xo10=6   & vd & ra!=0 & rb { vd = vmx_lvsl(ra + rb); }
+:lvsl vd, "0,"rb    is op=31 & xo10=6   & vd & ra=0  & rb { vd = vmx_lvsl(rb); }
+:lvsr vd, ra, rb    is op=31 & xo10=38  & vd & ra!=0 & rb { vd = vmx_lvsr(ra + rb); }
+:lvsr vd, "0,"rb    is op=31 & xo10=38  & vd & ra=0  & rb { vd = vmx_lvsr(rb); }
+:stvx vs, ra, rb    is op=31 & xo10=231 & vs & ra!=0 & rb { vmx_stvx(vs, ra + rb); }
+:stvx vs, "0,"rb    is op=31 & xo10=231 & vs & ra=0  & rb { vmx_stvx(vs, rb); }
+:vaddubm vd, va, vb is op=4 & xo11=0    & vd & va & vb { vd = vmx_vaddubm(va, vb); }
+:vadduhm vd, va, vb is op=4 & xo11=64   & vd & va & vb { vd = vmx_vadduhm(va, vb); }
+:vadduwm vd, va, vb is op=4 & xo11=128  & vd & va & vb { vd = vmx_vadduwm(va, vb); }
+:vsububm vd, va, vb is op=4 & xo11=1024 & vd & va & vb { vd = vmx_vsububm(va, vb); }
+:vsubuhm vd, va, vb is op=4 & xo11=1088 & vd & va & vb { vd = vmx_vsubuhm(va, vb); }
+:vsubuwm vd, va, vb is op=4 & xo11=1152 & vd & va & vb { vd = vmx_vsubuwm(va, vb); }
+:vand vd, va, vb    is op=4 & xo11=1028 & vd & va & vb { vd = vmx_vand(va, vb); }
+:vor vd, va, vb     is op=4 & xo11=1156 & vd & va & vb { vd = vmx_vor(va, vb); }
+:vxor vd, va, vb    is op=4 & xo11=1220 & vd & va & vb { vd = vmx_vxor(va, vb); }
+:vmaxub vd, va, vb  is op=4 & xo11=2    & vd & va & vb { vd = vmx_vmaxub(va, vb); }
+:vmaxuh vd, va, vb  is op=4 & xo11=66   & vd & va & vb { vd = vmx_vmaxuh(va, vb); }
+:vmaxuw vd, va, vb  is op=4 & xo11=130  & vd & va & vb { vd = vmx_vmaxuw(va, vb); }
+:vmaxsb vd, va, vb  is op=4 & xo11=258  & vd & va & vb { vd = vmx_vmaxsb(va, vb); }
+:vmaxsh vd, va, vb  is op=4 & xo11=322  & vd & va & vb { vd = vmx_vmaxsh(va, vb); }
+:vmaxsw vd, va, vb  is op=4 & xo11=386  & vd & va & vb { vd = vmx_vmaxsw(va, vb); }
+:vminub vd, va, vb  is op=4 & xo11=514  & vd & va & vb { vd = vmx_vminub(va, vb); }
+:vminuh vd, va, vb  is op=4 & xo11=578  & vd & va & vb { vd = vmx_vminuh(va, vb); }
+:vminuw vd, va, vb  is op=4 & xo11=642  & vd & va & vb { vd = vmx_vminuw(va, vb); }
+:vminsb vd, va, vb  is op=4 & xo11=770  & vd & va & vb { vd = vmx_vminsb(va, vb); }
+:vminsh vd, va, vb  is op=4 & xo11=834  & vd & va & vb { vd = vmx_vminsh(va, vb); }
+:vminsw vd, va, vb  is op=4 & xo11=898  & vd & va & vb { vd = vmx_vminsw(va, vb); }
+:vcmpequb vd, va, vb is op=4 & xo10_lo=6   & vcmp_rc & vd & va & vb { vd = vmx_vcmpequb(va, vb, vcmp_rc); }
+:vcmpequh vd, va, vb is op=4 & xo10_lo=70  & vcmp_rc & vd & va & vb { vd = vmx_vcmpequh(va, vb, vcmp_rc); }
+:vcmpequw vd, va, vb is op=4 & xo10_lo=134 & vcmp_rc & vd & va & vb { vd = vmx_vcmpequw(va, vb, vcmp_rc); }
+:vcmpgtub vd, va, vb is op=4 & xo10_lo=518 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtub(va, vb, vcmp_rc); }
+:vcmpgtuh vd, va, vb is op=4 & xo10_lo=582 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtuh(va, vb, vcmp_rc); }
+:vcmpgtuw vd, va, vb is op=4 & xo10_lo=646 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtuw(va, vb, vcmp_rc); }
+:vcmpgtsb vd, va, vb is op=4 & xo10_lo=774 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtsb(va, vb, vcmp_rc); }
+:vcmpgtsh vd, va, vb is op=4 & xo10_lo=838 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtsh(va, vb, vcmp_rc); }
+:vcmpgtsw vd, va, vb is op=4 & xo10_lo=902 & vcmp_rc & vd & va & vb { vd = vmx_vcmpgtsw(va, vb, vcmp_rc); }
+:vspltisb vd, vsimm5 is op=4 & xo11=780 & vd & vsimm5 { vd = vmx_vspltisb(sext(vsimm5:1)); }
+:vspltish vd, vsimm5 is op=4 & xo11=844 & vd & vsimm5 { vd = vmx_vspltish(sext(vsimm5:1)); }
+:vspltisw vd, vsimm5 is op=4 & xo11=908 & vd & vsimm5 { vd = vmx_vspltisw(sext(vsimm5:1)); }
+:vspltb vd, vb, vuim5  is op=4 & xo11=524 & vd & vb & vuim5 { vd = vmx_vspltb(vb, vuim5); }
+:vsplth vd, vb, vuim5  is op=4 & xo11=588 & vd & vb & vuim5 { vd = vmx_vsplth(vb, vuim5); }
+:vspltw vd, vb, vuim5  is op=4 & xo11=652 & vd & vb & vuim5 { vd = vmx_vspltw(vb, vuim5); }
+:vmrghh vd, va, vb   is op=4 & xo11=76  & vd & va & vb { vd = vmx_vmrghh(va, vb); }
+:vmrghw vd, va, vb   is op=4 & xo11=140 & vd & va & vb { vd = vmx_vmrghw(va, vb); }
+:vmrglh vd, va, vb   is op=4 & xo11=332 & vd & va & vb { vd = vmx_vmrglh(va, vb); }
+:vmrglw vd, va, vb   is op=4 & xo11=396 & vd & va & vb { vd = vmx_vmrglw(va, vb); }
+:vpkuhum vd, va, vb  is op=4 & xo11=14  & vd & va & vb { vd = vmx_vpkuhum(va, vb); }
+:vpkuwum vd, va, vb  is op=4 & xo11=78  & vd & va & vb { vd = vmx_vpkuwum(va, vb); }
+:vsumsws vd, va, vb  is op=4 & xo11=1928 & vd & va & vb { vd = vmx_vsumsws(va, vb); }
+:vsel vd, va, vb, vc is op=4 & xo6=42  & vd & va & vb & vc { vd = vmx_vsel(va, vb, vc); }
+:vperm vd, va, vb, vc is op=4 & xo6=43 & vd & va & vb & vc { vd = vmx_vperm(va, vb, vc); }
+:vsldoi vd, va, vb, shb is op=4 & xo6=44 & vd & va & vb & shb { vd = vmx_vsldoi(va, vb, shb); }
+
+# VSX (op=31 XX1 loads/stores, op=60 XX2/XX3 vector ops)
+:lxvw4x vsr_d, ra, rb  is op=31 & xo10=780 & vsr_d & ra!=0 & rb { vsr_d = vsx_lxvw4x(ra + rb); }
+:lxvw4x vsr_d, "0,"rb  is op=31 & xo10=780 & vsr_d & ra=0  & rb { vsr_d = vsx_lxvw4x(rb); }
+:stxvw4x vsr_d, ra, rb is op=31 & xo10=908 & vsr_d & ra!=0 & rb { vsx_stxvw4x(vsr_d, ra + rb); }
+:stxvw4x vsr_d, "0,"rb is op=31 & xo10=908 & vsr_d & ra=0  & rb { vsx_stxvw4x(vsr_d, rb); }
+:lxvd2x vsr_d, ra, rb  is op=31 & xo10=844 & vsr_d & ra!=0 & rb { vsr_d = vsx_lxvd2x(ra + rb); }
+:lxvd2x vsr_d, "0,"rb  is op=31 & xo10=844 & vsr_d & ra=0  & rb { vsr_d = vsx_lxvd2x(rb); }
+:stxvd2x vsr_d, ra, rb is op=31 & xo10=972 & vsr_d & ra!=0 & rb { vsx_stxvd2x(vsr_d, ra + rb); }
+:stxvd2x vsr_d, "0,"rb is op=31 & xo10=972 & vsr_d & ra=0  & rb { vsx_stxvd2x(vsr_d, rb); }
+:xxland vsr_d, vsr_a, vsr_b is op=60 & xo8=130 & vsr_d & vsr_a & vsr_b { vsr_d = vmx_vand(vsr_a, vsr_b); }
+:xxlor vsr_d, vsr_a, vsr_b  is op=60 & xo8=146 & vsr_d & vsr_a & vsr_b { vsr_d = vmx_vor(vsr_a, vsr_b); }
+:xxlxor vsr_d, vsr_a, vsr_b is op=60 & xo8=154 & vsr_d & vsr_a & vsr_b { vsr_d = vmx_vxor(vsr_a, vsr_b); }
+:xxspltw vsr_d, vsr_b, uim is op=60 & xo9_vsx=164 & ra_hi=0 & vsr_d & vsr_b & uim { vsr_d = vsx_xxspltw(vsr_b, uim); }
+:xxpermdi vsr_d, vsr_a, vsr_b, dm is op=60 & xo10_bit=0 & xo5_3=10 & dm & vsr_d & vsr_a & vsr_b { vsr_d = vsx_xxpermdi(vsr_a, vsr_b, dm); }
+
+b_rel: tgt is li24 [ tgt = inst_start + (li24 * 4); ] { export tgt; }
+bc_rel: tgt is bd14 [ tgt = inst_start + (bd14 * 4); ] { export tgt; }
+
+:b b_rel  is op=18 & aa=0 & lk=0 & b_rel { goto b_rel; }
+:bl b_rel is op=18 & aa=0 & lk=1 & b_rel { lr = inst_next; call b_rel; }
+:bc bo, bi, bc_rel is op=16 & aa=0 & lk=0 & bo & bi & bc_rel {
+    local ok:1 = 0; bc_eval(bo, bi, ok);
+    if (ok != 0) goto bc_rel;
+}
+:bcl bo, bi, bc_rel is op=16 & aa=0 & lk=1 & bo & bi & bc_rel {
+    local ok:1 = 0; bc_eval(bo, bi, ok);
+    if (ok == 0) goto <skip>;
+    lr = inst_next;
+    call bc_rel;
+    <skip>
+}
+:blr is op=19 & xo10=16 & bo=20 & lk=0 { return [r3]; }
+:bclr bo, bi is op=19 & xo10=16 & bo!=20 & bo & bi & lk=0 {
+    local ok:1 = 0; bc_eval(bo, bi, ok);
+    if (ok == 0) goto <skip>;
+    return [r3];
+    <skip>
+}
+:bctr is op=19 & xo10=528 & bo=20 & lk=0 { goto [ctr]; }
+:bctrl is op=19 & xo10=528 & bo=20 & lk=1 { lr = inst_next; call [ctr]; }
+:bcctr bo, bi is op=19 & xo10=528 & bo!=20 & bo & bi & lk=0 {
+    local ok:1 = 0; bc_eval(bo, bi, ok);
+    if (ok == 0) goto <skip>;
+    goto [ctr];
+    <skip>
+}
+:bcctrl bo, bi is op=19 & xo10=528 & bo!=20 & bo & bi & lk=1 {
+    local ok:1 = 0; bc_eval(bo, bi, ok);
+    if (ok == 0) goto <skip>;
+    lr = inst_next;
+    call [ctr];
+    <skip>
+}

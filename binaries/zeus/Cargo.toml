@@ -1,0 +1,35 @@
+[package]
+name = "zeus"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Hand of Zeus (HoZ), a self-contained pure-Rust reverse-engineering suite"
+default-run = "zeus"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:zeus-ui"]
+yara = ["zeus-agent/yara", "zeus-ui?/yara"]
+
+[[bin]]
+name = "zeus"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "zeus-sync"
+path = "src/bin/zeus-sync.rs"
+
+[dependencies]
+serde_json.workspace = true
+zeus-agent.workspace = true
+zeus-core.workspace = true
+zeus-dynamic.workspace = true
+zeus-ui = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,31 @@
+[package]
+name = "zeus-stub"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+description = "Minimal standalone pure-Rust remote GDB RSP + live OS process debug stub"
+
+[[bin]]
+name = "zeus-stub"
+path = "src/main.rs"
+
+[dependencies]
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["ptrace", "signal", "process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Kernel"] }
+
+[lints]
+workspace = true

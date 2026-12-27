@@ -1,0 +1,809 @@
+# TI C2000 (TMS320C28x + FPU32 + TMU + CLA) 16-bit word-addressable Harvard/unified ISA.
+# Reference: TI SPRU430 (C28x CPU & Instruction Set) and SPRUEO2 (FPU32 & TMU).
+define endian=little;
+define alignment=2;
+define space ram type=ram_space size=4 wordsize=2 default;
+define space register type=register_space size=2;
+
+define register offset=0x00 size=4 [
+    acc p xt
+    xar0 xar1 xar2 xar3 xar4 xar5 xar6 xar7
+    rpc pc
+    r0h r1h r2h r3h r4h r5h r6h r7h
+    stf rb
+    mr0 mr1 mr2 mr3
+];
+define register offset=0x80 size=2 [
+    sp dp st0 st1 rptc ier ifr dbier
+    mar0 mar1 mstf
+];
+
+define bitrange
+    al=acc[0,16] ah=acc[16,16]
+    pl=p[0,16]   ph=p[16,16]
+    tl=xt[0,16]  t=xt[16,16]
+    ar0=xar0[0,16] ar1=xar1[0,16] ar2=xar2[0,16] ar3=xar3[0,16]
+    ar4=xar4[0,16] ar5=xar5[0,16] ar6=xar6[0,16] ar7=xar7[0,16]
+    SXM=st0[0,1] OVM=st0[1,1] TC=st0[2,1] C=st0[3,1] Z=st0[4,1] N=st0[5,1] V=st0[6,1] PM=st0[7,3]
+    INTM=st1[0,1] DBGM=st1[1,1] PAGE0=st1[2,1] VMAP=st1[3,1] SPA=st1[4,1] LOOP=st1[5,1] EALLOW=st1[6,1]
+    AMODE=st1[8,1] OBJMODE=st1[9,1]
+    LVF=stf[0,1] LUF=stf[1,1] NF=stf[2,1] ZF=stf[3,1] NI=stf[4,1] ZI=stf[5,1] TF=stf[6,1] RNDF32=stf[9,1]
+;
+
+define context contextreg
+    cla_mode = (0,0)
+;
+
+define pcodeop [ c28x_divf32 c28x_sqrtf32 c28x_sinpuf32 c28x_cospuf32 c28x_atanpuf32 ];
+
+define token op16(16)
+    w16 = (0,15) hex
+    op7 = (9,15) hex
+    op8 = (8,15) hex
+    op9 = (7,15) hex
+    op10 = (6,15) hex
+    op12 = (4,15) hex
+    op13 = (3,15) hex
+    op4 = (12,15) hex
+    op5 = (11,15) hex
+    bit7 = (7,7)
+    cond4 = (8,11)
+    tbit_bit = (8,11)
+    rel8 = (0,7) signed hex
+    imm8 = (0,7) hex
+    simm8 = (0,7) signed hex
+    simm7 = (0,6) signed hex
+    imm7 = (0,6) hex
+    hi6 = (0,5) hex
+    ar3_idx = (0,2)
+    xar_d = (8,10)
+    xar_b6 = (6,8)
+    spm_shift = (0,2)
+    fpu_rd0 = (0,2)
+    cla_rd0 = (0,1)
+    # 8-bit loc16/loc32 addressing mode byte (low byte of first 16-bit word)
+    loc_all = (0,7) hex
+    loc_top2 = (6,7)
+    loc_dp6 = (0,5) hex
+    loc_sp6 = (0,5) hex
+    loc_sub = (3,7)
+    loc_reg = (0,2)
+    loc_imm3 = (3,5) hex
+    # FPU32 primary fields
+    fpu_op12 = (4,15) hex
+    fpu_op8 = (8,15) hex
+    fpu_sub4 = (0,3) hex
+;
+
+define token ext16(16)
+    ew16 = (0,15) hex
+    simm16 = (0,15) signed hex
+    uimm16 = (0,15) hex
+    ext_op8 = (8,15) hex
+    ext_op12 = (4,15) hex
+    ext_sh4 = (0,3) hex
+    ext_loc = (0,7) hex
+    ext_loc_top2 = (6,7)
+    ext_loc_dp6 = (0,5) hex
+    ext_loc_sp6 = (0,5) hex
+    ext_loc_sub = (3,7)
+    ext_loc_reg = (0,2)
+    ext_loc_imm3 = (3,5) hex
+    ext_reg3 = (0,2)
+    ext_bit3 = (8,10)
+    fpu_rd = (0,2)
+    fpu_ra = (3,5)
+    fpu_rb = (6,8)
+    fpu_re = (9,11)
+    fpu_cond = (8,11)
+    cla_op12 = (4,15) hex
+    cla_rd = (0,1)
+    cla_ra = (2,3)
+    cla_rb = (4,5)
+    cla_cond = (0,3)
+;
+
+attach variables [ ar3_idx xar_d xar_b6 loc_reg ext_loc_reg ext_reg3 ] [
+    xar0 xar1 xar2 xar3 xar4 xar5 xar6 xar7
+];
+attach variables [ fpu_rd0 fpu_rd fpu_ra fpu_rb fpu_re ] [
+    r0h r1h r2h r3h r4h r5h r6h r7h
+];
+attach variables [ cla_rd0 cla_rd cla_ra cla_rb ] [
+    mr0 mr1 mr2 mr3
+];
+
+# Condition subtable (SPRU430 Table 6-3)
+cc: "eq" is cond4=1 { local c:1 = (Z == 1); export c; }
+cc: "ne" is cond4=0 { local c:1 = (Z == 0); export c; }
+cc: "gt" is cond4=2 { local c:1 = ((Z == 0) && (N == V)); export c; }
+cc: "ge" is cond4=3 { local c:1 = (N == V); export c; }
+cc: "lt" is cond4=4 { local c:1 = (N != V); export c; }
+cc: "le" is cond4=5 { local c:1 = ((Z == 1) || (N != V)); export c; }
+cc: "hi" is cond4=6 { local c:1 = ((Z == 0) && (C == 1)); export c; }
+cc: "his" is cond4=7 { local c:1 = (C == 1); export c; }
+cc: "lo" is cond4=8 { local c:1 = (C == 0); export c; }
+cc: "los" is cond4=9 { local c:1 = ((Z == 1) || (C == 0)); export c; }
+cc: "nov" is cond4=10 { local c:1 = (V == 0); export c; }
+cc: "ov" is cond4=11 { local c:1 = (V == 1); export c; }
+cc: "ntc" is cond4=12 { local c:1 = (TC == 0); export c; }
+cc: "tc" is cond4=13 { local c:1 = (TC == 1); export c; }
+cc: "nbio" is cond4=14 { local c:1 = 1:1; export c; }
+cc: "unc" is cond4=15 { local c:1 = 1:1; export c; }
+
+# 16-bit addressing mode (loc16) — word-addressed
+loc16: "@"loc_dp6     is loc_top2=0 & loc_dp6 { local ea:4 = (zext(dp) << 6) | zext(loc_dp6); export *[ram]:2 ea; }
+loc16: "*-SP["loc_sp6"]" is loc_top2=1 & loc_sp6 { local ea:4 = zext(sp) - zext(loc_sp6); export *[ram]:2 ea; }
+loc16: "*"loc_reg"++" is loc_sub=0x10 & loc_reg { local ea:4 = loc_reg; loc_reg = loc_reg + 1; export *[ram]:2 ea; }
+loc16: "*--"loc_reg   is loc_sub=0x11 & loc_reg { loc_reg = loc_reg - 1; local ea:4 = loc_reg; export *[ram]:2 ea; }
+loc16: "*+"loc_reg"[AR0]" is loc_sub=0x12 & loc_reg { local ea:4 = loc_reg + zext(ar0); export *[ram]:2 ea; }
+loc16: "*+"loc_reg"[AR1]" is loc_sub=0x13 & loc_reg { local ea:4 = loc_reg + zext(ar1); export *[ram]:2 ea; }
+loc16: "@ar"loc_reg   is loc_sub=0x14 & loc_reg { local v:2 = loc_reg:2; export v; }
+loc16: "@al"          is loc_all=0xA8 { local v:2 = acc:2; export v; }
+loc16: "@t"           is loc_all=0xA9 { local v:2 = (xt >> 16):2; export v; }
+loc16: "@ah"          is loc_all=0xAA { local v:2 = (acc >> 16):2; export v; }
+loc16: "@pl"          is loc_all=0xAB { local v:2 = p:2; export v; }
+loc16: "@ph"          is loc_all=0xAC { local v:2 = (p >> 16):2; export v; }
+loc16: "@sp"          is loc_all=0xAD { export sp; }
+loc16: "@dp"          is loc_all=0xAE { export dp; }
+loc16: "@tl"          is loc_all=0xAF { local v:2 = xt:2; export v; }
+loc16: "*"loc_reg     is loc_sub=0x16 & loc_reg { local ea:4 = loc_reg; export *[ram]:2 ea; }
+loc16: "*SP++"        is loc_all=0xBD { local ea:4 = zext(sp); sp = sp + 1; export *[ram]:2 ea; }
+loc16: "*--SP"        is loc_all=0xBE { sp = sp - 1; local ea:4 = zext(sp); export *[ram]:2 ea; }
+loc16: "*+"loc_reg"["loc_imm3"]" is loc_top2=3 & loc_imm3 & loc_reg { local ea:4 = loc_reg + zext(loc_imm3); export *[ram]:2 ea; }
+
+# 32-bit addressing mode (loc32) — word-addressed (2 words per 32-bit value, post/pre inc/dec by 2)
+loc32: "@"loc_dp6     is loc_top2=0 & loc_dp6 { local ea:4 = (zext(dp) << 6) | zext(loc_dp6); export *[ram]:4 ea; }
+loc32: "*-SP["loc_sp6"]" is loc_top2=1 & loc_sp6 { local ea:4 = zext(sp) - zext(loc_sp6); export *[ram]:4 ea; }
+loc32: "*"loc_reg"++" is loc_sub=0x10 & loc_reg { local ea:4 = loc_reg; loc_reg = loc_reg + 2; export *[ram]:4 ea; }
+loc32: "*--"loc_reg   is loc_sub=0x11 & loc_reg { loc_reg = loc_reg - 2; local ea:4 = loc_reg; export *[ram]:4 ea; }
+loc32: "*+"loc_reg"[AR0]" is loc_sub=0x12 & loc_reg { local ea:4 = loc_reg + zext(ar0); export *[ram]:4 ea; }
+loc32: "*+"loc_reg"[AR1]" is loc_sub=0x13 & loc_reg { local ea:4 = loc_reg + zext(ar1); export *[ram]:4 ea; }
+loc32: "@"loc_reg     is loc_sub=0x14 & loc_reg { export loc_reg; }
+loc32: "@acc"         is loc_all=0xA8 { export acc; }
+loc32: "@xt"          is loc_all=0xA9 { export xt; }
+loc32: "@p"           is loc_all=0xAB { export p; }
+loc32: "@rpc"         is loc_all=0xAD { export rpc; }
+loc32: "*"loc_reg     is loc_sub=0x16 & loc_reg { local ea:4 = loc_reg; export *[ram]:4 ea; }
+loc32: "*SP++"        is loc_all=0xBD { local ea:4 = zext(sp); sp = sp + 2; export *[ram]:4 ea; }
+loc32: "*--SP"        is loc_all=0xBE { sp = sp - 2; local ea:4 = zext(sp); export *[ram]:4 ea; }
+loc32: "*+"loc_reg"["loc_imm3"]" is loc_top2=3 & loc_imm3 & loc_reg { local ea:4 = loc_reg + zext(loc_imm3); export *[ram]:4 ea; }
+
+# Secondary-word 32-bit addressing mode (for 32-bit FPU32 / 0x56xx instructions)
+ext_loc32: "@"ext_loc_dp6     is ext_loc_top2=0 & ext_loc_dp6 { local ea:4 = (zext(dp) << 6) | zext(ext_loc_dp6); export *[ram]:4 ea; }
+ext_loc32: "*-SP["ext_loc_sp6"]" is ext_loc_top2=1 & ext_loc_sp6 { local ea:4 = zext(sp) - zext(ext_loc_sp6); export *[ram]:4 ea; }
+ext_loc32: "*"ext_loc_reg"++" is ext_loc_sub=0x10 & ext_loc_reg { local ea:4 = ext_loc_reg; ext_loc_reg = ext_loc_reg + 2; export *[ram]:4 ea; }
+ext_loc32: "*--"ext_loc_reg   is ext_loc_sub=0x11 & ext_loc_reg { ext_loc_reg = ext_loc_reg - 2; local ea:4 = ext_loc_reg; export *[ram]:4 ea; }
+ext_loc32: "*+"ext_loc_reg"[AR0]" is ext_loc_sub=0x12 & ext_loc_reg { local ea:4 = ext_loc_reg + zext(ar0); export *[ram]:4 ea; }
+ext_loc32: "*+"ext_loc_reg"[AR1]" is ext_loc_sub=0x13 & ext_loc_reg { local ea:4 = ext_loc_reg + zext(ar1); export *[ram]:4 ea; }
+ext_loc32: "@"ext_loc_reg     is ext_loc_sub=0x14 & ext_loc_reg { export ext_loc_reg; }
+ext_loc32: "@acc"             is ext_loc=0xA8 { export acc; }
+ext_loc32: "@xt"              is ext_loc=0xA9 { export xt; }
+ext_loc32: "@p"               is ext_loc=0xAB { export p; }
+ext_loc32: "*"ext_loc_reg     is ext_loc_sub=0x16 & ext_loc_reg { local ea:4 = ext_loc_reg; export *[ram]:4 ea; }
+ext_loc32: "*SP++"            is ext_loc=0xBD { local ea:4 = zext(sp); sp = sp + 2; export *[ram]:4 ea; }
+ext_loc32: "*--SP"            is ext_loc=0xBE { sp = sp - 2; local ea:4 = zext(sp); export *[ram]:4 ea; }
+ext_loc32: "*+"ext_loc_reg"["ext_loc_imm3"]" is ext_loc_top2=3 & ext_loc_imm3 & ext_loc_reg { local ea:4 = ext_loc_reg + zext(ext_loc_imm3); export *[ram]:4 ea; }
+
+# Secondary-word 16-bit addressing mode (for MAC *XARn++ single-word advance)
+ext_loc16: "@"ext_loc_dp6     is ext_loc_top2=0 & ext_loc_dp6 { local ea:4 = (zext(dp) << 6) | zext(ext_loc_dp6); export *[ram]:2 ea; }
+ext_loc16: "*-SP["ext_loc_sp6"]" is ext_loc_top2=1 & ext_loc_sp6 { local ea:4 = zext(sp) - zext(ext_loc_sp6); export *[ram]:2 ea; }
+ext_loc16: "*"ext_loc_reg"++" is ext_loc_sub=0x10 & ext_loc_reg { local ea:4 = ext_loc_reg; ext_loc_reg = ext_loc_reg + 1; export *[ram]:2 ea; }
+ext_loc16: "*--"ext_loc_reg   is ext_loc_sub=0x11 & ext_loc_reg { ext_loc_reg = ext_loc_reg - 1; local ea:4 = ext_loc_reg; export *[ram]:2 ea; }
+ext_loc16: "*+"ext_loc_reg"[AR0]" is ext_loc_sub=0x12 & ext_loc_reg { local ea:4 = ext_loc_reg + zext(ar0); export *[ram]:2 ea; }
+ext_loc16: "*+"ext_loc_reg"[AR1]" is ext_loc_sub=0x13 & ext_loc_reg { local ea:4 = ext_loc_reg + zext(ar1); export *[ram]:2 ea; }
+ext_loc16: "@ar"ext_loc_reg   is ext_loc_sub=0x14 & ext_loc_reg { local v:2 = ext_loc_reg:2; export v; }
+ext_loc16: "@al"              is ext_loc=0xA8 { local v:2 = acc:2; export v; }
+ext_loc16: "@t"               is ext_loc=0xA9 { local v:2 = (xt >> 16):2; export v; }
+ext_loc16: "@ah"              is ext_loc=0xAA { local v:2 = (acc >> 16):2; export v; }
+ext_loc16: "@pl"              is ext_loc=0xAB { local v:2 = p:2; export v; }
+ext_loc16: "@ph"              is ext_loc=0xAC { local v:2 = (p >> 16):2; export v; }
+ext_loc16: "@sp"              is ext_loc=0xAD { export sp; }
+ext_loc16: "@dp"              is ext_loc=0xAE { export dp; }
+ext_loc16: "@tl"              is ext_loc=0xAF { local v:2 = xt:2; export v; }
+ext_loc16: "*"ext_loc_reg     is ext_loc_sub=0x16 & ext_loc_reg { local ea:4 = ext_loc_reg; export *[ram]:2 ea; }
+ext_loc16: "*SP++"            is ext_loc=0xBD { local ea:4 = zext(sp); sp = sp + 1; export *[ram]:2 ea; }
+ext_loc16: "*--SP"            is ext_loc=0xBE { sp = sp - 1; local ea:4 = zext(sp); export *[ram]:2 ea; }
+ext_loc16: "*+"ext_loc_reg"["ext_loc_imm3"]" is ext_loc_top2=3 & ext_loc_imm3 & ext_loc_reg { local ea:4 = ext_loc_reg + zext(ext_loc_imm3); export *[ram]:2 ea; }
+
+rel8_tgt: target is rel8 [ target = inst_next + rel8; ] { export *[ram]:4 target; }
+rel16_tgt: target is simm16 [ target = inst_next + simm16; ] { export *[ram]:4 target; }
+abs22_tgt: target is hi6 ; uimm16 [ target = (hi6 << 16) | uimm16; ] { export *[ram]:4 target; }
+
+macro c28_nz32(v) {
+    local val:4 = v;
+    N = (val s< 0);
+    Z = (val == 0);
+}
+macro c28_nz16(v) {
+    local val:2 = v;
+    N = (val s< 0);
+    Z = (val == 0);
+}
+macro c28_add32(lhs, rhs) {
+    local a:4 = lhs;
+    local b:4 = rhs;
+    C = carry(a, b);
+    V = scarry(a, b);
+    local res:4 = a + b;
+    c28_nz32(res);
+    acc = res;
+}
+macro c28_sub32(lhs, rhs) {
+    local a:4 = lhs;
+    local b:4 = rhs;
+    C = (a >= b);
+    V = sborrow(a, b);
+    local res:4 = a - b;
+    c28_nz32(res);
+    acc = res;
+}
+macro c28_fpu_nz(val) {
+    local bits:4 = val;
+    NF = (bits >> 31) != 0;
+    ZF = ((bits & 0x7FFFFFFF:4) == 0);
+}
+macro c28_fpu_cmp(a, b) {
+    local x:4 = a;
+    local y:4 = b;
+    NF = (x f< y);
+    ZF = (x f== y);
+}
+macro c28_pm_shift(dst, prod64) {
+    local pr:8 = prod64;
+    if (PM == 0) goto <pm_p1>;
+    if (PM == 1) goto <pm_0>;
+    if (PM == 2) goto <pm_m1>;
+    if (PM == 3) goto <pm_m2>;
+    if (PM == 4) goto <pm_m3>;
+    if (PM == 5) goto <pm_m4>;
+    if (PM == 6) goto <pm_m5>;
+    dst = (pr s>> 6):4;
+    goto <pm_done>;
+    <pm_p1>
+    dst = (pr << 1):4;
+    goto <pm_done>;
+    <pm_0>
+    dst = pr:4;
+    goto <pm_done>;
+    <pm_m1>
+    dst = (pr s>> 1):4;
+    goto <pm_done>;
+    <pm_m2>
+    dst = (pr s>> 2):4;
+    goto <pm_done>;
+    <pm_m3>
+    dst = (pr s>> 3):4;
+    goto <pm_done>;
+    <pm_m4>
+    dst = (pr s>> 4):4;
+    goto <pm_done>;
+    <pm_m5>
+    dst = (pr s>> 5):4;
+    <pm_done>
+}
+
+with : [ cla_mode = 0; ] {
+    # --- Control flow & core system ---
+    :lretr is w16=0x0006 {
+        pc = rpc;
+        return [rpc];
+    }
+    :lb "*XAR7" is w16=0x0004 {
+        goto [xar7];
+    }
+    :push "ar1h:ar0h" is w16=0x0005 {
+        local packed:4 = (zext((xar1 >> 16):2) << 16) | zext((xar0 >> 16):2);
+        *:4 zext(sp) = packed;
+        sp = sp + 2;
+    }
+    :pop "ar1h:ar0h" is w16=0x0003 {
+        sp = sp - 2;
+        local packed:4 = *:4 zext(sp);
+        xar0 = (xar0 & 0x0000FFFF:4) | (zext(packed:2) << 16);
+        xar1 = (xar1 & 0x0000FFFF:4) | (packed & 0xFFFF0000:4);
+    }
+    :lret is w16=0x7614 {
+        sp = sp - 2;
+        local ret:4 = *:4 zext(sp);
+        pc = ret;
+        return [ret];
+    }
+    :iret is w16=0x7602 {
+        sp = sp - 2;
+        local ret:4 = *:4 zext(sp);
+        pc = ret;
+        return [ret];
+    }
+    :eallow is w16=0x7622 { EALLOW = 1; }
+    :edis   is w16=0x761A { EALLOW = 0; }
+    :asp    is w16=0x761B {
+        if ((sp & 1) == 0) goto <asp_even>;
+        sp = sp + 1;
+        SPA = 1;
+        goto <asp_done>;
+    <asp_even>
+        SPA = 0;
+    <asp_done>
+    }
+    :nasp   is w16=0x7617 {
+        if (SPA == 0) goto <nasp_done>;
+        sp = sp - 1;
+        SPA = 0;
+    <nasp_done>
+    }
+    :idle   is w16=0x7621 { }
+    :estop0 is w16=0x7625 { }
+    :nop    is w16=0x7700 {
+        <rpt_loop>
+        if (rptc == 0) goto <rpt_done>;
+        rptc = rptc - 1;
+        goto <rpt_loop>;
+        <rpt_done>
+    }
+    :nop loc16 is op8=0x77 & loc16 {
+        <rpt_loop>
+        build loc16;
+        if (rptc == 0) goto <rpt_done>;
+        rptc = rptc - 1;
+        goto <rpt_loop>;
+        <rpt_done>
+    }
+
+    :clrc imm8 is op8=0x29 & imm8 {
+        st0 = st0 & ~zext(imm8 & 0x0F);
+        st1 = st1 & ~((zext(imm8) >> 4) & 0x0F);
+    }
+    :setc imm8 is op8=0x3B & imm8 {
+        st0 = st0 | zext(imm8 & 0x0F);
+        st1 = st1 | ((zext(imm8) >> 4) & 0x0F);
+    }
+    :setc "objmode" is w16=0x5616 { OBJMODE = 1; }
+    :clrc "objmode" is w16=0x561F { OBJMODE = 0; }
+    :spm spm_shift  is op13=0x1FED & spm_shift { PM = spm_shift; }
+
+    :rpt "#"imm8 is op8=0xF6 & imm8 { rptc = zext(imm8); }
+    :rpt loc16   is op8=0xF7 & loc16 { rptc = loc16; }
+
+    :sb rel8_tgt, cc  is op4=6 & cc & rel8_tgt {
+        if (cc) goto rel8_tgt;
+    }
+    :banz rel16_tgt, ar3_idx is op13=0x002 & ar3_idx ; rel16_tgt {
+        local v:2 = ar3_idx:2;
+        if (v == 0) goto <banz_done>;
+        ar3_idx = (ar3_idx & 0xFFFF0000:4) | zext(v - 1);
+        goto rel16_tgt;
+        <banz_done>
+    }
+    :lb abs22_tgt  is op10=0x01 & abs22_tgt {
+        goto abs22_tgt;
+    }
+    :lc abs22_tgt  is op10=0x02 & abs22_tgt {
+        *:4 zext(sp) = inst_next;
+        sp = sp + 2;
+        call abs22_tgt;
+    }
+    :lcr abs22_tgt is op10=0x1D9 & abs22_tgt {
+        rpc = inst_next;
+        call abs22_tgt;
+    }
+    :lcr "*"ar3_idx is op13=0x07CC & ar3_idx {
+        rpc = inst_next;
+        call [ar3_idx];
+    }
+    :bf rel16_tgt, cc is op12=0xED0 & cc ; rel16_tgt {
+        if (cc) goto rel16_tgt;
+    }
+
+    # --- Data page & immediate moves ---
+    :movw "dp", "#"uimm16 is w16=0x761F ; uimm16 { dp = uimm16; }
+    :movb "acc", "#"imm8  is op8=0x02 & imm8 { acc = zext(imm8); c28_nz32(acc); }
+    :movb xar_d, "#"imm8  is op5=0x1B & xar_d & imm8 { xar_d = zext(imm8); }
+    :movl xar_b6, "#"hi6":"uimm16 is op7=0x46 & xar_b6 & hi6 ; uimm16 {
+        xar_b6 = (zext(hi6) << 16) | zext(uimm16);
+    }
+    :movl "acc", "#"hi6":"uimm16 is op10=0x3FC & hi6 ; uimm16 {
+        acc = (zext(hi6) << 16) | zext(uimm16);
+        c28_nz32(acc);
+    }
+
+    # --- 16-bit & 32-bit moves / ALU ---
+    :mov "al", loc16   is op8=0x92 & loc16 { al = loc16; c28_nz16(al); }
+    :mov "ah", loc16   is op8=0x93 & loc16 { ah = loc16; c28_nz16(ah); }
+    :mov loc16, "al"   is op8=0x96 & loc16 { loc16 = al; }
+    :mov loc16, "ah"   is op8=0x97 & loc16 { loc16 = ah; }
+    :mov loc16, "#"uimm16 is op8=0x28 & loc16 ; uimm16 {
+        local v:2 = uimm16;
+        loc16 = v;
+        c28_nz16(v);
+    }
+    :mov loc16, "#0"   is op8=0x2B & loc16 {
+        <rpt_loop>
+        build loc16;
+        loc16 = 0;
+        if (rptc == 0) goto <rpt_done>;
+        rptc = rptc - 1;
+        goto <rpt_loop>;
+        <rpt_done>
+    }
+    :mov "t", loc16    is op8=0x2C & loc16 { t = loc16; }
+    :movu "acc", loc16 is op8=0x0E & loc16 { acc = zext(loc16); c28_nz32(acc); }
+
+    :movl "acc", loc32 is op8=0x06 & loc32 { acc = loc32; c28_nz32(acc); }
+    :movl loc32, "acc" is op8=0x1E & loc32 { loc32 = acc; }
+    :movl "p", loc32   is op8=0xA3 & loc32 { p = loc32; }
+    :movl loc32, "p"   is op8=0xA9 & loc32 { loc32 = p; }
+    :movl "xt", loc32  is op8=0x87 & loc32 { xt = loc32; }
+    :movl loc32, "xt"  is op8=0xA8 & loc32 { loc32 = xt; }
+    :movl "xar0", loc32 is op8=0x8F & loc32 { xar0 = loc32; }
+    :movl "xar1", loc32 is op8=0x8B & loc32 { xar1 = loc32; }
+    :movl "xar2", loc32 is op8=0x86 & loc32 { xar2 = loc32; }
+    :movl "xar3", loc32 is op8=0x82 & loc32 { xar3 = loc32; }
+    :movl "xar4", loc32 is op8=0x8A & loc32 { xar4 = loc32; }
+    :movl "xar5", loc32 is op8=0x83 & loc32 { xar5 = loc32; }
+    :movl "xar6", loc32 is op8=0xC4 & loc32 { xar6 = loc32; }
+    :movl "xar7", loc32 is op8=0xC5 & loc32 { xar7 = loc32; }
+    :movl loc32, "xar0" is op8=0xC0 & loc32 { loc32 = xar0; }
+    :movl loc32, "xar1" is op8=0xC1 & loc32 { loc32 = xar1; }
+    :movl loc32, "xar2" is op8=0xC8 & loc32 { loc32 = xar2; }
+    :movl loc32, "xar3" is op8=0xC9 & loc32 { loc32 = xar3; }
+    :movl loc32, "xar4" is op8=0xC6 & loc32 { loc32 = xar4; }
+    :movl loc32, "xar5" is op8=0xC7 & loc32 { loc32 = xar5; }
+    :movl loc32, "xar6" is op8=0xC2 & loc32 { loc32 = xar6; }
+    :movl loc32, "xar7" is op8=0xC3 & loc32 { loc32 = xar7; }
+
+    :add "acc", loc16  is op8=0x01 & loc16 {
+        local rhs:4 = sext(loc16);
+        if (SXM != 0) goto <do_add>;
+        rhs = zext(loc16);
+        <do_add>
+        c28_add32(acc, rhs);
+    }
+    :addl "acc", loc32 is op8=0x03 & loc32 {
+        <rpt_loop>
+        build loc32;
+        c28_add32(acc, loc32);
+        if (rptc == 0) goto <rpt_done>;
+        rptc = rptc - 1;
+        goto <rpt_loop>;
+        <rpt_done>
+    }
+    :addul "acc", loc32 is op8=0x07 & loc32 { c28_add32(acc, loc32); }
+    :add loc16, "#"simm16 is op8=0x08 & loc16 ; simm16 {
+        local a:2 = loc16;
+        local b:2 = simm16;
+        local res:2 = a + b;
+        C = carry(a, b);
+        V = scarry(a, b);
+        c28_nz16(res);
+        loc16 = res;
+    }
+    :addb "acc", "#"simm8 is op8=0x09 & simm8 { c28_add32(acc, sext(simm8:1)); }
+    :addu "acc", loc16 is op8=0x0C & loc16 { c28_add32(acc, zext(loc16)); }
+    :addb "sp", "#"simm7 is op9=0x1FC & simm7 { sp = sp + sext(simm7:1); }
+    :subb "sp", "#"imm7  is op9=0x1FD & imm7  { sp = sp - zext(imm7:1); }
+    :tbit loc16, "#"tbit_bit is op4=0x4 & tbit_bit & loc16 {
+        TC = ((loc16 >> zext(tbit_bit:1)) & 1):1;
+    }
+    :addb xar_d, "#"imm7 is op5=0x1A & xar_d & bit7=0 & imm7 { xar_d = xar_d + zext(imm7); }
+
+    :sub "acc", loc16  is op8=0x04 & loc16 {
+        local rhs:4 = sext(loc16);
+        if (SXM != 0) goto <do_sub>;
+        rhs = zext(loc16);
+        <do_sub>
+        c28_sub32(acc, rhs);
+    }
+    :subl "acc", loc32 is op8=0x05 & loc32 { c28_sub32(acc, loc32); }
+    :subu "acc", loc16 is op8=0x0D & loc16 { c28_sub32(acc, zext(loc16)); }
+    :subul "acc", loc32 is op8=0x1F & loc32 { c28_sub32(acc, loc32); }
+    :inc loc16 is op8=0x0A & loc16 { local v:2 = loc16 + 1; loc16 = v; c28_nz16(v); }
+    :dec loc16 is op8=0x0B & loc16 { local v:2 = loc16 - 1; loc16 = v; c28_nz16(v); }
+
+    :cmpl "acc", loc32 is op8=0x0F & loc32 {
+        local a:4 = acc;
+        local b:4 = loc32;
+        C = (a >= b);
+        V = sborrow(a, b);
+        local d:4 = a - b;
+        c28_nz32(d);
+    }
+    :cmp "al", loc16 is op8=0x10 & loc16 {
+        local a:2 = al;
+        local b:2 = loc16;
+        C = (a >= b);
+        V = sborrow(a, b);
+        c28_nz16(a - b);
+    }
+    :cmp "ah", loc16 is op8=0x11 & loc16 {
+        local a:2 = ah;
+        local b:2 = loc16;
+        C = (a >= b);
+        V = sborrow(a, b);
+        c28_nz16(a - b);
+    }
+    :cmp loc16, "#"simm16 is op8=0x54 & loc16 ; simm16 {
+        local a:2 = loc16;
+        local b:2 = simm16;
+        C = (a >= b);
+        V = sborrow(a, b);
+        c28_nz16(a - b);
+    }
+
+    :and loc16, "#"uimm16 is op8=0x18 & loc16 ; uimm16 { local v:2 = loc16 & uimm16; loc16 = v; c28_nz16(v); }
+    :or  loc16, "#"uimm16 is op8=0x1A & loc16 ; uimm16 { local v:2 = loc16 | uimm16; loc16 = v; c28_nz16(v); }
+    :xor loc16, "#"uimm16 is op8=0x1C & loc16 ; uimm16 { local v:2 = loc16 ^ uimm16; loc16 = v; c28_nz16(v); }
+
+    # --- Multiply, QMPYL, MAC, DMAC, Shifts (0x2D/0x34/0x56xx) ---
+    :mpy "p", "t", loc16 is op8=0x2D & loc16 {
+        local a:8 = sext(t);
+        local b:8 = sext(loc16);
+        p = (a * b):4;
+    }
+    :mpyu "p", "t", loc16 is op8=0x34 & loc16 {
+        local a:8 = zext(t);
+        local b:8 = zext(loc16);
+        p = (a * b):4;
+    }
+    :mpy "acc", "t", loc16 is op8=0x32 & loc16 {
+        local a:8 = sext(t);
+        local b:8 = sext(loc16);
+        acc = (a * b):4;
+        c28_nz32(acc);
+    }
+    :qmpyl "p", "xt", ext_loc32 is op8=0x56 ; ext_op8=0x67 & ext_loc32 {
+        local prod:8 = sext(xt) * sext(ext_loc32);
+        p = (prod >> 32):4;
+    }
+    :qmpyul "p", "xt", ext_loc32 is op8=0x56 ; ext_op8=0x4F & ext_loc32 {
+        local prod:8 = zext(xt) * zext(ext_loc32);
+        p = (prod >> 32):4;
+    }
+    :impyl "p", "xt", ext_loc32 is op8=0x56 ; ext_op8=0x4E & ext_loc32 {
+        local prod:8 = sext(xt) * sext(ext_loc32);
+        p = prod:4;
+    }
+    :mac "p", ext_loc16, "*XAR7++" is op8=0x56 ; ext_op8=0x26 & ext_loc16 {
+        # Repeat-capable 16x16 MAC: reads 16-bit word at ext_loc16 & word at xar7 (via p)
+        <rpt_loop>
+        build ext_loc16;
+        local scaled:4 = 0;
+        c28_pm_shift(scaled, sext(p));
+        acc = acc + scaled;
+        local m0:2 = ext_loc16;
+        local m1:2 = *:2 xar7;
+        xar7 = xar7 + 1;
+        p = (sext(m0) * sext(m1)):4;
+        if (rptc == 0) goto <rpt_done>;
+        rptc = rptc - 1;
+        goto <rpt_loop>;
+        <rpt_done>
+        c28_nz32(acc);
+    }
+    :dmac "acc":"p", ext_loc32, "*XAR7++" is op8=0x56 ; ext_op8=0x4B & ext_loc32 {
+        <rpt_loop>
+        build ext_loc32;
+        local d1:4 = ext_loc32;
+        local d2:4 = *:4 xar7;
+        xar7 = xar7 + 2;
+        local hi1:8 = sext((d1 >> 16):2);
+        local lo1:8 = sext(d1:2);
+        local hi2:8 = sext((d2 >> 16):2);
+        local lo2:8 = sext(d2:2);
+        local sp1:4 = 0;
+        local sp2:4 = 0;
+        c28_pm_shift(sp1, hi1 * hi2);
+        c28_pm_shift(sp2, lo1 * lo2);
+        acc = acc + sp1;
+        p = p + sp2;
+        if (rptc == 0) goto <rpt_done>;
+        rptc = rptc - 1;
+        goto <rpt_loop>;
+        <rpt_done>
+        c28_nz32(acc);
+    }
+    :lsl "acc", "#"ext_sh4 is op8=0x56 ; ext_op12=0x03C & ext_sh4 {
+        acc = acc << (zext(ext_sh4) + 1);
+        c28_nz32(acc);
+    }
+    :lsr "acc", "#"ext_sh4 is op8=0x56 ; ext_op12=0x03D & ext_sh4 {
+        acc = acc >> (zext(ext_sh4) + 1);
+        c28_nz32(acc);
+    }
+    :asr "acc", "#"ext_sh4 is op8=0x56 ; ext_op12=0x03E & ext_sh4 {
+        acc = acc s>> (zext(ext_sh4) + 1);
+        c28_nz32(acc);
+    }
+    :abs "acc" is w16=0xFF56 {
+        if (acc s>= 0) goto <abs_done>;
+        acc = -acc;
+        <abs_done>
+        c28_nz32(acc);
+    }
+    :neg "acc" is w16=0xFF58 {
+        acc = -acc;
+        c28_nz32(acc);
+    }
+    :not "acc" is w16=0xFF5A {
+        acc = ~acc;
+        c28_nz32(acc);
+    }
+
+    # --- FPU32 (SPRUEO2: 0xE2..0xE8 prefix) ---
+    :mov32 fpu_rd0, ext_loc32 is op12=0xE23 & fpu_rd0 ; ext_loc32 {
+        local res:4 = ext_loc32;
+        c28_fpu_nz(res);
+        fpu_rd0 = res;
+    }
+    :mov32 ext_loc32, fpu_rd0 is op12=0xE20 & fpu_rd0 ; ext_loc32 {
+        ext_loc32 = fpu_rd0;
+    }
+    :mov32 fpu_rd, fpu_ra is w16=0xE2AF ; fpu_rd & fpu_ra {
+        local res:4 = fpu_ra;
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :moviz fpu_rd0, "#"uimm16 is op13=0x1CD0 & fpu_rd0 ; uimm16 {
+        fpu_rd0 = zext(uimm16) << 16;
+    }
+    :movxi fpu_rd0, "#"uimm16 is op13=0x1CD1 & fpu_rd0 ; uimm16 {
+        fpu_rd0 = (fpu_rd0 & 0xFFFF0000:4) | zext(uimm16);
+    }
+    :zero fpu_rd is w16=0xE6E0 ; fpu_rd {
+        fpu_rd = 0;
+        NF = 0;
+        ZF = 1;
+    }
+    :addf32 fpu_rd, fpu_ra, fpu_rb is w16=0xE700 ; fpu_rd & fpu_ra & fpu_rb {
+        local res:4 = fpu_ra f+ fpu_rb;
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :subf32 fpu_rd, fpu_ra, fpu_rb is w16=0xE710 ; fpu_rd & fpu_ra & fpu_rb {
+        local res:4 = fpu_ra f- fpu_rb;
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :mpyf32 fpu_rd, fpu_ra, fpu_rb is w16=0xE720 ; fpu_rd & fpu_ra & fpu_rb {
+        local res:4 = fpu_ra f* fpu_rb;
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :macf32 fpu_rd, fpu_re, fpu_ra, fpu_rb is w16=0xE730 ; fpu_rd & fpu_ra & fpu_rb & fpu_re {
+        local res:4 = fpu_rd f+ (fpu_ra f* fpu_rb);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :absf32 fpu_rd, fpu_ra is w16=0xE690 ; fpu_rd & fpu_ra {
+        local res:4 = fpu_ra & 0x7FFFFFFF:4;
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :negf32 fpu_rd, fpu_ra is w16=0xE694 ; fpu_rd & fpu_ra {
+        local res:4 = fpu_ra ^ sext(0x80000000:4);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :maxf32 fpu_rd, fpu_ra is w16=0xE650 ; fpu_rd & fpu_ra {
+        NF = (fpu_rd f< fpu_ra);
+        ZF = (fpu_rd f== fpu_ra);
+        if (NF == 0) goto <max_keep>;
+        fpu_rd = fpu_ra;
+    <max_keep>
+    }
+    :minf32 fpu_rd, fpu_ra is w16=0xE658 ; fpu_rd & fpu_ra {
+        NF = (fpu_rd f< fpu_ra);
+        ZF = (fpu_rd f== fpu_ra);
+        if (NF != 0) goto <min_keep>;
+        fpu_rd = fpu_ra;
+    <min_keep>
+    }
+    :cmpf32 fpu_ra, fpu_rb is w16=0xE6A0 ; fpu_ra & fpu_rb {
+        c28_fpu_cmp(fpu_ra, fpu_rb);
+    }
+    :movst0 "nf,zf" is w16=0xE6C0 {
+        N = NF;
+        Z = ZF;
+    }
+    :i32tof32 fpu_rd, fpu_ra is w16=0xE6D2 ; fpu_rd & fpu_ra {
+        local res:4 = int2float(fpu_ra);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :f32toi32 fpu_rd, fpu_ra is w16=0xE6D6 ; fpu_rd & fpu_ra {
+        local res:4 = trunc(fpu_ra);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :i16tof32 fpu_rd, fpu_ra is w16=0xE6D0 ; fpu_rd & fpu_ra {
+        local s:4 = sext(fpu_ra:2);
+        local res:4 = int2float(s);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :f32toi16 fpu_rd, fpu_ra is w16=0xE6D4 ; fpu_rd & fpu_ra {
+        local i:4 = trunc(fpu_ra);
+        local res:4 = sext(i:2);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+
+    # --- TMU (Trigonometric Math Unit, 0xE8xx) ---
+    :divf32 fpu_rd, fpu_ra, fpu_rb is w16=0xE800 ; fpu_rd & fpu_ra & fpu_rb {
+        local res:4 = c28x_divf32(fpu_ra, fpu_rb);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :sqrtf32 fpu_rd, fpu_ra is w16=0xE810 ; fpu_rd & fpu_ra {
+        local res:4 = c28x_sqrtf32(fpu_ra);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :sinpuf32 fpu_rd, fpu_ra is w16=0xE820 ; fpu_rd & fpu_ra {
+        local res:4 = c28x_sinpuf32(fpu_ra);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :cospuf32 fpu_rd, fpu_ra is w16=0xE830 ; fpu_rd & fpu_ra {
+        local res:4 = c28x_cospuf32(fpu_ra);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :atanpuf32 fpu_rd, fpu_ra is w16=0xE840 ; fpu_rd & fpu_ra {
+        local res:4 = c28x_atanpuf32(fpu_ra);
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :mpy2pif32 fpu_rd, fpu_ra is w16=0xE850 ; fpu_rd & fpu_ra {
+        local res:4 = fpu_ra f* 0x40C90FDB:4;
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :div2pif32 fpu_rd, fpu_ra is w16=0xE860 ; fpu_rd & fpu_ra {
+        local res:4 = fpu_ra f* 0x3E22F983:4;
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+    :quadf32 fpu_rd, fpu_re, fpu_ra, fpu_rb is w16=0xE870 ; fpu_rd & fpu_ra & fpu_rb & fpu_re {
+        # Quadrant-adjusted 2-arg atan/sincos preparation
+        local res:4 = c28x_atanpuf32(c28x_divf32(fpu_ra, fpu_rb));
+        c28_fpu_nz(res);
+        fpu_rd = res;
+    }
+}
+
+# --- CLA (Control Law Accelerator co-processor mode, cla_mode = 1) ---
+with : [ cla_mode = 1; ] {
+    :mnop is w16=0x7FA0 ; uimm16=0 { }
+    :mstop is w16=0x7FA1 ; uimm16=0 { return [rpc]; }
+    :mmov32 cla_rd0, "["uimm16"]" is op8=0x78 & cla_rd0 ; uimm16 {
+        cla_rd0 = *:4 zext(uimm16);
+    }
+    :mmov32 "["uimm16"]", cla_rd0 is op8=0x79 & cla_rd0 ; uimm16 {
+        *:4 zext(uimm16) = cla_rd0;
+    }
+    :mmovi16 "mar0", "#"uimm16 is w16=0x7880 ; uimm16 { mar0 = uimm16; }
+    :mmovi16 "mar1", "#"uimm16 is w16=0x7881 ; uimm16 { mar1 = uimm16; }
+    :madd32 cla_rd, cla_ra, cla_rb is w16=0x7B00 ; cla_rd & cla_ra & cla_rb {
+        cla_rd = cla_ra f+ cla_rb;
+    }
+    :msub32 cla_rd, cla_ra, cla_rb is w16=0x7B10 ; cla_rd & cla_ra & cla_rb {
+        cla_rd = cla_ra f- cla_rb;
+    }
+    :mmpy32 cla_rd, cla_ra, cla_rb is w16=0x7B20 ; cla_rd & cla_ra & cla_rb {
+        cla_rd = cla_ra f* cla_rb;
+    }
+    :mcmp32 cla_ra, cla_rb is w16=0x7B30 ; cla_ra & cla_rb {
+        NF = (cla_ra f< cla_rb);
+        ZF = (cla_ra f== cla_rb);
+    }
+    :mabsf32 cla_rd, cla_ra is w16=0x7B40 ; cla_rd & cla_ra {
+        cla_rd = cla_ra & 0x7FFFFFFF:4;
+    }
+    :mnegf32 cla_rd, cla_ra is w16=0x7B41 ; cla_rd & cla_ra {
+        cla_rd = cla_ra ^ sext(0x80000000:4);
+    }
+    :mbcndd rel16_tgt, "unc" is w16=0x7C0F ; rel16_tgt {
+        goto rel16_tgt;
+    }
+}

@@ -2335,6 +2335,8 @@ impl<'a> Emitter<'a> {
             if value.size == 16
                 && expr_c_type_with_fields(&field_expr, &self.var_c_types, &self.struct_field_types)
                     .as_deref()
+                    .map(normalize_c_type)
+                    .as_deref()
                     != Some("unsigned __int128")
             {
                 format!("*(unsigned __int128 *)(void *)&({field_expr})")
@@ -2582,7 +2584,9 @@ impl<'a> Emitter<'a> {
                         if let Some(index) = index {
                             if let Some((_, _, _, fname)) =
                                 fixed_list.iter().find(|&&(off, stride, _, _)| {
-                                    off == *offset && stride == index.stride
+                                    off == *offset
+                                        && stride == index.stride
+                                        && u64::from(value.size) == stride
                                 })
                             {
                                 return format!("{param}->{fname}[{}]", fmt_idx(&index.value));
@@ -2590,6 +2594,7 @@ impl<'a> Emitter<'a> {
                         } else if let Some(&(arr_off, stride, _count, ref fname)) =
                             fixed_list.iter().find(|&&(off, stride, count, _)| {
                                 stride > 0
+                                    && u64::from(value.size) == stride
                                     && *offset >= off
                                     && *offset
                                         < off.saturating_add(stride.saturating_mul(count as u64))

@@ -4903,6 +4903,59 @@ fn prepare_cand_c(
             }
             continue;
         }
+        if let Some(after_s) = trimmed.strip_prefix("static struct ")
+            && let Some(semi) = after_s.find(';')
+            && let Some((sname, gident)) = after_s[..semi].trim().split_once(' ')
+            && let Some(hex) = gident.trim().strip_prefix("g_")
+            && !hex.is_empty()
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && !sname.is_empty()
+            && sname
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && let Ok(va) = u64::from_str_radix(hex, 16)
+        {
+            let bind_name = format!("g_{hex}");
+            if native_mode
+                && analysis
+                    .layout
+                    .section(va)
+                    .is_some_and(|sec| !sec.executable)
+            {
+                if seen_ext_data.insert(bind_name.clone()) {
+                    let is_writable = section_is_writable_data(analysis, va);
+                    let _ = writeln!(top_defs, "uint8_t *__hoz_g_{bind_name} = NULL;");
+                    let _ = writeln!(
+                        body_buf,
+                        "    #define {bind_name} (*(struct {sname} *)__hoz_g_{bind_name})"
+                    );
+                    native_global_binds.push(NativeGlobalBind {
+                        sym: bind_name,
+                        va,
+                        size: 64,
+                        is_writable,
+                    });
+                }
+                continue;
+            }
+            if !native_mode
+                && let Some(raw_bytes) = read_mapped_bytes_for_global(analysis, va, 512)
+            {
+                let arr_name = format!("__hoz_gs_{hex}");
+                write_c_mut_byte_array(
+                    &mut top_defs,
+                    "",
+                    &arr_name,
+                    raw_bytes.len().max(256),
+                    &raw_bytes,
+                );
+                let _ = writeln!(
+                    body_buf,
+                    "    #define {bind_name} (*(struct {sname} *){arr_name})"
+                );
+                continue;
+            }
+        }
         if let Some((_pfx, elem_ty, elem_sz, body)) = parse_static_global_decl(trimmed) {
             let is_u8_ptr = elem_ty.ends_with('*');
             let is_u64 = elem_ty == "uint64_t";
@@ -12300,6 +12353,35 @@ uint64_t sub_2000(uint8_t *arg0) {
             ctype_prep
                 .cand_src
                 .contains("#define __ctype_toupper_loc() ((void *)(__ctype_toupper_loc)())")
+        );
+
+        let gs_c = r#"#include <stdint.h>
+struct auto_s_test_0 { uint32_t field_0; uint32_t field_4; };
+uint32_t sub_3000(void) {
+    static struct auto_s_test_0 g_20000;
+    return g_20000.field_0;
+}
+"#;
+        let gs_sig = parse_c_signature(gs_c).expect("parse gs sig");
+        let gs_native = prepare_cand_c(&analysis, gs_c, &gs_sig, true);
+        assert!(
+            gs_native
+                .cand_src
+                .contains("#define g_20000 (*(struct auto_s_test_0 *)__hoz_g_g_20000)"),
+            "native wrapper missing struct global define:\n{}",
+            gs_native.cand_src
+        );
+        assert!(
+            gs_native
+                .native_global_binds
+                .iter()
+                .any(|g| g.sym == "g_20000" && g.va == 0x20000)
+        );
+        let gs_zir = prepare_cand_c(&analysis, gs_c, &gs_sig, false);
+        assert!(
+            gs_zir.cand_src.contains("__hoz_gs_20000"),
+            "zir wrapper missing static struct global backing array:\n{}",
+            gs_zir.cand_src
         );
     }
 }

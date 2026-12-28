@@ -881,6 +881,7 @@ void GetSystemTime(SYSTEMTIME *lpSystemTime);
 void GetSystemTimeAsFileTime(FILETIME *lpSystemTimeAsFileTime);
 int QueryPerformanceCounter(LARGE_INTEGER *lpPerformanceCount);
 int QueryPerformanceFrequency(LARGE_INTEGER *lpFrequency);
+uint32_t GetTickCount(void);
 uint64_t GetTickCount64(void);
 uint32_t GetEnvironmentVariableA(const char *lpName, char *lpBuffer, uint32_t nSize);
 uint32_t GetEnvironmentVariableW(const uint16_t *lpName, uint16_t *lpBuffer, uint32_t nSize);
@@ -1135,5 +1136,15 @@ mod tests {
             .unwrap();
         assert_eq!(ebzero.params.len(), 3);
         assert_eq!(*ebzero.return_type, TypeKind::Void);
+
+        let gtc = empty.get_function_with_builtins("GetTickCount").unwrap();
+        assert!(gtc.params.is_empty());
+        assert_eq!(
+            *gtc.return_type,
+            TypeKind::Int {
+                bits: 32,
+                signed: false
+            }
+        );
     }
 }

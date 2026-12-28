@@ -3296,6 +3296,7 @@ where
         })
     };
     let mut inferred_void_callees: Vec<u64> = Vec::new();
+    let mut tail_void_candidates: Vec<(u64, Vec<u64>)> = Vec::new();
     let _t_callees = StageTimer::enter(function.start, "callee_ssa_opt");
     for (&address, body) in &mut calls.bodies {
         if is_cancelled(cancel) {
@@ -3308,13 +3309,93 @@ where
         bindings.prepare(address, body, false);
         to_ssa(body);
         if address != function.start
+            && !calls.truncated_bodies.contains(&address)
             && !calls.signatures.contains_key(&address)
             && !calls.layouts.contains_key(&address)
             && !debug_void.contains(&address)
             && !callee_writes_float_return(body)
-            && native_abi::is_void_clobbered_or_uninit_return(body, conv)
         {
-            inferred_void_callees.push(address);
+            if native_abi::is_void_clobbered_or_uninit_return(body, conv) {
+                inferred_void_callees.push(address);
+            } else {
+                let cdom = DomTree::compute(body);
+                let mut saw_ret = false;
+                let mut all_void_or_tail = true;
+                let mut tail_targets: Vec<u64> = Vec::new();
+                for block in &body.blocks {
+                    if !cdom.idom.get(block.id).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    for (idx, insn) in block.insns.iter().enumerate() {
+                        if insn.op != Op::Return {
+                            continue;
+                        }
+                        saw_ret = true;
+                        let Some(ret_val) = insn.inputs.first() else {
+                            continue;
+                        };
+                        let mut cur_val = ret_val;
+                        let mut call_target: Option<u64> = None;
+                        let mut j = idx;
+                        while j > 0 {
+                            j -= 1;
+                            let prev = &block.insns[j];
+                            match prev.op {
+                                Op::Nop => continue,
+                                Op::Copy => {
+                                    if let Some(out) = &prev.output
+                                        && out.base_key() == cur_val.base_key()
+                                        && out.version == cur_val.version
+                                        && let Some(src) = prev.inputs.first()
+                                    {
+                                        cur_val = src;
+                                    }
+                                    continue;
+                                }
+                                Op::Call => {
+                                    let is_sleigh_helper = prev
+                                        .note
+                                        .as_deref()
+                                        .is_some_and(|n| n.starts_with("__sleigh_l"));
+                                    if !is_sleigh_helper
+                                        && let Some(tgt) = prev.inputs.first()
+                                        && tgt.space == Space::Constant
+                                    {
+                                        let ret_matches_call = prev.output.as_ref().is_none_or(
+                                            |out| {
+                                                out.base_key() == cur_val.base_key()
+                                                    && out.version == cur_val.version
+                                            },
+                                        ) || prev
+                                            .note
+                                            .as_deref()
+                                            == Some("tail_call");
+                                        if ret_matches_call {
+                                            call_target = Some(tgt.offset);
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if let Some(t) = call_target {
+                            if !tail_targets.contains(&t) {
+                                tail_targets.push(t);
+                            }
+                        } else {
+                            all_void_or_tail = false;
+                            break;
+                        }
+                    }
+                    if !all_void_or_tail {
+                        break;
+                    }
+                }
+                if saw_ret && all_void_or_tail && !tail_targets.is_empty() {
+                    tail_void_candidates.push((address, tail_targets));
+                }
+            }
         }
         optimize(body);
     }
@@ -3325,6 +3406,75 @@ where
             calls.layouts.remove(addr);
         }
         debug_void.extend(inferred_void_callees);
+    }
+    if !tail_void_candidates.is_empty() {
+        let mut checked_extra: BTreeSet<u64> = BTreeSet::new();
+        for _ in 0..4 {
+            let mut changed = false;
+            for (addr, targets) in &tail_void_candidates {
+                if debug_void.contains(addr) {
+                    continue;
+                }
+                let mut all_targets_void = true;
+                for &t in targets {
+                    if debug_void.contains(&t)
+                        || calls
+                            .signatures
+                            .get(&t)
+                            .is_some_and(|s| *s.return_type == TypeKind::Void)
+                    {
+                        continue;
+                    }
+                    if !calls.bodies.contains_key(&t)
+                        && !calls.signatures.contains_key(&t)
+                        && !calls.layouts.contains_key(&t)
+                        && checked_extra.insert(t)
+                        && let Some(tf) = analysis.function(t)
+                        && let Ok(tbody) = analysis.function_body(tf, 256)
+                        && tbody.instructions.len() < 256
+                    {
+                        let arch_at = analysis.layout.architecture_at(tf.start);
+                        let nblocks = tbody.graph.native_blocks(&tbody.instructions);
+                        let mut tz = if matches!(
+                            arch_at,
+                            zeus_core::arch::Architecture::X86
+                                | zeus_core::arch::Architecture::X86_64
+                        ) {
+                            let fi =
+                                native_abi::collect_x86_call_frame_info(analysis, &nblocks);
+                            zeus_ir::lift_blocks_with_call_deltas(
+                                &tf.name,
+                                arch_at,
+                                &nblocks,
+                                &[],
+                                &fi.deltas,
+                                &fi.noreturn,
+                            )
+                        } else {
+                            zeus_ir::lift_blocks(&tf.name, arch_at, &nblocks)
+                        };
+                        native_abi::fold_x86_pic_thunk_calls(analysis, &mut tz);
+                        to_ssa(&mut tz);
+                        if !callee_writes_float_return(&tz)
+                            && native_abi::is_void_clobbered_or_uninit_return(&tz, conv)
+                        {
+                            debug_void.insert(t);
+                            continue;
+                        }
+                    }
+                    all_targets_void = false;
+                }
+                if all_targets_void {
+                    calls.inferred_layouts.remove(addr);
+                    calls.layouts.remove(addr);
+                    debug_void.insert(*addr);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
     let bindings = CallBindings {
         convention: conv,
@@ -6012,8 +6162,8 @@ pub fn decompile_ssa_with_options(
         drop(ctx.inlined_addrs);
         drop(ctx.dce_elided_addrs);
     }
-    let (struct_fields_post, union_fields_post, global_structs_post) =
-        (ctx.struct_fields, ctx.union_fields, ctx.global_structs);
+    let (mut struct_fields_post, union_fields_post, global_structs_post, array_structs_post) =
+        (ctx.struct_fields, ctx.union_fields, ctx.global_structs, ctx.array_structs);
     let mut var_c_types = ctx.var_c_types;
     let called_externs = ctx.called_externs.into_inner();
     let mut used_uefi = ctx.used_uefi.into_inner();
@@ -6092,6 +6242,7 @@ pub fn decompile_ssa_with_options(
         &struct_field_types,
         &identifier(&function.name),
         (analysis.layout.bits / 8) as u16,
+        true,
     );
     promote_unsigned_biased_int_locals_with_texts(
         &hir,
@@ -6192,6 +6343,16 @@ pub fn decompile_ssa_with_options(
     ) {
         stmt_texts = collect_hir_stmt_texts(&hir);
     }
+    if swap_commutative_byte_index_subscripts(
+        &mut hir,
+        &mut var_c_types,
+        &mut raw_local_vars,
+        &mut param_decls,
+        &stack_buffer_names,
+        (analysis.layout.bits / 8) as u16,
+    ) {
+        stmt_texts = collect_hir_stmt_texts(&hir);
+    }
     demote_int_biased_byte_ptr_locals(
         &hir,
         &stmt_texts,
@@ -6203,6 +6364,7 @@ pub fn decompile_ssa_with_options(
         &struct_field_types,
         &self_fn_ident_pre,
         (analysis.layout.bits / 8) as u16,
+        true,
     );
     let void_ptr_externs_extra = collect_safe_void_ptr_externs(
         &hir,
@@ -6215,8 +6377,7 @@ pub fn decompile_ssa_with_options(
         &param_decls,
     );
     drop(stmt_texts);
-    let mut void_ptr_externs = void_ptr_externs;
-    void_ptr_externs.extend(void_ptr_externs_extra);
+    let mut void_ptr_externs = void_ptr_externs_extra;
     reconcile_hir_c11_types(
         &mut hir,
         &var_c_types,
@@ -6306,10 +6467,22 @@ pub fn decompile_ssa_with_options(
                 continue;
             }
             if let Some(sig) = builtin_sig {
-                if !void_ptr_externs.contains(&cname)
-                    && matches!(sig.return_type.as_ref(), zeus_types::TypeKind::Int { .. })
-                {
-                    int_returning_externs.insert(cname);
+                match sig.return_type.as_ref() {
+                    zeus_types::TypeKind::Int { .. } => {
+                        if !void_ptr_externs.contains(&cname) {
+                            int_returning_externs.insert(cname);
+                        }
+                    }
+                    zeus_types::TypeKind::Pointer(inner)
+                        if matches!(inner.as_ref(), zeus_types::TypeKind::Void)
+                            || matches!(
+                                cname.as_str(),
+                                "__errno_location" | "__ctype_toupper_loc" | "__ctype_tolower_loc"
+                            ) =>
+                    {
+                        void_ptr_externs.insert(cname);
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -6411,13 +6584,14 @@ pub fn decompile_ssa_with_options(
             }
         }
         for txt in &scan_texts {
-            if !txt.contains("->field_") {
+            if !txt.contains("->field_") && !txt.contains(".field_") {
                 continue;
             }
+            for sep in ["->field_", ".field_"] {
             let mut from = 0usize;
-            while let Some(rel) = txt[from..].find("->field_") {
+            while let Some(rel) = txt[from..].find(sep) {
                 let sep_pos = from + rel;
-                let fname_start = sep_pos + 2;
+                let fname_start = sep_pos + 1 + usize::from(sep.starts_with("->"));
                 let fname_len = txt[fname_start..]
                     .bytes()
                     .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
@@ -6527,6 +6701,7 @@ pub fn decompile_ssa_with_options(
                     }
                 }
             }
+            }
         }
         for key in field_cast_hits {
             if field_disq.contains(&key) {
@@ -6564,6 +6739,17 @@ pub fn decompile_ssa_with_options(
         (analysis.layout.bits / 8) as u16,
         analysis.layout.endian == zeus_core::arch::Endian::Little,
     );
+    complete_pointer_only_struct_fields(
+        &hir,
+        &mut synthesized_struct_defs,
+        &mut struct_fields_post,
+        &mut struct_field_types,
+        &cast_var_types,
+        &stack_struct_locals,
+        &global_struct_defs,
+        &array_structs_post,
+        (analysis.layout.bits / 8) as u16,
+    );
     rewrite_struct_field_addr_casts(
         &mut hir,
         &cast_var_types,
@@ -6571,7 +6757,28 @@ pub fn decompile_ssa_with_options(
         &union_fields_post,
         &struct_field_types,
         &packed_struct_fields_post,
+        &unprototyped_externs,
+        (analysis.layout.bits / 8) as u16,
     );
+    if promote_pointer_only_int_struct_fields(
+        &mut hir,
+        &mut synthesized_struct_defs,
+        &mut struct_field_types,
+        &cast_var_types,
+        (analysis.layout.bits / 8) as u16,
+    ) {
+        crate::hir::cleanup::simplify_redundant_casts(
+            &mut hir,
+            &cast_var_types,
+            &struct_field_types,
+            &ret_c_type,
+            &void_ptr_externs,
+            &int_returning_externs,
+            &unprototyped_externs,
+            (analysis.layout.bits / 8) as u16,
+            analysis.layout.endian == zeus_core::arch::Endian::Little,
+        );
+    }
     if !writable_global_cands.is_empty() {
         let ptr_bytes_sz = usize::from((analysis.layout.bits / 8).max(4) as u16);
         let norm_g_elem = |raw: &str| -> Option<(String, usize)> {
@@ -6724,13 +6931,69 @@ pub fn decompile_ssa_with_options(
                 && tys.len() == 1
                 && let Some((elem_ty, elem_sz)) = tys.iter().next()
             {
-                let count = (64usize / (*elem_sz).max(1)).max(1);
-                let ptr_ty = if elem_ty.ends_with('*') {
-                    format!("{elem_ty}*")
+                let mut final_elem = elem_ty.clone();
+                let mut final_sz = *elem_sz;
+                let ptr_int_ok = (ptr_bytes_sz == 4 && final_elem == "uint32_t")
+                    || (ptr_bytes_sz == 8 && final_elem == "uint64_t");
+                if ptr_int_ok {
+                    let deref_eq = format!("*{gname} = ");
+                    let mut ptr_w = 0usize;
+                    let mut bad_g = false;
+                    for txt in &texts {
+                        if !txt.contains(&gname) {
+                            continue;
+                        }
+                        let t = txt.trim();
+                        let rhs_opt = t
+                            .strip_prefix(&deref_eq)
+                            .or_else(|| t.strip_prefix(&format!("*(uint32_t *){gname} = ")))
+                            .or_else(|| t.strip_prefix(&format!("*(uint64_t *){gname} = ")));
+                        if let Some(rhs_raw) = rhs_opt {
+                            let r = strip_outer_parens(rhs_raw.trim_end_matches(';').trim()).trim();
+                            if let Some(after_u) = r.strip_prefix("(uintptr_t)") {
+                                let inn = strip_outer_parens(after_u).trim();
+                                if inn.starts_with("g_") && !inn.contains(' ') {
+                                    ptr_w += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        bad_g = true;
+                        break;
+                    }
+                    if !bad_g && ptr_w >= 1 {
+                        final_elem = "void *".to_owned();
+                        final_sz = ptr_bytes_sz;
+                        let pat_u = format!("*{gname} = (uintptr_t)");
+                        let pat_u32 = format!("*(uint32_t *){gname} = (uintptr_t)");
+                        let pat_u64 = format!("*(uint64_t *){gname} = (uintptr_t)");
+                        let repl_u = format!("*{gname} = ");
+                        for st in &mut hir.statements {
+                            if let StatementKind::Instruction { instruction } = &mut st.kind {
+                                let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                                    crate::hir::printer::render_instruction(
+                                        &hir.expressions,
+                                        instruction,
+                                    )
+                                });
+                                let next = orig
+                                    .replace(&pat_u32, &repl_u)
+                                    .replace(&pat_u64, &repl_u)
+                                    .replace(&pat_u, &repl_u);
+                                if next != orig {
+                                    instruction.format_override = Some(next);
+                                }
+                            }
+                        }
+                    }
+                }
+                let count = (64usize / final_sz.max(1)).max(1);
+                let ptr_ty = if final_elem.ends_with('*') {
+                    format!("{final_elem}*")
                 } else {
-                    format!("{elem_ty} *")
+                    format!("{final_elem} *")
                 };
-                typed_writable_globals.insert(addr, (elem_ty.clone(), count));
+                typed_writable_globals.insert(addr, (final_elem, count));
                 cast_var_types.insert(gname, ptr_ty);
                 promoted_any_global = true;
             }
@@ -6754,6 +7017,8 @@ pub fn decompile_ssa_with_options(
                 &union_fields_post,
                 &struct_field_types,
                 &packed_struct_fields_post,
+                &unprototyped_externs,
+                (analysis.layout.bits / 8) as u16,
             );
         }
     }
@@ -6894,23 +7159,26 @@ pub fn decompile_ssa_with_options(
             }
         }
     }
-    // Uniform 8-byte-stride pointer promotion: e.g. `uint8_t *p` used strictly for `*(uint64_t *)p`,
-    // `*(T **)p`, and constant multiple-of-8 arithmetic -> `uint64_t *p` with scaled offsets.
-    if analysis.layout.bits == 64 {
+    fold_rodata_byte_array_indexing(&mut hir, &cast_var_types, &struct_field_types);
+    // Uniform-stride pointer promotion (64-bit and 32-bit): e.g. `uint8_t *p` or `void *p`
+    // used strictly with one uniform scalar deref type (`uint64_t`, `uint32_t`, `int32_t`, `uint16_t`)
+    // and constant multiple-of-stride arithmetic -> `T *p` with scaled offsets.
+    if matches!(analysis.layout.bits, 64 | 32) {
         let param_names: BTreeSet<&str> = param_decls.iter().map(|(p, _)| p.as_str()).collect();
-        let u8_ptr_cands: Vec<String> = raw_local_vars
+        let u8_ptr_cands: Vec<(String, String)> = raw_local_vars
             .iter()
-            .filter(|i| {
+            .filter_map(|i| {
                 let n = i.display_name.as_str();
-                !n.starts_with("g_")
-                    && !param_names.contains(n)
-                    && !stack_buffer_names.contains(n)
-                    && !local_struct_names.contains(n)
-                    && cast_var_types
-                        .get(n)
-                        .is_some_and(|t| t.trim() == "uint8_t *")
+                if n.starts_with("g_")
+                    || param_names.contains(n)
+                    || stack_buffer_names.contains(n)
+                    || local_struct_names.contains(n)
+                {
+                    return None;
+                }
+                let ty = cast_var_types.get(n)?.trim();
+                matches!(ty, "uint8_t *" | "void *").then(|| (n.to_owned(), ty.to_owned()))
             })
-            .map(|i| i.display_name.clone())
             .collect();
         let all_txts = if u8_ptr_cands.is_empty() {
             Vec::new()
@@ -6922,28 +7190,27 @@ pub fn decompile_ssa_with_options(
         } else {
             build_ident_line_index(&all_txts)
         };
-        let parse_const_u64 = |tok: &str| -> Option<i64> {
+        let parse_const_i64 = |tok: &str| -> Option<i64> {
             let t = tok.trim();
             t.strip_prefix("0x")
                 .or_else(|| t.strip_prefix("0X"))
                 .and_then(|h| i64::from_str_radix(h, 16).ok())
                 .or_else(|| t.parse::<i64>().ok())
         };
-        let eval_byte_delta = |expr: &str| -> Option<i64> {
+        let eval_byte_delta = |expr: &str, stride: i64| -> Option<i64> {
             let mut sum = 0i64;
             let mut sign = 1i64;
-            let parts = expr.split_whitespace();
-            for tok in parts {
+            for tok in expr.split_whitespace() {
                 if tok == "+" {
                     sign = 1;
                 } else if tok == "-" {
                     sign = -1;
                 } else {
-                    let v = parse_const_u64(tok)?;
+                    let v = parse_const_i64(tok)?;
                     sum = sum.checked_add(sign * v)?;
                 }
             }
-            (sum % 8 == 0).then_some(sum / 8)
+            (sum % stride == 0).then_some(sum / stride)
         };
         let fmt_scaled = |p: &str, d: i64| -> String {
             if d == 0 {
@@ -6952,116 +7219,184 @@ pub fn decompile_ssa_with_options(
                 format!("{p}[{d}]")
             }
         };
-        for p in u8_ptr_cands {
-            let mut u64_derefs = 0usize;
-            let mut ok = true;
-            for &li in u8_ptr_idx.get(p.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
-                let t = all_txts[li].trim();
-                let mut from = 0usize;
-                while let Some(rel) = t[from..].find(&p) {
-                    let pos = from + rel;
-                    let end = pos + p.len();
-                    let b_ok = t[..pos]
-                        .bytes()
-                        .next_back()
-                        .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
-                    let a_ok = t[end..]
-                        .bytes()
-                        .next()
-                        .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
-                    from = end;
-                    if !(b_ok && a_ok) {
-                        continue;
-                    }
-                    let before = t[..pos].trim_end();
-                    let after = t[end..].trim_start();
-                    // Check `p` initializer / assignment: `p = (uint8_t *)(...);`
-                    if t.starts_with(&format!("{p} = (uint8_t *)")) && pos == 0 {
-                        continue;
-                    }
-                    if t.starts_with(&format!("{p} = {p} ")) && pos == 0 {
-                        let rest = t[format!("{p} = {p} ").len()..].trim_end_matches(';');
-                        if eval_byte_delta(rest).is_none() {
+        const STRIDES: &[(&str, i64)] = &[
+            ("uint64_t", 8),
+            ("uint32_t", 4),
+            ("int32_t", 4),
+            ("uint16_t", 2),
+        ];
+        for (p, orig_ty) in u8_ptr_cands {
+            let lines = u8_ptr_idx.get(p.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            if lines.is_empty() {
+                continue;
+            }
+            let mut matched_stride: Option<(&'static str, i64, usize)> = None;
+            for &(elem_ty, stride) in STRIDES {
+                let deref_exact = format!("*({elem_ty} *){p}");
+                let deref_off = format!("*({elem_ty} *)({p} ");
+                let mut derefs = 0usize;
+                let mut init_needs_cast = false;
+                let mut ok = true;
+                for &li in lines {
+                    let t = all_txts[li].trim();
+                    let mut from = 0usize;
+                    while let Some(rel) = t[from..].find(&p) {
+                        let pos = from + rel;
+                        let end = pos + p.len();
+                        let b_ok = t[..pos]
+                            .bytes()
+                            .next_back()
+                            .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
+                        let a_ok = t[end..]
+                            .bytes()
+                            .next()
+                            .is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
+                        from = end;
+                        if !(b_ok && a_ok) {
+                            continue;
+                        }
+                        let before = t[..pos].trim_end();
+                        let after = t[end..].trim_start();
+                        if pos == 0 && t.starts_with(&format!("{p} = (uint8_t *)")) {
+                            init_needs_cast = true;
+                            continue;
+                        }
+                        if pos == 0 && t.starts_with(&format!("{p} = (void *)")) {
+                            init_needs_cast = true;
+                            continue;
+                        }
+                        if pos == 0 && t.starts_with(&format!("{p} = ({elem_ty} *)")) {
+                            continue;
+                        }
+                        if pos == 0 && t.starts_with(&format!("{p} = {p} ")) {
+                            let rest = t[format!("{p} = {p} ").len()..].trim_end_matches(';');
+                            if eval_byte_delta(rest, stride).is_none() {
+                                ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if pos == 0 && t.starts_with(&format!("{p} = ")) {
+                            let rhs = t[format!("{p} = ").len()..].trim_end_matches(';').trim();
+                            if matches!(rhs, "0" | "NULL" | "0ULL" | "0U") {
+                                continue;
+                            }
+                            if let Some(rty) =
+                                crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                    rhs,
+                                    &cast_var_types,
+                                    &struct_field_types,
+                                )
+                            {
+                                let nrt = rty.trim();
+                                if nrt == "void *" || nrt == format!("{elem_ty} *") {
+                                    continue;
+                                }
+                            }
+                            if let Some(call_name) = rhs.split('(').next().map(str::trim)
+                                && void_ptr_externs.contains(call_name)
+                            {
+                                continue;
+                            }
                             ok = false;
                             break;
                         }
-                        continue;
-                    }
-                    if before == format!("{p} =") {
-                        continue;
-                    }
-                    if (t.starts_with(&format!("{p} += ")) || t.starts_with(&format!("{p} -= ")))
-                        && pos == 0
-                    {
-                        let lit = after
-                            .strip_prefix("+=")
-                            .or_else(|| after.strip_prefix("-="))
-                            .unwrap_or("")
-                            .trim_end_matches(';');
-                        if parse_const_u64(lit).is_none_or(|v| v % 8 != 0) {
+                        if before == format!("{p} =") {
+                            continue;
+                        }
+                        if pos == 0
+                            && (t.starts_with(&format!("{p} += "))
+                                || t.starts_with(&format!("{p} -= ")))
+                        {
+                            let lit = after
+                                .strip_prefix("+=")
+                                .or_else(|| after.strip_prefix("-="))
+                                .unwrap_or("")
+                                .trim_end_matches(';');
+                            if parse_const_i64(lit).is_none_or(|v| v % stride != 0) {
+                                ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if before.ends_with(&format!("*({elem_ty} *)"))
+                            && !after.starts_with(['+', '-', '['])
+                        {
+                            derefs += 1;
+                            continue;
+                        }
+                        if before.ends_with(&format!("*({elem_ty} *)(")) {
+                            if let Some(close) = after.find(')')
+                                && eval_byte_delta(&after[..close], stride).is_some()
+                            {
+                                derefs += 1;
+                                continue;
+                            }
                             ok = false;
                             break;
                         }
-                        continue;
-                    }
-                    if before.ends_with("*(uint64_t *)") && !after.starts_with(['+', '-', '[']) {
-                        u64_derefs += 1;
-                        continue;
-                    }
-                    if before.ends_with("*(uint64_t *)(") {
-                        if let Some(close) = after.find(')')
-                            && eval_byte_delta(&after[..close]).is_some()
-                        {
-                            u64_derefs += 1;
-                            continue;
+                        if elem_ty == "uint64_t" && before.ends_with("**)(") {
+                            if let Some(close) = after.find(')')
+                                && eval_byte_delta(&after[..close], stride).is_some()
+                            {
+                                derefs += 1;
+                                continue;
+                            }
+                            ok = false;
+                            break;
                         }
+                        if elem_ty == "uint64_t"
+                            && before.ends_with("**)")
+                            && !after.starts_with(['+', '-', '['])
+                        {
+                            if let Some(open) = before.rfind("*(")
+                                && before[open + 2..before.len() - 1].ends_with('*')
+                            {
+                                derefs += 1;
+                                continue;
+                            }
+                            ok = false;
+                            break;
+                        }
+                        let _ = (&deref_exact, &deref_off);
                         ok = false;
                         break;
                     }
-                    if before.ends_with("**)(") {
-                        if let Some(close) = after.find(')')
-                            && eval_byte_delta(&after[..close]).is_some()
-                        {
-                            u64_derefs += 1;
-                            continue;
-                        }
-                        ok = false;
+                    if !ok {
                         break;
                     }
-                    if before.ends_with("**)") && !after.starts_with(['+', '-', '[']) {
-                        if let Some(open) = before.rfind("*(")
-                            && before[open + 2..before.len() - 1].ends_with('*')
-                        {
-                            u64_derefs += 1;
-                            continue;
-                        }
-                        ok = false;
-                        break;
-                    }
-                    ok = false;
-                    break;
                 }
-                if !ok {
+                let min_derefs = if orig_ty == "void *" || !init_needs_cast {
+                    1
+                } else {
+                    2
+                };
+                if ok && derefs >= min_derefs {
+                    matched_stride = Some((elem_ty, stride, derefs));
                     break;
                 }
             }
-            if ok && u64_derefs >= 4 {
-                cast_var_types.insert(p.clone(), "uint64_t *".to_owned());
-                var_c_types.insert(p.clone(), "uint64_t *".to_owned());
+            if let Some((elem_ty, stride, _)) = matched_stride {
+                let new_ptr_ty = format!("{elem_ty} *");
+                cast_var_types.insert(p.clone(), new_ptr_ty.clone());
+                var_c_types.insert(p.clone(), new_ptr_ty.clone());
                 for info in &mut raw_local_vars {
                     if info.display_name == p {
-                        info.c_type = "uint64_t *".to_owned();
+                        info.c_type = new_ptr_ty.clone();
                     }
                 }
                 let rewrite_p = |s: &str| -> String {
                     let t = s.trim();
                     if let Some(rest) = t.strip_prefix(&format!("{p} = (uint8_t *)")) {
-                        return format!("{p} = (uint64_t *){rest}");
+                        return format!("{p} = ({elem_ty} *){rest}");
+                    }
+                    if let Some(rest) = t.strip_prefix(&format!("{p} = (void *)")) {
+                        return format!("{p} = ({elem_ty} *){rest}");
                     }
                     if let Some(rest) = t
                         .strip_prefix(&format!("{p} = {p} "))
                         .and_then(|r| r.strip_suffix(';'))
-                        && let Some(d) = eval_byte_delta(rest)
+                        && let Some(d) = eval_byte_delta(rest, stride)
                     {
                         return if d == 0 {
                             String::new()
@@ -7074,39 +7409,37 @@ pub fn decompile_ssa_with_options(
                     if let Some(rest) = t
                         .strip_prefix(&format!("{p} += "))
                         .and_then(|r| r.strip_suffix(';'))
-                        && let Some(v) = parse_const_u64(rest)
-                        && v % 8 == 0
+                        && let Some(v) = parse_const_i64(rest)
+                        && v % stride == 0
                     {
-                        return format!("{p} += {};", v / 8);
+                        return format!("{p} += {};", v / stride);
                     }
                     if let Some(rest) = t
                         .strip_prefix(&format!("{p} -= "))
                         .and_then(|r| r.strip_suffix(';'))
-                        && let Some(v) = parse_const_u64(rest)
-                        && v % 8 == 0
+                        && let Some(v) = parse_const_i64(rest)
+                        && v % stride == 0
                     {
-                        return format!("{p} -= {};", v / 8);
+                        return format!("{p} -= {};", v / stride);
                     }
                     let mut out = s.to_owned();
-                    // Replace `*(uint64_t *)(p ...) ` -> `p[k]`
-                    let pat_u64_off = format!("*(uint64_t *)({p} ");
-                    while let Some(pos) = out.find(&pat_u64_off) {
-                        let rest = &out[pos + pat_u64_off.len()..];
+                    let pat_off = format!("*({elem_ty} *)({p} ");
+                    while let Some(pos) = out.find(&pat_off) {
+                        let rest = &out[pos + pat_off.len()..];
                         let Some(close) = rest.find(')') else {
                             break;
                         };
-                        let Some(d) = eval_byte_delta(&rest[..close]) else {
+                        let Some(d) = eval_byte_delta(&rest[..close], stride) else {
                             break;
                         };
-                        let end = pos + pat_u64_off.len() + close + 1;
+                        let end = pos + pat_off.len() + close + 1;
                         out.replace_range(pos..end, &fmt_scaled(&p, d));
                     }
-                    // Replace `*(uint64_t *)p` -> `*p` (word boundary)
-                    let pat_u64 = format!("*(uint64_t *){p}");
+                    let pat_exact = format!("*({elem_ty} *){p}");
                     let mut from = 0usize;
-                    while let Some(rel) = out[from..].find(&pat_u64) {
+                    while let Some(rel) = out[from..].find(&pat_exact) {
                         let pos = from + rel;
-                        let end = pos + pat_u64.len();
+                        let end = pos + pat_exact.len();
                         let a_ok = out[end..]
                             .bytes()
                             .next()
@@ -7118,9 +7451,9 @@ pub fn decompile_ssa_with_options(
                             from = end;
                         }
                     }
-                    // Replace `*(T **)p = rhs;` -> `*p = (uintptr_t)rhs;`
-                    if let Some((lhs, rhs)) =
-                        crate::ssa_decompile::types_structs::split_top_level_assign(out.trim())
+                    if elem_ty == "uint64_t"
+                        && let Some((lhs, rhs)) =
+                            crate::ssa_decompile::types_structs::split_top_level_assign(out.trim())
                         && let Some(inner) = lhs.strip_prefix("*(")
                         && inner.ends_with(&format!("**){p}"))
                     {
@@ -7451,6 +7784,211 @@ pub fn decompile_ssa_with_options(
             }
         }
     }
+    {
+        // Narrow `uint64_t` / `int64_t` locals to 32-bit when every assignment is provably
+        // 32-bit (or on 32-bit targets where no 64-bit load/literal/shift is present).
+        let param_names: BTreeSet<&str> = param_decls.iter().map(|(p, _)| p.as_str()).collect();
+        let is_32bit_arch = analysis.layout.bits == 32;
+        let narrow_cands: Vec<(String, String)> = raw_local_vars
+            .iter()
+            .filter_map(|i| {
+                let n = i.display_name.as_str();
+                if param_names.contains(n)
+                    || stack_buffer_names.contains(n)
+                    || local_struct_names.contains(n)
+                {
+                    return None;
+                }
+                let ty = cast_var_types.get(n)?.trim();
+                matches!(ty, "uint64_t" | "int64_t").then(|| (n.to_owned(), ty.to_owned()))
+            })
+            .collect();
+        if !narrow_cands.is_empty() {
+            let n_txts = collect_hir_stmt_texts(&hir);
+            let n_idx = build_ident_line_index(&n_txts);
+            let mut narrowed: BTreeMap<String, &'static str> = BTreeMap::new();
+            for (v, orig_ty) in narrow_cands {
+                let lines = n_idx.get(v.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+                if lines.is_empty() {
+                    continue;
+                }
+                let mut assigns = 0usize;
+                let mut ok = true;
+                for &li in lines {
+                    let t = n_txts[li].trim();
+                    if t.contains(&format!("&{v}")) {
+                        ok = false;
+                        break;
+                    }
+                    if let Some((lhs_raw, rhs_raw)) =
+                        crate::ssa_decompile::types_structs::split_top_level_assign(t)
+                    {
+                        let lhs = lhs_raw.trim();
+                        let rhs = rhs_raw
+                            .split("/*")
+                            .next()
+                            .unwrap_or(rhs_raw)
+                            .trim_end_matches(';')
+                            .trim();
+                        if lhs == v {
+                            assigns += 1;
+                            if rhs.contains("*(uint64_t")
+                                || rhs.contains("*(int64_t")
+                                || rhs.contains("(uintptr_t)")
+                                || rhs.contains("(uint64_t)")
+                                || rhs.contains("(int64_t)")
+                            {
+                                ok = false;
+                                break;
+                            }
+                            if let Some(lit) = rhs
+                                .strip_prefix("0x")
+                                .or_else(|| rhs.strip_prefix("0X"))
+                                .and_then(|h| {
+                                    u64::from_str_radix(
+                                        h.trim_end_matches(['U', 'L', 'u', 'l']),
+                                        16,
+                                    )
+                                    .ok()
+                                })
+                                .or_else(|| {
+                                    rhs.trim_end_matches(['U', 'L', 'u', 'l']).parse::<u64>().ok()
+                                })
+                            {
+                                if lit > u64::from(u32::MAX) {
+                                    ok = false;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if let Some(rty) =
+                                crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                    rhs,
+                                    &cast_var_types,
+                                    &struct_field_types,
+                                )
+                            {
+                                if is_32bit_arch {
+                                    if matches!(
+                                        rty.trim(),
+                                        "uint64_t" | "int64_t" | "float" | "double"
+                                    ) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if orig_ty == "uint64_t"
+                                    && matches!(
+                                        rty.trim(),
+                                        "uint32_t" | "uint16_t" | "uint8_t" | "bool" | "_Bool"
+                                    )
+                                {
+                                    continue;
+                                }
+                                ok = false;
+                                break;
+                            }
+                            if !is_32bit_arch {
+                                ok = false;
+                                break;
+                            }
+                        } else if t.contains(&format!("{v} <<"))
+                            && !is_32bit_arch
+                            && crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                lhs,
+                                &cast_var_types,
+                                &struct_field_types,
+                            )
+                            .is_some_and(|lt| {
+                                matches!(lt.trim(), "uint64_t" | "int64_t" | "uintptr_t")
+                                    || crate::ssa_decompile::types_structs::is_pointer_c_type(&lt)
+                            })
+                        {
+                            ok = false;
+                            break;
+                        }
+                    } else if !is_32bit_arch && t.contains(&format!("{v} <<")) {
+                        ok = false;
+                        break;
+                    }
+                    if is_32bit_arch
+                        && (t.contains(&format!("{v} >> 3"))
+                            || t.contains(&format!("{v} >> 4"))
+                            || t.contains(&format!("{v} >> 5"))
+                            || t.contains(&format!("{v} >> 6"))
+                            || t.contains(&format!("{v} << 3")))
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && assigns >= 1 {
+                    let target_ty = if orig_ty == "int64_t" {
+                        "int32_t"
+                    } else {
+                        "uint32_t"
+                    };
+                    narrowed.insert(v, target_ty);
+                }
+            }
+            if !narrowed.is_empty() {
+                for (v, ty) in narrowed {
+                    cast_var_types.insert(v.clone(), ty.to_owned());
+                    var_c_types.insert(v.clone(), ty.to_owned());
+                    for info in &mut raw_local_vars {
+                        if info.display_name == v {
+                            info.c_type = ty.to_owned();
+                        }
+                    }
+                }
+                crate::hir::cleanup::simplify_redundant_casts(
+                    &mut hir,
+                    &cast_var_types,
+                    &struct_field_types,
+                    &ret_c_type,
+                    &void_ptr_externs,
+                    &int_returning_externs,
+                    &unprototyped_externs,
+                    (analysis.layout.bits / 8) as u16,
+                    analysis.layout.endian == zeus_core::arch::Endian::Little,
+                );
+            }
+        }
+    }
+    {
+        let post_demote_texts = collect_hir_stmt_texts(&hir);
+        if demote_int_biased_byte_ptr_locals(
+            &hir,
+            &post_demote_texts,
+            &mut cast_var_types,
+            &mut raw_local_vars,
+            &param_decls,
+            &stack_buffer_names,
+            &ret_c_type,
+            &struct_field_types,
+            &self_fn_ident_pre,
+            (analysis.layout.bits / 8) as u16,
+            false,
+        ) {
+            for info in &raw_local_vars {
+                if let Some(ty) = cast_var_types.get(&info.display_name) {
+                    var_c_types.insert(info.display_name.clone(), ty.clone());
+                }
+            }
+            crate::hir::cleanup::simplify_redundant_casts(
+                &mut hir,
+                &cast_var_types,
+                &struct_field_types,
+                &ret_c_type,
+                &void_ptr_externs,
+                &int_returning_externs,
+                &unprototyped_externs,
+                (analysis.layout.bits / 8) as u16,
+                analysis.layout.endian == zeus_core::arch::Endian::Little,
+            );
+        }
+    }
     retype_locals_post_hir(
         &mut hir,
         &param_decls,
@@ -7465,6 +8003,829 @@ pub fn decompile_ssa_with_options(
         (analysis.layout.bits / 8) as u16,
         analysis.layout.endian == zeus_core::arch::Endian::Little,
     );
+    {
+        let mut post_struct_changed = complete_pointer_only_struct_fields(
+            &hir,
+            &mut synthesized_struct_defs,
+            &mut struct_fields_post,
+            &mut struct_field_types,
+            &cast_var_types,
+            &stack_struct_locals,
+            &global_struct_defs,
+            &array_structs_post,
+            (analysis.layout.bits / 8) as u16,
+        );
+        rewrite_struct_field_addr_casts(
+            &mut hir,
+            &cast_var_types,
+            &struct_fields_post,
+            &union_fields_post,
+            &struct_field_types,
+            &packed_struct_fields_post,
+            &unprototyped_externs,
+            (analysis.layout.bits / 8) as u16,
+        );
+        post_struct_changed |= promote_pointer_only_int_struct_fields(
+            &mut hir,
+            &mut synthesized_struct_defs,
+            &mut struct_field_types,
+            &cast_var_types,
+            (analysis.layout.bits / 8) as u16,
+        );
+        if post_struct_changed {
+            crate::hir::cleanup::simplify_redundant_casts(
+                &mut hir,
+                &cast_var_types,
+                &struct_field_types,
+                &ret_c_type,
+                &void_ptr_externs,
+                &int_returning_externs,
+                &unprototyped_externs,
+                (analysis.layout.bits / 8) as u16,
+                analysis.layout.endian == zeus_core::arch::Endian::Little,
+            );
+        }
+    }
+    // Promote `uint8_t *` locals that are ONLY assigned pointers, passed to opaque calls /
+    // vtable calls (`(*(fn_ptr_t **)v)`), or used in `v - const` (never byte-deref'd or byte-indexed)
+    // to `void *`, eliminating `(uint8_t *)` casts on their pointer assignments.
+    {
+        let vp_texts = collect_hir_stmt_texts(&hir);
+        let vp_idx = build_ident_line_index(&vp_texts);
+        let u8_to_vp_cands: Vec<String> = raw_local_vars
+            .iter()
+            .filter(|i| {
+                !param_decls.iter().any(|(p, _)| p == &i.display_name)
+                    && i.c_type.trim() == "uint8_t *"
+            })
+            .map(|i| i.display_name.clone())
+            .collect();
+        let mut promoted_u8_to_vp: Vec<String> = Vec::new();
+        for v in u8_to_vp_cands {
+            let mut ptr_cast_assigns = 0usize;
+            let mut ok = true;
+            let mut saw_const = false;
+            for &li in vp_idx.get(v.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
+                let txt = vp_texts[li].trim();
+                if txt.contains(&format!("*{v}"))
+                    || txt.contains(&format!("{v}["))
+                    || txt.contains(&format!("{v}->"))
+                    || txt.contains(&format!("&{v}"))
+                    || txt.contains(&format!("{v} +"))
+                    || txt.contains(&format!("{v} -"))
+                    || txt.contains(&format!("{v} +="))
+                    || txt.contains(&format!("{v} -="))
+                {
+                    ok = false;
+                    break;
+                }
+                if let Some((lhs, rhs)) = split_top_level_assign(txt)
+                    && lhs.trim() == v
+                {
+                    let rt = strip_outer_parens(rhs.trim_end_matches(';').trim()).trim();
+                    if matches!(rt, "0" | "NULL") {
+                        continue;
+                    }
+                    if let Some((ct, inn)) = split_whole_ptr_cast(rt)
+                        && ct.trim() == "uint8_t *"
+                    {
+                        let inner = strip_outer_parens(inn).trim();
+                        if let Some(ity) =
+                            expr_c_type_with_fields(inner, &cast_var_types, &struct_field_types)
+                            && is_pointer_c_type(&ity)
+                            && !ity.contains("(*)")
+                        {
+                            if ity.trim_start().starts_with("const ") {
+                                saw_const = true;
+                            }
+                            ptr_cast_assigns += 1;
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if let Some(ity) =
+                        expr_c_type_with_fields(rt, &cast_var_types, &struct_field_types)
+                        && is_pointer_c_type(&ity)
+                        && !ity.contains("(*)")
+                    {
+                        if ity.trim_start().starts_with("const ") {
+                            saw_const = true;
+                        }
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && !saw_const && ptr_cast_assigns >= 2 {
+                cast_var_types.insert(v.clone(), "void *".to_owned());
+                var_c_types.insert(v.clone(), "void *".to_owned());
+                for info in &mut raw_local_vars {
+                    if info.display_name == v {
+                        info.c_type = "void *".to_owned();
+                    }
+                }
+                promoted_u8_to_vp.push(v);
+            }
+        }
+        if !promoted_u8_to_vp.is_empty() {
+            for st in &mut hir.statements {
+                if let StatementKind::Instruction { instruction } = &mut st.kind {
+                    let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                        crate::hir::printer::render_instruction(&hir.expressions, instruction)
+                    });
+                    let mut cur = orig.clone();
+                    for v in &promoted_u8_to_vp {
+                        let pat = format!("{v} = (uint8_t *)");
+                        if let Some((lhs, _)) = split_top_level_assign(&cur)
+                            && lhs.trim() == v
+                            && cur.contains(&pat)
+                        {
+                            cur = cur.replace(&pat, &format!("{v} = "));
+                        }
+                    }
+                    if cur != orig {
+                        instruction.format_override = Some(cur);
+                    }
+                }
+            }
+        }
+    }
+    // Demote `void *` locals that are ONLY ever read via `(uintptr_t)v` (>= 2 times) back to
+    // `uintptr_t` (e.g. `v5 = &arg0->field_94[0]; *v2 = (uintptr_t)v5; sum = *v2 - (uintptr_t)v5;`).
+    {
+        let uptr_texts = collect_hir_stmt_texts(&hir);
+        let uptr_idx = build_ident_line_index(&uptr_texts);
+        let vp_cands: Vec<String> = raw_local_vars
+            .iter()
+            .filter(|i| {
+                !param_decls.iter().any(|(p, _)| p == &i.display_name)
+                    && i.c_type.trim() == "void *"
+            })
+            .map(|i| i.display_name.clone())
+            .collect();
+        let mut demoted_uptr: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        for v in vp_cands {
+            let mut uptr_reads = 0usize;
+            let mut assign_cnt = 0usize;
+            let mut ptr_assign_reads: Vec<(String, String)> = Vec::new();
+            let mut ok = true;
+            for &li in uptr_idx.get(v.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
+                let txt = uptr_texts[li].trim();
+                if let Some((lhs, rhs)) = split_top_level_assign(txt) {
+                    if lhs.trim() == v {
+                        assign_cnt += 1;
+                        continue;
+                    }
+                    let rt = strip_outer_parens(rhs.trim_end_matches(';').trim()).trim();
+                    if rt == v
+                        && let Some(lty) =
+                            expr_c_type_with_fields(lhs.trim(), &cast_var_types, &struct_field_types)
+                        && is_pointer_c_type(&lty)
+                        && !is_fn_ptr_c_type(&lty)
+                    {
+                        ptr_assign_reads.push((lhs.trim().to_owned(), lty));
+                        continue;
+                    }
+                }
+                let uptr_pat = format!("(uintptr_t){v}");
+                let hits = txt.matches(&uptr_pat).count();
+                if hits == 0 {
+                    ok = false;
+                    break;
+                }
+                let stripped = txt.replace(&uptr_pat, "__U__");
+                let mut from = 0usize;
+                let mut leftover = false;
+                while let Some(rel) = stripped[from..].find(&v) {
+                    let p = from + rel;
+                    let e = p + v.len();
+                    let b_ok = p == 0
+                        || !(stripped.as_bytes()[p - 1].is_ascii_alphanumeric()
+                            || stripped.as_bytes()[p - 1] == b'_');
+                    let a_ok = e == stripped.len()
+                        || !(stripped.as_bytes()[e].is_ascii_alphanumeric()
+                            || stripped.as_bytes()[e] == b'_');
+                    if b_ok && a_ok {
+                        leftover = true;
+                        break;
+                    }
+                    from = e;
+                }
+                if leftover {
+                    ok = false;
+                    break;
+                }
+                uptr_reads += hits;
+            }
+            if ok
+                && assign_cnt == 1
+                && uptr_reads >= 2
+                && ptr_assign_reads.len() <= 1
+                && uptr_reads > 1 + ptr_assign_reads.len()
+            {
+                cast_var_types.insert(v.clone(), "uintptr_t".to_owned());
+                var_c_types.insert(v.clone(), "uintptr_t".to_owned());
+                for info in &mut raw_local_vars {
+                    if info.display_name == v {
+                        info.c_type = "uintptr_t".to_owned();
+                    }
+                }
+                demoted_uptr.push((v, ptr_assign_reads));
+            }
+        }
+        if !demoted_uptr.is_empty() {
+            for st in &mut hir.statements {
+                if let StatementKind::Instruction { instruction } = &mut st.kind {
+                    let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                        crate::hir::printer::render_instruction(&hir.expressions, instruction)
+                    });
+                    let mut cur = orig.clone();
+                    for (v, ptr_reads) in &demoted_uptr {
+                        if let Some((lhs, rhs)) = split_top_level_assign(&cur) {
+                            if lhs.trim() == v {
+                                let rt = rhs.trim_end_matches(';').trim();
+                                if !rt.starts_with("(uintptr_t)") {
+                                    cur = format!("{v} = (uintptr_t)({rt});");
+                                }
+                            } else if let Some((_, lty)) =
+                                ptr_reads.iter().find(|(l, _)| l == lhs.trim())
+                                && strip_outer_parens(rhs.trim_end_matches(';').trim()).trim() == v
+                            {
+                                cur = format!("{} = ({lty}){v};", lhs.trim());
+                            }
+                        }
+                        let up = format!("(uintptr_t){v}");
+                        if cur.contains(&up) {
+                            cur = cur.replace(&up, v);
+                        }
+                    }
+                    if cur != orig {
+                        instruction.format_override = Some(cur);
+                    }
+                }
+            }
+        }
+    }
+    // Step 4: Post-HIR surgical pointer/return promotions (all domain-wide, ABI-preserving).
+    {
+        let mut s4_changed = false;
+        let s4_texts = collect_hir_stmt_texts(&hir);
+        let s4_idx = build_ident_line_index(&s4_texts);
+        let has_word_s4 = |hay: &str, w: &str| {
+            let mut sf = 0usize;
+            while let Some(rel) = hay[sf..].find(w) {
+                let p = sf + rel;
+                let e = p + w.len();
+                let b_ok = p == 0
+                    || !(hay.as_bytes()[p - 1].is_ascii_alphanumeric()
+                        || hay.as_bytes()[p - 1] == b'_');
+                let a_ok = e == hay.len()
+                    || !(hay.as_bytes()[e].is_ascii_alphanumeric()
+                        || hay.as_bytes()[e] == b'_');
+                if b_ok && a_ok {
+                    return true;
+                }
+                sf = e;
+            }
+            false
+        };
+        // 4a. Unprototyped-call carrier `uintptr_t v = (uintptr_t)struct_ptr + off; unproto(v);`
+        // -> `const void *v = &struct_ptr->field;` (or `void *v = ...`).
+        let uptr_carrier_cands: Vec<String> = raw_local_vars
+            .iter()
+            .filter(|i| {
+                !param_decls.iter().any(|(p, _)| p == &i.display_name)
+                    && matches!(i.c_type.trim(), "uintptr_t" | "uint64_t" | "int64_t")
+            })
+            .map(|i| i.display_name.clone())
+            .collect();
+        let mut promoted_carriers: Vec<(String, String, u64)> = Vec::new();
+        for v in uptr_carrier_cands {
+            let lines = s4_idx.get(v.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            if lines.is_empty() {
+                continue;
+            }
+            let mut src_info: Option<(String, u64, bool)> = None;
+            let mut call_hits = 0usize;
+            let mut ok = true;
+            for &li in lines {
+                let t = s4_texts[li].trim();
+                if let Some((lhs, rhs)) = split_top_level_assign(t) {
+                    if lhs.trim() == v {
+                        let r = strip_outer_parens(rhs.trim_end_matches(';').trim()).trim();
+                        if let Some(after_u) = r.strip_prefix("(uintptr_t)")
+                            && let Some((b_raw, off_raw)) =
+                                strip_outer_parens(after_u).trim().split_once(" + ")
+                            && let Some(off) = parse_u64_lit_basic(off_raw.trim())
+                            && off > 0
+                        {
+                            let base = strip_outer_parens(b_raw.trim()).trim();
+                            if let Some(bty) = cast_var_types.get(base)
+                                && bty.contains("struct ")
+                                && bty.ends_with('*')
+                                && !bty.contains("(*)")
+                                && src_info.is_none()
+                            {
+                                src_info = Some((
+                                    base.to_owned(),
+                                    off,
+                                    bty.trim_start().starts_with("const "),
+                                ));
+                                continue;
+                            }
+                        }
+                        if unprototyped_externs.iter().any(|fnm| {
+                            rhs.contains(&format!("{fnm}(")) && rhs.contains(&format!("({v})"))
+                        }) {
+                            call_hits += 1;
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if unprototyped_externs.iter().any(|fnm| {
+                        rhs.contains(&format!("{fnm}(")) && rhs.contains(&format!("({v})"))
+                    }) {
+                        call_hits += 1;
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                if unprototyped_externs
+                    .iter()
+                    .any(|fnm| t.contains(&format!("{fnm}(")) && t.contains(&format!("({v})")))
+                {
+                    call_hits += 1;
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            if ok && call_hits >= 1 && let Some((base, off, is_const)) = src_info {
+                let new_ty = if is_const { "const void *" } else { "void *" };
+                cast_var_types.insert(v.clone(), new_ty.to_owned());
+                var_c_types.insert(v.clone(), new_ty.to_owned());
+                for info in &mut raw_local_vars {
+                    if info.display_name == v {
+                        info.c_type = new_ty.to_owned();
+                    }
+                }
+                promoted_carriers.push((v, base, off));
+                s4_changed = true;
+            }
+        }
+        if !promoted_carriers.is_empty() {
+            for st in &mut hir.statements {
+                if let StatementKind::Instruction { instruction } = &mut st.kind {
+                    let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                        crate::hir::printer::render_instruction(&hir.expressions, instruction)
+                    });
+                    let mut cur = orig.clone();
+                    for (v, base, off) in &promoted_carriers {
+                        if let Some((lhs, _)) = split_top_level_assign(&cur)
+                            && lhs.trim() == v
+                        {
+                            cur = format!("{v} = (uint8_t *){base} + 0x{off:X};");
+                        }
+                    }
+                    if cur != orig {
+                        instruction.format_override = Some(cur);
+                    }
+                }
+            }
+        }
+        // 4b. Single-cast `uint8_t *` param promotion: `v = (T *)arg;` (only use of `arg`).
+        if known_signature.is_none() {
+            let p_cands: Vec<(usize, String)> = param_decls
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, ty))| ty.trim() == "uint8_t *")
+                .map(|(idx, (n, _))| (idx, n.clone()))
+                .collect();
+            for (pidx, pname) in p_cands {
+                let lines = s4_idx.get(pname.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+                if lines.len() != 1 {
+                    continue;
+                }
+                let t = s4_texts[lines[0]].trim();
+                if let Some((lhs, rhs)) = split_top_level_assign(t)
+                    && let Some((ct, inn)) =
+                        split_whole_ptr_cast(strip_outer_parens(rhs.trim_end_matches(';').trim()).trim())
+                    && strip_outer_parens(inn).trim() == pname
+                    && !ct.contains("(*)")
+                    && !ct.trim_start().starts_with("const ")
+                    && ct.trim() != "uint8_t *"
+                    && expr_c_type_with_fields(lhs.trim(), &cast_var_types, &struct_field_types)
+                        .is_some_and(|lt| lt.trim() == ct.trim())
+                {
+                    let nty = ct.trim().to_owned();
+                    param_decls[pidx].1 = nty.clone();
+                    cast_var_types.insert(pname.clone(), nty.clone());
+                    var_c_types.insert(pname.clone(), nty);
+                    let lhs_t = lhs.trim().to_owned();
+                    for st in &mut hir.statements {
+                        if let StatementKind::Instruction { instruction } = &mut st.kind {
+                            let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                                crate::hir::printer::render_instruction(&hir.expressions, instruction)
+                            });
+                            if let Some((l, r)) = split_top_level_assign(orig.trim())
+                                && l.trim() == lhs_t
+                                && r.contains(&pname)
+                                && r.contains(&ct)
+                            {
+                                instruction.format_override = Some(format!("{lhs_t} = {pname};"));
+                            }
+                        }
+                    }
+                    s4_changed = true;
+                }
+            }
+        }
+        // 4c. Out-param `uint8_t *` local -> `void *` (only `= 0`, `&v` to unproto, `== 0`/`!= 0`,
+        // `other_void = v;`, and `(T *)v`).
+        let out_cands: Vec<String> = raw_local_vars
+            .iter()
+            .filter(|i| {
+                !param_decls.iter().any(|(p, _)| p == &i.display_name)
+                    && i.c_type.trim() == "uint8_t *"
+            })
+            .map(|i| i.display_name.clone())
+            .collect();
+        let mut out_promoted: Vec<String> = Vec::new();
+        for v in out_cands {
+            let lines = s4_idx.get(v.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            if lines.is_empty() {
+                continue;
+            }
+            let mut cast_reads = 0usize;
+            let mut saw_addr = false;
+            let mut ok = true;
+            for &li in lines {
+                let t = s4_texts[li].trim();
+                if t.contains(&format!("*{v}"))
+                    || t.contains(&format!("{v}["))
+                    || t.contains(&format!("{v}->"))
+                    || t.contains(&format!("{v} +"))
+                    || t.contains(&format!("{v} -"))
+                {
+                    ok = false;
+                    break;
+                }
+                if t.contains(&format!("&{v}"))
+                    && unprototyped_externs
+                        .iter()
+                        .any(|fnm| t.contains(&format!("{fnm}(")))
+                    && split_top_level_assign(t).is_none_or(|(lhs, _)| lhs.trim() != v)
+                {
+                    saw_addr = true;
+                    continue;
+                }
+                if let Some((lhs, rhs)) = split_top_level_assign(t) {
+                    let rt = strip_outer_parens(rhs.trim_end_matches(';').trim()).trim();
+                    if lhs.trim() == v {
+                        if matches!(rt, "0" | "NULL") {
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if rt == v
+                        && expr_c_type_with_fields(lhs.trim(), &cast_var_types, &struct_field_types)
+                            .is_some_and(|lt| matches!(lt.trim(), "void *" | "const void *"))
+                    {
+                        continue;
+                    }
+                    if let Some((ct, inn)) = split_whole_ptr_cast(rt)
+                        && strip_outer_parens(inn).trim() == v
+                        && !ct.contains("(*)")
+                        && !ct.trim_start().starts_with("const ")
+                    {
+                        cast_reads += 1;
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                if t.contains(&format!("&{v}"))
+                    && unprototyped_externs
+                        .iter()
+                        .any(|fnm| t.contains(&format!("{fnm}(")))
+                {
+                    saw_addr = true;
+                    continue;
+                }
+                if t.contains(&format!("{v} == 0"))
+                    || t.contains(&format!("{v} != 0"))
+                    || t.contains(&format!("{v} == NULL"))
+                    || t.contains(&format!("{v} != NULL"))
+                {
+                    continue;
+                }
+                if has_word_s4(t, &v) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && saw_addr && cast_reads >= 1 {
+                cast_var_types.insert(v.clone(), "void *".to_owned());
+                var_c_types.insert(v.clone(), "void *".to_owned());
+                for info in &mut raw_local_vars {
+                    if info.display_name == v {
+                        info.c_type = "void *".to_owned();
+                    }
+                }
+                out_promoted.push(v);
+                s4_changed = true;
+            }
+        }
+        if !out_promoted.is_empty() {
+            for st in &mut hir.statements {
+                if let StatementKind::Instruction { instruction } = &mut st.kind {
+                    let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                        crate::hir::printer::render_instruction(&hir.expressions, instruction)
+                    });
+                    if let Some((lhs, rhs)) = split_top_level_assign(orig.trim())
+                        && let Some((ct, inn)) = split_whole_ptr_cast(
+                            strip_outer_parens(rhs.trim_end_matches(';').trim()).trim(),
+                        )
+                        && !ct.contains("(*)")
+                        && !ct.trim_start().starts_with("const ")
+                        && out_promoted.iter().any(|v| v == strip_outer_parens(inn).trim())
+                    {
+                        let inner_v = strip_outer_parens(inn).trim();
+                        instruction.format_override = Some(format!("{} = {inner_v};", lhs.trim()));
+                    }
+                }
+            }
+        }
+        // 4d. `uint8_t *` -> `const void *` return type when every non-null return is the same
+        // local carrier assigned only `(uint8_t *)const_ptr` / null, OR `void *` when every
+        // non-null return is a non-const non-function pointer (cast to `uint8_t *` or bare),
+        // and there is no recursive self-call.
+        if known_signature.is_none()
+            && ret_c_type.trim() == "uint8_t *"
+            && !s4_texts
+                .iter()
+                .any(|t| !self_fn_ident_pre.is_empty() && t.contains(&format!("{self_fn_ident_pre}(")))
+        {
+            let mut non_u8_ptr_ret = 0usize;
+            let mut ok_ret = true;
+            let mut carrier_ret: Option<String> = None;
+            let mut ok_carrier = true;
+            for t in &s4_texts {
+                let tn = t.split("/*").next().unwrap_or(t).split("//").next().unwrap_or(t).trim();
+                let Some(re) = tn.strip_prefix("return ").map(|s| s.trim_end_matches(';').trim()) else {
+                    continue;
+                };
+                let rt = strip_outer_parens(re).trim();
+                if matches!(rt, "0" | "NULL") {
+                    continue;
+                }
+                if ok_carrier
+                    && raw_local_vars.iter().any(|i| {
+                        i.display_name == rt
+                            && matches!(i.c_type.trim(), "void *" | "uint8_t *")
+                    })
+                    && !param_decls.iter().any(|(p, _)| p == rt)
+                {
+                    match &carrier_ret {
+                        None => carrier_ret = Some(rt.to_owned()),
+                        Some(prev) if prev == rt => {}
+                        _ => ok_carrier = false,
+                    }
+                } else {
+                    ok_carrier = false;
+                }
+                let inner_ret_expr = if let Some((ct, inn)) = split_whole_ptr_cast(rt)
+                    && ct.trim() == "uint8_t *"
+                {
+                    Some(strip_outer_parens(inn).trim())
+                } else if !rt.contains('(') {
+                    Some(rt)
+                } else {
+                    None
+                };
+                if let Some(inner) = inner_ret_expr
+                    && let Some(ity) =
+                        expr_c_type_with_fields(inner, &cast_var_types, &struct_field_types)
+                    && is_pointer_c_type(&ity)
+                    && !ity.contains("(*)")
+                    && !ity.trim_start().starts_with("const ")
+                {
+                    if ity.trim() != "uint8_t *" {
+                        non_u8_ptr_ret += 1;
+                    }
+                    continue;
+                }
+                ok_ret = false;
+            }
+            let mut fired_const_carrier = false;
+            if ok_carrier
+                && let Some(ret_v) = carrier_ret
+            {
+                let mut const_assigns = 0usize;
+                let mut ok_v = true;
+                for &li in s4_idx.get(ret_v.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
+                    let raw_t = s4_texts[li].trim();
+                    let t = raw_t
+                        .split("/*")
+                        .next()
+                        .unwrap_or(raw_t)
+                        .split("//")
+                        .next()
+                        .unwrap_or(raw_t)
+                        .trim();
+                    if raw_t.contains(&format!("*{ret_v}"))
+                        || raw_t.contains(&format!("{ret_v}["))
+                        || raw_t.contains(&format!("{ret_v}->"))
+                        || raw_t.contains(&format!("{ret_v} +"))
+                        || raw_t.contains(&format!("{ret_v} -"))
+                        || (raw_t.contains("free(") && has_word_s4(raw_t, &ret_v))
+                    {
+                        ok_v = false;
+                        break;
+                    }
+                    if t.starts_with("return ") {
+                        let re = t
+                            .strip_prefix("return ")
+                            .unwrap_or("")
+                            .trim_end_matches(';')
+                            .trim();
+                        if strip_outer_parens(re).trim() == ret_v {
+                            continue;
+                        }
+                        ok_v = false;
+                        break;
+                    }
+                    let clean_stmt = raw_t.split("//").next().unwrap_or(raw_t).trim();
+                    if let Some((lhs, rhs)) = split_top_level_assign(clean_stmt)
+                        && lhs.trim() == ret_v
+                    {
+                        let r_clean = rhs
+                            .split("/*")
+                            .next()
+                            .unwrap_or(rhs)
+                            .split("//")
+                            .next()
+                            .unwrap_or(rhs)
+                            .trim()
+                            .trim_end_matches(';')
+                            .trim();
+                        let rt = strip_outer_parens(r_clean).trim();
+                        if matches!(rt, "0" | "NULL") {
+                            continue;
+                        }
+                        if let Some((ct, inn)) = split_whole_ptr_cast(rt)
+                            && ct.trim() == "uint8_t *"
+                        {
+                            let inner = strip_outer_parens(inn).trim();
+                            if let Some(ity) = expr_c_type_with_fields(
+                                inner,
+                                &cast_var_types,
+                                &struct_field_types,
+                            ) && is_pointer_c_type(&ity)
+                                && !ity.contains("(*)")
+                                && ity.trim_start().starts_with("const ")
+                            {
+                                const_assigns += 1;
+                                continue;
+                            }
+                        }
+                        ok_v = false;
+                        break;
+                    }
+                    ok_v = false;
+                    break;
+                }
+                if ok_v && const_assigns >= 1 {
+                    ret_c_type = "const void *".to_owned();
+                    cast_var_types.insert(ret_v.clone(), "const void *".to_owned());
+                    var_c_types.insert(ret_v.clone(), "const void *".to_owned());
+                    for info in &mut raw_local_vars {
+                        if info.display_name == ret_v {
+                            info.c_type = "const void *".to_owned();
+                        }
+                    }
+                    let pat = format!("{ret_v} = (uint8_t *)");
+                    let repl = format!("{ret_v} = ");
+                    for st in &mut hir.statements {
+                        if let StatementKind::Instruction { instruction } = &mut st.kind {
+                            let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                                crate::hir::printer::render_instruction(
+                                    &hir.expressions,
+                                    instruction,
+                                )
+                            });
+                            if orig.contains(&pat)
+                                && split_top_level_assign(orig.trim())
+                                    .is_some_and(|(lhs, _)| lhs.trim() == ret_v)
+                            {
+                                instruction.format_override = Some(orig.replace(&pat, &repl));
+                            }
+                        }
+                    }
+                    s4_changed = true;
+                    fired_const_carrier = true;
+                }
+            }
+            if !fired_const_carrier && ok_ret && non_u8_ptr_ret >= 1 {
+                ret_c_type = "void *".to_owned();
+                s4_changed = true;
+            }
+        }
+        if s4_changed {
+            rewrite_struct_field_addr_casts(
+                &mut hir,
+                &cast_var_types,
+                &struct_fields_post,
+                &union_fields_post,
+                &struct_field_types,
+                &packed_struct_fields_post,
+                &unprototyped_externs,
+                (analysis.layout.bits / 8) as u16,
+            );
+            crate::hir::cleanup::simplify_redundant_casts(
+                &mut hir,
+                &cast_var_types,
+                &struct_field_types,
+                &ret_c_type,
+                &void_ptr_externs,
+                &int_returning_externs,
+                &unprototyped_externs,
+                (analysis.layout.bits / 8) as u16,
+                analysis.layout.endian == zeus_core::arch::Endian::Little,
+            );
+        }
+    }
+    fold_vtable_slot_loads(
+        &mut hir,
+        &cast_var_types,
+        &struct_field_types,
+        (analysis.layout.bits / 8) as u16,
+    );
+    if known_signature.is_none()
+        && (analysis.layout.bits / 8) == 8
+        && narrow_32bit_only_params_post_hir(
+            &mut hir,
+            &mut param_decls,
+            &mut cast_var_types,
+            &mut var_c_types,
+            &struct_field_types,
+            &ret_c_type,
+            &self_fn_ident_pre,
+            &unprototyped_externs,
+        )
+    {
+        retype_locals_post_hir(
+            &mut hir,
+            &param_decls,
+            &mut raw_local_vars,
+            &mut cast_var_types,
+            &mut var_c_types,
+            &mut struct_field_types,
+            &ret_c_type,
+            &void_ptr_externs,
+            &int_returning_externs,
+            &unprototyped_externs,
+            (analysis.layout.bits / 8) as u16,
+            analysis.layout.endian == zeus_core::arch::Endian::Little,
+        );
+        crate::hir::cleanup::simplify_redundant_casts(
+            &mut hir,
+            &cast_var_types,
+            &struct_field_types,
+            &ret_c_type,
+            &void_ptr_externs,
+            &int_returning_externs,
+            &unprototyped_externs,
+            (analysis.layout.bits / 8) as u16,
+            analysis.layout.endian == zeus_core::arch::Endian::Little,
+        );
+    }
+    if prune_int_assigned_void_ptr_externs(
+        &mut hir,
+        &mut void_ptr_externs,
+        &mut int_returning_externs,
+        &cast_var_types,
+        &struct_field_types,
+        &ret_c_type,
+    ) {
+        crate::hir::cleanup::simplify_redundant_casts(
+            &mut hir,
+            &cast_var_types,
+            &struct_field_types,
+            &ret_c_type,
+            &void_ptr_externs,
+            &int_returning_externs,
+            &unprototyped_externs,
+            (analysis.layout.bits / 8) as u16,
+            analysis.layout.endian == zeus_core::arch::Endian::Little,
+        );
+    }
+    fold_rodata_byte_array_indexing(&mut hir, &cast_var_types, &struct_field_types);
     if options.interproc != InterprocBudget::Sweep {
         prov_input.dce_elided_addrs.extend(compacted_addrs);
         prov_input.dce_elided_addrs.extend(extra_compacted_addrs);
@@ -11756,6 +13117,181 @@ fn retype_locals_post_hir(
         }
     }
 
+    // Pass 1B+: Promote existing `void *` locals whose non-null initializers are all `const` pointers
+    // (including `(uint8_t *)const_ptr` and ternary `(cond) ? 0 : (uint8_t *)const_ptr`) to `const void *`.
+    {
+        let vp_texts = collect_texts(hir);
+        let vp_idx = build_ident_line_index(&vp_texts);
+        let vp_cands: Vec<String> = raw_local_vars
+            .iter()
+            .filter(|i| !param_names.contains(&i.display_name) && i.c_type.trim() == "void *")
+            .map(|i| i.display_name.clone())
+            .collect();
+        let is_const_ptr_rhs_atom = |atom: &str, vt: &BTreeMap<String, String>| -> bool {
+            let a = atom
+                .split("/*")
+                .next()
+                .unwrap_or(atom)
+                .split("//")
+                .next()
+                .unwrap_or(atom)
+                .trim();
+            let a = crate::hir::printer::strip_outer_parens(a).trim();
+            if matches!(a, "0" | "NULL") {
+                return true;
+            }
+            let a = a
+                .strip_prefix("(uint8_t *)")
+                .or_else(|| a.strip_prefix("(const uint8_t *)"))
+                .or_else(|| a.strip_prefix("(char *)"))
+                .or_else(|| a.strip_prefix("(const char *)"))
+                .or_else(|| a.strip_prefix("(const void *)"))
+                .map(|r| crate::hir::printer::strip_outer_parens(r).trim())
+                .unwrap_or(a);
+            if a.starts_with('"') || (a.starts_with("strerror(") && a.ends_with(')')) {
+                return true;
+            }
+            crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                a,
+                vt,
+                struct_field_types,
+            )
+            .is_some_and(|t| {
+                t.trim_start().starts_with("const ")
+                    && crate::ssa_decompile::types_structs::is_pointer_c_type(&t)
+            })
+        };
+        let mut const_promoted: Vec<String> = Vec::new();
+        for v in vp_cands {
+            let mut const_hits = 0usize;
+            let mut ok = true;
+            for &li in vp_idx.get(v.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
+                let txt = vp_texts[li].trim();
+                if (txt.starts_with("return ") && has_word(txt, &v))
+                    || (txt.contains("free(") && has_word(txt, &v))
+                    || txt.contains(&format!("*{v}"))
+                    || txt.contains(&format!("{v}["))
+                    || txt.contains(&format!("{v}->"))
+                {
+                    ok = false;
+                    break;
+                }
+                let uses_in_arg0 = |hay: &str, mfn: &str, ident: &str| -> bool {
+                    let needle = format!("{mfn}(");
+                    let mut sf = 0usize;
+                    while let Some(rel) = hay[sf..].find(&needle) {
+                        let pos = sf + rel;
+                        let b_ok = pos == 0
+                            || !(hay.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                                || hay.as_bytes()[pos - 1] == b'_');
+                        let arg_start = pos + needle.len();
+                        if b_ok {
+                            let mut depth = 0usize;
+                            let mut arg_end = hay.len();
+                            for (off, b) in hay[arg_start..].bytes().enumerate() {
+                                match b {
+                                    b'(' => depth += 1,
+                                    b')' => {
+                                        if depth == 0 {
+                                            arg_end = arg_start + off;
+                                            break;
+                                        }
+                                        depth -= 1;
+                                    }
+                                    b',' if depth == 0 => {
+                                        arg_end = arg_start + off;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if has_word(&hay[arg_start..arg_end], ident) {
+                                return true;
+                            }
+                        }
+                        sf = arg_start;
+                    }
+                    false
+                };
+                for mfn in mutating_libc_fns {
+                    if uses_in_arg0(txt, mfn, &v) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                if let Some((lhs, rhs)) = split_top_level_assign(txt)
+                    && lhs.trim() == v
+                {
+                    let rt = crate::hir::printer::strip_outer_parens(
+                        rhs.trim_end_matches(';').trim(),
+                    )
+                    .trim();
+                    if let Some((_, arms)) = rt.split_once('?')
+                        && let Some((a1, a2)) = arms.split_once(':')
+                    {
+                        if is_const_ptr_rhs_atom(a1, cast_var_types)
+                            && is_const_ptr_rhs_atom(a2, cast_var_types)
+                        {
+                            if !matches!(a1.trim(), "0" | "NULL")
+                                || !matches!(a2.trim(), "0" | "NULL")
+                            {
+                                const_hits += 1;
+                            }
+                            continue;
+                        }
+                        ok = false;
+                        break;
+                    }
+                    if matches!(rt, "0" | "NULL") {
+                        continue;
+                    }
+                    if is_const_ptr_rhs_atom(rt, cast_var_types) {
+                        const_hits += 1;
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && const_hits >= 1 {
+                cast_var_types.insert(v.clone(), "const void *".to_owned());
+                var_c_types.insert(v.clone(), "const void *".to_owned());
+                for info in raw_local_vars.iter_mut() {
+                    if info.display_name == v {
+                        info.c_type = "const void *".to_owned();
+                    }
+                }
+                const_promoted.push(v);
+            }
+        }
+        if !const_promoted.is_empty() {
+            rewrite_all_insns(hir, &|orig: &str| {
+                let mut cur = orig.to_owned();
+                for v in &const_promoted {
+                    if let Some((lhs, _)) = split_top_level_assign(&cur)
+                        && lhs.trim() == v
+                    {
+                        let pat = format!("{v} = (uint8_t *)");
+                        if cur.contains(&pat) {
+                            cur = cur.replace(&pat, &format!("{v} = "));
+                        }
+                        if cur.contains("? (uint8_t *)") {
+                            cur = cur.replace("? (uint8_t *)", "? ");
+                        }
+                        if cur.contains(": (uint8_t *)") {
+                            cur = cur.replace(": (uint8_t *)", ": ");
+                        }
+                    }
+                }
+                cur
+            });
+            retyped_any = true;
+        }
+    }
+
     // Pass 1C: Narrow `uint64_t` / `int64_t` locals strictly used as 32-bit values,
     // and align `uint32_t` <-> `int32_t` signedness when strictly unambiguous.
     let all_stmt_texts_int = collect_texts(hir);
@@ -11766,13 +13302,13 @@ fn retype_locals_post_hir(
             !param_names.contains(&i.display_name)
                 && matches!(
                     i.c_type.trim(),
-                    "uint64_t" | "int64_t" | "uint32_t" | "int32_t"
+                    "uint64_t" | "int64_t" | "uintptr_t" | "uint32_t" | "int32_t"
                 )
         })
         .map(|i| (i.display_name.clone(), i.c_type.trim().to_owned()))
         .collect();
     for (v, old_ty) in int_cands {
-        if matches!(old_ty.as_str(), "uint64_t" | "int64_t") {
+        if matches!(old_ty.as_str(), "uint64_t" | "int64_t" | "uintptr_t") {
             let mut u32_casts = 0usize;
             let mut i32_casts = 0usize;
             let mut safe = true;
@@ -11939,7 +13475,42 @@ fn retype_locals_post_hir(
                 i32_casts += txt.matches(&format!("(int32_t){v}")).count();
             }
             if has_return_v && ret_is_64 && has_unprototyped_call_assign {
-                safe = false;
+                let mut all_ret_preceded_by_narrow = true;
+                let mut saw_ret = false;
+                for (li, t) in all_stmt_texts_int.iter().enumerate() {
+                    if t.trim() == format!("return {v};") {
+                        saw_ret = true;
+                        let ok_prev = li > 0
+                            && split_top_level_assign(all_stmt_texts_int[li - 1].trim()).is_some_and(
+                                |(pl, pr)| {
+                                    pl.trim() == v
+                                        && expr_c_type_with_fields(
+                                            pr.trim_end_matches(';').trim(),
+                                            cast_var_types,
+                                            struct_field_types,
+                                        )
+                                        .is_some_and(|pt| {
+                                            matches!(
+                                                pt.trim(),
+                                                "uint8_t"
+                                                    | "int8_t"
+                                                    | "uint16_t"
+                                                    | "int16_t"
+                                                    | "uint32_t"
+                                                    | "int32_t"
+                                            )
+                                        })
+                                },
+                            );
+                        if !ok_prev {
+                            all_ret_preceded_by_narrow = false;
+                            break;
+                        }
+                    }
+                }
+                if !saw_ret || !all_ret_preceded_by_narrow {
+                    safe = false;
+                }
             }
             // Allow `(uint64_t)v` when narrowing `int64_t` -> `int32_t` (identical sign extension).
             let target_ty = if i32_casts > u32_casts {
@@ -11983,15 +13554,34 @@ fn retype_locals_post_hir(
                 opp_hits += txt.matches(&opp_cast).count();
                 same_hits += txt.matches(&same_cast).count();
                 let masked = txt.replace(&opp_cast, "__CAST_V__");
-                if masked.contains(&format!("{v} >>"))
-                    || masked.contains(&format!("{v} /"))
-                    || masked.contains(&format!("{v} %"))
-                    || masked.contains(&format!("{v} <"))
-                    || masked.contains(&format!("{v} >"))
-                    || masked.contains(&format!("< {v}"))
-                    || masked.contains(&format!("> {v}"))
+                let has_cmp_w = |needle: &str| {
+                    let mut sf = 0usize;
+                    while let Some(rel) = masked[sf..].find(needle) {
+                        let p = sf + rel;
+                        let prev_ok = p == 0
+                            || !(masked.as_bytes()[p - 1].is_ascii_alphanumeric()
+                                || masked.as_bytes()[p - 1] == b'_');
+                        let end = p + needle.len();
+                        let next_ok = end == masked.len()
+                            || !(masked.as_bytes()[end].is_ascii_alphanumeric()
+                                || masked.as_bytes()[end] == b'_');
+                        let left_is_v = needle.starts_with(v.as_str());
+                        if (left_is_v && prev_ok) || (!left_is_v && next_ok) {
+                            return true;
+                        }
+                        sf = end;
+                    }
+                    false
+                };
+                if has_cmp_w(&format!("{v} >>"))
+                    || has_cmp_w(&format!("{v} /"))
+                    || has_cmp_w(&format!("{v} %"))
+                    || has_cmp_w(&format!("{v} <"))
+                    || has_cmp_w(&format!("{v} >"))
+                    || has_cmp_w(&format!("< {v}"))
+                    || has_cmp_w(&format!("> {v}"))
                     || masked.contains(&format!("return {v};"))
-                    || masked.contains(&format!("&{v}"))
+                    || has_cmp_w(&format!("&{v}"))
                 {
                     bare_sign_sensitive = true;
                     break;
@@ -12930,8 +14520,10 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
         if let Some((_, ty)) = params.iter_mut().find(|(p, _)| p == name) {
             *ty = new_ty.to_owned();
         }
-        if let Some(info) = locals.iter_mut().find(|i| i.display_name == name) {
-            info.c_type = new_ty.to_owned();
+        for info in locals.iter_mut() {
+            if info.display_name == name {
+                info.c_type = new_ty.to_owned();
+            }
         }
         cast_vt.insert(name.to_owned(), new_ty.to_owned());
         var_vt.insert(name.to_owned(), new_ty.to_owned());
@@ -13362,7 +14954,8 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
         .iter()
         .filter(|i| {
             !param_decls.iter().any(|(p, _)| p == &i.display_name)
-                && matches!(i.c_type.trim(), "int64_t" | "uint64_t" | "uintptr_t")
+                && (matches!(i.c_type.trim(), "int64_t" | "uint64_t" | "uintptr_t")
+                    || (pointer_bytes == 4 && matches!(i.c_type.trim(), "int32_t" | "uint32_t")))
         })
         .map(|i| i.display_name.clone())
         .collect();
@@ -13394,14 +14987,20 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
             for clause in split_inline_assign_clauses(txt) {
                 if let Some((lhs_raw, rhs_raw)) = clause.split_once(" = ") {
                     let lhs = lhs_raw.trim();
-                    let rhs = rhs_raw.trim_end_matches(';').trim();
+                    let rhs_no_cmt = rhs_raw
+                        .split("/*")
+                        .next()
+                        .unwrap_or(rhs_raw)
+                        .trim_end_matches(';')
+                        .trim();
+                    let rhs = rhs_no_cmt;
                     if lhs == v {
                         let r_inner = strip_outer_parens(rhs).trim();
                         let r_no_uptr = strip_ptr_cast(r_inner);
                         if r_no_uptr.starts_with('"') && r_no_uptr.ends_with('"') {
                             str_assigns += 1;
                             ptr_assigns += 1;
-                        } else if matches!(r_inner, "0" | "NULL") {
+                        } else if matches!(r_inner, "0" | "NULL" | "0ULL" | "0U") {
                             // ok for both
                         } else if is_known_byte_ptr_var(r_no_uptr, var_c_types)
                             || is_global_byte_ident(r_no_uptr, var_c_types)
@@ -13524,6 +15123,11 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
                                 || before.ends_with("*(uint8_t *)(")
                                 || before.ends_with("*(int8_t *)")
                                 || before.ends_with("*(int8_t *)(")
+                                || before.ends_with("*(uint16_t *)")
+                                || before.ends_with("*(uint32_t *)")
+                                || before.ends_with("*(int32_t *)")
+                                || before.ends_with("*(uint64_t *)")
+                                || before.ends_with("*(int64_t *)")
                                 || before.ends_with("&&")
                                 || after.starts_with("&&")
                                 || before.ends_with("||")
@@ -13699,7 +15303,12 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
                     s = strip_cast_around_ident_in_text(&s, "(int8_t *)", v);
                     s = strip_cast_around_ident_in_text(&s, "(const int8_t *)", v);
                 }
-                for deref_p in ["*(uint8_t *)", "*(int8_t *)"] {
+                for deref_p in [
+                    "*(uint8_t *)(uintptr_t)",
+                    "*(int8_t *)(uintptr_t)",
+                    "*(uint8_t *)",
+                    "*(int8_t *)",
+                ] {
                     let pat_d = format!("{deref_p}{v}");
                     if s.contains(&pat_d) {
                         let mut rebuilt = String::with_capacity(s.len());
@@ -13794,5 +15403,1519 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
         }
     }
 
+    // Pass 2c: `void *` / `const void *` pointer-carrier promotion (e.g. `ret = (uintptr_t)arg0; ... return (uint8_t *)ret;`).
+    {
+        let mut promoted_void_ptrs: BTreeMap<String, &'static str> = BTreeMap::new();
+        let ret_is_nonconst_obj_ptr = ret_c_type.trim().ends_with('*')
+            && !ret_c_type.trim().starts_with("const ")
+            && !ret_c_type.contains("(*)");
+        for v in &all_int_cands {
+            if promoted_to_byte_ptr.contains_key(v) {
+                continue;
+            }
+            let lines = texts_p2_idx
+                .get(v.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if lines.is_empty() {
+                continue;
+            }
+            let mut ptr_assigns = 0usize;
+            let mut saw_const_src = false;
+            let mut ok = true;
+            for &li in lines {
+                let txt = &texts_p2[li];
+                let t_nc = txt.split("/*").next().unwrap_or(txt).split("//").next().unwrap_or(txt).trim();
+                for clause in split_inline_assign_clauses(t_nc) {
+                    let ct = clause.trim();
+                    if let Some((lhs_raw, rhs_raw)) = ct.split_once(" = ") {
+                        let lhs = lhs_raw.trim();
+                        let rhs = rhs_raw.trim_end_matches(';').trim();
+                        if lhs == v {
+                            let r_in = strip_outer_parens(rhs).trim();
+                            if matches!(r_in, "0" | "NULL" | "0ULL" | "0U") {
+                                continue;
+                            }
+                            if let Some(after_u) = r_in.strip_prefix("(uintptr_t)") {
+                                let src_e = strip_outer_parens(after_u).trim();
+                                let src_base = src_e
+                                    .split_once(" + ")
+                                    .filter(|(_, off)| parse_u64_lit_basic(off.trim()).is_some())
+                                    .map_or(src_e, |(b, _)| strip_outer_parens(b).trim());
+                                if let Some(sty) =
+                                    crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                        src_base,
+                                        var_c_types,
+                                        &BTreeMap::new(),
+                                    )
+                                    && crate::ssa_decompile::types_structs::is_pointer_c_type(&sty)
+                                    && !sty.contains("(*)")
+                                {
+                                    ptr_assigns += 1;
+                                    if sty.trim_start().starts_with("const ") {
+                                        saw_const_src = true;
+                                    }
+                                    continue;
+                                }
+                            }
+                            ok = false;
+                            break;
+                        }
+                        if has_ident_word(rhs, v) {
+                            let r_t = strip_outer_parens(rhs).trim();
+                            let cast_to_nonconst_obj_ptr = split_whole_ptr_cast(r_t)
+                                .is_some_and(|(ct, inn)| {
+                                    strip_outer_parens(inn).trim() == v
+                                        && !ct.contains("(*)")
+                                        && !ct.trim_start().starts_with("const ")
+                                        && var_c_types.get(lhs).is_some_and(|lt| {
+                                            is_pointer_c_type(lt)
+                                                && !lt.contains("(*)")
+                                                && !lt.trim_start().starts_with("const ")
+                                        })
+                                });
+                            if cast_to_nonconst_obj_ptr {
+                                continue;
+                            }
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Some(ret_expr) = ct.strip_prefix("return ") {
+                        let re = strip_outer_parens(ret_expr.trim_end_matches(';').trim()).trim();
+                        let is_self = re == v
+                            || (ret_is_nonconst_obj_ptr
+                                && re.starts_with('(')
+                                && re.ends_with(v)
+                                && re[..re.len() - v.len()].trim_end().ends_with("*)"));
+                        if !is_self {
+                            ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if ct.contains(&format!("{v} == 0"))
+                        || ct.contains(&format!("{v} != 0"))
+                        || ct.contains(&format!("{v} == NULL"))
+                        || ct.contains(&format!("{v} != NULL"))
+                    {
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok && ptr_assigns >= 1 {
+                let new_ty = if saw_const_src {
+                    "const void *"
+                } else {
+                    "void *"
+                };
+                set_var_type(
+                    v,
+                    new_ty,
+                    param_decls,
+                    raw_local_vars,
+                    cast_var_types,
+                    var_c_types,
+                );
+                promoted_void_ptrs.insert(v.clone(), new_ty);
+                changed_any = true;
+            }
+        }
+        if !promoted_void_ptrs.is_empty() {
+            let rewrite_vp = |src: &str| -> String {
+                let mut s = src.to_owned();
+                for (v, ty) in &promoted_void_ptrs {
+                    if !has_ident_word(&s, v) {
+                        continue;
+                    }
+                    let pat = format!("{v} = (uintptr_t)");
+                    let pat2 = format!("{v} = ((uintptr_t)");
+                    if s.contains(&pat) || s.contains(&pat2) {
+                        if let Some((lhs_s, rhs_s)) = split_top_level_assign(&s)
+                            && lhs_s.trim() == v
+                        {
+                            let r_in = strip_outer_parens(rhs_s.trim_end_matches(';').trim()).trim();
+                            if let Some(after_u) = r_in.strip_prefix("(uintptr_t)") {
+                                let inner = strip_outer_parens(after_u).trim();
+                                if let Some((b_raw, off_raw)) = inner.split_once(" + ")
+                                    && parse_u64_lit_basic(off_raw.trim()).is_some()
+                                {
+                                    let b = strip_outer_parens(b_raw).trim();
+                                    s = format!("{v} = (uint8_t *){b} + {};", off_raw.trim());
+                                } else {
+                                    s = format!("{v} = {inner};");
+                                }
+                            }
+                        } else if s.contains(&pat) {
+                            s = s.replace(&pat, &format!("{v} = "));
+                        }
+                    }
+                    if *ty == "void *"
+                        && let Some((lhs_s, rhs_s)) = split_top_level_assign(&s)
+                        && let Some((ct, inn)) =
+                            split_whole_ptr_cast(strip_outer_parens(rhs_s.trim_end_matches(';').trim()).trim())
+                        && strip_outer_parens(inn).trim() == v
+                        && !ct.contains("(*)")
+                        && !ct.trim_start().starts_with("const ")
+                    {
+                        s = format!("{} = {v};", lhs_s.trim());
+                    }
+                    if *ty == "void *"
+                        && ret_is_nonconst_obj_ptr
+                        && s.trim_start().starts_with("return (")
+                        && let Some((head, tail)) = s.split_once("//")
+                    {
+                        let ht = head.trim();
+                        if ht.ends_with(&format!("*){v};")) || ht.ends_with(&format!("*) {v};")) {
+                            s = format!("return {v}; //{tail}");
+                        }
+                    } else if *ty == "void *"
+                        && ret_is_nonconst_obj_ptr
+                        && s.trim_start().starts_with("return (")
+                    {
+                        let ht = s.trim();
+                        if ht.ends_with(&format!("*){v};")) || ht.ends_with(&format!("*) {v};")) {
+                            s = format!("return {v};");
+                        }
+                    }
+                }
+                s
+            };
+            for st in &mut hir.statements {
+                if let StatementKind::Instruction { instruction } = &mut st.kind {
+                    let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                        crate::hir::printer::render_instruction(&hir.expressions, instruction)
+                    });
+                    let next = rewrite_vp(&orig);
+                    if next != orig {
+                        instruction.format_override = Some(next);
+                    }
+                }
+            }
+        }
+    }
+
     changed_any
+}
+
+fn swap_commutative_byte_index_subscripts(
+    hir: &mut HirFunction,
+    var_c_types: &mut BTreeMap<String, String>,
+    raw_local_vars: &mut [LocalVarInfo],
+    param_decls: &mut [(String, String)],
+    stack_buffer_names: &BTreeSet<String>,
+    pointer_bytes: u16,
+) -> bool {
+    let texts = collect_hir_stmt_texts(hir);
+    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    let idx_int_ok = |ty: &str| {
+        if pointer_bytes == 4 {
+            matches!(ty.trim(), "uint32_t" | "int32_t" | "uintptr_t")
+        } else {
+            matches!(ty.trim(), "uint64_t" | "int64_t" | "uintptr_t")
+        }
+    };
+    let is_byte_ptr_local = |name: &str| {
+        !name.starts_with("g_")
+            && !stack_buffer_names.contains(name)
+            && !param_decls.iter().any(|(p, _)| p == name)
+            && raw_local_vars.iter().any(|r| r.display_name == name)
+            && var_c_types
+                .get(name)
+                .is_some_and(|t| matches!(t.trim(), "uint8_t *" | "char *" | "int8_t *"))
+    };
+    for txt in &texts {
+        let b = txt.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                let s = i;
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                let lhs = &txt[s..i];
+                if b.get(i) == Some(&b'[')
+                    && let Some(cb) = txt[i + 1..].find(']')
+                {
+                    let inner = txt[i + 1..i + 1 + cb].trim();
+                    if !inner.is_empty()
+                        && inner
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        && is_byte_ptr_local(lhs)
+                        && var_c_types.get(inner).is_some_and(|t| idx_int_ok(t))
+                    {
+                        pairs.insert((lhs.to_owned(), inner.to_owned()));
+                    }
+                    i += cb + 2;
+                    continue;
+                }
+                continue;
+            }
+            i += 1;
+        }
+    }
+    if pairs.is_empty() {
+        return false;
+    }
+    let has_word = |hay: &str, w: &str| -> bool {
+        let mut from = 0usize;
+        while let Some(rel) = hay[from..].find(w) {
+            let p = from + rel;
+            let e = p + w.len();
+            let b_ok = p == 0
+                || !(hay.as_bytes()[p - 1].is_ascii_alphanumeric()
+                    || hay.as_bytes()[p - 1] == b'_');
+            let a_ok = e == hay.len()
+                || !(hay.as_bytes()[e].is_ascii_alphanumeric() || hay.as_bytes()[e] == b'_');
+            if b_ok && a_ok {
+                return true;
+            }
+            from = e;
+        }
+        false
+    };
+    let mut accepted: Vec<(String, String, bool)> = Vec::new();
+    let mut used_idx: BTreeSet<String> = BTreeSet::new();
+    let mut used_base: BTreeSet<String> = BTreeSet::new();
+    for (idx_v, base_v) in pairs {
+        if used_idx.contains(&idx_v) || used_base.contains(&base_v) {
+            continue;
+        }
+        let mut idx_ok = true;
+        let mut base_ok = true;
+        let mut base_mutated = false;
+        for txt in &texts {
+            if has_word(txt, &idx_v) {
+                if has_word(txt, &format!("&{idx_v}"))
+                    || txt.contains(&format!("{idx_v}->"))
+                    || txt.contains(&format!("*{idx_v}"))
+                {
+                    idx_ok = false;
+                    break;
+                }
+                let idx_br = format!("{idx_v}[");
+                let mut from = 0usize;
+                while let Some(rel) = txt[from..].find(&idx_br) {
+                    let pos = from + rel;
+                    let b_ok = pos == 0
+                        || !(txt.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                            || txt.as_bytes()[pos - 1] == b'_');
+                    if b_ok {
+                        let rest = &txt[pos + idx_br.len()..];
+                        if let Some(cb) = rest.find(']') {
+                            if rest[..cb].trim() != base_v {
+                                idx_ok = false;
+                                break;
+                            }
+                            let aft = rest[cb + 1..].trim_start();
+                            if (aft.starts_with('=') && !aft.starts_with("=="))
+                                || aft.starts_with("+=")
+                                || aft.starts_with("-=")
+                            {
+                                base_mutated = true;
+                            }
+                        } else {
+                            idx_ok = false;
+                            break;
+                        }
+                    }
+                    from = pos + idx_br.len();
+                }
+                if !idx_ok {
+                    break;
+                }
+                let trimmed = txt.trim();
+                if let Some((lhs, rhs)) = split_top_level_assign(trimmed)
+                    && lhs.trim() == idx_v
+                {
+                    let rt = strip_outer_parens(rhs.trim_end_matches(';').trim()).trim();
+                    let ok_rhs = matches!(rt, "0" | "0U" | "0ULL" | "NULL")
+                        || rt == format!("{idx_v} + 1")
+                        || rt == format!("{idx_v} - 1")
+                        || rt.starts_with("(uint8_t *)")
+                        || rt.starts_with("(char *)");
+                    if !ok_rhs {
+                        idx_ok = false;
+                        break;
+                    }
+                }
+            }
+            if has_word(txt, &base_v) {
+                if has_word(txt, &format!("&{base_v}"))
+                    || txt.contains(&format!("{base_v}->"))
+                    || txt.contains(&format!("{base_v} <<"))
+                    || txt.contains(&format!("{base_v} >>"))
+                    || txt.contains(&format!("{base_v} /"))
+                    || txt.contains(&format!("{base_v} %"))
+                    || txt.contains(&format!("return {base_v};"))
+                {
+                    base_ok = false;
+                    break;
+                }
+                let stripped = txt
+                    .replace(&format!("{idx_v}[{base_v}]"), "")
+                    .replace(&format!("{base_v} == 0"), "")
+                    .replace(&format!("{base_v} != 0"), "")
+                    .replace(&format!("{base_v} == NULL"), "")
+                    .replace(&format!("{base_v} != NULL"), "")
+                    .replace(&format!("*(uint8_t *)({base_v} + "), "")
+                    .replace(&format!("*(int8_t *)({base_v} + "), "");
+                // Ensure remaining occurrences of `base_v` are inside `*(uint8_t *)(base_v + ...)` or `*(int8_t *)(base_v + ...)`.
+                if has_word(&stripped, &base_v) {
+                    base_ok = false;
+                    break;
+                }
+            }
+        }
+        if idx_ok && base_ok {
+            used_idx.insert(idx_v.clone());
+            used_base.insert(base_v.clone());
+            accepted.push((idx_v, base_v, base_mutated));
+        }
+    }
+    if accepted.is_empty() {
+        return false;
+    }
+    let idx_new_ty = if pointer_bytes == 4 {
+        "uint32_t"
+    } else {
+        "uint64_t"
+    };
+    for (idx_v, base_v, base_mutated) in &accepted {
+        let base_new_ty = if *base_mutated {
+            "uint8_t *"
+        } else {
+            "const uint8_t *"
+        };
+        var_c_types.insert(idx_v.clone(), idx_new_ty.to_owned());
+        for info in raw_local_vars.iter_mut() {
+            if info.display_name == *idx_v {
+                info.c_type = idx_new_ty.to_owned();
+            } else if info.display_name == *base_v {
+                info.c_type = base_new_ty.to_owned();
+            }
+        }
+        var_c_types.insert(base_v.clone(), base_new_ty.to_owned());
+        for (p, pt) in param_decls.iter_mut() {
+            if p == base_v {
+                *pt = base_new_ty.to_owned();
+            }
+        }
+    }
+    let rewrite_s = |src: &str| -> String {
+        let mut s = src.to_owned();
+        for (idx_v, base_v, _) in &accepted {
+            let pat = format!("{idx_v}[{base_v}]");
+            if s.contains(&pat) {
+                s = s.replace(&pat, &format!("{base_v}[{idx_v}]"));
+            }
+            let dpat = format!("*(uint8_t *)({base_v} + ");
+            while let Some(pos) = s.find(&dpat) {
+                let start = pos + dpat.len();
+                let mut d = 1usize;
+                let mut close = None;
+                for (k, ch) in s[start..].char_indices() {
+                    match ch {
+                        '(' => d += 1,
+                        ')' => {
+                            d -= 1;
+                            if d == 0 {
+                                close = Some(start + k);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(cpos) = close else { break };
+                let off_e = s[start..cpos].trim().to_owned();
+                let repl = format!("{base_v}[{off_e}]");
+                s.replace_range(pos..cpos + 1, &repl);
+            }
+            let cpat = format!("(uintptr_t){idx_v} == ");
+            if s.contains(&cpat) {
+                s = s.replace(&cpat, &format!("{idx_v} == "));
+            }
+            let cpat2 = format!("(uintptr_t){idx_v} != ");
+            if s.contains(&cpat2) {
+                s = s.replace(&cpat2, &format!("{idx_v} != "));
+            }
+        }
+        s
+    };
+    for st in &mut hir.statements {
+        if let StatementKind::Instruction { instruction } = &mut st.kind {
+            let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                crate::hir::printer::render_instruction(&hir.expressions, instruction)
+            });
+            let next = rewrite_s(&orig);
+            if next != orig {
+                instruction.format_override = Some(next);
+            }
+        }
+    }
+    for expr in &mut hir.expressions {
+        if let Some(ov) = &expr.format_override {
+            let next = rewrite_s(ov);
+            if next != *ov {
+                expr.format_override = Some(next);
+            }
+        }
+    }
+    true
+}
+
+fn fold_rodata_byte_array_indexing(
+    hir: &mut HirFunction,
+    var_c_types: &BTreeMap<String, String>,
+    field_types: &BTreeMap<(String, String), String>,
+) {
+    let is_byte_global = |g: &str| -> bool {
+        let Some(hex) = g.strip_prefix("g_") else {
+            return false;
+        };
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        match var_c_types.get(g).map(|t| t.trim()) {
+            Some("const uint8_t *" | "uint8_t *" | "const char *" | "char *") => true,
+            Some(other) => {
+                other.starts_with("const uint8_t[") || other.starts_with("uint8_t[")
+            }
+            None => true,
+        }
+    };
+    let is_int_idx = |expr: &str| -> bool {
+        let e = strip_outer_parens(expr).trim();
+        let e = e
+            .strip_prefix("(uintptr_t)")
+            .or_else(|| e.strip_prefix("(uint64_t)"))
+            .or_else(|| e.strip_prefix("(uint32_t)"))
+            .map(|r| strip_outer_parens(r).trim())
+            .unwrap_or(e);
+        if e.is_empty() {
+            return false;
+        }
+        if parse_u64_lit_basic(e).is_some() {
+            return true;
+        }
+        expr_c_type_with_fields(e, var_c_types, field_types)
+            .as_deref()
+            .is_some_and(|t| !is_pointer_c_type(t) && !t.starts_with("struct "))
+    };
+    let strip_uptr_or_u8_addr = |term: &str| -> Option<String> {
+        let t = strip_outer_parens(term).trim();
+        let inner = t
+            .strip_prefix("(uintptr_t)")
+            .or_else(|| t.strip_prefix("(uint8_t *)"))
+            .or_else(|| t.strip_prefix("(const uint8_t *)"))
+            .map(|r| strip_outer_parens(r).trim())?;
+        let g = inner.strip_prefix('&').map(str::trim)?;
+        is_byte_global(g).then(|| g.to_owned())
+    };
+    let clean_idx_term = |term: &str| -> String {
+        let t = strip_outer_parens(term).trim();
+        for pfx in ["(uintptr_t)", "(uint64_t)", "(int64_t)"] {
+            if let Some(rest) = t.strip_prefix(pfx) {
+                return strip_outer_parens(rest).trim().to_owned();
+            }
+        }
+        t.to_owned()
+    };
+    let rewrite = |src: &str| -> String {
+        if !src.contains("&g_") {
+            return src.to_owned();
+        }
+        let mut s = src.to_owned();
+        let mut sf = 0usize;
+        while let Some(rel) = s[sf..].find("*(") {
+            let start = sf + rel;
+            let after_star = start + 2;
+            // Shape A: `*((uint8_t *)(&g_HEX) + idx)` or `*((const uint8_t *)(&g_HEX) + idx)`.
+            if s.as_bytes().get(after_star) == Some(&b'(')
+                && let Some(outer_close) = find_matching_paren_simple(&s, start + 1)
+            {
+                let inner_expr = s[start + 2..outer_close].trim();
+                if let Some((lhs, rhs)) = inner_expr.split_once(" + ") {
+                    let hit_a = if let Some(g) = strip_uptr_or_u8_addr(lhs)
+                        && is_int_idx(rhs)
+                    {
+                        Some(format!("{g}[{}]", clean_idx_term(rhs)))
+                    } else if let Some(g) = strip_uptr_or_u8_addr(rhs)
+                        && is_int_idx(lhs)
+                    {
+                        Some(format!("{g}[{}]", clean_idx_term(lhs)))
+                    } else {
+                        None
+                    };
+                    if let Some(repl) = hit_a {
+                        s.replace_range(start..=outer_close, &repl);
+                        sf = start + repl.len();
+                        continue;
+                    }
+                }
+            }
+            // Shape B: `*(uint8_t *)((uintptr_t)(&g_HEX) + idx)` etc.
+            let dbl = s.as_bytes().get(after_star) == Some(&b'(');
+            let cast_open = if dbl { after_star } else { after_star - 1 };
+            let Some(cast_close) = find_matching_paren_simple(&s, cast_open) else {
+                sf = after_star;
+                continue;
+            };
+            let cty = s[cast_open + 1..cast_close].trim();
+            if !matches!(cty, "uint8_t *" | "const uint8_t *") {
+                sf = after_star;
+                continue;
+            }
+            let after_cast = cast_close + 1;
+            let ws = s[after_cast..].len() - s[after_cast..].trim_start().len();
+            let arg_open = after_cast + ws;
+            if s.as_bytes().get(arg_open) != Some(&b'(') {
+                sf = after_star;
+                continue;
+            }
+            let Some(arg_close) = find_matching_paren_simple(&s, arg_open) else {
+                sf = after_star;
+                continue;
+            };
+            let total_end = if dbl {
+                let tail = arg_close + 1;
+                let ws2 = s[tail..].len() - s[tail..].trim_start().len();
+                if s.as_bytes().get(tail + ws2) != Some(&b')') {
+                    sf = after_star;
+                    continue;
+                }
+                tail + ws2 + 1
+            } else {
+                arg_close + 1
+            };
+            let inner = s[arg_open + 1..arg_close].trim();
+            let hit = if let Some((lhs, rhs)) = inner.split_once(" + ") {
+                if let Some(g) = strip_uptr_or_u8_addr(lhs)
+                    && is_int_idx(rhs)
+                {
+                    Some(format!("{g}[{}]", clean_idx_term(rhs)))
+                } else if let Some(g) = strip_uptr_or_u8_addr(rhs)
+                    && is_int_idx(lhs)
+                {
+                    Some(format!("{g}[{}]", clean_idx_term(lhs)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(repl) = hit {
+                s.replace_range(start..total_end, &repl);
+                sf = start + repl.len();
+            } else {
+                sf = after_star;
+            }
+        }
+        s
+    };
+    let mut pred_eids: Vec<ExprId> = Vec::new();
+    fn collect_pred_eids(p: &Predicate, out: &mut Vec<ExprId>) {
+        let mut work = vec![p];
+        while let Some(cur) = work.pop() {
+            if let Some(cmp) = &cur.comparison {
+                out.push(cmp.left);
+                out.push(cmp.right);
+            }
+            out.push(cur.expression);
+            if let Some(tree) = &cur.tree {
+                match tree {
+                    PredicateTree::And(items) | PredicateTree::Or(items) => {
+                        work.extend(items.iter());
+                    }
+                }
+            }
+        }
+    }
+    for st in &mut hir.statements {
+        match &mut st.kind {
+            StatementKind::Instruction { instruction } => {
+                let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                    crate::hir::printer::render_instruction(&hir.expressions, instruction)
+                });
+                let next = rewrite(&orig);
+                if next != orig {
+                    instruction.format_override = Some(next);
+                }
+            }
+            StatementKind::ConditionalJump { test, .. } => collect_pred_eids(test, &mut pred_eids),
+            StatementKind::Region {
+                header, post_test, ..
+            } => {
+                match header {
+                    Region::If { test } | Region::While { test } | Region::For { test, .. } => {
+                        collect_pred_eids(test, &mut pred_eids);
+                    }
+                    Region::Switch { selector, .. } => pred_eids.push(*selector),
+                    _ => {}
+                }
+                if let Some(pt) = post_test {
+                    collect_pred_eids(pt, &mut pred_eids);
+                }
+            }
+            _ => {}
+        }
+    }
+    for eid in pred_eids {
+        let rendered = crate::hir::printer::render_expr(&hir.expressions, eid);
+        if rendered.contains("&g_") {
+            let next = rewrite(&rendered);
+            if next != rendered
+                && let Some(e) = hir.expressions.get_mut(eid)
+            {
+                e.format_override = Some(next);
+            }
+        }
+    }
+    for expr in &mut hir.expressions {
+        if let Some(ov) = &expr.format_override {
+            let next = rewrite(ov);
+            if next != *ov {
+                expr.format_override = Some(next);
+            }
+        }
+    }
+}
+
+fn find_matching_paren_simple(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, &b) in bytes[open_idx..].iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_idx + i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_u64_lit_basic(tok: &str) -> Option<u64> {
+    let t = tok.trim().trim_end_matches(['u', 'U', 'l', 'L']);
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn narrow_32bit_only_params_post_hir(
+    hir: &mut HirFunction,
+    param_decls: &mut [(String, String)],
+    cast_var_types: &mut BTreeMap<String, String>,
+    var_c_types: &mut BTreeMap<String, String>,
+    struct_field_types: &BTreeMap<(String, String), String>,
+    ret_c_type: &str,
+    self_fn_ident: &str,
+    unprototyped_externs: &BTreeSet<String>,
+) -> bool {
+    let texts = collect_hir_stmt_texts(hir);
+    let idx = build_ident_line_index(&texts);
+    let ret_is_64 = matches!(ret_c_type.trim(), "uint64_t" | "int64_t" | "uintptr_t");
+    let mut changed = false;
+    let is_32_or_less_ty = |t: &str| {
+        matches!(
+            t.trim(),
+            "uint8_t"
+                | "int8_t"
+                | "uint16_t"
+                | "int16_t"
+                | "uint32_t"
+                | "int32_t"
+                | "bool"
+                | "char"
+                | "int"
+                | "unsigned int"
+        )
+    };
+    for pdecl in param_decls.iter_mut() {
+        let pname = pdecl.0.clone();
+        let pty = pdecl.1.trim().to_owned();
+        if !matches!(pty.as_str(), "uint64_t" | "int64_t") {
+            continue;
+        }
+        let Some(lines) = idx.get(pname.as_str()) else {
+            continue;
+        };
+        let mut u32_casts = 0usize;
+        let mut i32_casts = 0usize;
+        let mut safe = true;
+        for &li in lines {
+            let txt = &texts[li];
+            if txt.contains(&format!("&{pname}"))
+                || txt.contains(&format!("(uintptr_t){pname}"))
+                || txt.contains(&format!("(intptr_t){pname}"))
+                || txt.contains(&format!("(uint64_t){pname}"))
+                || txt.contains(&format!("(int64_t){pname}"))
+                || txt.contains(&format!("*){pname}"))
+                || txt.contains(&format!("{pname}["))
+                || txt.contains(&format!("*{pname}"))
+                || txt.contains(&format!("{pname}->"))
+                || (!self_fn_ident.is_empty() && txt.contains(&format!("{self_fn_ident}(")))
+                || (ret_is_64 && txt.trim() == format!("return {pname};"))
+            {
+                safe = false;
+                break;
+            }
+            if txt.contains(&format!("{pname} <<")) || txt.contains(&format!("{pname} >>")) {
+                safe = false;
+                break;
+            }
+            let u_pat = format!("(uint32_t){pname}");
+            let i_pat = format!("(int32_t){pname}");
+            u32_casts += txt.matches(&u_pat).count();
+            i32_casts += txt.matches(&i_pat).count();
+            let trimmed = txt.trim();
+            if let Some((lhs, rhs)) = split_top_level_assign(trimmed) {
+                if lhs.trim() == pname {
+                    safe = false;
+                    break;
+                }
+                let lhs_ty = expr_c_type_with_fields(lhs.trim(), cast_var_types, struct_field_types);
+                let rhs_clean = rhs.trim_end_matches(';').trim();
+                let rhs_narrow_ok = rhs_clean == pname
+                    || rhs_clean == format!("(uint32_t){pname}")
+                    || rhs_clean == format!("(int32_t){pname}")
+                    || rhs_clean.contains(&format!("(uint32_t){pname}"))
+                    || rhs_clean.contains(&format!("(int32_t){pname}"))
+                    || lhs_ty.as_deref().is_some_and(is_32_or_less_ty);
+                if !rhs_narrow_ok {
+                    safe = false;
+                    break;
+                }
+            } else {
+                // Predicate / call / return line: strip explicit `(uint32_t)pname` / `(int32_t)pname`,
+                // `(uint32_t)(... pname ...)` casts, `(pname * 1|2|4|8)`, and bare args to unprototyped calls.
+                let mut masked = txt.replace(&u_pat, "__N__").replace(&i_pat, "__N__");
+                for sc in [" * 1)", " * 2)", " * 4)", " * 8)"] {
+                    masked = masked.replace(&format!("({pname}{sc}"), "__N__");
+                }
+                for cast_p in ["(uint32_t)(", "(int32_t)("] {
+                    while let Some(pos) = masked.find(cast_p) {
+                        let open = pos + cast_p.len() - 1;
+                        if let Some(close) = find_matching_paren_simple(&masked, open) {
+                            masked.replace_range(pos..=close, "__N__");
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                // Strip bare `pname` when it appears directly as an argument to an unprototyped extern call.
+                for ext in unprototyped_externs {
+                    if !masked.contains(ext.as_str()) {
+                        continue;
+                    }
+                    let pat_call = format!("{ext}(");
+                    if let Some(cp) = masked.find(&pat_call)
+                        && let Some(close) = find_matching_paren_simple(&masked, cp + ext.len())
+                    {
+                        let inner_args = masked[cp + ext.len() + 1..close].to_owned();
+                        let updated: Vec<String> = inner_args
+                            .split(',')
+                            .map(|a| {
+                                if a.trim() == pname {
+                                    " __N__".to_owned()
+                                } else {
+                                    a.to_owned()
+                                }
+                            })
+                            .collect();
+                        masked.replace_range(cp + ext.len() + 1..close, &updated.join(","));
+                    }
+                }
+                if masked.contains(&pname) {
+                    let mut from = 0usize;
+                    while let Some(rel) = masked[from..].find(&pname) {
+                        let p = from + rel;
+                        let e = p + pname.len();
+                        let b_ok = p == 0
+                            || !(masked.as_bytes()[p - 1].is_ascii_alphanumeric()
+                                || masked.as_bytes()[p - 1] == b'_');
+                        let a_ok = e == masked.len()
+                            || !(masked.as_bytes()[e].is_ascii_alphanumeric()
+                                || masked.as_bytes()[e] == b'_');
+                        if b_ok && a_ok {
+                            safe = false;
+                            break;
+                        }
+                        from = e;
+                    }
+                    if !safe {
+                        break;
+                    }
+                }
+            }
+        }
+        if safe && (u32_casts + i32_casts >= 1) {
+            let new_ty = if i32_casts > u32_casts {
+                "int32_t"
+            } else {
+                "uint32_t"
+            };
+            pdecl.1 = new_ty.to_owned();
+            cast_var_types.insert(pname.clone(), new_ty.to_owned());
+            var_c_types.insert(pname, new_ty.to_owned());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn prune_int_assigned_void_ptr_externs(
+    hir: &mut HirFunction,
+    void_ptr_externs: &mut BTreeSet<String>,
+    int_returning_externs: &mut BTreeSet<String>,
+    cast_var_types: &BTreeMap<String, String>,
+    field_types: &BTreeMap<(String, String), String>,
+    ret_c_type: &str,
+) -> bool {
+    if void_ptr_externs.is_empty() {
+        return false;
+    }
+    let builtin_sigs = default_type_library();
+    let texts = collect_hir_stmt_texts(hir);
+    let ret_is_ptr = is_pointer_c_type(ret_c_type) && !ret_c_type.contains("(*)");
+    let mut to_prune: Vec<String> = Vec::new();
+    for cname in void_ptr_externs.iter() {
+        if is_c_preamble_std_func(cname)
+            || matches!(
+                cname.as_str(),
+                "__errno_location" | "__ctype_toupper_loc" | "__ctype_tolower_loc"
+            )
+            || builtin_sigs
+                .get_function_with_builtins(cname)
+                .is_some_and(|sig| matches!(sig.return_type.as_ref(), zeus_types::TypeKind::Pointer(_)))
+        {
+            continue;
+        }
+        let call_pat = format!("{cname}(");
+        let mut int_assigns = 0usize;
+        let mut bad = false;
+        for txt in &texts {
+            if !txt.contains(&call_pat) {
+                continue;
+            }
+            let t = txt.trim();
+            if ret_is_ptr && t.contains("return ") && t.contains(&call_pat) {
+                bad = true;
+                break;
+            }
+            if let Some((lhs, rhs)) = split_top_level_assign(t) {
+                let rhs_t = strip_outer_parens(rhs.trim_end_matches(';').trim()).trim();
+                let is_uptr_call = rhs_t
+                    .strip_prefix("(uintptr_t)")
+                    .map(|r| strip_outer_parens(r.trim()).trim())
+                    .is_some_and(|r| r.starts_with(&call_pat));
+                let is_bare_call = rhs_t.starts_with(&call_pat);
+                if (is_uptr_call || is_bare_call)
+                    && expr_c_type_with_fields(lhs.trim(), cast_var_types, field_types)
+                        .as_deref()
+                        .is_some_and(|lt| !is_pointer_c_type(lt))
+                {
+                    int_assigns += 1;
+                    continue;
+                }
+                bad = true;
+                break;
+            }
+            if t.starts_with(&call_pat) && t.ends_with(");") {
+                continue;
+            }
+            bad = true;
+            break;
+        }
+        if !bad && int_assigns >= 1 {
+            to_prune.push(cname.clone());
+        }
+    }
+    if to_prune.is_empty() {
+        return false;
+    }
+    for cname in &to_prune {
+        void_ptr_externs.remove(cname);
+        int_returning_externs.insert(cname.clone());
+    }
+    let rewrite = |src: &str| -> String {
+        let mut s = src.to_owned();
+        for cname in &to_prune {
+            let p1 = format!("(uintptr_t)({cname}(");
+            while let Some(pos) = s.find(&p1) {
+                let outer_open = pos + "(uintptr_t)".len();
+                if let Some(outer_close) = find_matching_paren_simple(&s, outer_open) {
+                    let inner = s[outer_open + 1..outer_close].to_owned();
+                    s.replace_range(pos..=outer_close, &inner);
+                } else {
+                    break;
+                }
+            }
+        }
+        s
+    };
+    for st in &mut hir.statements {
+        if let StatementKind::Instruction { instruction } = &mut st.kind {
+            let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                crate::hir::printer::render_instruction(&hir.expressions, instruction)
+            });
+            let next = rewrite(&orig);
+            if next != orig {
+                instruction.format_override = Some(next);
+            }
+        }
+    }
+    true
+}
+
+fn fold_vtable_slot_loads(
+    hir: &mut HirFunction,
+    cast_var_types: &BTreeMap<String, String>,
+    field_types: &BTreeMap<(String, String), String>,
+    pointer_bytes: u16,
+) {
+    let (word_ty, word_sz) = if pointer_bytes == 4 {
+        ("uint32_t", 4u64)
+    } else {
+        ("uint64_t", 8u64)
+    };
+    let pat = format!("(fn_ptr_t)*({word_ty} *)(*({word_ty} *)");
+    let rewrite = |src: &str| -> String {
+        if !src.contains(&pat) {
+            return src.to_owned();
+        }
+        let mut s = src.to_owned();
+        let mut sf = 0usize;
+        while let Some(rel) = s[sf..].find(&pat) {
+            let pos = sf + rel;
+            let rest = &s[pos + pat.len()..];
+            let Some((base_raw, tail)) = rest.split_once(" + ") else {
+                sf = pos + pat.len();
+                continue;
+            };
+            let Some((off_raw, _)) = tail.split_once(')') else {
+                sf = pos + pat.len();
+                continue;
+            };
+            let base = strip_outer_parens(base_raw.trim()).trim();
+            let Some(off) = parse_u64_lit_basic(off_raw.trim()) else {
+                sf = pos + pat.len();
+                continue;
+            };
+            if off % word_sz != 0 {
+                sf = pos + pat.len();
+                continue;
+            }
+            let is_ptr_base = expr_c_type_with_fields(base, cast_var_types, field_types)
+                .as_deref()
+                .is_some_and(|t| is_pointer_c_type(t) && !is_fn_ptr_c_type(t));
+            if !is_ptr_base {
+                sf = pos + pat.len();
+                continue;
+            }
+            let end = pos + pat.len() + base_raw.len() + " + ".len() + off_raw.len() + 1;
+            let repl = format!("(*(fn_ptr_t **){base})[{}]", off / word_sz);
+            s.replace_range(pos..end, &repl);
+            sf = pos + repl.len();
+        }
+        s
+    };
+    for st in &mut hir.statements {
+        if let StatementKind::Instruction { instruction } = &mut st.kind {
+            let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                crate::hir::printer::render_instruction(&hir.expressions, instruction)
+            });
+            let next = rewrite(&orig);
+            if next != orig {
+                instruction.format_override = Some(next);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_pointer_only_struct_fields(
+    hir: &HirFunction,
+    synthesized_struct_defs: &mut [String],
+    struct_fields_post: &mut BTreeMap<String, BTreeMap<u64, String>>,
+    struct_field_types: &mut BTreeMap<(String, String), String>,
+    cast_var_types: &BTreeMap<String, String>,
+    stack_struct_locals: &BTreeMap<String, String>,
+    global_struct_defs: &BTreeMap<u64, (String, String)>,
+    array_structs: &BTreeMap<String, crate::aggregates::ArrayStructLayout>,
+    pointer_bytes: u16,
+) -> bool {
+    let texts = collect_hir_stmt_texts(hir);
+    let mut blocked: BTreeSet<String> = BTreeSet::new();
+    for sty in stack_struct_locals.values() {
+        blocked.insert(sty.trim_start_matches("struct ").trim().to_owned());
+    }
+    for (_, tname) in global_struct_defs.values() {
+        blocked.insert(tname.clone());
+    }
+    for (vname, ty) in cast_var_types {
+        let t = ty.trim();
+        if let Some(rest) = t.strip_prefix("struct ") {
+            let base = rest
+                .trim_start_matches("const ")
+                .split([' ', '*', '['])
+                .next()
+                .unwrap_or("");
+            let is_subscripted = array_structs.contains_key(vname)
+                && texts.iter().any(|ln| ln.contains(&format!("{vname}[")));
+            if !t.contains('*') || is_subscripted {
+                blocked.insert(base.to_owned());
+            }
+        }
+    }
+    let scalar_sz = |ty: &str| -> Option<u64> {
+        match ty.trim() {
+            "uint8_t" | "int8_t" => Some(1),
+            "uint16_t" | "int16_t" => Some(2),
+            "uint32_t" | "int32_t" => Some(4),
+            "uint64_t" | "int64_t" => Some(8),
+            _ => None,
+        }
+    };
+    type ParsedField = (u64, u64, String, String);
+    let parse_struct_def = |def: &str| -> Option<(String, Vec<ParsedField>)> {
+        let rest = def.trim().strip_prefix("struct ")?;
+        let (name_raw, body_raw) = rest.split_once('{')?;
+        let sname = name_raw.trim().to_owned();
+        if !sname.starts_with("auto_s_") || blocked.contains(&sname) {
+            return None;
+        }
+        let body = body_raw.trim().strip_suffix("};")?.trim().replace('\n', " ");
+        if body.contains("union ") || body.contains("struct ") && !body.contains('*') {
+            return None;
+        }
+        let mut fields: Vec<(u64, u64, String, String)> = Vec::new();
+        let mut cur_off = 0u64;
+        for decl in body.split(';') {
+            let d = decl.trim();
+            if d.is_empty() {
+                continue;
+            }
+            if d.contains("(*)") {
+                let sz = u64::from(pointer_bytes);
+                let align = sz.max(1);
+                cur_off = cur_off.div_ceil(align) * align;
+                let fname = d
+                    .split("(*")
+                    .nth(1)
+                    .and_then(|s| s.split(')').next())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if fname.is_empty() {
+                    return None;
+                }
+                fields.push((cur_off, sz, fname, d.to_owned()));
+                cur_off += sz;
+                continue;
+            }
+            let (ty_part, names_part) = if let Some(star) = d.rfind('*') {
+                (d[..=star].trim().to_owned(), d[star + 1..].trim())
+            } else {
+                let sp = d.rfind(' ')?;
+                (d[..sp].trim().to_owned(), d[sp + 1..].trim())
+            };
+            let is_ptr_ty = ty_part.ends_with('*') || ty_part == "fn_ptr_t";
+            let (elem_sz, elem_align) = if is_ptr_ty {
+                let sz = u64::from(pointer_bytes);
+                (sz, sz)
+            } else {
+                let sz = scalar_sz(&ty_part)?;
+                (sz, sz)
+            };
+            for raw_item in names_part.split(',') {
+                let item = raw_item.trim();
+                let (item_ptr_prefix, item_clean) = if let Some(r) = item.strip_prefix('*') {
+                    ("*", r.trim())
+                } else {
+                    ("", item)
+                };
+                let (fname, arr_cnt) = if let Some(lb) = item_clean.find('[') {
+                    let rb = item_clean.find(']')?;
+                    let cnt = item_clean[lb + 1..rb].trim().parse::<u64>().ok()?;
+                    (&item_clean[..lb], cnt)
+                } else {
+                    (item_clean, 1u64)
+                };
+                let (fsz, falign) = if !item_ptr_prefix.is_empty() {
+                    let p = u64::from(pointer_bytes);
+                    (p * arr_cnt, p)
+                } else {
+                    (elem_sz * arr_cnt, elem_align)
+                };
+                cur_off = cur_off.div_ceil(falign) * falign;
+                if !fname.starts_with("pad_") {
+                    let full_decl = if arr_cnt > 1 {
+                        format!("{ty_part}{item_ptr_prefix} {fname}[{arr_cnt}]")
+                    } else if !item_ptr_prefix.is_empty() {
+                        format!("{ty_part} *{fname}")
+                    } else if ty_part.ends_with('*') {
+                        format!("{ty_part}{fname}")
+                    } else {
+                        format!("{ty_part} {fname}")
+                    };
+                    fields.push((cur_off, fsz, fname.to_owned(), full_decl));
+                }
+                cur_off += fsz;
+            }
+        }
+        Some((sname, fields))
+    };
+    let mut parsed: BTreeMap<String, (usize, Vec<ParsedField>)> = BTreeMap::new();
+    for (idx, def) in synthesized_struct_defs.iter().enumerate() {
+        if let Some((sname, fields)) = parse_struct_def(def) {
+            parsed.insert(sname, (idx, fields));
+        }
+    }
+    if parsed.is_empty() {
+        return false;
+    }
+    let mut additions: BTreeMap<String, BTreeMap<u64, (u64, String)>> = BTreeMap::new();
+    let mut conflicts: BTreeSet<(String, u64)> = BTreeSet::new();
+    for txt in &texts {
+        if !(txt.contains("(uint8_t *)") || txt.contains("(uintptr_t)"))
+            || !txt.contains(" + ")
+        {
+            continue;
+        }
+        let mut sf = 0usize;
+        while let Some(rel) = txt[sf..].find("*(") {
+            let start = sf + rel;
+            let after_star = start + 2;
+            let dbl = txt.as_bytes().get(after_star) == Some(&b'(');
+            let cast_open = if dbl { after_star } else { after_star - 1 };
+            let Some(cast_close) = find_matching_paren_simple(txt, cast_open) else {
+                sf = after_star;
+                continue;
+            };
+            let cast_ty = txt[cast_open + 1..cast_close].trim();
+            let Some(elem_ty) = cast_ty.strip_suffix('*').map(str::trim) else {
+                sf = after_star;
+                continue;
+            };
+            let Some(esz) = scalar_sz(elem_ty) else {
+                sf = after_star;
+                continue;
+            };
+            let after_cast = cast_close + 1;
+            let ws = txt[after_cast..].len() - txt[after_cast..].trim_start().len();
+            let arg_open = after_cast + ws;
+            if txt.as_bytes().get(arg_open) != Some(&b'(') {
+                sf = after_star;
+                continue;
+            }
+            let Some(arg_close) = find_matching_paren_simple(txt, arg_open) else {
+                sf = after_star;
+                continue;
+            };
+            let inner = txt[arg_open + 1..arg_close].trim();
+            if let Some((base_part, off_raw)) = inner.split_once(" + ")
+                && let Some(off) = parse_u64_lit_basic(off_raw.trim())
+                && off <= 0x4000
+                && off % esz == 0
+            {
+                let bp = strip_outer_parens(base_part.trim()).trim();
+                let bp = bp
+                    .strip_prefix("(uint8_t *)")
+                    .or_else(|| bp.strip_prefix("(uintptr_t)"));
+                let base_opt = bp.map(|r| strip_outer_parens(r.trim()).trim());
+                if let Some(base) = base_opt
+                    && let Some(bty) = cast_var_types.get(base)
+                    && let Some(sname) = bty
+                        .trim()
+                        .strip_suffix('*')
+                        .map(str::trim)
+                        .and_then(|s| s.strip_prefix("struct "))
+                    && let Some((_, existing)) = parsed.get(sname)
+                {
+                    let overlaps = existing
+                        .iter()
+                        .any(|(eo, es, _, _)| off < eo + es && off + esz > *eo);
+                    if !overlaps && !conflicts.contains(&(sname.to_owned(), off)) {
+                        let entry = additions.entry(sname.to_owned()).or_default();
+                        if let Some((prev_sz, _)) = entry.get(&off) {
+                            if *prev_sz != esz {
+                                entry.remove(&off);
+                                conflicts.insert((sname.to_owned(), off));
+                            }
+                        } else {
+                            let new_overlaps = entry
+                                .iter()
+                                .any(|(ao, (as_, _))| off < ao + as_ && off + esz > *ao);
+                            if !new_overlaps {
+                                entry.insert(off, (esz, elem_ty.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+            sf = after_star;
+        }
+    }
+    if additions.is_empty() {
+        return false;
+    }
+    let mut updated_any = false;
+    for (sname, new_fields) in additions {
+        if new_fields.is_empty() {
+            continue;
+        }
+        let Some((def_idx, mut fields)) = parsed.remove(&sname) else {
+            continue;
+        };
+        for (&off, &(sz, ref ty)) in &new_fields {
+            let fname = format!("field_{off:x}");
+            let decl = format!("{ty} {fname}");
+            fields.push((off, sz, fname.clone(), decl));
+            struct_field_types.insert((format!("struct {sname}"), fname.clone()), ty.clone());
+            struct_field_types.insert((sname.clone(), fname.clone()), ty.clone());
+            for (vname, vty) in cast_var_types {
+                if vty.trim() == format!("struct {sname} *")
+                    || vty.trim() == format!("const struct {sname} *")
+                {
+                    struct_fields_post
+                        .entry(vname.clone())
+                        .or_default()
+                        .insert(off, fname.clone());
+                }
+            }
+        }
+        fields.sort_by_key(|(off, _, _, _)| *off);
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = 0u64;
+        for (off, sz, _, decl) in fields {
+            if off > cur {
+                let pad = off - cur;
+                if pad == 1 {
+                    parts.push(format!("uint8_t pad_{cur:x}"));
+                } else {
+                    parts.push(format!("uint8_t pad_{cur:x}[{pad}]"));
+                }
+            }
+            parts.push(decl);
+            cur = off + sz;
+        }
+        synthesized_struct_defs[def_idx] = format!("struct {sname} {{ {}; }};", parts.join("; "));
+        updated_any = true;
+    }
+    updated_any
+}
+
+fn promote_pointer_only_int_struct_fields(
+    hir: &mut HirFunction,
+    synthesized_struct_defs: &mut [String],
+    struct_field_types: &mut BTreeMap<(String, String), String>,
+    cast_var_types: &BTreeMap<String, String>,
+    pointer_bytes: u16,
+) -> bool {
+    let ptr_int_tys: &[&str] = if pointer_bytes == 4 {
+        &["uint32_t", "int32_t"]
+    } else {
+        &["uint64_t", "int64_t"]
+    };
+    let texts = collect_hir_stmt_texts(hir);
+    let mut data_hits: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut fn_hits: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut disq: BTreeSet<(String, String)> = BTreeSet::new();
+    for txt in &texts {
+        if !txt.contains("->field_") && !txt.contains(".field_") {
+            continue;
+        }
+        for sep in ["->field_", ".field_"] {
+            let mut from = 0usize;
+            while let Some(rel) = txt[from..].find(sep) {
+                let sep_pos = from + rel;
+                let fname_start = sep_pos + 1 + usize::from(sep.starts_with("->"));
+                let fname_len = txt[fname_start..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                let fname = &txt[fname_start..fname_start + fname_len];
+                let base_end = txt[..sep_pos].trim_end();
+                let base_len = base_end
+                    .bytes()
+                    .rev()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                let base = &base_end[base_end.len() - base_len..];
+                let after = txt[fname_start + fname_len..].trim_start();
+                let before = base_end[..base_end.len() - base_len].trim_end();
+                from = fname_start + fname_len;
+                let Some(bty) = cast_var_types.get(base) else {
+                    continue;
+                };
+                let sname = bty
+                    .trim()
+                    .trim_end_matches('*')
+                    .trim()
+                    .strip_prefix("const ")
+                    .unwrap_or_else(|| bty.trim().trim_end_matches('*').trim())
+                    .trim();
+                if !sname.starts_with("struct auto_s_") || sname.ends_with('*') {
+                    continue;
+                }
+                let key = (sname.to_owned(), fname.to_owned());
+                let Some(cur_fty) = struct_field_types.get(&key) else {
+                    continue;
+                };
+                if !ptr_int_tys.contains(&cur_fty.trim()) {
+                    continue;
+                }
+                if after.starts_with("= ") && !after.starts_with("==") {
+                    let rhs = after[2..].trim().trim_end_matches(';').trim();
+                    let r_clean = strip_outer_parens(rhs).trim();
+                    if matches!(r_clean, "0" | "NULL" | "0U" | "0ULL") {
+                        continue;
+                    }
+                    if let Some(after_u) = r_clean.strip_prefix("(uintptr_t)") {
+                        let inner = strip_outer_parens(after_u).trim();
+                        if inner.starts_with("&sub_") {
+                            fn_hits.insert(key);
+                            continue;
+                        }
+                        if inner.starts_with("g_")
+                            || expr_c_type_with_fields(inner, cast_var_types, struct_field_types)
+                                .as_deref()
+                                .is_some_and(|t| is_pointer_c_type(t) && !is_fn_ptr_c_type(t))
+                        {
+                            data_hits.insert(key);
+                            continue;
+                        }
+                    }
+                    disq.insert(key);
+                } else if after.starts_with("== 0")
+                    || after.starts_with("!= 0")
+                    || after.starts_with("== NULL")
+                    || after.starts_with("!= NULL")
+                {
+                    continue;
+                } else if !before.ends_with('(') && !before.ends_with(',') {
+                    disq.insert(key);
+                }
+            }
+        }
+    }
+    let mut promoted: Vec<(String, String, &'static str)> = Vec::new();
+    for key in data_hits.union(&fn_hits) {
+        if disq.contains(key) {
+            continue;
+        }
+        let is_fn = fn_hits.contains(key) && !data_hits.contains(key);
+        let new_ty = if is_fn { "uintptr_t (*)()" } else { "void *" };
+        let short = key.0.strip_prefix("struct ").unwrap_or(&key.0);
+        let mut updated = false;
+        let new_decl = if is_fn {
+            format!("uintptr_t (*{})();", key.1)
+        } else {
+            format!("void *{};", key.1)
+        };
+        let prefix = format!("struct {short} {{");
+        for def in synthesized_struct_defs.iter_mut() {
+            if !def.starts_with(&prefix) || !def.contains(&key.1) {
+                continue;
+            }
+            let Some((_, rest)) = def.split_once('{') else {
+                continue;
+            };
+            let Some((body, _)) = rest.rsplit_once('}') else {
+                continue;
+            };
+            let mut out_parts: Vec<String> = Vec::new();
+            let mut hit_this = false;
+            for stmt in body.split(';') {
+                let st = stmt.trim();
+                if st.is_empty() {
+                    continue;
+                }
+                let matched_old = ptr_int_tys.iter().find(|old| {
+                    st.starts_with(*old)
+                        && st[old.len()..].starts_with(' ')
+                        && st[old.len()..]
+                            .split(',')
+                            .any(|item| item.trim() == key.1)
+                });
+                if let Some(old_ty) = matched_old {
+                    let items: Vec<&str> = st[old_ty.len()..]
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .collect();
+                    if items.len() == 1 {
+                        out_parts.push(new_decl.trim_end_matches(';').to_owned());
+                    } else {
+                        for it in items {
+                            if it == key.1 {
+                                out_parts.push(new_decl.trim_end_matches(';').to_owned());
+                            } else {
+                                out_parts.push(format!("{old_ty} {it}"));
+                            }
+                        }
+                    }
+                    hit_this = true;
+                } else {
+                    out_parts.push(st.to_owned());
+                }
+            }
+            if hit_this {
+                *def = format!("struct {short} {{ {}; }};", out_parts.join("; "));
+                updated = true;
+            }
+        }
+        if updated {
+            struct_field_types.insert(key.clone(), new_ty.to_owned());
+            struct_field_types.insert((short.to_owned(), key.1.clone()), new_ty.to_owned());
+            promoted.push((key.0.clone(), key.1.clone(), new_ty));
+        }
+    }
+    if promoted.is_empty() {
+        return false;
+    }
+    let rewrite = |src: &str| -> String {
+        let mut s = src.to_owned();
+        for (_, fname, _) in &promoted {
+            for sep in ["->", "."] {
+                let pat = format!("{sep}{fname} = (uintptr_t)");
+                if s.contains(&pat) {
+                    s = s.replace(&pat, &format!("{sep}{fname} = "));
+                }
+            }
+        }
+        s
+    };
+    for st in &mut hir.statements {
+        if let StatementKind::Instruction { instruction } = &mut st.kind {
+            let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                crate::hir::printer::render_instruction(&hir.expressions, instruction)
+            });
+            let next = rewrite(&orig);
+            if next != orig {
+                instruction.format_override = Some(next);
+            }
+        }
+    }
+    true
 }

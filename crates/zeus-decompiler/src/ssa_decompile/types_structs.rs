@@ -5123,6 +5123,7 @@ pub(super) fn resolve_struct_field_addr_type(
     Some(fty.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_struct_field_addr_casts(
     hir: &mut HirFunction,
     var_c_types: &BTreeMap<String, String>,
@@ -5130,6 +5131,8 @@ pub(crate) fn rewrite_struct_field_addr_casts(
     union_fields: &BTreeMap<String, BTreeMap<(u64, u16), String>>,
     field_types: &BTreeMap<(String, String), String>,
     packed_struct_fields: &BTreeSet<(String, String)>,
+    unprototyped_externs: &BTreeSet<String>,
+    pointer_bytes: u16,
 ) {
     if struct_fields.is_empty() && union_fields.is_empty() {
         return;
@@ -5153,14 +5156,482 @@ pub(crate) fn rewrite_struct_field_addr_casts(
                 packed_struct_fields.contains(&(bare.to_owned(), root.to_owned()))
             })
     };
-    let try_rewrite_rhs = |rhs: &str, dst_ty_opt: Option<&str>| -> Option<String> {
-        let rt = strip_outer_parens(rhs).trim();
-        let (cast_ty, inner_raw) = split_whole_ptr_cast(rt)?;
-        if is_fn_ptr_c_type(&cast_ty) {
-            return None;
+    let resolve_field_access = |base: &str,
+                                sname: &str,
+                                off: u64,
+                                cast_elem_sz: Option<u16>,
+                                allow_dotted: bool|
+     -> Option<(String, String)> {
+        if let Some(fname) = struct_fields
+            .get(base)
+            .and_then(|f| f.get(&off))
+            .filter(|fnm| allow_dotted || !fnm.contains('.'))
+            && let Some(fty) = resolve_struct_field_addr_type(field_types, sname, fname)
+        {
+            return Some((fname.clone(), fty));
         }
-        let inner = strip_outer_parens(inner_raw).trim();
-        let after_u8 = inner.strip_prefix("(uint8_t *)")?;
+        // Check array fields declared at `prev_off < off` (`field_X[N]` or `T[]`).
+        if let Some(fmap) = struct_fields.get(base) {
+            for (&prev_off, fname) in fmap.range(..off).rev() {
+                let raw_name = fname.split('[').next().unwrap_or(fname);
+                if (!allow_dotted && raw_name.contains('.')) || raw_name.contains('[') {
+                    continue;
+                }
+                let Some(fty_raw) = field_types.get(&(sname.to_owned(), raw_name.to_owned()))
+                else {
+                    continue;
+                };
+                if let Some(lb) = fty_raw.find('[')
+                    && let Some(rb) = fty_raw[lb + 1..].find(']')
+                {
+                    let elem_ty = normalize_c_type(fty_raw[..lb].trim());
+                    let Some(elem_sz) = scalar_c_int_bits(&elem_ty)
+                        .map(|(b, _)| u64::from(b / 8))
+                        .or_else(|| {
+                            (elem_ty.ends_with('*') && !elem_ty.contains("(*)"))
+                                .then_some(u64::from(pointer_bytes))
+                        })
+                    else {
+                        continue;
+                    };
+                    let len_str = fty_raw[lb + 1..lb + 1 + rb].trim();
+                    let arr_len_opt = if len_str.is_empty() {
+                        fmap.range((prev_off + 1)..)
+                            .next()
+                            .map(|(&next_off, _)| (next_off.saturating_sub(prev_off)) / elem_sz)
+                            .or(Some(4096))
+                    } else {
+                        len_str.parse::<u64>().ok()
+                    };
+                    if let Some(arr_len) = arr_len_opt
+                        && elem_sz > 0
+                    {
+                        let delta = off - prev_off;
+                        if delta.is_multiple_of(elem_sz) {
+                            let idx = delta / elem_sz;
+                            if idx < arr_len {
+                                return Some((format!("{raw_name}[{idx}]"), elem_ty));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sz) = cast_elem_sz
+            && let Some(uname) = union_fields
+                .get(base)
+                .and_then(|u| u.get(&(off, sz)))
+                .filter(|fnm| allow_dotted || !fnm.contains('['))
+            && let Some(fty) = resolve_struct_field_addr_type(field_types, sname, uname)
+        {
+            return Some((uname.clone(), fty));
+        }
+        None
+    };
+    let same_width_int_or_eq = |ncast_elem: &str, fty: &str| -> bool {
+        let nf = normalize_c_type(fty);
+        if nf == ncast_elem {
+            return true;
+        }
+        if matches!(ncast_elem, "void *" | "const void *") {
+            return false;
+        }
+        if let (Some((cb, _)), Some((fb, _))) =
+            (scalar_c_int_bits(ncast_elem), scalar_c_int_bits(&nf))
+        {
+            return cb == fb;
+        }
+        false
+    };
+    let is_bare_unprototyped_call_arg = |text: &str, start: usize, end: usize| -> bool {
+        let before = text[..start].trim_end();
+        let after = text[end..].trim_start();
+        if !(before.ends_with(['(', ',']) && after.starts_with([',', ')'])) {
+            return false;
+        }
+        let mut depth = 0i32;
+        let bytes = before.as_bytes();
+        let mut open_pos = None;
+        let mut k = bytes.len();
+        while k > 0 {
+            k -= 1;
+            match bytes[k] {
+                b')' => depth += 1,
+                b'(' => {
+                    if depth == 0 {
+                        open_pos = Some(k);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(op) = open_pos else {
+            return false;
+        };
+        let fname = before[..op]
+            .trim_end()
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        !fname.is_empty() && unprototyped_externs.contains(fname)
+    };
+    let resolve_indexed_array_field =
+        |base: &str, sname: &str, off: u64, stride: u64, cast_elem_ty: &str| -> Option<String> {
+            let fmap = struct_fields.get(base)?;
+            for (&prev_off, fname) in fmap.range(..=off).rev() {
+                let raw_name = fname.split('[').next().unwrap_or(fname);
+                if raw_name.contains('[') {
+                    continue;
+                }
+                let Some(fty_raw) = field_types.get(&(sname.to_owned(), raw_name.to_owned()))
+                else {
+                    continue;
+                };
+                if let Some(lb) = fty_raw.find('[')
+                    && let Some(rb) = fty_raw[lb + 1..].find(']')
+                {
+                    let elem_ty = normalize_c_type(fty_raw[..lb].trim());
+                    let Some(elem_sz) = scalar_c_int_bits(&elem_ty)
+                        .map(|(b, _)| u64::from(b / 8))
+                        .or_else(|| {
+                            (elem_ty.ends_with('*') && !elem_ty.contains("(*)"))
+                                .then_some(u64::from(pointer_bytes))
+                        })
+                    else {
+                        continue;
+                    };
+                    let len_str = fty_raw[lb + 1..lb + 1 + rb].trim();
+                    let arr_len_opt = if len_str.is_empty() {
+                        fmap.range((prev_off + 1)..)
+                            .next()
+                            .map(|(&next_off, _)| (next_off.saturating_sub(prev_off)) / elem_sz)
+                            .or(Some(4096))
+                    } else {
+                        len_str.parse::<u64>().ok()
+                    };
+                    if let Some(arr_len) = arr_len_opt
+                        && elem_sz == stride
+                        && stride > 0
+                        && same_width_int_or_eq(cast_elem_ty, &elem_ty)
+                    {
+                        let delta = off - prev_off;
+                        if delta.is_multiple_of(stride) {
+                            let idx = delta / stride;
+                            if idx < arr_len {
+                                return Some((raw_name.to_owned(), idx).0 + &if idx == 0 {
+                                    String::new()
+                                } else {
+                                    format!(":{idx}")
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+    let fold_deref_byte_offsets = |src: &str| -> String {
+        if !(src.contains("(uint8_t *)") || src.contains("(uintptr_t)")) || !src.contains(" + ") {
+            return src.to_owned();
+        }
+        let mut s = src.to_owned();
+        // Match `*((T *)((uint8_t *)base + OFF))`, `*(T *)((uint8_t *)base + OFF)`,
+        // and indexed array-field accesses `*(T *)((uint8_t *)base + (idx * S) + OFF)`.
+        let mut search_from = 0usize;
+        while let Some(rel) = s[search_from..].find("*(") {
+            let start = search_from + rel;
+            let after_star = start + 2;
+            // Shape A: `*((uint8_t *)base + idx + OFF)` (single outer `*(...)` around sum).
+            if s.as_bytes().get(after_star) == Some(&b'(')
+                && let Some(outer_close) = find_matching_paren(&s, start + 1)
+            {
+                let expr_in = s[start + 2..outer_close].trim();
+                if let Some(after_u8) = expr_in.strip_prefix("(uint8_t *)")
+                    && let Some((base_raw, rest_raw)) = after_u8.split_once(" + ")
+                    && let Some((mid_raw, off_raw)) = rest_raw.trim().rsplit_once(" + ")
+                    && let Some(off) = parse_u64_int_lit(off_raw.trim())
+                {
+                    let base = strip_outer_parens(base_raw).trim();
+                    let mid = strip_outer_parens(mid_raw.trim()).trim();
+                    if let Some(base_ty) = var_c_types.get(base)
+                        && let Some(sname) = base_ty
+                            .trim()
+                            .strip_suffix('*')
+                            .map(str::trim)
+                            .map(|st| st.strip_prefix("const ").unwrap_or(st).trim())
+                    {
+                        let parsed_idx = if let Some((idx_raw, sc_raw)) = mid.split_once(" * ")
+                            && let Some(sc) = parse_u64_int_lit(sc_raw.trim())
+                        {
+                            Some((strip_outer_parens(idx_raw).trim().to_owned(), sc))
+                        } else if !mid.contains(['+', '-', '*', '/', '(', ')'])
+                            && expr_c_type_with_fields(mid, var_c_types, field_types)
+                                .as_deref()
+                                .is_some_and(|t| !is_pointer_c_type(t))
+                        {
+                            Some((mid.to_owned(), 1u64))
+                        } else {
+                            None
+                        };
+                        if let Some((idx_expr, stride)) = parsed_idx
+                            && let Some(hit) =
+                                resolve_indexed_array_field(base, sname, off, stride, "uint8_t")
+                        {
+                            let (fname, add_k) = match hit.split_once(':') {
+                                Some((n, k)) => (n, k),
+                                None => (hit.as_str(), ""),
+                            };
+                            let repl = if add_k.is_empty() {
+                                format!("{base}->{fname}[{idx_expr}]")
+                            } else {
+                                format!("{base}->{fname}[{idx_expr} + {add_k}]")
+                            };
+                            s.replace_range(start..=outer_close, &repl);
+                            search_from = start + repl.len();
+                            continue;
+                        }
+                    }
+                }
+            }
+            let double_paren = s.as_bytes().get(after_star) == Some(&b'(');
+            let cast_open = if double_paren {
+                after_star
+            } else {
+                after_star - 1
+            };
+            let Some(cast_close) = find_matching_paren(&s, cast_open) else {
+                search_from = after_star;
+                continue;
+            };
+            let cast_ty = s[cast_open + 1..cast_close].trim();
+            if !cast_ty.ends_with('*') || is_fn_ptr_c_type(cast_ty) || cast_ty.starts_with('*') {
+                search_from = after_star;
+                continue;
+            }
+            let after_cast = cast_close + 1;
+            let ws = s[after_cast..].len() - s[after_cast..].trim_start().len();
+            let arg_open = after_cast + ws;
+            if s.as_bytes().get(arg_open) != Some(&b'(') {
+                search_from = after_star;
+                continue;
+            }
+            let Some(arg_close) = find_matching_paren(&s, arg_open) else {
+                search_from = after_star;
+                continue;
+            };
+            let total_end = if double_paren {
+                let tail = arg_close + 1;
+                let ws2 = s[tail..].len() - s[tail..].trim_start().len();
+                if s.as_bytes().get(tail + ws2) != Some(&b')') {
+                    search_from = after_star;
+                    continue;
+                }
+                tail + ws2 + 1
+            } else {
+                arg_close + 1
+            };
+            let inner = s[arg_open + 1..arg_close].trim();
+            let ncast = normalize_c_type(cast_ty);
+            let cast_elem_ty = ncast.strip_suffix('*').map(str::trim).unwrap_or("");
+            let cast_elem_sz = pointer_elem_size(&ncast).and_then(|b| u16::try_from(b).ok());
+            if let Some(after_u8) = inner
+                .strip_prefix("(uint8_t *)")
+                .or_else(|| inner.strip_prefix("(uintptr_t)"))
+                && let Some((base_raw, off_raw)) = after_u8.split_once(" + ")
+            {
+                let base = strip_outer_parens(base_raw).trim();
+                if let Some(off) = parse_u64_int_lit(off_raw.trim())
+                    && let Some(base_ty) = var_c_types.get(base)
+                    && let Some(sname) = base_ty
+                        .trim()
+                        .strip_suffix('*')
+                        .map(str::trim)
+                        .map(|st| st.strip_prefix("const ").unwrap_or(st).trim())
+                    && let Some((fname, fty)) =
+                        resolve_field_access(base, sname, off, cast_elem_sz, true)
+                {
+                    let ptr_int_match = scalar_c_int_bits(cast_elem_ty)
+                        .is_some_and(|(cb, _)| cb == pointer_bytes.saturating_mul(8))
+                        && is_pointer_c_type(&fty)
+                        && !is_fn_ptr_c_type(&fty);
+                    let fold_ptr_field = ptr_int_match
+                        && is_bare_unprototyped_call_arg(&s, start, total_end);
+                    if same_width_int_or_eq(cast_elem_ty, &fty) || fold_ptr_field {
+                        let repl = format!("{base}->{fname}");
+                        s.replace_range(start..total_end, &repl);
+                        search_from = start + repl.len();
+                        continue;
+                    }
+                    if ptr_int_match
+                        && s[..start].trim().is_empty()
+                        && let Some(rhs_raw) = s[total_end..].trim_start().strip_prefix('=')
+                        && !s[total_end..].trim_start().starts_with("==")
+                    {
+                        let rhs_t = rhs_raw.trim().trim_end_matches(';').trim();
+                        let rhs_ty = expr_c_type_with_fields(rhs_t, var_c_types, field_types);
+                        let is_ptr_rhs = rhs_t == "0"
+                            || rhs_t == "NULL"
+                            || rhs_ty.as_deref().is_some_and(|rt| {
+                                is_pointer_c_type(rt) && !is_fn_ptr_c_type(rt)
+                            })
+                            || rhs_t.starts_with("(uintptr_t)");
+                        let is_same_w_int_rhs = pointer_bytes == 8
+                            && rhs_ty
+                                .as_deref()
+                                .is_some_and(|rt| matches!(rt.trim(), "int64_t" | "uint64_t"));
+                        if is_ptr_rhs || is_same_w_int_rhs {
+                            let inner_rhs = strip_outer_parens(
+                                rhs_t.strip_prefix("(uintptr_t)").unwrap_or(rhs_t).trim(),
+                            )
+                            .trim();
+                            let repl = format!("{base}->{fname}");
+                            let new_rhs = if is_same_w_int_rhs {
+                                format!("({fty}){inner_rhs}")
+                            } else if inner_rhs == "0"
+                                || inner_rhs == "NULL"
+                                || expr_c_type_with_fields(inner_rhs, var_c_types, field_types)
+                                    .as_deref()
+                                    .is_some_and(|rt| {
+                                        let nrt = normalize_c_type(rt);
+                                        nrt == normalize_c_type(&fty)
+                                            || nrt == "void *"
+                                            || nrt == "const void *"
+                                    })
+                            {
+                                inner_rhs.to_owned()
+                            } else {
+                                format!("({fty}){inner_rhs}")
+                            };
+                            let semi = rhs_raw.trim_end().ends_with(';');
+                            let stmt = format!("{repl} = {new_rhs}{}", if semi { ";" } else { "" });
+                            s = stmt;
+                            break;
+                        }
+                    }
+                }
+                // Check indexed array field: `(uint8_t *)base + (idx * S) + OFF` or `(uint8_t *)base + idx + OFF`.
+                if let Some((mid_raw, off_raw)) = off_raw.trim().rsplit_once(" + ")
+                    && let Some(off) = parse_u64_int_lit(off_raw.trim())
+                    && let Some(base_ty) = var_c_types.get(base)
+                    && let Some(sname) = base_ty
+                        .trim()
+                        .strip_suffix('*')
+                        .map(str::trim)
+                        .map(|st| st.strip_prefix("const ").unwrap_or(st).trim())
+                {
+                    let mid = strip_outer_parens(mid_raw.trim()).trim();
+                    let parsed_idx = if let Some((idx_raw, sc_raw)) = mid.split_once(" * ")
+                        && let Some(sc) = parse_u64_int_lit(sc_raw.trim())
+                    {
+                        Some((strip_outer_parens(idx_raw).trim().to_owned(), sc))
+                    } else if !mid.contains(['+', '-', '*', '/', '(', ')'])
+                        && expr_c_type_with_fields(mid, var_c_types, field_types)
+                            .as_deref()
+                            .is_some_and(|t| !is_pointer_c_type(t))
+                    {
+                        Some((mid.to_owned(), 1u64))
+                    } else {
+                        None
+                    };
+                    if let Some((idx_expr, stride)) = parsed_idx
+                        && let Some(hit) =
+                            resolve_indexed_array_field(base, sname, off, stride, cast_elem_ty)
+                    {
+                        let (fname, add_k) = match hit.split_once(':') {
+                            Some((n, k)) => (n, k),
+                            None => (hit.as_str(), ""),
+                        };
+                        let repl = if add_k.is_empty() {
+                            format!("{base}->{fname}[{idx_expr}]")
+                        } else {
+                            format!("{base}->{fname}[{idx_expr} + {add_k}]")
+                        };
+                        s.replace_range(start..total_end, &repl);
+                        search_from = start + repl.len();
+                        continue;
+                    }
+                }
+            }
+            // Also check `*(uint8_t *)(((uintptr_t)base + (uintptr_t)idx) + OFF)`.
+            if cast_elem_ty == "uint8_t"
+                && let Some((lhs_raw, off_raw)) = inner.rsplit_once(" + ")
+                && let Some(off) = parse_u64_int_lit(off_raw.trim())
+                && let Some((b_raw, i_raw)) = strip_outer_parens(lhs_raw.trim()).split_once(" + ")
+            {
+                let b_clean = strip_outer_parens(
+                    b_raw
+                        .trim()
+                        .strip_prefix("(uintptr_t)")
+                        .unwrap_or(b_raw.trim()),
+                )
+                .trim();
+                let i_clean = strip_outer_parens(
+                    i_raw
+                        .trim()
+                        .strip_prefix("(uintptr_t)")
+                        .unwrap_or(i_raw.trim()),
+                )
+                .trim();
+                if let Some(base_ty) = var_c_types.get(b_clean)
+                    && let Some(sname) = base_ty
+                        .trim()
+                        .strip_suffix('*')
+                        .map(str::trim)
+                        .map(|st| st.strip_prefix("const ").unwrap_or(st).trim())
+                    && !i_clean.contains(['+', '-', '*', '/', '(', ')'])
+                    && let Some(ity) = expr_c_type_with_fields(i_clean, var_c_types, field_types)
+                    && let Some(hit) =
+                        resolve_indexed_array_field(b_clean, sname, off, 1, "uint8_t")
+                {
+                    let (fname, add_k) = match hit.split_once(':') {
+                        Some((n, k)) => (n, k),
+                        None => (hit.as_str(), ""),
+                    };
+                    let idx_fmt = if is_pointer_c_type(&ity) {
+                        format!("(uintptr_t){i_clean}")
+                    } else {
+                        i_clean.to_owned()
+                    };
+                    let repl = if add_k.is_empty() {
+                        format!("{b_clean}->{fname}[{idx_fmt}]")
+                    } else {
+                        format!("{b_clean}->{fname}[{idx_fmt} + {add_k}]")
+                    };
+                    s.replace_range(start..total_end, &repl);
+                    search_from = start + repl.len();
+                    continue;
+                }
+            }
+            search_from = after_star;
+        }
+        s
+    };
+    let try_rewrite_rhs = |rhs: &str, dst_ty_opt: Option<&str>| -> Option<String> {
+        let rt = strip_outer_parens(rhs.trim_end_matches(';').trim()).trim();
+        let (cast_ty_opt, inner) = if let Some((cast_ty, inner_raw)) = split_whole_ptr_cast(rt) {
+            if is_fn_ptr_c_type(&cast_ty) {
+                return None;
+            }
+            (Some(cast_ty), strip_outer_parens(inner_raw).trim())
+        } else {
+            (None, rt)
+        };
+        let (cast_ty_opt, after_u8) = if let Some(rest) = inner
+            .strip_prefix("(uint8_t *)")
+            .or_else(|| inner.strip_prefix("(uintptr_t)"))
+        {
+            (cast_ty_opt, rest)
+        } else if cast_ty_opt
+            .as_deref()
+            .is_some_and(|c| matches!(c.trim(), "uint8_t *" | "const uint8_t *" | "uintptr_t"))
+            && inner.contains(" + ")
+        {
+            (None, inner)
+        } else {
+            return None;
+        };
         let (base_raw, off_raw) = after_u8.split_once(" + ")?;
         let base = strip_outer_parens(base_raw).trim();
         let off = parse_u64_int_lit(off_raw.trim())?;
@@ -5168,64 +5639,206 @@ pub(crate) fn rewrite_struct_field_addr_casts(
             return None;
         }
         let base_ty = var_c_types.get(base)?;
-        if base_ty.trim_start().starts_with("const ") {
-            return None;
-        }
+        let base_is_const = base_ty.trim_start().starts_with("const ");
         let sname = base_ty
             .trim()
             .strip_suffix('*')
             .map(str::trim)
             .map(|s| s.strip_prefix("const ").unwrap_or(s).trim())?;
-        let ncast = normalize_c_type(&cast_ty);
-        let cast_elem_sz = pointer_elem_size(&ncast).and_then(|b| u16::try_from(b).ok());
-        let fname = struct_fields
-            .get(base)
-            .and_then(|f| f.get(&off))
-            .filter(|fnm| !fnm.contains('.'))
-            .cloned()
-            .or_else(|| {
-                let sz = cast_elem_sz?;
-                union_fields
-                    .get(base)
-                    .and_then(|u| u.get(&(off, sz)))
-                    .filter(|fnm| !fnm.contains('['))
-                    .cloned()
-            })?;
+        let ncast_opt = cast_ty_opt.as_deref().map(normalize_c_type);
+        let cast_elem_sz = ncast_opt
+            .as_deref()
+            .and_then(pointer_elem_size)
+            .and_then(|b| u16::try_from(b).ok());
+        let (fname, fty) = resolve_field_access(base, sname, off, cast_elem_sz, false)?;
         if is_packed(base_ty, &fname) {
             return None;
         }
-        let fty = resolve_struct_field_addr_type(field_types, sname, &fname)?;
         let nfptr = normalize_c_type(&format!("{fty} *"));
+        let const_nfptr = format!("const {nfptr}");
+        let dst_is_void = dst_ty_opt.is_some_and(|d| d.trim() == "void *");
+        let dst_is_const_void = dst_ty_opt.is_some_and(|d| d.trim() == "const void *");
         let target_ty = dst_ty_opt
             .map(normalize_c_type)
-            .unwrap_or_else(|| ncast.clone());
-        if target_ty == "void *" || target_ty == nfptr {
+            .or_else(|| ncast_opt.clone())?;
+        if base_is_const {
+            if dst_is_const_void || target_ty == const_nfptr {
+                return Some(format!("&{base}->{fname}"));
+            }
+            if let Some(ncast) = ncast_opt
+                && let Some(dsz) = pointer_elem_size(&ncast)
+                && let Some(fsz) = scalar_c_int_bits(&fty)
+                    .map(|(b, _)| u64::from(b / 8))
+                    .or_else(|| {
+                        (is_pointer_c_type(&fty) && !is_fn_ptr_c_type(&fty))
+                            .then_some(u64::from(pointer_bytes))
+                    })
+                && dsz == fsz
+            {
+                return Some(format!("({ncast})&{base}->{fname}"));
+            }
+            return None;
+        }
+        if dst_is_void || dst_is_const_void || target_ty == nfptr {
             return Some(format!("&{base}->{fname}"));
         }
-        if let (Some(dsz), Some(fsz)) = (
-            pointer_elem_size(&ncast),
-            scalar_c_int_bits(&fty).map(|(b, _)| u64::from(b / 8)),
-        ) && dsz == fsz
+        if let Some(ncast) = ncast_opt
+            && let Some(dsz) = pointer_elem_size(&ncast)
+            && let Some(fsz) = scalar_c_int_bits(&fty)
+                .map(|(b, _)| u64::from(b / 8))
+                .or_else(|| {
+                    (is_pointer_c_type(&fty) && !is_fn_ptr_c_type(&fty))
+                        .then_some(u64::from(pointer_bytes))
+                })
+            && dsz == fsz
         {
             return Some(format!("({ncast})&{base}->{fname}"));
         }
         None
+    };
+    let fold_call_arg_field_addrs = |src: &str| -> String {
+        if !(src.contains("(uintptr_t)") || src.contains("(uint8_t *)"))
+            || !src.contains(" + ")
+            || unprototyped_externs.is_empty()
+        {
+            return src.to_owned();
+        }
+        let mut s = src.to_owned();
+        let mut sf = 0usize;
+        while sf < s.len() {
+            let b = s.as_bytes();
+            let mut i = sf;
+            let mut open_idx = None;
+            while i < b.len() {
+                if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                    let st = i;
+                    i += 1;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    let rest = s[i..].trim_start();
+                    if rest.starts_with('(') && unprototyped_externs.contains(&s[st..i]) {
+                        open_idx = Some(i + (s[i..].len() - rest.len()));
+                        break;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            let Some(op) = open_idx else { break };
+            let Some(cp) = find_matching_paren(&s, op) else {
+                sf = op + 1;
+                continue;
+            };
+            let mut depth = 0usize;
+            let mut commas = Vec::new();
+            for k in op + 1..cp {
+                match s.as_bytes()[k] {
+                    b'(' | b'[' => depth += 1,
+                    b')' | b']' => depth = depth.saturating_sub(1),
+                    b',' if depth == 0 => commas.push(k),
+                    _ => {}
+                }
+            }
+            let mut spans = Vec::new();
+            let mut astart = op + 1;
+            for cpos in commas {
+                spans.push((astart, cpos));
+                astart = cpos + 1;
+            }
+            spans.push((astart, cp));
+            let mut args: Vec<String> = spans.iter().map(|&(a, e)| s[a..e].to_owned()).collect();
+            let mut changed = false;
+            for arg in &mut args {
+                let raw = strip_outer_parens(arg.trim()).trim();
+                let Some(after) = raw
+                    .strip_prefix("(uintptr_t)")
+                    .or_else(|| raw.strip_prefix("(uint8_t *)"))
+                else {
+                    continue;
+                };
+                let Some((b_raw, off_raw)) = after.split_once(" + ") else {
+                    continue;
+                };
+                let base = strip_outer_parens(b_raw.trim()).trim();
+                let Some(off) = parse_u64_int_lit(off_raw.trim()) else {
+                    continue;
+                };
+                if off == 0 {
+                    continue;
+                }
+                let Some(base_ty) = var_c_types.get(base) else {
+                    continue;
+                };
+                let Some(sname) = base_ty
+                    .trim()
+                    .strip_suffix('*')
+                    .map(str::trim)
+                    .map(|x| x.strip_prefix("const ").unwrap_or(x).trim())
+                else {
+                    continue;
+                };
+                if let Some((fname, _)) = resolve_field_access(base, sname, off, None, false)
+                    && !is_packed(base_ty, &fname)
+                {
+                    let lead = &arg[..arg.len() - arg.trim_start().len()];
+                    let trail = &arg[arg.trim_end().len()..];
+                    *arg = format!("{lead}&{base}->{fname}{trail}");
+                    changed = true;
+                }
+            }
+            if changed {
+                let joined = args.join(",");
+                s.replace_range(op + 1..cp, &joined);
+                sf = op + 1 + joined.len() + 1;
+            } else {
+                sf = cp + 1;
+            }
+        }
+        s
     };
 
     for st in &mut hir.statements {
         let StatementKind::Instruction { instruction } = &mut st.kind else {
             continue;
         };
-        let Some(ov) = instruction.format_override.as_deref() else {
-            continue;
-        };
-        if !ov.contains("(uint8_t *)") || !ov.contains(" + ") {
+        let orig = instruction.format_override.clone().unwrap_or_else(|| {
+            crate::hir::printer::render_instruction(&hir.expressions, instruction)
+        });
+        if !(orig.contains("(uint8_t *)") || orig.contains("(uintptr_t)"))
+            || !orig.contains(" + ")
+        {
             continue;
         }
-        if let Some((lhs, rhs)) = split_top_level_assign(ov) {
+        let folded = fold_deref_byte_offsets(&orig);
+        let mut updated = (folded != orig).then_some(folded);
+        let cur = updated.as_deref().unwrap_or(&orig);
+        let call_folded = fold_call_arg_field_addrs(cur);
+        if call_folded != cur {
+            updated = Some(call_folded);
+        }
+        let cur = updated.as_deref().unwrap_or(&orig);
+        if (cur.contains("(uint8_t *)") || cur.contains("(uintptr_t)"))
+            && cur.contains(" + ")
+            && let Some((lhs, rhs)) = split_top_level_assign(cur)
+        {
             let dst_ty = expr_c_type_with_fields(lhs.trim(), var_c_types, field_types);
             if let Some(new_rhs) = try_rewrite_rhs(rhs.trim(), dst_ty.as_deref()) {
-                instruction.format_override = Some(format!("{} = {new_rhs};", lhs.trim()));
+                updated = Some(format!("{} = {new_rhs};", lhs.trim()));
+            }
+        }
+        if let Some(u) = updated {
+            instruction.format_override = Some(u);
+        }
+    }
+    for expr in &mut hir.expressions {
+        if let Some(ov) = &expr.format_override
+            && (ov.contains("(uint8_t *)") || ov.contains("(uintptr_t)"))
+            && ov.contains(" + ")
+        {
+            let folded = fold_deref_byte_offsets(ov);
+            if folded != *ov {
+                expr.format_override = Some(folded);
             }
         }
     }
@@ -7075,12 +7688,15 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
     field_types: &BTreeMap<(String, String), String>,
     self_fn_ident: &str,
     pointer_bytes: u16,
-) {
+    include_void_ptr: bool,
+) -> bool {
     let _ = hir;
     let candidates: BTreeSet<String> = var_c_types
         .iter()
         .filter(|(name, ty)| {
-            matches!(ty.trim(), "uint8_t *" | "int8_t *" | "void *")
+            let t = ty.trim();
+            (matches!(t, "uint8_t *" | "int8_t *" | "char *")
+                || (include_void_ptr && t == "void *"))
                 && (!name.starts_with("local_") || name.contains("_w") || pointer_bytes == 4)
                 && !name.starts_with("g_")
                 && !stack_buffer_names.contains(name.as_str())
@@ -7090,7 +7706,7 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
         .map(|(name, _)| name.clone())
         .collect();
     if candidates.is_empty() {
-        return;
+        return false;
     }
 
     let mut disqualified: BTreeSet<String> = BTreeSet::new();
@@ -7170,7 +7786,14 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
                     {
                         disqualified.insert(ident.to_owned());
                     } else {
-                        if before.ends_with("(uintptr_t)") || before.ends_with("(uintptr_t)(") {
+                        if before.ends_with("(uintptr_t)")
+                            || before.ends_with("(uintptr_t)(")
+                            || before.ends_with("(uint64_t)")
+                            || before.ends_with("(uint64_t)(")
+                            || before.ends_with("(int64_t)")
+                            || before.ends_with("(uint32_t)(uintptr_t)")
+                            || before.ends_with("(uint32_t)(uintptr_t)(")
+                        {
                             *int_saved_casts.entry(ident.to_owned()).or_default() += 1;
                         }
                         if (after.starts_with('&') && !after.starts_with("&&"))
@@ -7192,8 +7815,16 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
             }
             i += 1;
         }
+        let trimmed_nc = trimmed
+            .split("/*")
+            .next()
+            .unwrap_or(trimmed)
+            .split("//")
+            .next()
+            .unwrap_or(trimmed)
+            .trim();
         if ret_is_ptr
-            && let Some(ret_expr) = trimmed
+            && let Some(ret_expr) = trimmed_nc
                 .strip_prefix("return ")
                 .and_then(|s| s.strip_suffix(';'))
         {
@@ -7202,7 +7833,7 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
                 disqualified.insert(rt.to_owned());
             }
         }
-        if let Some((lhs, rhs)) = split_top_level_assign(trimmed) {
+        if let Some((lhs, rhs)) = split_top_level_assign(trimmed_nc) {
             let rhs_t = rhs.trim();
             let rhs_clean = strip_outer_parens(rhs_t).trim();
             let rhs_inner_uptr = rhs_clean
@@ -7211,11 +7842,15 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
             if let Some(rv) = rhs_inner_uptr.or(Some(rhs_clean))
                 && candidates.contains(rv)
                 && !disqualified.contains(rv)
-                && expr_c_type_with_fields(lhs, var_c_types, field_types)
-                    .as_deref()
-                    .is_some_and(|t| !is_pointer_c_type(t))
+                && let Some(lty) = expr_c_type_with_fields(lhs, var_c_types, field_types)
             {
-                *int_saved_casts.entry(rv.to_owned()).or_default() += 1;
+                if is_pointer_c_type(&lty) {
+                    if rhs_inner_uptr.is_none() {
+                        disqualified.insert(rv.to_owned());
+                    }
+                } else {
+                    *int_saved_casts.entry(rv.to_owned()).or_default() += 1;
+                }
             }
             if candidates.contains(lhs)
                 && !disqualified.contains(lhs)
@@ -7239,14 +7874,24 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
                                 .is_some_and(|t| !is_pointer_c_type(t)))
                     {
                         *int_saved_casts.entry(lhs.to_owned()).or_default() += 1;
+                    } else if expr_c_type_with_fields(rc, var_c_types, field_types)
+                        .as_deref()
+                        .is_some_and(is_pointer_c_type)
+                    {
+                        disqualified.insert(lhs.to_owned());
                     }
                     // Otherwise it needs a cast either way (tie).
                 } else if rhs_t.starts_with('"') {
-                    if v_ty == "int8_t *" {
+                    if v_ty == "int8_t *" || v_ty == "char *" {
                         *same_byte_ptr_assigns.entry(lhs.to_owned()).or_default() += 1;
                     }
+                } else if rhs_clean == format!("{lhs} + 1")
+                    || rhs_clean == format!("{lhs} - 1")
+                {
+                    // Self-increment/decrement is neutral between integer index and byte pointer.
                 } else if let Some(rty) = expr_c_type_with_fields(rhs_t, var_c_types, field_types) {
                     if is_pointer_c_type(&rty) {
+                        disqualified.insert(lhs.to_owned());
                         let norm_rty = normalize_c_type(&rty);
                         if norm_rty == v_ty || norm_rty == "void *" {
                             *same_byte_ptr_assigns.entry(lhs.to_owned()).or_default() += 1;
@@ -7261,6 +7906,7 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
         }
     }
 
+    let mut demoted_any = false;
     for v in candidates {
         if disqualified.contains(&v) {
             continue;
@@ -7276,6 +7922,8 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
         if should_demote {
             let new_ty = if is_plain_local {
                 "uintptr_t"
+            } else if pointer_bytes == 4 {
+                "uint32_t"
             } else {
                 "uint64_t"
             };
@@ -7285,8 +7933,10 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
                     info.c_type = new_ty.to_owned();
                 }
             }
+            demoted_any = true;
         }
     }
+    demoted_any
 }
 
 pub(crate) fn find_matching_open_paren(s: &str, close_idx: usize) -> Option<usize> {

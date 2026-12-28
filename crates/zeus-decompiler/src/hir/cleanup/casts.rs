@@ -235,7 +235,9 @@ pub(crate) fn simplify_redundant_casts(
         let orig = instruction.format_override.clone().unwrap_or_else(|| {
             crate::hir::printer::render_instruction(&hir.expressions, instruction)
         });
-        let is_ret = instruction.op == Op::Return || orig.trim_start().starts_with("return ");
+        let is_ret = instruction.op == Op::Return
+            || orig.trim_start().starts_with("return ")
+            || orig.contains(" return ");
         let allow_const = !is_ret;
         let simplified = rewrite(
             &orig,
@@ -1393,8 +1395,9 @@ pub(super) fn is_void_pointer_expr(
     field_types: &BTreeMap<(String, String), String>,
     void_ptr_externs: &BTreeSet<String>,
 ) -> bool {
+    let inner = crate::hir::printer::strip_outer_parens(inner).trim();
     if crate::ssa_decompile::types_structs::expr_c_type_with_fields(inner, var_c_types, field_types)
-        .is_some_and(|t| t.trim() == "void *")
+        .is_some_and(|t| matches!(t.trim(), "void *" | "const void *"))
     {
         return true;
     }
@@ -1860,7 +1863,7 @@ pub(super) fn strip_unprototyped_call_arg_casts(
     while search_from < out.len() {
         let bytes = out.as_bytes();
         let mut i = search_from;
-        let mut found_open: Option<usize> = None;
+        let mut found_open: Option<(usize, bool)> = None;
         let mut in_q: Option<u8> = None;
         while i < bytes.len() {
             if let Some(q) = in_q {
@@ -1888,9 +1891,26 @@ pub(super) fn strip_unprototyped_call_arg_casts(
                 let before = out[..start].trim_end();
                 if !before.ends_with('.') && !before.ends_with("->") {
                     let rest = out[i..].trim_start();
-                    if rest.starts_with('(') && unprototyped_externs.contains(&out[start..i]) {
+                    let cname = &out[start..i];
+                    let is_unproto = unprototyped_externs.contains(cname);
+                    let is_typed_vptr_libc = matches!(
+                        cname,
+                        "setsockopt"
+                            | "getsockopt"
+                            | "send"
+                            | "recv"
+                            | "sendto"
+                            | "recvfrom"
+                            | "read"
+                            | "write"
+                            | "memcpy"
+                            | "memmove"
+                            | "memset"
+                            | "memcmp"
+                    );
+                    if rest.starts_with('(') && (is_unproto || is_typed_vptr_libc) {
                         let open_idx = i + (out[i..].len() - rest.len());
-                        found_open = Some(open_idx);
+                        found_open = Some((open_idx, is_unproto));
                         break;
                     }
                 }
@@ -1915,14 +1935,14 @@ pub(super) fn strip_unprototyped_call_arg_casts(
                     if let Some(gs) = group_start
                         && before[gs..].contains("(*)())")
                     {
-                        found_open = Some(i);
+                        found_open = Some((i, true));
                         break;
                     }
                 }
             }
             i += 1;
         }
-        let Some(open_idx) = found_open else {
+        let Some((open_idx, is_unproto_call)) = found_open else {
             break;
         };
         let mut depth = 0usize;
@@ -1977,11 +1997,27 @@ pub(super) fn strip_unprototyped_call_arg_casts(
                 && !cast_ty.contains("(*)")
             {
                 let inner = crate::hir::printer::strip_outer_parens(inner_raw).trim();
-                if let Some(ity) = crate::ssa_decompile::types_structs::expr_c_type_with_fields(
-                    inner,
-                    var_c_types,
-                    field_types,
-                ) {
+                let addr_of_nonfn = inner.strip_prefix('&').is_some_and(|tgt| {
+                    let t = crate::hir::printer::strip_outer_parens(tgt).trim();
+                    let ity_t = crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                        t,
+                        var_c_types,
+                        field_types,
+                    );
+                    ity_t
+                        .as_deref()
+                        .is_some_and(|ty| !ty.contains("(*)"))
+                });
+                let ity_opt = if addr_of_nonfn {
+                    Some("void *".to_owned())
+                } else {
+                    crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                        inner,
+                        var_c_types,
+                        field_types,
+                    )
+                };
+                if let Some(ity) = ity_opt {
                     let c_trimmed = cast_ty.trim();
                     let i_trimmed = ity.trim();
                     let ity_is_nonfn_ptr =
@@ -1999,9 +2035,12 @@ pub(super) fn strip_unprototyped_call_arg_casts(
                             ),
                             (Some((b1, _)), Some((b2, _))) if b1 == b2 && matches!(b1, 32 | 64)
                         );
+                    let ptr_on_ptr =
+                        crate::ssa_decompile::types_structs::is_pointer_c_type(c_trimmed)
+                            && !c_trimmed.contains("(*)")
+                            && ity_is_nonfn_ptr;
                     let ptr_on_64 = pointer_bytes == 8
-                        && ((crate::ssa_decompile::types_structs::is_pointer_c_type(c_trimmed)
-                            && ity_is_nonfn_ptr)
+                        && (ptr_on_ptr
                             || (matches!(
                                 c_trimmed,
                                 "uintptr_t" | "uint64_t" | "int64_t" | "intptr_t"
@@ -2025,7 +2064,16 @@ pub(super) fn strip_unprototyped_call_arg_casts(
                             i_trimmed,
                             "uint8_t" | "int8_t" | "uint16_t" | "int16_t" | "bool" | "_Bool"
                         );
-                    if same_width_int || ptr_on_64 || ptr_of_64_int || narrow_to_32_promo {
+                    let allow_strip = if is_unproto_call {
+                        same_width_int
+                            || ptr_on_ptr
+                            || ptr_on_64
+                            || ptr_of_64_int
+                            || narrow_to_32_promo
+                    } else {
+                        ptr_on_ptr
+                    };
+                    if allow_strip {
                         let replacement = if inner.contains(',') {
                             inner_raw.trim()
                         } else {
@@ -5193,6 +5241,66 @@ pub(super) fn simplify_casts_in_c_text(
                             // Rule N: Collapse double-cast byte-pointer arithmetic `(uint8_t *)(((x) + (uintptr_t)ptr) + off)`
                             // and eliminate `(uintptr_t)byte_ptr` inside any non-fn pointer arithmetic cast `*(T *)((uintptr_t)p + off)`.
                             if is_ptr_cast
+                                && pointer_bytes == 8
+                                && !cty.contains("(*)")
+                                && let Some(after_uptr) = op_raw.strip_prefix("(uintptr_t)")
+                            {
+                                let u_in =
+                                    crate::hir::printer::strip_outer_parens(after_uptr).trim();
+                                let u_ty =
+                                    crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                        u_in,
+                                        var_c_types,
+                                        field_types,
+                                    );
+                                let already_64_or_ptr = u_ty.as_deref().is_some_and(|t| {
+                                    crate::ssa_decompile::types_structs::is_pointer_c_type(t)
+                                        || matches!(
+                                            t.trim(),
+                                            "uint64_t" | "int64_t" | "uintptr_t" | "intptr_t"
+                                        )
+                                });
+                                if already_64_or_ptr {
+                                    out.push('(');
+                                    out.push_str(cty);
+                                    out.push(')');
+                                    out.push_str(
+                                        &crate::ssa_decompile::types_structs::wrap_cast_atom_ssa(
+                                            u_in,
+                                        ),
+                                    );
+                                    i = op_end;
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                            if !is_ptr_cast
+                                && matches!(cty.trim(), "uint64_t" | "uintptr_t")
+                                && before.contains('[')
+                                && before.rfind('[').is_some_and(|lb| {
+                                    before[lb + 1..].find(']').is_none()
+                                })
+                                && let Some(ity) =
+                                    crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                        inner,
+                                        var_c_types,
+                                        field_types,
+                                    )
+                                && crate::ssa_decompile::types_structs::scalar_c_int_bits(&ity)
+                                    .is_some_and(|(b, is_s)| !is_s && b <= 64)
+                                && (!after.trim_start().starts_with(['*', '/'])
+                                    || after.trim_start()[1..]
+                                        .trim_start()
+                                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                        .next()
+                                        .is_some_and(|tok| tok.ends_with("ULL") || tok.ends_with("UL")))
+                            {
+                                out.push_str(inner);
+                                i = op_end;
+                                changed = true;
+                                continue;
+                            }
+                            if is_ptr_cast
                                 && !cty.contains("(*)")
                                 && !before.ends_with(['&', '~'])
                                 && !after.trim_start().starts_with(['.', '[', '('])
@@ -5513,7 +5621,43 @@ pub(super) fn simplify_casts_in_c_text(
                                         ),
                                         crate::ssa_decompile::types_structs::scalar_c_int_bits(cty),
                                     )
-                                    && rb <= cb
+                                    && (rb <= cb
+                                        || (cb == 32
+                                            && cty.trim() == "uint32_t"
+                                            && (ity_opt.as_deref().is_some_and(|ity| {
+                                                crate::ssa_decompile::types_structs::scalar_c_int_bits(ity)
+                                                    .is_some_and(|(ib, is_s)| !is_s && ib <= 32)
+                                            }) || {
+                                                let bi = crate::hir::printer::strip_outer_parens(inner).trim();
+                                                [" + ", " - ", " | ", " & ", " ^ "].iter().find_map(|op| {
+                                                    let (l, r) = bi.split_once(op)?;
+                                                    let l = crate::hir::printer::strip_outer_parens(l).trim();
+                                                    let r = crate::hir::printer::strip_outer_parens(r).trim();
+                                                    if l.contains(['+', '-', '|', '&', '^', '(', ')'])
+                                                        || r.contains(['+', '-', '|', '&', '^', '(', ')'])
+                                                    {
+                                                        return None;
+                                                    }
+                                                    let is_u32_atom = |a: &str| {
+                                                        crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                                            a,
+                                                            var_c_types,
+                                                            field_types,
+                                                        )
+                                                        .is_some_and(|t| {
+                                                            matches!(t.trim(), "uint32_t" | "uint16_t" | "uint8_t" | "bool")
+                                                        })
+                                                    };
+                                                    let is_nonneg_i32_lit = |a: &str| {
+                                                        parse_any_nonneg_u64_lit(a)
+                                                            .is_some_and(|v| v <= i32::MAX as u64)
+                                                    };
+                                                    Some(
+                                                        (is_u32_atom(l) && (is_u32_atom(r) || is_nonneg_i32_lit(r)))
+                                                            || (is_nonneg_i32_lit(l) && is_u32_atom(r)),
+                                                    )
+                                                }).unwrap_or(false)
+                                            })))
                                 {
                                     ity_opt.as_deref().is_some_and(|ity| {
                                         !crate::ssa_decompile::types_structs::is_pointer_c_type(ity)
@@ -5543,6 +5687,127 @@ pub(super) fn simplify_casts_in_c_text(
                                 }
                             }
 
+                            // Rule C2 & bool-shift: run before `!adjacent_op_sensitive` so `(uint32_t)b << K`
+                            // and `(T *)(uintptr_t)((uint32_t)expr)` fire cleanly.
+                            if !is_deref_cast {
+                                if cty.trim() == "uintptr_t"
+                                    && let Some((inner_cast, inner_arg)) = parse_full_cast(inner)
+                                    && inner_cast.trim() == "uint32_t"
+                                    && let Some(aty) =
+                                        crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                            crate::hir::printer::strip_outer_parens(inner_arg).trim(),
+                                            var_c_types,
+                                            field_types,
+                                        )
+                                    && crate::ssa_decompile::types_structs::scalar_c_int_bits(&aty)
+                                        .is_some_and(|(b, is_s)| !is_s && b <= 32)
+                                {
+                                    let arg_clean =
+                                        crate::hir::printer::strip_outer_parens(inner_arg).trim();
+                                    out.push_str("(uintptr_t)");
+                                    if needs_parens_around_unwrapped(arg_clean, "(uintptr_t)", after) {
+                                        out.push('(');
+                                        out.push_str(arg_clean);
+                                        out.push(')');
+                                    } else {
+                                        out.push_str(arg_clean);
+                                    }
+                                    i = op_end;
+                                    changed = true;
+                                    continue;
+                                }
+                                // Rule C3b: `(narrow_int)(uintptr_t)int_expr` -> `(narrow_int)int_expr`
+                                // when `int_expr` is already a scalar integer (not a pointer).
+                                if matches!(
+                                    cty.trim(),
+                                    "uint32_t"
+                                        | "int32_t"
+                                        | "uint16_t"
+                                        | "int16_t"
+                                        | "uint8_t"
+                                        | "int8_t"
+                                ) && let Some((inner_cast, inner_arg)) = parse_full_cast(inner)
+                                    && inner_cast.trim() == "uintptr_t"
+                                {
+                                    let arg_clean =
+                                        crate::hir::printer::strip_outer_parens(inner_arg).trim();
+                                    if crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                        arg_clean,
+                                        var_c_types,
+                                        field_types,
+                                    )
+                                    .is_some_and(|t| {
+                                        !crate::ssa_decompile::types_structs::is_pointer_c_type(&t)
+                                            && crate::ssa_decompile::types_structs::scalar_c_int_bits(&t)
+                                                .is_some()
+                                    }) {
+                                        out.push('(');
+                                        out.push_str(cty.trim());
+                                        out.push(')');
+                                        if needs_parens_around_unwrapped(
+                                            arg_clean,
+                                            &format!("({})", cty.trim()),
+                                            after,
+                                        ) {
+                                            out.push('(');
+                                            out.push_str(arg_clean);
+                                            out.push(')');
+                                        } else {
+                                            out.push_str(arg_clean);
+                                        }
+                                        i = op_end;
+                                        changed = true;
+                                        continue;
+                                    }
+                                }
+                                // Rule C3: redundant `(uintptr_t)int_expr` when `int_expr` is already a scalar integer
+                                // and the outer context is NOT immediately a pointer cast `(T *)`.
+                                if cty.trim() == "uintptr_t"
+                                    && !before.trim_end().ends_with("*)")
+                                    && crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                        inner,
+                                        var_c_types,
+                                        field_types,
+                                    )
+                                    .is_some_and(|t| {
+                                        !crate::ssa_decompile::types_structs::is_pointer_c_type(&t)
+                                            && crate::ssa_decompile::types_structs::scalar_c_int_bits(&t)
+                                                .is_some()
+                                    })
+                                {
+                                    if needs_parens_around_unwrapped(inner, before, after) {
+                                        out.push('(');
+                                        out.push_str(inner);
+                                        out.push(')');
+                                    } else {
+                                        out.push_str(inner);
+                                    }
+                                    i = op_end;
+                                    changed = true;
+                                    continue;
+                                }
+                                if cty.trim() == "uint32_t"
+                                    && after.trim_start().starts_with("<<")
+                                    && crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                        inner,
+                                        var_c_types,
+                                        field_types,
+                                    )
+                                    .is_some_and(|t| matches!(t.trim(), "bool" | "_Bool"))
+                                {
+                                    if needs_parens_around_unwrapped(inner, before, after) {
+                                        out.push('(');
+                                        out.push_str(inner);
+                                        out.push(')');
+                                    } else {
+                                        out.push_str(inner);
+                                    }
+                                    i = op_end;
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+
                             // Rule D: Small constant literals & comparison-only results under scalar int cast.
                             if !is_deref_cast
                                 && !adjacent_op_sensitive(before, after)
@@ -5557,7 +5822,13 @@ pub(super) fn simplify_casts_in_c_text(
                                         .is_some_and(|v| v == 0 || bits == 32)
                                     && !(after.trim_start().starts_with("<<")
                                         || after.trim_start().starts_with(">>"));
-                                let strip_cmp = (bits >= 32 && is_comparison_only_expr(inner))
+                                let strip_cmp_plus_lit = bits == 32
+                                    && cty.trim() == "uint32_t"
+                                    && inner.strip_suffix(" + 1").is_some_and(|lhs| {
+                                        is_cmp_or_logic_expr(lhs.trim())
+                                    });
+                                let strip_cmp = strip_cmp_plus_lit
+                                    || (bits >= 32 && is_comparison_only_expr(inner))
                                     || (bits >= 8
                                         && is_cmp_or_logic_expr(inner)
                                         && !before.ends_with(['~', '&'])
@@ -5723,7 +5994,7 @@ pub(super) fn simplify_casts_in_c_text(
             }
         }
     }
-    let res = simplify_top_level_assign_stmt(
+    let mut res = simplify_top_level_assign_stmt(
         &current,
         var_c_types,
         field_types,
@@ -5731,6 +6002,28 @@ pub(super) fn simplify_casts_in_c_text(
         int_returning_externs,
         unprototyped_externs,
     );
+    if res.contains("0 /* clobbered */") {
+        for pfx in [
+            "= (uint8_t *)(0 /* clobbered */)",
+            "= (void *)(0 /* clobbered */)",
+            "= (const void *)(0 /* clobbered */)",
+            "= (int8_t *)(0 /* clobbered */)",
+            "= (char *)(0 /* clobbered */)",
+            "= (const char *)(0 /* clobbered */)",
+            "return (uint8_t *)(0 /* clobbered */)",
+            "return (void *)(0 /* clobbered */)",
+            "return (const void *)(0 /* clobbered */)",
+        ] {
+            if res.contains(pfx) {
+                let repl = if pfx.starts_with("return ") {
+                    "return 0 /* clobbered */"
+                } else {
+                    "= 0 /* clobbered */"
+                };
+                res = res.replace(pfx, repl);
+            }
+        }
+    }
     enforce_c11_uintptr_cast_hygiene(&res, var_c_types, field_types)
 }
 
@@ -8537,5 +8830,61 @@ mod bg3_tests {
             true,
         );
         assert_eq!(n5, "v6 = v6 + v7;");
+
+        let n6 = simplify_casts_in_c_text(
+            "p = (uint8_t *)(0 /* clobbered */);",
+            &vars,
+            &fields,
+            None,
+            &empty,
+            &empty,
+            &empty,
+            8,
+            true,
+            true,
+        );
+        assert_eq!(n6, "p = 0 /* clobbered */;");
+
+        let n7 = simplify_casts_in_c_text(
+            "v4 = (uintptr_t)((uint32_t)v6);",
+            &vars,
+            &fields,
+            None,
+            &empty,
+            &empty,
+            &empty,
+            8,
+            true,
+            true,
+        );
+        assert_eq!(n7, "v4 = v6;");
+
+        let n8 = simplify_casts_in_c_text(
+            "setsockopt(v6, 0xFFFF, 0x19, (uint8_t *)p);",
+            &vars,
+            &fields,
+            None,
+            &empty,
+            &empty,
+            &empty,
+            8,
+            true,
+            true,
+        );
+        assert_eq!(n8, "setsockopt(v6, 0xFFFF, 0x19, p);");
+
+        let n9 = simplify_casts_in_c_text(
+            "memcpy(p, (const uint8_t *)v4, 8);",
+            &vars,
+            &fields,
+            None,
+            &empty,
+            &empty,
+            &empty,
+            8,
+            true,
+            true,
+        );
+        assert_eq!(n9, "memcpy(p, (const uint8_t *)v4, 8);");
     }
 }

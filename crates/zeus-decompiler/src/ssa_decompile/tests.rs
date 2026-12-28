@@ -6206,3 +6206,142 @@ fn format_arg_index_covers_openssl_and_bsd_variadics() {
         7
     );
 }
+
+#[test]
+fn multi_hop_void_tail_call_propagates_to_entry_wrapper() {
+    use zeus_core::arch::{Endian, Layout, Section};
+    // 0x403000: mov eax, 0xe0; mov [rdi], ax; jmp 0x403020
+    // 0x403020: mov qword ptr [rdi+8], 0; jmp 0x403040
+    // 0x403040: mov dword ptr [rdi+16], 1; ret
+    let mut code = vec![0x90u8; 0x60];
+    let fn_a: &[u8] = &[
+        0xb8, 0xe0, 0x00, 0x00, 0x00, // mov eax, 0xe0
+        0x66, 0x89, 0x07, // mov [rdi], ax
+        0xe9, 0x13, 0x00, 0x00, 0x00, // jmp 0x403020
+    ];
+    let fn_b: &[u8] = &[
+        0x48, 0xc7, 0x47, 0x08, 0x00, 0x00, 0x00, 0x00, // mov qword ptr [rdi+8], 0
+        0xe9, 0x13, 0x00, 0x00, 0x00, // jmp 0x403040
+    ];
+    let fn_c: &[u8] = &[
+        0xc7, 0x47, 0x10, 0x01, 0x00, 0x00, 0x00, // mov dword ptr [rdi+16], 1
+        0xc3, // ret
+    ];
+    code[0..fn_a.len()].copy_from_slice(fn_a);
+    code[0x20..0x20 + fn_b.len()].copy_from_slice(fn_b);
+    code[0x40..0x40 + fn_c.len()].copy_from_slice(fn_c);
+    let mut layout = Layout::new("Raw", Architecture::X86_64, Endian::Little, 64);
+    layout.slice = 0..code.len();
+    layout.entry = Some(0x403000);
+    layout.function_starts = vec![0x403000, 0x403020, 0x403040];
+    layout.sections.push(Section {
+        group: "Memory".into(),
+        name: ".text".into(),
+        address: 0x403000,
+        size: code.len() as u64,
+        offset: 0,
+        file_size: code.len(),
+        executable: true,
+        writable: false,
+        data: None,
+    });
+    let analysis = Analysis::with_layout(Arc::from(code), layout, &mut |_| {});
+    let res = decompile_ssa(&analysis, 0x403000, None).expect("decompile 2-hop tail void");
+    let text = res.pseudocode.text("sub_403000");
+    assert!(
+        text.contains("void sub_403000("),
+        "expected 2-hop void tail call to propagate void return:\n{text}"
+    );
+    assert!(
+        !text.contains("return sub_403020"),
+        "wrapper must not return result of 2-hop void callee:\n{text}"
+    );
+}
+
+#[test]
+fn rewrite_struct_field_addr_casts_handles_void_and_const_void_dest() {
+    use crate::LineKind;
+    use crate::hir::{
+        HirFunction, HirStatement, Instruction as HirInstruction, ParameterOrder, ReturnEvidence,
+        StatementKind,
+    };
+    let mut hir = HirFunction {
+        address: 0x1000,
+        name: "sub_1000".to_owned(),
+        parameters: Vec::new(),
+        return_type: TypeFact::Concrete(TypeKind::Void),
+        declared_signature: false,
+        parameter_order: ParameterOrder::RegisterOrder,
+        return_evidence: ReturnEvidence::Declared,
+        aggregate_layouts: Vec::new(),
+        stack_var_offsets: BTreeMap::new(),
+        body: vec![0, 1],
+        statements: vec![
+            HirStatement {
+                address: 0x1000,
+                indent: 1,
+                kind: StatementKind::Instruction {
+                    instruction: HirInstruction {
+                        op: Op::Copy,
+                        note: None,
+                        result: None,
+                        operands: Vec::new(),
+                        format_override: Some("v2 = (uint8_t *)arg0 + 0x10;".to_owned()),
+                        needs_review: false,
+                        line_kind: LineKind::Statement,
+                    },
+                },
+            },
+            HirStatement {
+                address: 0x1004,
+                indent: 1,
+                kind: StatementKind::Instruction {
+                    instruction: HirInstruction {
+                        op: Op::Copy,
+                        note: None,
+                        result: None,
+                        operands: Vec::new(),
+                        format_override: Some("v3 = (uint8_t *)arg1 + 0x10;".to_owned()),
+                        needs_review: false,
+                        line_kind: LineKind::Statement,
+                    },
+                },
+            },
+        ],
+        expressions: Vec::new(),
+    };
+    let mut vars = BTreeMap::new();
+    vars.insert("arg0".to_owned(), "const struct s_demo *".to_owned());
+    vars.insert("arg1".to_owned(), "struct s_demo *".to_owned());
+    vars.insert("v2".to_owned(), "const void *".to_owned());
+    vars.insert("v3".to_owned(), "void *".to_owned());
+    let mut f0 = BTreeMap::new();
+    f0.insert(0u64, "field_0[0]".to_owned());
+    f0.insert(0x10u64, "field_0[4]".to_owned());
+    let mut sfields = BTreeMap::new();
+    sfields.insert("arg0".to_owned(), f0.clone());
+    sfields.insert("arg1".to_owned(), f0);
+    let mut ftypes = BTreeMap::new();
+    ftypes.insert(
+        ("struct s_demo".to_owned(), "field_0".to_owned()),
+        "uint32_t[8]".to_owned(),
+    );
+    super::types_structs::rewrite_struct_field_addr_casts(
+        &mut hir,
+        &vars,
+        &sfields,
+        &BTreeMap::new(),
+        &ftypes,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        8,
+    );
+    let StatementKind::Instruction { instruction: i0 } = &hir.statements[0].kind else {
+        panic!("expected instruction");
+    };
+    let StatementKind::Instruction { instruction: i1 } = &hir.statements[1].kind else {
+        panic!("expected instruction");
+    };
+    assert_eq!(i0.format_override.as_deref(), Some("v2 = &arg0->field_0[4];"));
+    assert_eq!(i1.format_override.as_deref(), Some("v3 = &arg1->field_0[4];"));
+}

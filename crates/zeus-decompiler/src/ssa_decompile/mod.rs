@@ -81,6 +81,47 @@ pub(crate) use types_structs::{
     try_format_typed_ptr_index,
 };
 
+pub(crate) fn resolve_single_jump_thunk_symbol(
+    analysis: &Analysis,
+    target_addr: u64,
+) -> Option<&str> {
+    let mut cur = target_addr;
+    let mut visited = [0u64; 4];
+    for hop in 0..visited.len() {
+        if visited[..hop].contains(&cur) {
+            break;
+        }
+        visited[hop] = cur;
+        let func = analysis
+            .function(cur)
+            .filter(|f| f.start == cur && f.end.saturating_sub(f.start) <= 16)?;
+        let entry = analysis.function_entry_instructions(func, 2).ok()?;
+        let jmp = match entry.as_ref() {
+            [j] => Some(j),
+            [e, j] if e.mnemonic == "endbr64" => Some(j),
+            _ => None,
+        };
+        let direct = jmp
+            .filter(|j| j.flow == zeus_arch::decode::Flow::Jump)
+            .and_then(|j| j.target)?;
+        if direct == cur {
+            break;
+        }
+        if let Some(raw) = analysis.display_name(direct).or_else(|| {
+            analysis
+                .layout
+                .elf_got_imports
+                .get(&direct)
+                .map(String::as_str)
+        }) && !raw.starts_with("sub_")
+        {
+            return Some(raw);
+        }
+        cur = direct;
+    }
+    None
+}
+
 pub(super) type SsaKey = (Space, u64, u32);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

@@ -114,8 +114,9 @@ return((double)((int32_t)(hoz_splitmix64(&st)&0xffffULL)-32768))*0.0625;
 }
 static uint32_t hoz_seed_f32_bits(int k,int slot){return hoz_canon_f32(hoz_f32_to_bits((float)hoz_seed_f64_val(k,slot)));}
 static uint64_t hoz_seed_f64_bits(int k,int slot){return hoz_canon_f64(hoz_f64_to_bits(hoz_seed_f64_val(k,slot)));}
-static uint64_t hoz_stack_anchor=0,hoz_brk_anchor=0,hoz_libc_base=0,hoz_libc_end=0;
+static uint64_t hoz_stack_anchor=0,hoz_brk_anchor=0,hoz_libc_base=0,hoz_libc_end=0,hoz_self_cand_addr=0,hoz_self_target_addr=0;
 static uint64_t hoz_norm_ptr_ex(uint64_t val,uint64_t ab,uint64_t bb,uint64_t sb,uint64_t se){
+if(hoz_self_cand_addr!=0&&val==hoz_self_cand_addr)val=hoz_self_target_addr;
 if(val>=ab&&val<ab+32ULL*512ULL)return 0xCAFE000000000000ULL|(val-ab);
 if(bb!=0&&val>=bb&&val<bb+HOZ_BUMP_SIZE)return 0xBEEF000000000000ULL|(val-bb);
 if(sb!=0&&se>sb&&val>=sb&&val<se)return 0x1DA7000000000000ULL|(val-sb);
@@ -4550,6 +4551,82 @@ fn write_c_typed_int_array(
     out.push_str("};\n");
 }
 
+fn replace_c_ident_outside_strings(src: &str, from: &str, to: &str) -> (String, bool) {
+    if from.is_empty() || !src.contains(from) {
+        return (src.to_owned(), false);
+    }
+    let bytes = src.as_bytes();
+    let from_bytes = from.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if i + from_bytes.len() <= bytes.len() && &bytes[i..i + from_bytes.len()] == from_bytes {
+            let prev_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let next_ok =
+                i + from_bytes.len() == bytes.len() || !is_ident(bytes[i + from_bytes.len()]);
+            if prev_ok && next_ok {
+                let mut p = i;
+                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                    p -= 1;
+                }
+                let is_field = p > 0
+                    && (bytes[p - 1] == b'.'
+                        || (p >= 2 && bytes[p - 2] == b'-' && bytes[p - 1] == b'>'));
+                if !is_field {
+                    out.push_str(to);
+                    i += from_bytes.len();
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, changed)
+}
+
 fn prepare_cand_c(
     analysis: &Analysis,
     c_body: &str,
@@ -4622,6 +4699,34 @@ fn prepare_cand_c(
                 body_buf.push_str(";\n");
             }
             continue;
+        }
+        if !native_mode
+            && let Some(rest) = trimmed.strip_prefix("extern ")
+            && let Some(no_semi) = rest.strip_suffix(';')
+            && let Some(lp) = no_semi.find('(')
+            && no_semi.trim_end().ends_with(')')
+        {
+            let before_lp = no_semi[..lp].trim();
+            if let Some(split_pos) =
+                before_lp.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                let sym = &before_lp[split_pos + 1..];
+                let raw_ret = before_lp[..=split_pos].trim();
+                if !sym.is_empty()
+                    && !raw_ret.is_empty()
+                    && !raw_ret.contains(',')
+                    && ZirEmulator::is_supported_certify_libc_stub(sym)
+                {
+                    let ret_ty = match raw_ret {
+                        "void" => "void",
+                        "void *" | "char *" | "const char *" | "uint8_t *" | "int8_t *" => "void *",
+                        "int" | "int32_t" => "int",
+                        _ => "uintptr_t",
+                    };
+                    weak_decls.insert(sym.to_owned(), ret_ty.to_owned());
+                    continue;
+                }
+            }
         }
         if trimmed.starts_with("#define _mm_loadu_si128(")
             || trimmed.starts_with("#define _mm_storeu_si128(")
@@ -5176,32 +5281,11 @@ fn prepare_cand_c(
     }
 
     let entry_sym = if native_mode || is_c_header_fn_name(&sig.fn_sym) {
-        let pat = format!("{}(", sig.fn_sym);
-        if let Some(pos) = body_buf.find(&pat) {
-            let mut replaced = String::with_capacity(body_buf.len() + 32);
-            let mut cursor = 0usize;
-            let mut did_replace = false;
-            while let Some(rel) = body_buf[cursor..].find(&pat) {
-                let abs = cursor + rel;
-                let prev_ident = abs > 0 && body_buf.as_bytes()[abs - 1].is_ascii_alphanumeric()
-                    || (abs > 0 && body_buf.as_bytes()[abs - 1] == b'_');
-                if !prev_ident && (!did_replace || abs > pos) {
-                    replaced.push_str(&body_buf[cursor..abs]);
-                    replaced.push_str("hoz_cand_entry");
-                    cursor = abs + sig.fn_sym.len();
-                    did_replace = true;
-                } else {
-                    replaced.push_str(&body_buf[cursor..abs + pat.len()]);
-                    cursor = abs + pat.len();
-                }
-            }
-            replaced.push_str(&body_buf[cursor..]);
-            if did_replace {
-                body_buf = replaced;
-                "hoz_cand_entry".to_owned()
-            } else {
-                sig.fn_sym.clone()
-            }
+        let (replaced, did_replace) =
+            replace_c_ident_outside_strings(&body_buf, &sig.fn_sym, "hoz_cand_entry");
+        if did_replace {
+            body_buf = replaced;
+            "hoz_cand_entry".to_owned()
         } else {
             sig.fn_sym.clone()
         }
@@ -5248,7 +5332,7 @@ for(int i=0;i<ar&&i<4;i++){uint64_t nw=hoz_norm_trace_arg((uint64_t)vals[i],ab,b
 }
 void *hoz_libc_malloc(size_t n){size_t a=(n<16?16:n+15)&~(size_t)15;if(hoz_bump_cur+a>sizeof(hoz_bump))return NULL;void *p=&hoz_bump[hoz_bump_cur];hoz_bump_cur+=a;return p;}
 void *hoz_libc_calloc(size_t a,size_t b){size_t t=a*b;if(t>sizeof(hoz_bump))return NULL;void *p=hoz_libc_malloc(t);if(p&&t>0)memset(p,0,t);return p;}
-void *hoz_libc_realloc(void *op,size_t n){void *p=hoz_libc_malloc(n);if(p&&op&&n>0){size_t cp=n>4096?4096:n;memcpy(p,op,cp);}return p;}
+void *hoz_libc_realloc(void *op,size_t n){void *p=hoz_libc_malloc(n);if(!p||!op||n==0)return p;uint64_t addr=(uint64_t)(uintptr_t)op;uint64_t bb=(uint64_t)(uintptr_t)hoz_bump;size_t avail=0;if(addr>=bb&&addr<bb+sizeof(hoz_bump)){avail=(size_t)((bb+sizeof(hoz_bump))-addr);}else if(hoz_cur_arena_base!=0&&addr>=hoz_cur_arena_base&&addr<hoz_cur_arena_base+32ULL*512ULL){avail=(size_t)((hoz_cur_arena_base+32ULL*512ULL)-addr);}if(avail>0){size_t cp=n>4096?4096:n;if(cp>avail)cp=avail;memcpy(p,op,cp);}return p;}
 void hoz_libc_free(void *p){(void)p;}
 char *hoz_libc_strdup(const char *s){size_t l=strlen(s)+1;char *p=(char *)hoz_libc_malloc(l);if(p)memcpy(p,s,l);return p;}
 uintptr_t hoz_libc_RtlFillMemory(void *d,size_t n,int c){memset(d,c&0xff,n);return(uintptr_t)d;}
@@ -5396,6 +5480,7 @@ fn build_c_driver_src(
     entry_sym: &str,
     native_binds: Option<(&str, &[NativeCalleeBind], &[NativeGlobalBind])>,
     zir_stubs: &[ZirCalleeStub],
+    target_va: Option<u64>,
 ) -> String {
     let callee_expr = if fp_oracle.is_some() {
         "((hoz_fp_fn_t)fn_addr)"
@@ -5497,6 +5582,14 @@ fn build_c_driver_src(
             let _ = writeln!(
                 s,
                 "    void *hoz_dl = dlopen(\"{so_lit}\", RTLD_NOW | RTLD_LOCAL);\n    struct hoz_phdr_ctx hoz_ctx = {{ \"{so_lit}\", 0, 0, 0, 0 }};\n    if (hoz_dl) dl_iterate_phdr(hoz_phdr_cb, &hoz_ctx);"
+            );
+        }
+        if entry_sym == "hoz_cand_entry"
+            && let Some(tva) = target_va
+        {
+            let _ = writeln!(
+                s,
+                "    if (hoz_ctx.found) {{ hoz_self_cand_addr = (uint64_t)(uintptr_t)&hoz_cand_entry; hoz_self_target_addr = (uint64_t)(hoz_ctx.base + 0x{tva:X}ULL){thumb_bit}; }}"
             );
         }
         for b in binds {
@@ -5624,6 +5717,7 @@ fn compile_and_run_c(
     count: usize,
     native_runner: Option<&NativeOracleRunner>,
     timeout: Duration,
+    target_va: Option<u64>,
 ) -> Result<Vec<Option<VecRun>>, String> {
     if let Some(runner) = native_runner
         && let Some(triple) = runner.clang_mips_target
@@ -5675,6 +5769,7 @@ fn compile_and_run_c(
         &prepared.entry_sym,
         native_binds,
         &prepared.zir_stubs,
+        target_va,
     );
 
     let drv_c = dir.path().join("driver.c");
@@ -5884,6 +5979,7 @@ fn run_native_oracle_fp(
         "",
         None,
         &[],
+        Some(va),
     );
     std::fs::write(&src_path, src).ok()?;
     let mut comp = Command::new(runner.compiler);
@@ -6713,7 +6809,17 @@ fn grade_executions(input: GradeInput<'_>) -> CertifyFunctionResult {
         elapsed_ms: 0,
     };
 
-    let c_vecs = match compile_and_run_c(prepared, sig, graph, count, native_runner, timeout) {
+    let target_va =
+        u64::from_str_radix(res.va.trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
+    let c_vecs = match compile_and_run_c(
+        prepared,
+        sig,
+        graph,
+        count,
+        native_runner,
+        timeout,
+        target_va,
+    ) {
         Ok(v) => v,
         Err(err) => {
             res.grade = CertifyGrade::CompileFailed;
@@ -9850,7 +9956,7 @@ uint32_t target_fn(uint32_t x, uint32_t y) {
             ..PreparedCand::default()
         };
         let win64_c_runs =
-            compile_and_run_c(&win64_prep, &win64_sig, &empty_graph, 12, None, t_out)
+            compile_and_run_c(&win64_prep, &win64_sig, &empty_graph, 12, None, t_out, None)
                 .expect("win64 c runs");
         let (win64_zir, _, _) = run_zir_oracle(
             &pe_analysis,
@@ -9925,7 +10031,7 @@ uint32_t target_fn(uint32_t x, uint32_t y) {
             entry_sym: "sum8".into(),
             ..PreparedCand::default()
         };
-        let a8_c_runs = compile_and_run_c(&a8_prep, &a8_sig, &empty_graph, 12, None, t_out)
+        let a8_c_runs = compile_and_run_c(&a8_prep, &a8_sig, &empty_graph, 12, None, t_out, None)
             .expect("arm64 8arg c");
         let (a8_zir, _, _) = run_zir_oracle(
             &arm64_analysis,
@@ -9957,8 +10063,9 @@ uint32_t target_fn(uint32_t x, uint32_t y) {
             entry_sym: "addd".into(),
             ..PreparedCand::default()
         };
-        let afp_c_runs = compile_and_run_c(&afp_prep, &afp_sig, &empty_graph, 12, None, t_out)
-            .expect("arm64 fp c");
+        let afp_c_runs =
+            compile_and_run_c(&afp_prep, &afp_sig, &empty_graph, 12, None, t_out, None)
+                .expect("arm64 fp c");
         let (afp_zir, _, _) = run_zir_oracle(
             &arm64_analysis,
             arm64_fp_va,
@@ -10009,7 +10116,7 @@ uint32_t target_fn(uint32_t x, uint32_t y) {
             data: None,
         });
         let sysv_analysis = Analysis::with_layout(Arc::from(sysv_fp), sysv_layout, &mut |_| {});
-        let sfp_c = compile_and_run_c(&afp_prep, &afp_sig, &empty_graph, 12, None, t_out)
+        let sfp_c = compile_and_run_c(&afp_prep, &afp_sig, &empty_graph, 12, None, t_out, None)
             .expect("sysv fp c");
         let (sfp_zir, _, _) = run_zir_oracle(
             &sysv_analysis,
@@ -11969,6 +12076,75 @@ int main(void) { return (int)sys_wrapper(-1); }
                 .iter()
                 .any(|b| b == "direct_kernel_syscall"),
             "{rep:?}"
+        );
+    }
+
+    #[test]
+    fn prepare_cand_c_renames_self_address_and_recursion_only() {
+        let mut layout = zeus_core::arch::Layout::new(
+            "ELF",
+            zeus_core::arch::Architecture::X86_64,
+            zeus_core::arch::Endian::Little,
+            64,
+        );
+        layout.entry = Some(0x1000);
+        let analysis = Analysis::with_layout(Arc::from(vec![0u8; 64]), layout, &mut |_| {});
+        let c_body = r#"#include <stdint.h>
+uint64_t sub_9DEC0(void *ctx) {
+    const char *s = "sub_9DEC0";
+    if (ctx != 0 && ((struct { int sub_9DEC0; } *)ctx)->sub_9DEC0) {
+        return sub_9DEC0(0);
+    }
+    return (uint64_t)(uintptr_t)&sub_9DEC0;
+}
+"#;
+        let sig = parse_c_signature(c_body).expect("parse sig");
+        let prep = prepare_cand_c(&analysis, c_body, &sig, true);
+        assert_eq!(prep.entry_sym, "hoz_cand_entry");
+        assert!(prep.cand_src.contains("uint64_t hoz_cand_entry(void *ctx)"));
+        assert!(prep.cand_src.contains("return hoz_cand_entry(0);"));
+        assert!(prep.cand_src.contains("&hoz_cand_entry;"));
+        assert!(prep.cand_src.contains("\"sub_9DEC0\""));
+        assert!(prep.cand_src.contains("->sub_9DEC0)"));
+    }
+
+    #[test]
+    fn prepare_cand_c_intercepts_std_extern_alloc_in_zir_mode() {
+        let mut layout = zeus_core::arch::Layout::new(
+            "ELF",
+            zeus_core::arch::Architecture::X86_64,
+            zeus_core::arch::Endian::Little,
+            64,
+        );
+        layout.entry = Some(0x1000);
+        let analysis = Analysis::with_layout(Arc::from(vec![0u8; 64]), layout, &mut |_| {});
+        let c_body = r#"#include <stdint.h>
+#include <stddef.h>
+uint8_t *sub_4FA50(uint8_t *arg0, uint64_t arg1) {
+    extern void free(void *);
+    extern void *realloc(void *, size_t);
+    if (arg1 == 0) {
+        free(arg0);
+        return 0;
+    }
+    return realloc(arg0, arg1);
+}
+"#;
+        let sig = parse_c_signature(c_body).expect("parse sig");
+        let prep = prepare_cand_c(&analysis, c_body, &sig, false);
+        assert!(
+            prep.cand_src
+                .contains("#define free(...) hoz_libc_free(__VA_ARGS__)")
+        );
+        assert!(
+            prep.cand_src
+                .contains("#define realloc(...) hoz_libc_realloc(__VA_ARGS__)")
+        );
+        assert!(!prep.cand_src.contains("extern void free(void *);"));
+        assert!(
+            !prep
+                .cand_src
+                .contains("extern void *realloc(void *, size_t);")
         );
     }
 }

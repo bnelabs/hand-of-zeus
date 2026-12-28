@@ -6123,3 +6123,65 @@ fn utf8_string_literals_in_post_hir_helpers_do_not_panic() {
     );
     assert_eq!(locals[0].c_type, "char *");
 }
+
+#[test]
+fn nested_ternary_and_self_recursive_call_coercion_produce_valid_c11() {
+    let var_types = BTreeMap::from([
+        ("v11".to_owned(), "uint64_t".to_owned()),
+        ("p2".to_owned(), "uint8_t *".to_owned()),
+        ("p".to_owned(), "uint8_t *".to_owned()),
+        ("v0".to_owned(), "uint8_t *".to_owned()),
+        ("arg0".to_owned(), "struct auto_s_rec_0 *".to_owned()),
+        ("arg1".to_owned(), "uint64_t".to_owned()),
+    ]);
+    let field_types = BTreeMap::new();
+    let stmt = "*(uint32_t *)p = v11 - (uintptr_t)((((uint32_t)v11 < (uint32_t)(uintptr_t)p2) ? v11 : p2));";
+    let fixed_tern =
+        super::types_structs::reconcile_nested_ternaries_in_stmt(stmt, &var_types, &field_types);
+    assert!(
+        fixed_tern.contains("? v11 : (uintptr_t)(p2)")
+            || fixed_tern.contains("? v11 : (uintptr_t)p2"),
+        "expected nested ternary pointer arm to be cast to uintptr_t, got: {fixed_tern}"
+    );
+    let rec_stmt = "ret = sub_1E35A0(v0 - 0x18, arg1);";
+    let params = vec![
+        ("arg0".to_owned(), "struct auto_s_rec_0 *".to_owned()),
+        ("arg1".to_owned(), "uint64_t".to_owned()),
+    ];
+    let fixed_rec = super::types_structs::coerce_self_recursive_call_args(
+        rec_stmt,
+        "sub_1E35A0",
+        &params,
+        &var_types,
+        &field_types,
+    );
+    assert_eq!(
+        fixed_rec,
+        "ret = sub_1E35A0((struct auto_s_rec_0 *)(v0 - 0x18), arg1);"
+    );
+    let compat_stmt = "ret = sub_1E35A0(arg0, arg1);";
+    assert_eq!(
+        super::types_structs::coerce_self_recursive_call_args(
+            compat_stmt,
+            "sub_1E35A0",
+            &params,
+            &var_types,
+            &field_types,
+        ),
+        compat_stmt
+    );
+    let ret_var_types = BTreeMap::from([
+        ("sum".to_owned(), "const uint8_t *".to_owned()),
+        ("i".to_owned(), "int64_t".to_owned()),
+    ]);
+    let ret_rw = super::types_structs::reconcile_stmt_override(
+        "return sum + i;",
+        Op::Return,
+        &ret_var_types,
+        &field_types,
+        "uint64_t",
+        &BTreeSet::new(),
+    )
+    .expect("expected pointer-arithmetic return coercion");
+    assert_eq!(ret_rw, "return (uintptr_t)(sum + i);");
+}

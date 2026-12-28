@@ -2843,13 +2843,16 @@ where
                 Some(function.name.as_str())
             }
         } else {
-            analysis.display_name(address).or_else(|| {
-                analysis
-                    .layout
-                    .elf_got_imports
-                    .get(&address)
-                    .map(String::as_str)
-            })
+            analysis
+                .display_name(address)
+                .or_else(|| {
+                    analysis
+                        .layout
+                        .elf_got_imports
+                        .get(&address)
+                        .map(String::as_str)
+                })
+                .or_else(|| super::resolve_single_jump_thunk_symbol(analysis, address))
         };
         let lookup_builtins = |sym: &str| {
             library.get_function_with_builtins(sym).or_else(|| {
@@ -9686,6 +9689,68 @@ pub fn decompile_ssa_with_options(
         top.append(&mut declarations);
         top.append(&mut hir.body);
         hir.body = top;
+    }
+    for expr in &mut hir.expressions {
+        if let Some(ov) = &expr.format_override
+            && ov.contains('?')
+        {
+            let fixed =
+                reconcile_nested_ternaries_in_stmt(ov, &cast_var_types, &struct_field_types);
+            if fixed != *ov {
+                expr.format_override = Some(fixed);
+            }
+        }
+    }
+    for stmt in &mut hir.statements {
+        if let StatementKind::Instruction { instruction } = &mut stmt.kind {
+            if matches!(instruction.op, Op::Nop | Op::Phi) && instruction.format_override.is_none()
+            {
+                continue;
+            }
+            let rendered = instruction.format_override.clone().unwrap_or_else(|| {
+                crate::hir::printer::render_instruction(&hir.expressions, instruction)
+            });
+            let needs_tern = rendered.contains('?');
+            let needs_self = !self_fn_ident.is_empty()
+                && !header_param_decls.is_empty()
+                && rendered.contains(self_fn_ident.as_str());
+            let needs_ret = instruction.op == Op::Return && header_ret_type != "void";
+            if !needs_tern && !needs_self && !needs_ret {
+                continue;
+            }
+            let mut updated = rendered.clone();
+            if needs_tern {
+                updated = reconcile_nested_ternaries_in_stmt(
+                    &updated,
+                    &cast_var_types,
+                    &struct_field_types,
+                );
+            }
+            if needs_self {
+                updated = coerce_self_recursive_call_args(
+                    &updated,
+                    &self_fn_ident,
+                    &header_param_decls,
+                    &cast_var_types,
+                    &struct_field_types,
+                );
+            }
+            if needs_ret
+                && let Some(new_ret) = reconcile_stmt_override(
+                    &updated,
+                    Op::Return,
+                    &cast_var_types,
+                    &struct_field_types,
+                    &header_ret_type,
+                    &void_ptr_externs,
+                )
+            {
+                updated = new_ret;
+            }
+            if updated != rendered {
+                instruction.format_override = Some(updated);
+            }
+        }
     }
     let lines =
         if !options.emit_tokens && options.display == crate::tokens::DisplayOverrides::default() {

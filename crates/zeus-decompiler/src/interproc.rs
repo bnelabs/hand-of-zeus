@@ -548,6 +548,7 @@ fn lookup_proto<'a>(
     if let Some(name) = analysis
         .display_name(va)
         .or_else(|| analysis.layout.elf_got_imports.get(&va).map(String::as_str))
+        .or_else(|| crate::ssa_decompile::resolve_single_jump_thunk_symbol(analysis, va))
     {
         let clean = name.split('@').next().unwrap_or(name);
         let clean = clean

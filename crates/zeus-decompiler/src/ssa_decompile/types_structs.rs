@@ -10506,6 +10506,476 @@ fn is_void_ptr_call_expr(expr: &str, void_ptr_externs: &BTreeSet<String>) -> boo
             .is_some_and(|sig| matches!(sig.return_type.as_ref(), TypeKind::Pointer(_)))
 }
 
+fn harmonize_ternary_arms(
+    cond: &str,
+    t_arm: &str,
+    f_arm: &str,
+    var_c_types: &BTreeMap<String, String>,
+    field_types: &BTreeMap<(String, String), String>,
+) -> Option<String> {
+    let t_ty = expr_c_type_with_fields(t_arm, var_c_types, field_types);
+    let f_ty = expr_c_type_with_fields(f_arm, var_c_types, field_types);
+    let t_ptr = t_ty.as_deref().is_some_and(is_pointer_c_type);
+    let f_ptr = f_ty.as_deref().is_some_and(is_pointer_c_type);
+    if t_ptr != f_ptr && !(t_ptr && is_zero_literal(f_arm)) && !(f_ptr && is_zero_literal(t_arm)) {
+        let t_co = if t_ptr {
+            cast_ptr_to_uintptr_with_fields(t_arm, var_c_types, field_types)
+        } else {
+            t_arm.to_owned()
+        };
+        let f_co = if f_ptr {
+            cast_ptr_to_uintptr_with_fields(f_arm, var_c_types, field_types)
+        } else {
+            f_arm.to_owned()
+        };
+        if t_co != t_arm || f_co != f_arm {
+            return Some(format!("{cond} ? {t_co} : {f_co}"));
+        }
+        return None;
+    }
+    if t_ptr
+        && f_ptr
+        && t_ty.as_deref().map(normalize_c_type) != f_ty.as_deref().map(normalize_c_type)
+        && !is_zero_literal(t_arm)
+        && !is_zero_literal(f_arm)
+    {
+        let strip_byte_str = |s: &str| -> Option<String> {
+            let (cty, inner) = split_whole_ptr_cast(s.trim())?;
+            let inn = strip_outer_parens(inner).trim();
+            (matches!(
+                cty.trim(),
+                "int8_t *" | "uint8_t *" | "const int8_t *" | "const uint8_t *"
+            ) && inn.starts_with('"')
+                && inn.ends_with('"'))
+            .then(|| inn.to_owned())
+        };
+        let t_char = t_ty
+            .as_deref()
+            .is_some_and(|t| matches!(t.trim(), "char *" | "const char *"));
+        let f_char = f_ty
+            .as_deref()
+            .is_some_and(|t| matches!(t.trim(), "char *" | "const char *"));
+        let (t_co, f_co) = if t_char && let Some(s) = strip_byte_str(f_arm) {
+            (t_arm.to_owned(), s)
+        } else if f_char && let Some(s) = strip_byte_str(t_arm) {
+            (s, f_arm.to_owned())
+        } else {
+            (
+                coerce_for_target_with_fields(t_arm, "void *", var_c_types, field_types),
+                coerce_for_target_with_fields(f_arm, "void *", var_c_types, field_types),
+            )
+        };
+        if t_co != t_arm || f_co != f_arm {
+            return Some(format!("{cond} ? {t_co} : {f_co}"));
+        }
+    }
+    None
+}
+
+fn reconcile_nested_ternaries_inner(
+    s: &str,
+    var_c_types: &BTreeMap<String, String>,
+    field_types: &BTreeMap<(String, String), String>,
+) -> String {
+    if !s.contains('?') {
+        return s.to_owned();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            out.push_str(&s[i..]);
+            break;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&s[start..i]);
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&s[start..i]);
+            continue;
+        }
+        if b == b'(' {
+            let mut depth = 1usize;
+            let mut in_q: Option<u8> = None;
+            let mut k = i + 1;
+            let mut close = None;
+            while k < bytes.len() {
+                let c = bytes[k];
+                if let Some(q) = in_q {
+                    if c == b'\\' && k + 1 < bytes.len() {
+                        k += 2;
+                        continue;
+                    }
+                    if c == q {
+                        in_q = None;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if c == b'"' || c == b'\'' {
+                    in_q = Some(c);
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            if let Some(ci) = close {
+                let inner = &s[i + 1..ci];
+                if inner.contains('?') {
+                    let rec_inner =
+                        reconcile_nested_ternaries_inner(inner, var_c_types, field_types);
+                    let final_inner = if let Some((cond, t_arm, f_arm)) =
+                        split_top_level_ternary_exact(&rec_inner)
+                        && let Some(fixed) =
+                            harmonize_ternary_arms(cond, t_arm, f_arm, var_c_types, field_types)
+                    {
+                        fixed
+                    } else {
+                        rec_inner
+                    };
+                    out.push('(');
+                    out.push_str(&final_inner);
+                    out.push(')');
+                    i = ci + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn split_top_level_ternary_exact(expr: &str) -> Option<(&str, &str, &str)> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut q_pos = None;
+    let mut nested = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'?' if depth == 0 && q_pos.is_none() => q_pos = Some(i),
+            b'?' if depth == 0 => nested += 1,
+            b':' if depth == 0 && q_pos.is_some() => {
+                if nested == 0 {
+                    let q = q_pos?;
+                    return Some((
+                        expr[..q].trim(),
+                        expr[q + 1..i].trim(),
+                        expr[i + 1..].trim(),
+                    ));
+                }
+                nested -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn reconcile_nested_ternaries_in_stmt(
+    stmt: &str,
+    var_c_types: &BTreeMap<String, String>,
+    field_types: &BTreeMap<(String, String), String>,
+) -> String {
+    let trimmed = stmt.trim_start();
+    if !stmt.contains('?') || trimmed.starts_with('#') || trimmed.starts_with("extern ") {
+        return stmt.to_owned();
+    }
+    let rec = reconcile_nested_ternaries_inner(stmt, var_c_types, field_types);
+    if let Some((lhs, rhs_semi)) = split_top_level_assign(rec.trim()) {
+        let rhs_trimmed = rhs_semi.trim();
+        let (rhs_expr, has_semi) = match rhs_trimmed.strip_suffix(';') {
+            Some(r) => (r.trim(), true),
+            None => (rhs_trimmed, false),
+        };
+        if let Some((cond, t_arm, f_arm)) = split_top_level_ternary_exact(rhs_expr)
+            && let Some(fixed) =
+                harmonize_ternary_arms(cond, t_arm, f_arm, var_c_types, field_types)
+        {
+            let ws = &rec[..rec.len() - rec.trim_start().len()];
+            let semi = if has_semi { ";" } else { "" };
+            return format!("{ws}{lhs} = {fixed}{semi}");
+        }
+    } else if let Some(rest) = rec.trim().strip_prefix("return ") {
+        let (rhs_expr, has_semi) = match rest.trim().strip_suffix(';') {
+            Some(r) => (r.trim(), true),
+            None => (rest.trim(), false),
+        };
+        if let Some((cond, t_arm, f_arm)) = split_top_level_ternary_exact(rhs_expr)
+            && let Some(fixed) =
+                harmonize_ternary_arms(cond, t_arm, f_arm, var_c_types, field_types)
+        {
+            let ws = &rec[..rec.len() - rec.trim_start().len()];
+            let semi = if has_semi { ";" } else { "" };
+            return format!("{ws}return {fixed}{semi}");
+        }
+    }
+    rec
+}
+
+pub(super) fn coerce_self_recursive_call_args(
+    stmt: &str,
+    self_fn: &str,
+    param_decls: &[(String, String)],
+    var_c_types: &BTreeMap<String, String>,
+    field_types: &BTreeMap<(String, String), String>,
+) -> String {
+    let trimmed_start = stmt.trim_start();
+    if self_fn.is_empty()
+        || param_decls.is_empty()
+        || !stmt.contains(self_fn)
+        || trimmed_start.starts_with('#')
+        || trimmed_start.starts_with("extern ")
+    {
+        return stmt.to_owned();
+    }
+    let fn_bytes = self_fn.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = stmt.to_owned();
+    let mut search_from = 0usize;
+    while search_from < out.len() {
+        let bytes = out.as_bytes();
+        let mut i = search_from;
+        let mut in_q: Option<u8> = None;
+        let mut call_open = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_q {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_q = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                in_q = Some(b);
+                i += 1;
+                continue;
+            }
+            if i + fn_bytes.len() <= bytes.len() && &bytes[i..i + fn_bytes.len()] == fn_bytes {
+                let prev_ok = i == 0 || !is_ident(bytes[i - 1]);
+                let after = i + fn_bytes.len();
+                let next_ok = after == bytes.len() || !is_ident(bytes[after]);
+                if prev_ok && next_ok {
+                    let mut p = i;
+                    while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    let is_field = p > 0
+                        && (bytes[p - 1] == b'.'
+                            || (p >= 2 && bytes[p - 2] == b'-' && bytes[p - 1] == b'>'));
+                    let rest = &out[after..];
+                    let ws_len = rest.len() - rest.trim_start().len();
+                    if !is_field && rest[ws_len..].starts_with('(') {
+                        call_open = Some(after + ws_len);
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        let Some(oi) = call_open else {
+            break;
+        };
+        let b = out.as_bytes();
+        let mut depth = 0usize;
+        let mut in_q2: Option<u8> = None;
+        let mut close_idx = None;
+        let mut commas = Vec::new();
+        let mut k = oi;
+        while k < b.len() {
+            let c = b[k];
+            if let Some(q) = in_q2 {
+                if c == b'\\' && k + 1 < b.len() {
+                    k += 2;
+                    continue;
+                }
+                if c == q {
+                    in_q2 = None;
+                }
+                k += 1;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                in_q2 = Some(c);
+            } else if c == b'(' || c == b'[' {
+                depth += 1;
+            } else if c == b')' || c == b']' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && c == b')' {
+                    close_idx = Some(k);
+                    break;
+                }
+            } else if c == b',' && depth == 1 {
+                commas.push(k);
+            }
+            k += 1;
+        }
+        let Some(ci) = close_idx else {
+            search_from = oi + 1;
+            continue;
+        };
+        let mut spans = Vec::new();
+        let mut a_start = oi + 1;
+        for cpos in commas {
+            spans.push((a_start, cpos));
+            a_start = cpos + 1;
+        }
+        spans.push((a_start, ci));
+        let mut new_args: Vec<String> = spans.iter().map(|&(s, e)| out[s..e].to_owned()).collect();
+        let mut changed_here = false;
+        for (idx, arg_s) in new_args.iter_mut().enumerate() {
+            let Some((_, param_ty)) = param_decls.get(idx) else {
+                break;
+            };
+            let trimmed = arg_s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm_param = normalize_c_type(param_ty);
+            let arg_ty = expr_c_type_with_fields(trimmed, var_c_types, field_types)
+                .map(|t| normalize_c_type(&t));
+            let replacement = if is_pointer_c_type(&norm_param) {
+                if is_zero_literal(trimmed) {
+                    None
+                } else if norm_param == "void *" {
+                    if arg_ty.as_deref().is_some_and(is_pointer_c_type) {
+                        None
+                    } else {
+                        Some(coerce_for_target_with_fields(
+                            trimmed,
+                            "void *",
+                            var_c_types,
+                            field_types,
+                        ))
+                    }
+                } else if arg_ty.as_deref() == Some(norm_param.as_str())
+                    || arg_ty.as_deref() == Some("void *")
+                {
+                    None
+                } else {
+                    let coerced = coerce_for_target_with_fields(
+                        trimmed,
+                        &norm_param,
+                        var_c_types,
+                        field_types,
+                    );
+                    if coerced == trimmed {
+                        Some(format!("({norm_param}){}", wrap_cast_atom_ssa(trimmed)))
+                    } else {
+                        Some(coerced)
+                    }
+                }
+            } else if arg_ty.as_deref().is_some_and(is_pointer_c_type) {
+                Some(coerce_for_target_with_fields(
+                    trimmed,
+                    &norm_param,
+                    var_c_types,
+                    field_types,
+                ))
+            } else {
+                None
+            };
+            if let Some(new_arg) = replacement
+                && new_arg != trimmed
+            {
+                *arg_s = new_arg;
+                changed_here = true;
+            }
+        }
+        if changed_here {
+            let joined = new_args
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    let t = s.trim();
+                    if idx == 0 {
+                        t.to_owned()
+                    } else {
+                        format!(" {t}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut rebuilt = String::with_capacity(out.len() + 32);
+            rebuilt.push_str(&out[..oi + 1]);
+            rebuilt.push_str(&joined);
+            rebuilt.push_str(&out[ci..]);
+            out = rebuilt;
+        }
+        search_from = oi + 1;
+    }
+    out
+}
+
 fn reconcile_call_arg_ternaries(
     stmt: &str,
     var_c_types: &BTreeMap<String, String>,
@@ -10835,6 +11305,11 @@ pub(super) fn reconcile_stmt_override(
         }
     }
     let cur = reconcile_call_arg_ternaries(&cur, var_c_types, field_types);
+    let cur = if cur.contains('?') {
+        reconcile_nested_ternaries_in_stmt(&cur, var_c_types, field_types)
+    } else {
+        cur
+    };
     let mut elided = elide_identity_scalar_casts(&cur, var_c_types, field_types);
     if let Some((lhs, rhs_semi)) = split_top_level_assign(elided.trim())
         && let Some(lhs_ty) = expr_c_type_with_fields(lhs, var_c_types, field_types)

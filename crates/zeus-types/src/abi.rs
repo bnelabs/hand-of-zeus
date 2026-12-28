@@ -524,6 +524,8 @@ mod tests {
                 ),
             ],
             variadic: false,
+            noreturn: false,
+            format_arg_index: None,
         };
         let swift_abi =
             ScalarAbi::classify(&swift_sig, &library, CallingConvention::Aapcs64).unwrap();

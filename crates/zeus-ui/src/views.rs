@@ -1300,6 +1300,68 @@ fn paint_table_row(painter: &egui::Painter, rect: Rect, response: &egui::Respons
     }
 }
 
+fn fit_text_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: &egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> String {
+    if max_width <= 8.0 {
+        return String::new();
+    }
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_width {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = String::from("...");
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push_str("...");
+        let w = painter
+            .layout_no_wrap(cand.clone(), font.clone(), color)
+            .size()
+            .x;
+        if w <= max_width {
+            best = cand;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+fn format_cfg_operands(
+    zeus: &Zeus,
+    analysis: &Analysis,
+    instruction: &zeus_arch::decode::Instruction,
+) -> String {
+    let mut operands = instruction.operands.clone();
+    let target = zeus.operand_target(instruction.address);
+    if let Some(name) = target.and_then(|address| zeus.name_at(analysis, address)) {
+        operands.push_str(&format!("  -> {name}"));
+    }
+    if let Some(note) = zeus
+        .annotations
+        .get(&instruction.address)
+        .and_then(|annotation| annotation.note.lines().next())
+    {
+        operands.push_str(&format!("  ; {note}"));
+    }
+    operands
+}
+
+fn clamp_cfg_node_width(measured_max: f32, zoom: f32) -> f32 {
+    measured_max.clamp(305.0 * zoom, 560.0 * zoom)
+}
+
 fn draw_graph(
     ui: &mut Ui,
     zeus: &Zeus,
@@ -1308,10 +1370,31 @@ fn draw_graph(
     scroll_to_selection: bool,
 ) -> Option<(u64, bool)> {
     let zoom = zeus.workstation.graph_zoom.clamp(0.4, 2.0);
-    let node_width = 305.0 * zoom;
     let header_height = 26.0 * zoom;
     let line_height = 16.0 * zoom;
     let font_size = (11.5 * zoom).max(7.0);
+    let font = code_font(font_size);
+    let operand_x = 66.0 * zoom;
+    let right_pad = 16.0 * zoom;
+    let mut measured_width = 305.0 * zoom;
+    let measure_painter = ui.painter();
+    for node in &graph.nodes {
+        let addr_w = measure_painter
+            .layout_no_wrap(address_text(node.address), font.clone(), palette().soft)
+            .size()
+            .x;
+        measured_width = measured_width.max(addr_w + 24.0 * zoom);
+        let block = analysis.decode_index_range(node.instructions.clone());
+        for instruction in block.as_ref() {
+            let operands = format_cfg_operands(zeus, analysis, instruction);
+            let op_w = measure_painter
+                .layout_no_wrap(operands, font.clone(), palette().fg)
+                .size()
+                .x;
+            measured_width = measured_width.max(operand_x + op_w + right_pad);
+        }
+    }
+    let node_width = clamp_cfg_node_width(measured_width, zoom);
     let node_height = |len: usize| header_height + line_height * len as f32 + 5.0 * zoom;
 
     let heights: Vec<f32> = graph
@@ -1484,23 +1567,16 @@ fn draw_graph(
                     Flow::Linear => palette().accent,
                 },
             );
-            let mut operands = instruction.operands.clone();
+            let operands = format_cfg_operands(zeus, analysis, instruction);
             let target = zeus.operand_target(instruction.address);
-            if let Some(name) = target.and_then(|address| zeus.name_at(analysis, address)) {
-                operands.push_str(&format!("  -> {name}"));
-            }
-            if let Some(note) = zeus
-                .annotations
-                .get(&instruction.address)
-                .and_then(|annotation| annotation.note.lines().next())
-            {
-                operands.push_str(&format!("  ; {note}"));
-            }
+            let max_op_width = (node_width - operand_x - 10.0 * zoom).max(40.0 * zoom);
+            let display_operands =
+                fit_text_to_width(&inside, &operands, &font, palette().fg, max_op_width);
             inside.text(
-                row.left_center() + vec2(66.0 * zoom, 0.0),
+                row.left_center() + vec2(operand_x, 0.0),
                 Align2::LEFT_CENTER,
-                &operands,
-                code_font(font_size),
+                &display_operands,
+                font.clone(),
                 palette().fg,
             );
             if response.double_clicked() && target.is_some() {
@@ -1550,4 +1626,18 @@ fn empty_work_area(ui: &mut Ui, title: &str, description: &str) {
         ui.label(RichText::new(title).strong().size(16.0));
         small(ui, description);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfg_node_width_expands_for_long_targets_and_clamps() {
+        assert!((clamp_cfg_node_width(240.0, 1.0) - 305.0).abs() < 0.01);
+        assert!((clamp_cfg_node_width(390.0, 1.0) - 390.0).abs() < 0.01);
+        assert!((clamp_cfg_node_width(800.0, 1.0) - 560.0).abs() < 0.01);
+        assert!((clamp_cfg_node_width(480.0, 1.5) - 480.0).abs() < 0.01);
+        assert!((clamp_cfg_node_width(1200.0, 1.5) - 840.0).abs() < 0.01);
+    }
 }

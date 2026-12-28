@@ -436,6 +436,8 @@ pub fn uefi_entry_signature(conv: CallingConvention, _bits: u8) -> FunctionSigna
             ),
         ],
         variadic: false,
+        noreturn: false,
+        format_arg_index: None,
     }
 }
 

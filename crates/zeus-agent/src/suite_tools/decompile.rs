@@ -419,6 +419,8 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
                             TypeKind::Pointer(Box::new(TypeKind::Named(struct_name.clone()))),
                         )],
                         variadic: false,
+                        noreturn: false,
+                        format_arg_index: None,
                     });
                 let fn_name = img_analysis.function(inv_va).map(|f| f.name.as_str());
                 let disp = img_analysis.display_name(inv_va);
@@ -588,6 +590,8 @@ fn populate_objc_swift_types(ws: &Workspace, analysis: &Analysis, staged: &mut T
             return_type: Box::new(swift_param_to_type_kind(&info.return_type)),
             params,
             variadic: false,
+            noreturn: false,
+            format_arg_index: None,
         };
         let disp = addr.and_then(|a| analysis.display_name(a));
         let fn_name = addr.and_then(|a| analysis.function(a).map(|f| f.name.as_str()));
@@ -709,6 +713,8 @@ pub(crate) fn effective_workspace_types(
                     return_type: Box::new(ret_ty),
                     params,
                     variadic: false,
+                    noreturn: false,
+                    format_arg_index: None,
                 })
             });
         let Some(sig) = sig else {

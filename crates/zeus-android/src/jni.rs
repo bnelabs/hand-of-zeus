@@ -142,6 +142,8 @@ pub fn jni_function_signature(
         return_type: Box::new(jvm_ret.to_type_kind(ptr_bits)),
         params,
         variadic: false,
+        noreturn: false,
+        format_arg_index: None,
     })
 }
 

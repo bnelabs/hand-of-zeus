@@ -185,6 +185,36 @@ pub(crate) fn run_signatures(
     } else {
         document.analysis.scan_signatures_builtin()
     };
+    let identified = zeus_analysis::signatures::identify_functions_by_anchors_and_crypto(
+        &document.analysis,
+        &hits,
+    );
+    let mut identified_applied = 0usize;
+    if args.apply.unwrap_or(false) && !identified.is_empty() {
+        let doc_mut = Arc::make_mut(document);
+        for id in &identified {
+            if let Some(f) = doc_mut.analysis.function(id.address)
+                && (f.name.starts_with("sub_")
+                    || f.name.starts_with("fn_")
+                    || f.name.starts_with("func_")
+                    || f.name.starts_with("FUN_"))
+            {
+                doc_mut
+                    .analysis
+                    .rename_symbol(id.address, id.suggested_name.clone());
+                let ann = notes.entry(id.address).or_default();
+                ann.label = id.suggested_name.clone();
+                if ann.note.is_empty() {
+                    ann.note = format!("origin={} evidence={}", id.origin, id.evidence);
+                }
+                identified_applied += 1;
+            }
+        }
+        if identified_applied > 0 {
+            *revision += 1;
+            *cached_code = None;
+        }
+    }
     let run_flirt = args.pat_source.is_some()
         || args.flirt.unwrap_or(false)
         || args.apply_flirt.unwrap_or(false);
@@ -192,7 +222,10 @@ pub(crate) fn run_signatures(
         return Ok(json!({
             "fingerprint": document.analysis.fingerprint,
             "hit_count": hits.len(),
-            "hits": hits
+            "hits": hits,
+            "identified_count": identified.len(),
+            "identified_applied": identified_applied,
+            "identified_functions": identified
         }));
     }
     let patterns = match args.pat_source.as_deref() {
@@ -222,6 +255,9 @@ pub(crate) fn run_signatures(
         "fingerprint": document.analysis.fingerprint,
         "hit_count": hits.len(),
         "hits": hits,
+        "identified_count": identified.len(),
+        "identified_applied": identified_applied,
+        "identified_functions": identified,
         "flirt_hit_count": flirt_hits.len(),
         "flirt_applied": flirt_applied,
         "flirt_hits": flirt_hits

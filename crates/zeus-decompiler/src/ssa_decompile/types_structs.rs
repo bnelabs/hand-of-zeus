@@ -5320,11 +5320,14 @@ pub(crate) fn rewrite_struct_field_addr_casts(
                         if delta.is_multiple_of(stride) {
                             let idx = delta / stride;
                             if idx < arr_len {
-                                return Some((raw_name.to_owned(), idx).0 + &if idx == 0 {
-                                    String::new()
-                                } else {
-                                    format!(":{idx}")
-                                });
+                                return Some(
+                                    (raw_name.to_owned(), idx).0
+                                        + &if idx == 0 {
+                                            String::new()
+                                        } else {
+                                            format!(":{idx}")
+                                        },
+                                );
                             }
                         }
                     }
@@ -5456,8 +5459,8 @@ pub(crate) fn rewrite_struct_field_addr_casts(
                         .is_some_and(|(cb, _)| cb == pointer_bytes.saturating_mul(8))
                         && is_pointer_c_type(&fty)
                         && !is_fn_ptr_c_type(&fty);
-                    let fold_ptr_field = ptr_int_match
-                        && is_bare_unprototyped_call_arg(&s, start, total_end);
+                    let fold_ptr_field =
+                        ptr_int_match && is_bare_unprototyped_call_arg(&s, start, total_end);
                     if same_width_int_or_eq(cast_elem_ty, &fty) || fold_ptr_field {
                         let repl = format!("{base}->{fname}");
                         s.replace_range(start..total_end, &repl);
@@ -5473,9 +5476,9 @@ pub(crate) fn rewrite_struct_field_addr_casts(
                         let rhs_ty = expr_c_type_with_fields(rhs_t, var_c_types, field_types);
                         let is_ptr_rhs = rhs_t == "0"
                             || rhs_t == "NULL"
-                            || rhs_ty.as_deref().is_some_and(|rt| {
-                                is_pointer_c_type(rt) && !is_fn_ptr_c_type(rt)
-                            })
+                            || rhs_ty
+                                .as_deref()
+                                .is_some_and(|rt| is_pointer_c_type(rt) && !is_fn_ptr_c_type(rt))
                             || rhs_t.starts_with("(uintptr_t)");
                         let is_same_w_int_rhs = pointer_bytes == 8
                             && rhs_ty
@@ -5805,8 +5808,7 @@ pub(crate) fn rewrite_struct_field_addr_casts(
         let orig = instruction.format_override.clone().unwrap_or_else(|| {
             crate::hir::printer::render_instruction(&hir.expressions, instruction)
         });
-        if !(orig.contains("(uint8_t *)") || orig.contains("(uintptr_t)"))
-            || !orig.contains(" + ")
+        if !(orig.contains("(uint8_t *)") || orig.contains("(uintptr_t)")) || !orig.contains(" + ")
         {
             continue;
         }
@@ -7885,9 +7887,7 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
                     if v_ty == "int8_t *" || v_ty == "char *" {
                         *same_byte_ptr_assigns.entry(lhs.to_owned()).or_default() += 1;
                     }
-                } else if rhs_clean == format!("{lhs} + 1")
-                    || rhs_clean == format!("{lhs} - 1")
-                {
+                } else if rhs_clean == format!("{lhs} + 1") || rhs_clean == format!("{lhs} - 1") {
                     // Self-increment/decrement is neutral between integer index and byte pointer.
                 } else if let Some(rty) = expr_c_type_with_fields(rhs_t, var_c_types, field_types) {
                     if is_pointer_c_type(&rty) {
@@ -13442,11 +13442,11 @@ pub(super) fn collect_safe_void_ptr_externs(
     ret_c_type: &str,
     self_fn_ident: &str,
     param_decls: &[(String, String)],
+    library: &TypeLibrary,
 ) -> BTreeSet<String> {
-    let builtin_sigs = default_type_library();
     let mut cands: BTreeSet<String> = BTreeSet::new();
     for (cname, cty) in called_externs {
-        if cty == "uintptr_t"
+        if (cty == "uintptr_t" || is_pointer_c_type(cty))
             && cname != self_fn_ident
             && !is_c_preamble_std_func(cname)
             && !cname.starts_with("__builtin_")
@@ -13472,7 +13472,7 @@ pub(super) fn collect_safe_void_ptr_externs(
                     | "ctz"
                     | "clz"
             )
-            && !builtin_sigs
+            && !library
                 .get_function_with_builtins(cname)
                 .is_some_and(|sig| !matches!(sig.return_type.as_ref(), TypeKind::Pointer(_)))
         {
@@ -13483,7 +13483,9 @@ pub(super) fn collect_safe_void_ptr_externs(
         if let ExpressionKind::Call { target, .. } = &expr.kind {
             let clean = crate::identifier(target.trim_matches('"'));
             if !clean.is_empty()
-                && !called_externs.get(&clean).is_some_and(|t| t != "uintptr_t")
+                && !called_externs
+                    .get(&clean)
+                    .is_some_and(|t| t != "uintptr_t" && !is_pointer_c_type(t))
                 && clean != self_fn_ident
                 && !is_c_preamble_std_func(&clean)
                 && !clean.starts_with("__builtin_")
@@ -13493,7 +13495,7 @@ pub(super) fn collect_safe_void_ptr_externs(
                 && !clean.starts_with("x86_")
                 && !clean.starts_with("intrinsic_")
                 && !param_decls.iter().any(|(p, _)| p == &clean)
-                && !builtin_sigs
+                && !library
                     .get_function_with_builtins(&clean)
                     .is_some_and(|sig| !matches!(sig.return_type.as_ref(), TypeKind::Pointer(_)))
             {

@@ -6342,6 +6342,12 @@ fn rewrite_struct_field_addr_casts_handles_void_and_const_void_dest() {
     let StatementKind::Instruction { instruction: i1 } = &hir.statements[1].kind else {
         panic!("expected instruction");
     };
-    assert_eq!(i0.format_override.as_deref(), Some("v2 = &arg0->field_0[4];"));
-    assert_eq!(i1.format_override.as_deref(), Some("v3 = &arg1->field_0[4];"));
+    assert_eq!(
+        i0.format_override.as_deref(),
+        Some("v2 = &arg0->field_0[4];")
+    );
+    assert_eq!(
+        i1.format_override.as_deref(),
+        Some("v3 = &arg1->field_0[4];")
+    );
 }

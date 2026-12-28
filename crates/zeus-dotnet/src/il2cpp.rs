@@ -1046,6 +1046,8 @@ impl Il2CppReconstruction {
                     }),
                     params,
                     variadic: false,
+                    noreturn: false,
+                    format_arg_index: None,
                 },
             ));
         }

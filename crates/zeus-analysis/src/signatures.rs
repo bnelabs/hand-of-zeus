@@ -190,6 +190,108 @@ pub fn builtin_signatures() -> Vec<SignatureRule> {
             "crypto",
             "ED FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
         ),
+        // --- 3GPP Telecom & Baseband Crypto Constants (Public Specs) ---
+        (
+            "crypto.snow3g_sq_sbox",
+            "crypto",
+            "25 24 73 67 D7 AE 5C 30 A4 EE 6E CB 7D B5 82 DB",
+        ),
+        (
+            "crypto.zuc_s0_sbox",
+            "crypto",
+            "3E 72 5B 47 CA E0 00 33 04 D1 54 98 09 B9 6D CB",
+        ),
+        (
+            "crypto.zuc_s1_sbox",
+            "crypto",
+            "55 C2 63 71 3B C8 47 86 9F 3C 83 5B 29 AA FD 77",
+        ),
+        (
+            "crypto.zuc_ek_d_le",
+            "crypto",
+            "D7 44 BC 26 6B 62 5E 13 89 57 E2 35 35 71 AF 09",
+        ),
+        (
+            "crypto.zuc_ek_d_be",
+            "crypto",
+            "44 D7 26 BC 62 6B 13 5E 57 89 35 E2 71 35 09 AF",
+        ),
+        (
+            "crypto.kasumi_s7_u8",
+            "crypto",
+            "36 32 3E 38 16 22 5E 60 26 06 3F 5D 02 12 7B 21",
+        ),
+        (
+            "crypto.kasumi_s7_u16_le",
+            "crypto",
+            "36 00 32 00 3E 00 38 00 16 00 22 00 5E 00 60 00",
+        ),
+        (
+            "crypto.kasumi_s7_u16_be",
+            "crypto",
+            "00 36 00 32 00 3E 00 38 00 16 00 22 00 5E 00 60",
+        ),
+        (
+            "crypto.kasumi_s9_u16_le",
+            "crypto",
+            "A7 00 EF 00 A1 00 7B 01 87 01 4E 01 09 00 52 01",
+        ),
+        (
+            "crypto.kasumi_s9_u16_be",
+            "crypto",
+            "00 A7 00 EF 00 A1 01 7B 01 87 01 4E 00 09 01 52",
+        ),
+        // --- AUTOSAR E2E CRC Lookup Tables (Public Specs) ---
+        (
+            "crypto.autosar_crc8_sae_j1850",
+            "crypto",
+            "00 1D 3A 27 74 69 4E 53 E8 F5 D2 CF 9C 81 A6 BB",
+        ),
+        (
+            "crypto.autosar_crc8h2f",
+            "crypto",
+            "00 2F 5E 71 BC 93 E2 CD 57 78 09 26 EB C4 B5 9A",
+        ),
+        (
+            "crypto.autosar_crc16_ccitt_le",
+            "crypto",
+            "00 00 21 10 42 20 63 30 84 40 A5 50 C6 60 E7 70",
+        ),
+        (
+            "crypto.autosar_crc16_ccitt_be",
+            "crypto",
+            "00 00 10 21 20 42 30 63 40 84 50 A5 60 C6 70 E7",
+        ),
+        (
+            "crypto.autosar_crc32p4_le",
+            "crypto",
+            "00 00 00 00 F5 0F 85 30 EA 1F 0A 61 1F 10 8F 51",
+        ),
+        (
+            "crypto.autosar_crc32p4_be",
+            "crypto",
+            "00 00 00 00 30 85 0F F5 61 0A 1F EA 51 8F 10 1F",
+        ),
+        (
+            "crypto.autosar_crc64_ecma_le",
+            "crypto",
+            "00 00 00 00 00 00 00 00 93 36 EA A9 EB E1 F0 42",
+        ),
+        (
+            "crypto.autosar_crc64_ecma_be",
+            "crypto",
+            "00 00 00 00 00 00 00 00 42 F0 E1 EB A9 EA 36 93",
+        ),
+        (
+            "crypto.autosar_crc64_ecma_ref_le",
+            "crypto",
+            "00 00 00 00 00 00 00 00 6F 5F A7 03 BE 4C 2E B3",
+        ),
+        (
+            "crypto.autosar_crc64_ecma_ref_be",
+            "crypto",
+            "00 00 00 00 00 00 00 00 B3 2E 4C BE 03 A7 5F 6F",
+        ),
         // --- Compression, Archive & Filesystem Signatures (16) ---
         ("format.gzip_deflate", "compression", "1F 8B 08"),
         ("format.zlib_default", "compression", "78 9C"),
@@ -465,6 +567,219 @@ pub fn fingerprint_binary(bytes: &[u8], layout: &Layout) -> BinaryFingerprint {
     fp
 }
 
+/// An unnamed function identified via a direct cross-reference to a high-specificity
+/// anchor string or public cryptographic/CRC constant table.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IdentifiedFunction {
+    pub address: u64,
+    pub current_name: String,
+    pub suggested_name: String,
+    /// Strictly `"anchor_string"` or `"crypto_constant"`.
+    pub origin: String,
+    /// Domain family: `"iot_rtos"`, `"telco_net"`, `"auto_ecu"`, or `"crypto"`.
+    pub domain: String,
+    pub evidence: String,
+    pub evidence_address: u64,
+}
+
+const ANCHOR_STRING_RULES: &[(&str, &str, &str)] = &[
+    // IoT / RTOS
+    ("xTaskCreate", "xTaskCreate", "iot_rtos"),
+    ("xQueueGenericSend", "xQueueGenericSend", "iot_rtos"),
+    ("vTaskStartScheduler", "vTaskStartScheduler", "iot_rtos"),
+    (
+        "vApplicationStackOverflowHook",
+        "vApplicationStackOverflowHook",
+        "iot_rtos",
+    ),
+    ("FreeRTOS", "freertos_assert", "iot_rtos"),
+    ("k_thread_create", "k_thread_create", "iot_rtos"),
+    ("k_panic", "k_panic", "iot_rtos"),
+    ("LWIP_ASSERT", "lwip_assert_handler", "iot_rtos"),
+    ("mbedtls_aes_crypt", "mbedtls_aes_crypt_cbc", "iot_rtos"),
+    ("mbedtls_ssl_handshake", "mbedtls_ssl_handshake", "iot_rtos"),
+    (
+        "mbedtls_x509_crt_parse",
+        "mbedtls_x509_crt_parse",
+        "iot_rtos",
+    ),
+    ("TEE_OpenTASession", "TEE_OpenTASession", "iot_rtos"),
+    ("TEE_InvokeTACommand", "TEE_InvokeTACommand", "iot_rtos"),
+    ("esp_wifi_init", "esp_wifi_init", "iot_rtos"),
+    ("esp_wifi_start", "esp_wifi_start", "iot_rtos"),
+    ("nvs_flash_init", "nvs_flash_init", "iot_rtos"),
+    // Telecom / OpenWrt / Baseband
+    ("ubus_connect", "ubus_connect", "telco_net"),
+    ("ubus_invoke", "ubus_invoke", "telco_net"),
+    ("uci_alloc_context", "uci_alloc_context", "telco_net"),
+    ("dropbear_exit", "dropbear_exit", "telco_net"),
+    ("dropbear_log", "dropbear_log", "telco_net"),
+    (
+        "qmi_client_send_msg_sync",
+        "qmi_client_send_msg_sync",
+        "telco_net",
+    ),
+    ("snow3g_", "snow3g_init", "telco_net"),
+    ("zuc_eea3", "zuc_eea3", "telco_net"),
+    // Automotive ECU / SDV / QNX
+    ("Dcm_SecurityAccess", "Dcm_SecurityAccess", "auto_ecu"),
+    ("Dcm_SetNegResponse", "Dcm_SetNegResponse", "auto_ecu"),
+    ("CanIf_Transmit", "CanIf_Transmit", "auto_ecu"),
+    ("CanIf_RxIndication", "CanIf_RxIndication", "auto_ecu"),
+    ("PduR_ComTransmit", "PduR_ComTransmit", "auto_ecu"),
+    ("Dem_ReportErrorStatus", "Dem_ReportErrorStatus", "auto_ecu"),
+    ("NvM_ReadBlock", "NvM_ReadBlock", "auto_ecu"),
+    ("NvM_WriteBlock", "NvM_WriteBlock", "auto_ecu"),
+    ("E2E_P01Protect", "E2E_P01Protect", "auto_ecu"),
+    ("E2E_P04Protect", "E2E_P04Protect", "auto_ecu"),
+    ("E2E_P04Check", "E2E_P04Check", "auto_ecu"),
+    ("DoIP_IfTransmit", "DoIP_IfTransmit", "auto_ecu"),
+    ("SOME/IP", "someip_dispatch", "auto_ecu"),
+    ("MsgSend", "MsgSend", "auto_ecu"),
+    ("ChannelCreate", "ChannelCreate", "auto_ecu"),
+    ("ConnectAttach", "ConnectAttach", "auto_ecu"),
+    ("procmgr_ability", "procmgr_ability", "auto_ecu"),
+];
+
+fn crypto_rule_mapping(rule_name: &str) -> Option<(&'static str, &'static str)> {
+    match rule_name {
+        "crypto.snow3g_sq_sbox" => Some(("snow3g_generate_keystream", "telco_net")),
+        "crypto.zuc_s0_sbox" | "crypto.zuc_s1_sbox" | "crypto.zuc_ek_d_le"
+        | "crypto.zuc_ek_d_be" => Some(("zuc_generate_keystream", "telco_net")),
+        "crypto.kasumi_s7_u8"
+        | "crypto.kasumi_s7_u16_le"
+        | "crypto.kasumi_s7_u16_be"
+        | "crypto.kasumi_s9_u16_le"
+        | "crypto.kasumi_s9_u16_be" => Some(("kasumi_f8", "telco_net")),
+        "crypto.autosar_crc8_sae_j1850" => Some(("Crc_CalculateCRC8", "auto_ecu")),
+        "crypto.autosar_crc8h2f" => Some(("Crc_CalculateCRC8H2F", "auto_ecu")),
+        "crypto.autosar_crc16_ccitt_le" | "crypto.autosar_crc16_ccitt_be" => {
+            Some(("Crc_CalculateCRC16", "auto_ecu"))
+        }
+        "crypto.autosar_crc32p4_le" | "crypto.autosar_crc32p4_be" => {
+            Some(("Crc_CalculateCRC32P4", "auto_ecu"))
+        }
+        "crypto.autosar_crc64_ecma_le"
+        | "crypto.autosar_crc64_ecma_be"
+        | "crypto.autosar_crc64_ecma_ref_le"
+        | "crypto.autosar_crc64_ecma_ref_be" => Some(("Crc_CalculateCRC64", "auto_ecu")),
+        "crypto.aes_sbox_head" => Some(("aes_crypt_block", "crypto")),
+        "crypto.sha256_h0_be"
+        | "crypto.sha256_h0_le"
+        | "crypto.sha256_k0_be"
+        | "crypto.sha256_k0_le" => Some(("sha256_transform", "crypto")),
+        "crypto.chacha20_sigma" => Some(("chacha20_block", "crypto")),
+        "crypto.crc32_ieee_le" => Some(("crc32_ieee", "crypto")),
+        _ => None,
+    }
+}
+
+fn is_unnamed_fn_name(name: &str) -> bool {
+    name.starts_with("sub_")
+        || name.starts_with("fn_")
+        || name.starts_with("func_")
+        || name.starts_with("FUN_")
+}
+
+/// ISA-independently identify unnamed functions via direct code->data xrefs to
+/// high-specificity anchor strings (`origin: "anchor_string"`) or cryptographic/CRC
+/// constant tables (`origin: "crypto_constant"`).
+pub fn identify_functions_by_anchors_and_crypto(
+    analysis: &crate::analysis::Analysis,
+    hits: &[SignatureHit],
+) -> Vec<IdentifiedFunction> {
+    let mut crypto_ranges: Vec<(u64, u64, &str, &'static str, &'static str)> = Vec::new();
+    for hit in hits {
+        if hit.category != "crypto" {
+            continue;
+        }
+        if let (Some(addr), Some((suggested, domain))) =
+            (hit.address, crypto_rule_mapping(&hit.name))
+        {
+            // Match the table start or offsets within the matched signature length (minimum 16 B)
+            // so adjacent small tables in .rodata do not cross-match unrelated functions.
+            let span = (hit.length as u64).max(16);
+            crypto_ranges.push((
+                addr,
+                addr.saturating_add(span),
+                &hit.name,
+                suggested,
+                domain,
+            ));
+        }
+    }
+
+    let mut anchor_vas: Vec<(u64, &'static str, &'static str, &str)> = Vec::new();
+    for s in &analysis.strings {
+        for &(needle, suggested, domain) in ANCHOR_STRING_RULES {
+            if s.text.contains(needle) {
+                anchor_vas.push((s.address, suggested, domain, s.text.as_str()));
+                break;
+            }
+        }
+    }
+    if crypto_ranges.is_empty() && anchor_vas.is_empty() {
+        return Vec::new();
+    }
+
+    let anchor_map: std::collections::HashMap<u64, (&'static str, &'static str, &str)> = anchor_vas
+        .into_iter()
+        .map(|(va, sug, dom, txt)| (va, (sug, dom, txt)))
+        .collect();
+
+    let mut out = Vec::new();
+    for func in &analysis.functions {
+        if !is_unnamed_fn_name(&func.name) || func.end <= func.start {
+            continue;
+        }
+        let Ok(refs) = analysis.query_references(false, func.start..=func.end.saturating_sub(1))
+        else {
+            continue;
+        };
+        let mut best_crypto: Option<IdentifiedFunction> = None;
+        let mut best_anchor: Option<IdentifiedFunction> = None;
+        for r in refs.iter() {
+            let tgt = r.to;
+            if best_crypto.is_none()
+                && let Some(&(start, _, rule, suggested, domain)) = crypto_ranges
+                    .iter()
+                    .find(|&&(s, e, _, _, _)| tgt >= s && tgt < e)
+            {
+                best_crypto = Some(IdentifiedFunction {
+                    address: func.start,
+                    current_name: func.name.clone(),
+                    suggested_name: suggested.to_owned(),
+                    origin: "crypto_constant".to_owned(),
+                    domain: domain.to_owned(),
+                    evidence: rule.to_owned(),
+                    evidence_address: start,
+                });
+            }
+            if best_anchor.is_none()
+                && let Some(&(suggested, domain, txt)) = anchor_map.get(&tgt)
+            {
+                let snippet: String = txt.chars().take(96).collect();
+                best_anchor = Some(IdentifiedFunction {
+                    address: func.start,
+                    current_name: func.name.clone(),
+                    suggested_name: suggested.to_owned(),
+                    origin: "anchor_string".to_owned(),
+                    domain: domain.to_owned(),
+                    evidence: snippet,
+                    evidence_address: tgt,
+                });
+            }
+            if best_crypto.is_some() && best_anchor.is_some() {
+                break;
+            }
+        }
+        if let Some(id) = best_crypto.or(best_anchor) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,5 +831,18 @@ mod tests {
         let names: std::collections::BTreeSet<&str> =
             sigs.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names.len(), sigs.len());
+        for required in [
+            "crypto.snow3g_sq_sbox",
+            "crypto.zuc_s0_sbox",
+            "crypto.zuc_s1_sbox",
+            "crypto.kasumi_s7_u8",
+            "crypto.autosar_crc8_sae_j1850",
+            "crypto.autosar_crc8h2f",
+            "crypto.autosar_crc16_ccitt_le",
+            "crypto.autosar_crc32p4_le",
+            "crypto.autosar_crc64_ecma_le",
+        ] {
+            assert!(names.contains(required), "missing rule {required}");
+        }
     }
 }

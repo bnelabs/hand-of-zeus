@@ -7,6 +7,7 @@ pub mod layout;
 pub mod objc;
 pub mod pack;
 pub mod parser;
+pub mod shards;
 pub mod stdlib;
 pub mod uefi;
 
@@ -96,6 +97,10 @@ pub struct FunctionSignature {
     pub return_type: Box<TypeKind>,
     pub params: Vec<(String, TypeKind)>,
     pub variadic: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noreturn: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_arg_index: Option<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

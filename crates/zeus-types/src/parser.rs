@@ -362,6 +362,7 @@ struct DeclSpecs {
     align: Option<u64>,
     packed: bool,
     is_typedef: bool,
+    noreturn: bool,
 }
 
 impl DeclSpecs {
@@ -372,6 +373,7 @@ impl DeclSpecs {
             align: None,
             packed: false,
             is_typedef: false,
+            noreturn: false,
         }
     }
 }
@@ -380,6 +382,7 @@ impl DeclSpecs {
 struct AttrMod {
     packed: bool,
     align: Option<u64>,
+    noreturn: bool,
     convention: Option<CallingConvention>,
 }
 
@@ -487,7 +490,10 @@ impl<'a> Parser<'a> {
                 lib.insert(name, ty);
             } else if let Some(name) = name_opt {
                 match ty {
-                    TypeKind::Function(sig) => {
+                    TypeKind::Function(mut sig) => {
+                        if specs.noreturn {
+                            sig.noreturn = true;
+                        }
                         lib.insert_function(name, sig);
                     }
                     other => {
@@ -526,6 +532,10 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     specs.is_typedef = true;
                 }
+                Tok::Ident(ref kw) if matches!(kw.as_str(), "_Noreturn" | "noreturn") => {
+                    self.pos += 1;
+                    specs.noreturn = true;
+                }
                 Tok::Ident(ref kw)
                     if matches!(
                         kw.as_str(),
@@ -556,6 +566,9 @@ impl<'a> Parser<'a> {
                     let attr = self.parse_attribute()?;
                     if attr.packed {
                         specs.packed = true;
+                    }
+                    if attr.noreturn {
+                        specs.noreturn = true;
                     }
                     if let Some(al) = attr.align {
                         specs.align = Some(specs.align.map_or(al, |a| a.max(al)));
@@ -659,6 +672,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     match name.as_str() {
                         "packed" | "__packed__" => out.packed = true,
+                        "noreturn" | "__noreturn__" => out.noreturn = true,
                         "aligned" | "__aligned__" | "align" => {
                             if self.eat(&Tok::LParen) {
                                 if let Ok(v) = self.parse_const_expr() {
@@ -1033,6 +1047,8 @@ impl<'a> Parser<'a> {
                         return_type: Box::new(base_ty),
                         params,
                         variadic,
+                        noreturn: false,
+                        format_arg_index: None,
                     })
                 }
             };

@@ -202,6 +202,8 @@ pub fn dwarf_prototypes(
                 })
                 .collect(),
             variadic: prototype.variadic,
+            noreturn: false,
+            format_arg_index: None,
         };
         if ScalarAbi::classify(&signature, library, convention).is_none() {
             continue;

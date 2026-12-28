@@ -408,5 +408,7 @@ pub fn method_sig_to_native_signature(
         return_type: Box::new(return_type),
         params,
         variadic: false,
+        noreturn: false,
+        format_arg_index: None,
     }
 }

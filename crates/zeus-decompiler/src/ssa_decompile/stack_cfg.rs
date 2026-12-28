@@ -181,16 +181,80 @@ pub(super) fn pointee_type_from_ty(ty: &TypeKind, lib: &TypeLibrary) -> Option<T
     (!matches!(resolved, TypeKind::Void)).then(|| resolved.clone())
 }
 
+fn bare_c_type_core(c_type: &str) -> &str {
+    let mut s = c_type.trim();
+    loop {
+        if let Some(r) = s
+            .strip_prefix("const ")
+            .or_else(|| s.strip_prefix("volatile "))
+            .or_else(|| s.strip_prefix("struct "))
+            .or_else(|| s.strip_prefix("union "))
+            .or_else(|| s.strip_prefix("enum "))
+        {
+            s = r.trim_start();
+            continue;
+        }
+        break;
+    }
+    s.trim_end_matches([' ', '\t', '*']).trim()
+}
+
+fn is_trivial_c_primitive(core: &str) -> bool {
+    core.is_empty()
+        || matches!(
+            core,
+            "void"
+                | "bool"
+                | "_Bool"
+                | "char"
+                | "signed char"
+                | "unsigned char"
+                | "short"
+                | "unsigned short"
+                | "int"
+                | "unsigned int"
+                | "unsigned"
+                | "long"
+                | "unsigned long"
+                | "long long"
+                | "unsigned long long"
+                | "float"
+                | "double"
+                | "int8_t"
+                | "uint8_t"
+                | "int16_t"
+                | "uint16_t"
+                | "int32_t"
+                | "uint32_t"
+                | "int64_t"
+                | "uint64_t"
+                | "intptr_t"
+                | "uintptr_t"
+                | "size_t"
+                | "ssize_t"
+                | "ptrdiff_t"
+                | "__int128"
+                | "unsigned __int128"
+        )
+}
+
 pub(crate) fn pointee_type_from_c_type_str(
     c_type: &str,
     types: Option<&TypeLibrary>,
 ) -> Option<TypeKind> {
     let lib = types?;
-    let mut tmp = lib.clone();
+    if !c_type.contains('*') {
+        return None;
+    }
+    let core = bare_c_type_core(c_type);
+    if core.is_empty() || core == "void" {
+        return None;
+    }
+    let mut probe = TypeLibrary::default();
     let header = format!("typedef {c_type} __hoz_probe_t;");
-    tmp.load_c_header(&header).ok()?;
-    let ty = tmp.get("__hoz_probe_t")?.clone();
-    pointee_type_from_ty(&ty, &tmp)
+    probe.load_c_header(&header).ok()?;
+    let ty = probe.get("__hoz_probe_t")?;
+    pointee_type_from_ty(ty, lib)
 }
 
 pub(crate) fn struct_fields_from_c_type_str(
@@ -199,11 +263,20 @@ pub(crate) fn struct_fields_from_c_type_str(
     ptr_bytes: u64,
 ) -> Option<BTreeMap<u64, String>> {
     let lib = types?;
-    let mut tmp = lib.clone();
+    if lib.definitions.is_empty() {
+        return None;
+    }
+    let core = bare_c_type_core(c_type);
+    if is_trivial_c_primitive(core)
+        || (!c_type.contains(['[', '(']) && !lib.definitions.contains_key(core))
+    {
+        return None;
+    }
+    let mut probe = TypeLibrary::default();
     let header = format!("typedef {c_type} __hoz_probe_t;");
-    tmp.load_c_header(&header).ok()?;
-    let ty = tmp.get("__hoz_probe_t")?.clone();
-    struct_fields_for_type(&ty, &tmp, ptr_bytes)
+    probe.load_c_header(&header).ok()?;
+    let ty = probe.get("__hoz_probe_t")?;
+    struct_fields_for_type(ty, lib, ptr_bytes)
 }
 
 pub(super) fn prune_noreturn_fallthrough(

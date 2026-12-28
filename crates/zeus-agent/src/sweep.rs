@@ -410,12 +410,6 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
                 .len()
         })
         .sum();
-    let huge_count = document
-        .analysis
-        .functions
-        .iter()
-        .filter(|f| f.end.saturating_sub(f.start) >= HUGE_FN_BYTES)
-        .count();
     let is_x86 = matches!(
         document.analysis.layout.architecture,
         Architecture::X86_64 | Architecture::X86
@@ -433,11 +427,11 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
     let is_fast_lazy_embedded = document.analysis.is_fast_lazy() && is_embedded_arch;
     let rss_cap_workers = if is_fast_lazy_embedded && !cfg.explicit_workers {
         2
-    } else if is_x86 && total_exec_bytes < 1_024 * 1024 {
+    } else if is_x86 && total_exec_bytes >= 1_500_000 {
+        4
+    } else if is_x86 {
         6
-    } else if document.analysis.functions.len() >= 15_000
-        || (is_x86 && (document.analysis.functions.len() >= 7_000 || huge_count >= 25))
-    {
+    } else if document.analysis.functions.len() >= 15_000 {
         8
     } else {
         12
@@ -546,6 +540,7 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
         emit_tokens: false,
         ..DecompileOptions::default()
     };
+    let scoped_types = zeus_types::shards::build_scoped_library(&analysis.layout, &analysis.bytes);
 
     let store_ref = store_state.as_ref().map(|(s, _)| s);
     let store_batch: Mutex<(Vec<StoredDecompiledFn>, Vec<StoredInterprocSummary>)> = Mutex::new((
@@ -563,53 +558,60 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
 
     let run_one = |&(va, ref name, size): &(u64, String, u64)| -> Result<SweepRow, String> {
         let fn_start = Instant::now();
-        let (row, c_code, sig_opt, sum_opt) =
-            match decompile_ssa_with_options(analysis, va, None, None, None, None, opts.clone()) {
-                Ok(res) => {
-                    let c_code =
-                        (cfg.emit_code || store_ref.is_some()).then(|| res.pseudocode.text(name));
-                    let gotos = if let Some(ref text) = c_code {
-                        count_goto_words(text)
-                    } else {
-                        res.pseudocode
-                            .lines
-                            .iter()
-                            .map(|line| count_goto_words(&line.text))
-                            .sum()
-                    };
-                    let status_code = status_to_store_code(res.status);
-                    let sig = store_ref.is_some().then(|| res.signature.clone());
-                    let summary = store_ref
-                        .is_some()
-                        .then(|| extract_interproc_summary(analysis, &res, va));
-                    let row = SweepRow {
-                        va,
-                        name: name.clone(),
-                        size,
-                        status: store_code_to_status(status_code),
-                        elapsed_ms: fn_start.elapsed().as_millis() as u64,
-                        lines: res.pseudocode.lines.len(),
-                        gotos,
-                        note: res.budget_reason.unwrap_or_default(),
-                    };
-                    (row, c_code, sig, summary)
-                }
-                Err(err) => (
-                    SweepRow {
-                        va,
-                        name: name.clone(),
-                        size,
-                        status: "error",
-                        elapsed_ms: fn_start.elapsed().as_millis() as u64,
-                        lines: 0,
-                        gotos: 0,
-                        note: err,
-                    },
-                    None,
-                    None,
-                    None,
-                ),
-            };
+        let (row, c_code, sig_opt, sum_opt) = match decompile_ssa_with_options(
+            analysis,
+            va,
+            Some(&scoped_types),
+            None,
+            None,
+            None,
+            opts.clone(),
+        ) {
+            Ok(res) => {
+                let c_code =
+                    (cfg.emit_code || store_ref.is_some()).then(|| res.pseudocode.text(name));
+                let gotos = if let Some(ref text) = c_code {
+                    count_goto_words(text)
+                } else {
+                    res.pseudocode
+                        .lines
+                        .iter()
+                        .map(|line| count_goto_words(&line.text))
+                        .sum()
+                };
+                let status_code = status_to_store_code(res.status);
+                let sig = store_ref.is_some().then(|| res.signature.clone());
+                let summary = store_ref
+                    .is_some()
+                    .then(|| extract_interproc_summary(analysis, &res, va));
+                let row = SweepRow {
+                    va,
+                    name: name.clone(),
+                    size,
+                    status: store_code_to_status(status_code),
+                    elapsed_ms: fn_start.elapsed().as_millis() as u64,
+                    lines: res.pseudocode.lines.len(),
+                    gotos,
+                    note: res.budget_reason.unwrap_or_default(),
+                };
+                (row, c_code, sig, summary)
+            }
+            Err(err) => (
+                SweepRow {
+                    va,
+                    name: name.clone(),
+                    size,
+                    status: "error",
+                    elapsed_ms: fn_start.elapsed().as_millis() as u64,
+                    lines: 0,
+                    gotos: 0,
+                    note: err,
+                },
+                None,
+                None,
+                None,
+            ),
+        };
         if let Some(ref writer_mutex) = tsv_writer {
             let mut guard = writer_mutex.lock().unwrap_or_else(|e| e.into_inner());
             write_tsv_row(&mut guard, &row, cfg.emit_code, c_code.as_deref())?;

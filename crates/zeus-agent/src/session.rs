@@ -2347,41 +2347,49 @@ impl Case {
             return;
         }
         self.packs_loaded = true;
-        let Some(dir) = super::packs::resolve_packs_dir(self.packs_dir.as_deref()) else {
-            return;
-        };
-        let include_sigpacks = self.packs_dir.is_some();
-        let discovered = super::packs::discover_matching_packs_filtered(
-            &dir,
-            &self.document.analysis.layout,
-            include_sigpacks,
-        );
-        if discovered.ztil_paths.is_empty() && discovered.zsigpack_paths.is_empty() {
-            return;
-        }
-        let (_, til_added) = super::packs::load_til_packs(
-            &discovered,
-            &self.document.analysis.layout,
-            &mut self.types,
-        );
+        let mut til_added = 0usize;
         let mut renamed = 0usize;
-        // Full-binary `.zsigpack` structural matching is expensive on multi-MB packs
-        // (e.g. OpenSSL libcrypto.a), so auto-run it only when `--packs DIR` / `packs_dir`
-        // was explicitly supplied (or via `zeus pack apply` / `zeus siggen --match`).
-        if self.packs_dir.is_some()
-            && !discovered.zsigpack_paths.is_empty()
-            && super::packs::has_unnamed_functions(&self.document.analysis)
-        {
-            self.detach_primary_sentinel();
-            let (_, r, _) = super::packs::apply_sig_packs(
-                &discovered,
-                &mut Arc::make_mut(&mut self.document).analysis,
-                &mut self.types,
-                0.75,
+        if let Some(dir) = super::packs::resolve_packs_dir(self.packs_dir.as_deref()) {
+            let include_sigpacks = self.packs_dir.is_some();
+            let discovered = super::packs::discover_matching_packs_filtered(
+                &dir,
+                &self.document.analysis.layout,
+                include_sigpacks,
             );
-            renamed = r;
-            self.reattach_primary_analysis();
+            if !discovered.ztil_paths.is_empty() || !discovered.zsigpack_paths.is_empty() {
+                let (_, added) = super::packs::load_til_packs(
+                    &discovered,
+                    &self.document.analysis.layout,
+                    &mut self.types,
+                );
+                til_added += added;
+                // Full-binary `.zsigpack` structural matching is expensive on multi-MB packs
+                // (e.g. OpenSSL libcrypto.a), so auto-run it only when `--packs DIR` / `packs_dir`
+                // was explicitly supplied (or via `zeus pack apply` / `zeus siggen --match`).
+                if self.packs_dir.is_some()
+                    && !discovered.zsigpack_paths.is_empty()
+                    && super::packs::has_unnamed_functions(&self.document.analysis)
+                {
+                    self.detach_primary_sentinel();
+                    let (_, r, _) = super::packs::apply_sig_packs(
+                        &discovered,
+                        &mut Arc::make_mut(&mut self.document).analysis,
+                        &mut self.types,
+                        0.75,
+                    );
+                    renamed = r;
+                    self.reattach_primary_analysis();
+                }
+            }
         }
+        // Lazily merge import- and content-scoped embedded type shards without shadowing
+        // user/external packs or curated core builtins.
+        let (_, shard_added) = zeus_types::shards::merge_scoped_shards(
+            &mut self.types,
+            &self.document.analysis.layout,
+            &self.document.analysis.bytes,
+        );
+        til_added += shard_added;
         if til_added > 0 || renamed > 0 {
             self.clear_ssa_cache();
             self.refresh_type_views();

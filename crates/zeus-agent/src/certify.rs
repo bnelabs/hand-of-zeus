@@ -3153,6 +3153,12 @@ fn is_known_noreturn_name(analysis: Option<&Analysis>, name: &str) -> bool {
     ) {
         return true;
     }
+    if zeus_types::TypeLibrary::default()
+        .get_function_with_builtins(name)
+        .is_some_and(|sig| sig.noreturn)
+    {
+        return true;
+    }
     if let Some(a) = analysis {
         return resolve_symbol_vas(a, name).into_iter().any(|va| {
             a.noreturn_functions.contains(&va)
@@ -4938,8 +4944,7 @@ fn prepare_cand_c(
                 }
                 continue;
             }
-            if !native_mode
-                && let Some(raw_bytes) = read_mapped_bytes_for_global(analysis, va, 512)
+            if !native_mode && let Some(raw_bytes) = read_mapped_bytes_for_global(analysis, va, 512)
             {
                 let arr_name = format!("__hoz_gs_{hex}");
                 write_c_mut_byte_array(

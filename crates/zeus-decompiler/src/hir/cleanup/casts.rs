@@ -2004,9 +2004,7 @@ pub(super) fn strip_unprototyped_call_arg_casts(
                         var_c_types,
                         field_types,
                     );
-                    ity_t
-                        .as_deref()
-                        .is_some_and(|ty| !ty.contains("(*)"))
+                    ity_t.as_deref().is_some_and(|ty| !ty.contains("(*)"))
                 });
                 let ity_opt = if addr_of_nonfn {
                     Some("void *".to_owned())
@@ -5277,9 +5275,9 @@ pub(super) fn simplify_casts_in_c_text(
                             if !is_ptr_cast
                                 && matches!(cty.trim(), "uint64_t" | "uintptr_t")
                                 && before.contains('[')
-                                && before.rfind('[').is_some_and(|lb| {
-                                    before[lb + 1..].find(']').is_none()
-                                })
+                                && before
+                                    .rfind('[')
+                                    .is_some_and(|lb| before[lb + 1..].find(']').is_none())
                                 && let Some(ity) =
                                     crate::ssa_decompile::types_structs::expr_c_type_with_fields(
                                         inner,
@@ -5293,7 +5291,9 @@ pub(super) fn simplify_casts_in_c_text(
                                         .trim_start()
                                         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                                         .next()
-                                        .is_some_and(|tok| tok.ends_with("ULL") || tok.ends_with("UL")))
+                                        .is_some_and(|tok| {
+                                            tok.ends_with("ULL") || tok.ends_with("UL")
+                                        }))
                             {
                                 out.push_str(inner);
                                 i = op_end;
@@ -5695,7 +5695,8 @@ pub(super) fn simplify_casts_in_c_text(
                                     && inner_cast.trim() == "uint32_t"
                                     && let Some(aty) =
                                         crate::ssa_decompile::types_structs::expr_c_type_with_fields(
-                                            crate::hir::printer::strip_outer_parens(inner_arg).trim(),
+                                            crate::hir::printer::strip_outer_parens(inner_arg)
+                                                .trim(),
                                             var_c_types,
                                             field_types,
                                         )
@@ -5705,7 +5706,11 @@ pub(super) fn simplify_casts_in_c_text(
                                     let arg_clean =
                                         crate::hir::printer::strip_outer_parens(inner_arg).trim();
                                     out.push_str("(uintptr_t)");
-                                    if needs_parens_around_unwrapped(arg_clean, "(uintptr_t)", after) {
+                                    if needs_parens_around_unwrapped(
+                                        arg_clean,
+                                        "(uintptr_t)",
+                                        after,
+                                    ) {
                                         out.push('(');
                                         out.push_str(arg_clean);
                                         out.push(')');
@@ -5824,9 +5829,9 @@ pub(super) fn simplify_casts_in_c_text(
                                         || after.trim_start().starts_with(">>"));
                                 let strip_cmp_plus_lit = bits == 32
                                     && cty.trim() == "uint32_t"
-                                    && inner.strip_suffix(" + 1").is_some_and(|lhs| {
-                                        is_cmp_or_logic_expr(lhs.trim())
-                                    });
+                                    && inner
+                                        .strip_suffix(" + 1")
+                                        .is_some_and(|lhs| is_cmp_or_logic_expr(lhs.trim()));
                                 let strip_cmp = strip_cmp_plus_lit
                                     || (bits >= 32 && is_comparison_only_expr(inner))
                                     || (bits >= 8
@@ -7040,6 +7045,27 @@ pub(super) fn simplify_top_level_assign_stmt(
     int_returning_externs: &BTreeSet<String>,
     unprototyped_externs: &BTreeSet<String>,
 ) -> String {
+    if let Some(ret_rhs_raw) = stmt.trim().strip_prefix("return ") {
+        let ret_trim = ret_rhs_raw.trim().trim_end_matches(';').trim();
+        let has_semi = stmt.trim_end().ends_with(';');
+        if let Some((cast_ty, inner_raw)) = parse_full_cast(ret_trim) {
+            let inner = crate::hir::printer::strip_outer_parens(inner_raw).trim();
+            if let Some((cb, _)) = scalar_or_ptr_int_bits(cast_ty)
+                && cb >= 32
+                && parse_simple_call_name(inner).is_some_and(|fname| {
+                    int_returning_externs.contains(fname)
+                        && !void_ptr_externs.contains(fname)
+                        && !is_void_pointer_expr(inner, var_c_types, field_types, void_ptr_externs)
+                })
+            {
+                return if has_semi {
+                    format!("return {inner};")
+                } else {
+                    format!("return {inner}")
+                };
+            }
+        }
+    }
     if let Some((lhs_raw, rhs_raw)) =
         crate::ssa_decompile::types_structs::split_top_level_assign(stmt.trim())
     {

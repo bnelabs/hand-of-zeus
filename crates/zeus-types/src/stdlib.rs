@@ -1058,8 +1058,97 @@ fn build_stdlib_lib() -> TypeLibrary {
                 ("sigpipe".into(), u8_t),
             ],
             variadic: false,
+            noreturn: false,
+            format_arg_index: None,
         },
     );
+
+    // Populate canonical noreturn and printf/scanf format-string argument metadata.
+    const NORETURN_FNS: &[&str] = &[
+        "abort",
+        "exit",
+        "_exit",
+        "_Exit",
+        "quick_exit",
+        "thrd_exit",
+        "longjmp",
+        "_longjmp",
+        "siglongjmp",
+        "__stack_chk_fail",
+        "__stack_chk_fail_local",
+        "__chk_fail",
+        "__assert_fail",
+        "__assert_rtn",
+        "err",
+        "errx",
+        "verr",
+        "verrx",
+        "ExitProcess",
+        "FatalExit",
+        "RaiseException",
+        "_CxxThrowException",
+        "_invalid_parameter_noinfo_noreturn",
+        "k_panic",
+        "abort_with_reason",
+    ];
+    for &name in NORETURN_FNS {
+        if let Some(sig) = lib.functions.get_mut(name) {
+            sig.noreturn = true;
+        }
+    }
+    const FORMAT_ARG_FNS: &[(&str, u8)] = &[
+        ("printf", 0),
+        ("vprintf", 0),
+        ("wprintf", 0),
+        ("vwprintf", 0),
+        ("fprintf", 1),
+        ("vfprintf", 1),
+        ("dprintf", 1),
+        ("vdprintf", 1),
+        ("sprintf", 1),
+        ("vsprintf", 1),
+        ("snprintf", 2),
+        ("vsnprintf", 2),
+        ("_snprintf", 2),
+        ("_snwprintf", 2),
+        ("swprintf", 2),
+        ("asprintf", 1),
+        ("vasprintf", 1),
+        ("scanf", 0),
+        ("vscanf", 0),
+        ("fscanf", 1),
+        ("vfscanf", 1),
+        ("sscanf", 1),
+        ("vsscanf", 1),
+        ("syslog", 1),
+        ("vsyslog", 1),
+        ("err", 1),
+        ("errx", 1),
+        ("verr", 1),
+        ("verrx", 1),
+        ("warn", 0),
+        ("warnx", 0),
+        ("vwarn", 0),
+        ("vwarnx", 0),
+        ("BIO_printf", 1),
+        ("BIO_vprintf", 1),
+        ("BIO_snprintf", 2),
+        ("BIO_vsnprintf", 2),
+        ("wsprintfA", 1),
+        ("wsprintfW", 1),
+        ("printk", 0),
+        ("esp_log_write", 2),
+        ("slog2f", 3),
+        ("__printf_chk", 1),
+        ("__fprintf_chk", 2),
+        ("__sprintf_chk", 3),
+        ("__snprintf_chk", 4),
+    ];
+    for &(name, idx) in FORMAT_ARG_FNS {
+        if let Some(sig) = lib.functions.get_mut(name) {
+            sig.format_arg_index = Some(idx);
+        }
+    }
 
     lib
 }

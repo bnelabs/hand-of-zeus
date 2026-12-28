@@ -250,6 +250,8 @@ pub fn parse_objc_method_signature(
         return_type: Box::new(return_type),
         params,
         variadic: false,
+        noreturn: false,
+        format_arg_index: None,
     })
 }
 
@@ -293,6 +295,8 @@ pub fn synthesize_objc_stub_signature_from_selector(
         }),
         params,
         variadic: false,
+        noreturn: false,
+        format_arg_index: None,
     }
 }
 
@@ -336,6 +340,8 @@ pub fn parse_objc_block_signature(
         return_type: Box::new(return_type),
         params,
         variadic: false,
+        noreturn: false,
+        format_arg_index: None,
     })
 }
 

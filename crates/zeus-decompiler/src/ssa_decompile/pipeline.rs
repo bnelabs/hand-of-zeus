@@ -461,6 +461,7 @@ pub(super) fn normalize_import_name_for_vararg(raw: &str) -> &str {
 
 pub(super) fn collect_vararg_format_hints(
     analysis: &Analysis,
+    library: &TypeLibrary,
     lifted: &ZirFunction,
     conv: CallingConvention,
     abi_regs: &[&str],
@@ -571,7 +572,28 @@ pub(super) fn collect_vararg_format_hints(
                                 super::resolve_single_jump_thunk_symbol(analysis, target.offset)
                             });
                         let import_fmt = raw_import_name.and_then(|name| {
-                            format_arg_index_for_import(normalize_import_name_for_vararg(name))
+                            let norm = normalize_import_name_for_vararg(name);
+                            library
+                                .get_function_with_builtins(name)
+                                .or_else(|| library.get_function_with_builtins(norm))
+                                .and_then(|sig| {
+                                    sig.format_arg_index.map(|i| {
+                                        let is_scanf = matches!(
+                                            norm,
+                                            "scanf"
+                                                | "fscanf"
+                                                | "sscanf"
+                                                | "vscanf"
+                                                | "vfscanf"
+                                                | "vsscanf"
+                                                | "scanf_s"
+                                                | "fscanf_s"
+                                                | "sscanf_s"
+                                        );
+                                        (usize::from(i), is_scanf)
+                                    })
+                                })
+                                .or_else(|| format_arg_index_for_import(norm))
                         });
                         if let Some((fmt_idx, _is_scanf)) = import_fmt {
                             variadic.insert(target.offset);
@@ -1112,10 +1134,9 @@ fn render_c11_library_type_defs(
     already_defined: &BTreeSet<String>,
     ptr_bytes: u64,
 ) -> (Vec<String>, Vec<String>) {
-    let mut name_map: BTreeMap<String, String> = BTreeMap::new();
-    for raw_name in library.definitions.keys() {
-        if matches!(
-            raw_name.as_str(),
+    let is_skip_name = |raw_name: &str| {
+        matches!(
+            raw_name,
             "int8_t"
                 | "uint8_t"
                 | "int16_t"
@@ -1152,15 +1173,25 @@ fn render_c11_library_type_defs(
                 | "EFI_PHYSICAL_ADDRESS"
                 | "EFI_VIRTUAL_ADDRESS"
                 | "EFI_LBA"
-        ) {
-            continue;
+        )
+    };
+    let map_one_name = |raw_name: &str, name_map: &mut BTreeMap<String, String>| -> bool {
+        if let Some(c) = name_map.get(raw_name) {
+            return !c.is_empty();
+        }
+        if is_skip_name(raw_name) || !library.definitions.contains_key(raw_name) {
+            return false;
         }
         let c_ident = identifier(raw_name);
         if !c_ident.is_empty() && !is_c11_keyword(&c_ident) && !already_defined.contains(&c_ident) {
-            name_map.entry(raw_name.clone()).or_insert(c_ident);
+            name_map.insert(raw_name.to_owned(), c_ident);
+            true
+        } else {
+            false
         }
-    }
+    };
 
+    let mut name_map: BTreeMap<String, String> = BTreeMap::new();
     let mut fwd_only: BTreeSet<String> = BTreeSet::new();
     let mut need_full: BTreeSet<String> = BTreeSet::new();
     let mut order: Vec<String> = Vec::new();
@@ -1168,7 +1199,7 @@ fn render_c11_library_type_defs(
     let mut visited_full: BTreeSet<String> = BTreeSet::new();
 
     for word in root_words {
-        if library.definitions.contains_key(word) && name_map.contains_key(word) {
+        if map_one_name(word, &mut name_map) {
             fwd_only.insert(word.clone());
             if matches!(
                 library.definitions.get(word),
@@ -1193,12 +1224,56 @@ fn render_c11_library_type_defs(
         }
     }
     for name in full_defs_needed {
-        if library.definitions.contains_key(name) && name_map.contains_key(name) {
+        if map_one_name(name, &mut name_map) {
             need_full.insert(name.clone());
         }
     }
     if fwd_only.is_empty() && need_full.is_empty() {
         return (Vec::new(), Vec::new());
+    }
+    // Expand `name_map` lazily with transitive type dependencies only (never iterating all shard defs).
+    let mut nm_queue: Vec<String> = name_map.keys().cloned().collect();
+    let mut nm_seen: BTreeSet<String> = nm_queue.iter().cloned().collect();
+    let push_ty_deps = |ty: &TypeKind, q: &mut Vec<String>, seen: &mut BTreeSet<String>| {
+        fn walk(t: &TypeKind, q: &mut Vec<String>, seen: &mut BTreeSet<String>, depth: u8) {
+            if depth > 12 {
+                return;
+            }
+            match t {
+                TypeKind::Named(n) => {
+                    if seen.insert(n.clone()) {
+                        q.push(n.clone());
+                    }
+                }
+                TypeKind::Pointer(inner) | TypeKind::Array { elem: inner, .. } => {
+                    walk(inner, q, seen, depth + 1);
+                }
+                TypeKind::Struct { fields, .. } | TypeKind::Union { fields } => {
+                    for f in fields {
+                        walk(&f.ty, q, seen, depth + 1);
+                    }
+                }
+                TypeKind::Function(sig) => {
+                    walk(&sig.return_type, q, seen, depth + 1);
+                    for (_, pt) in &sig.params {
+                        walk(pt, q, seen, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(ty, q, seen, 0);
+    };
+    while let Some(cur) = nm_queue.pop() {
+        if let Some(ty) = library.definitions.get(&cur) {
+            push_ty_deps(ty, &mut nm_queue, &mut nm_seen);
+            if let Some(res) = library.resolve_alias(ty) {
+                push_ty_deps(res, &mut nm_queue, &mut nm_seen);
+            }
+        }
+    }
+    for cand in nm_seen {
+        let _ = map_one_name(&cand, &mut name_map);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1681,26 +1756,36 @@ pub(crate) fn prepare_ssa_function_with_summaries(
     precomputed_summaries: Option<&HashMap<u64, zeus_core::db::StoredInterprocSummary>>,
 ) -> Result<PreparedSsaFunction, String> {
     let debug = analysis.embedded_debug();
-    let embedded_types = debug.zip(types).and_then(|(debug, configured)| {
-        if configured.definitions.is_empty()
-            && configured.functions.is_empty()
-            && configured.fingerprints.is_empty()
-            && configured.data_object_types.is_empty()
-        {
-            return None;
-        }
-        let mut library = debug.types.clone();
-        library.definitions.extend(configured.definitions.clone());
-        library.functions.extend(configured.functions.clone());
-        library.fingerprints.extend(configured.fingerprints.clone());
-        library
-            .data_object_types
-            .extend(configured.data_object_types.clone());
-        Some(library)
+    let debug_has_types = debug.is_some_and(|d| {
+        !d.types.definitions.is_empty()
+            || !d.types.functions.is_empty()
+            || !d.types.fingerprints.is_empty()
+            || !d.types.data_object_types.is_empty()
     });
+    let embedded_types = if debug_has_types {
+        debug.zip(types).and_then(|(debug, configured)| {
+            if configured.definitions.is_empty()
+                && configured.functions.is_empty()
+                && configured.fingerprints.is_empty()
+                && configured.data_object_types.is_empty()
+            {
+                return None;
+            }
+            let mut library = debug.types.clone();
+            library.definitions.extend(configured.definitions.clone());
+            library.functions.extend(configured.functions.clone());
+            library.fingerprints.extend(configured.fingerprints.clone());
+            library
+                .data_object_types
+                .extend(configured.data_object_types.clone());
+            Some(library)
+        })
+    } else {
+        None
+    };
     let library = embedded_types
         .as_ref()
-        .or_else(|| debug.map(|debug| &debug.types))
+        .or_else(|| debug.filter(|_| debug_has_types).map(|d| &d.types))
         .or(types)
         .unwrap_or(default_type_library());
     let function = analysis
@@ -3208,6 +3293,7 @@ where
     }
     let vararg_hints = collect_vararg_format_hints(
         analysis,
+        library,
         &lifted,
         conv,
         abi_regs,
@@ -3361,15 +3447,11 @@ where
                                         && let Some(tgt) = prev.inputs.first()
                                         && tgt.space == Space::Constant
                                     {
-                                        let ret_matches_call = prev.output.as_ref().is_none_or(
-                                            |out| {
+                                        let ret_matches_call =
+                                            prev.output.as_ref().is_none_or(|out| {
                                                 out.base_key() == cur_val.base_key()
                                                     && out.version == cur_val.version
-                                            },
-                                        ) || prev
-                                            .note
-                                            .as_deref()
-                                            == Some("tail_call");
+                                            }) || prev.note.as_deref() == Some("tail_call");
                                         if ret_matches_call {
                                             call_target = Some(tgt.offset);
                                         }
@@ -3440,8 +3522,7 @@ where
                             zeus_core::arch::Architecture::X86
                                 | zeus_core::arch::Architecture::X86_64
                         ) {
-                            let fi =
-                                native_abi::collect_x86_call_frame_info(analysis, &nblocks);
+                            let fi = native_abi::collect_x86_call_frame_info(analysis, &nblocks);
                             zeus_ir::lift_blocks_with_call_deltas(
                                 &tf.name,
                                 arch_at,
@@ -3976,26 +4057,36 @@ pub fn decompile_ssa_with_options(
     options: DecompileOptions,
 ) -> Result<SsaDecompileResult, String> {
     let debug = analysis.embedded_debug();
-    let embedded_types = debug.zip(types).and_then(|(debug, configured)| {
-        if configured.definitions.is_empty()
-            && configured.functions.is_empty()
-            && configured.fingerprints.is_empty()
-            && configured.data_object_types.is_empty()
-        {
-            return None;
-        }
-        let mut library = debug.types.clone();
-        library.definitions.extend(configured.definitions.clone());
-        library.functions.extend(configured.functions.clone());
-        library.fingerprints.extend(configured.fingerprints.clone());
-        library
-            .data_object_types
-            .extend(configured.data_object_types.clone());
-        Some(library)
+    let debug_has_types = debug.is_some_and(|d| {
+        !d.types.definitions.is_empty()
+            || !d.types.functions.is_empty()
+            || !d.types.fingerprints.is_empty()
+            || !d.types.data_object_types.is_empty()
     });
+    let embedded_types = if debug_has_types {
+        debug.zip(types).and_then(|(debug, configured)| {
+            if configured.definitions.is_empty()
+                && configured.functions.is_empty()
+                && configured.fingerprints.is_empty()
+                && configured.data_object_types.is_empty()
+            {
+                return None;
+            }
+            let mut library = debug.types.clone();
+            library.definitions.extend(configured.definitions.clone());
+            library.functions.extend(configured.functions.clone());
+            library.fingerprints.extend(configured.fingerprints.clone());
+            library
+                .data_object_types
+                .extend(configured.data_object_types.clone());
+            Some(library)
+        })
+    } else {
+        None
+    };
     let library = embedded_types
         .as_ref()
-        .or_else(|| debug.map(|debug| &debug.types))
+        .or_else(|| debug.filter(|_| debug_has_types).map(|d| &d.types))
         .or(types)
         .unwrap_or(default_type_library());
     let deadline = options
@@ -4100,6 +4191,8 @@ pub fn decompile_ssa_with_options(
                 .map(|(i, &vt)| (format!("r{i}"), map_vt(vt)))
                 .collect(),
             variadic: false,
+            noreturn: false,
+            format_arg_index: None,
         };
         let mut lib = library.clone();
         let mut inserted_any = false;
@@ -5564,33 +5657,111 @@ pub fn decompile_ssa_with_options(
         }
     }
     let mut struct_field_types = collect_struct_field_types(&synthesized_struct_defs);
-    for (tname, tkind) in &library.definitions {
-        let Some(resolved) = library.resolve_alias(tkind) else {
-            continue;
-        };
-        let (kw, fields) = match resolved {
-            TypeKind::Struct { fields, .. } => ("struct", fields),
-            TypeKind::Union { fields } => ("union", fields),
-            _ => continue,
-        };
-        let c_ident = identifier(tname);
-        let key_tag = format!("{kw} {c_ident}");
-        for f in fields {
-            let fname = identifier(&f.name);
-            if fname.is_empty() {
+    let populate_lib_struct_fields = |dst: &mut BTreeMap<(String, String), String>,
+                                      seeds: Vec<String>| {
+        if library.definitions.is_empty() || seeds.is_empty() {
+            return;
+        }
+        let mut worklist: Vec<String> = seeds;
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        while let Some(raw_name) = worklist.pop() {
+            if !visited.insert(raw_name.clone()) {
                 continue;
             }
-            if let Some(raw_fty) = super::stack_cfg::render_type_name(&f.ty) {
-                let fty = normalize_c_type(&raw_fty);
-                struct_field_types
-                    .entry((key_tag.clone(), fname.clone()))
-                    .or_insert_with(|| fty.clone());
-                struct_field_types
-                    .entry((c_ident.clone(), fname))
-                    .or_insert(fty);
+            let Some(tkind) = library.definitions.get(&raw_name) else {
+                continue;
+            };
+            let Some(resolved) = library.resolve_alias(tkind) else {
+                continue;
+            };
+            let (kw, fields) = match resolved {
+                TypeKind::Struct { fields, .. } => ("struct", fields),
+                TypeKind::Union { fields } => ("union", fields),
+                _ => continue,
+            };
+            let c_ident = identifier(&raw_name);
+            let key_tag = format!("{kw} {c_ident}");
+            for f in fields {
+                let fname = identifier(&f.name);
+                if fname.is_empty() {
+                    continue;
+                }
+                if let Some(raw_fty) = super::stack_cfg::render_type_name(&f.ty) {
+                    let fty = normalize_c_type(&raw_fty);
+                    dst.entry((key_tag.clone(), fname.clone()))
+                        .or_insert_with(|| fty.clone());
+                    dst.entry((c_ident.clone(), fname)).or_insert(fty);
+                }
+                let mut cur = &f.ty;
+                loop {
+                    match cur {
+                        TypeKind::Pointer(inner) | TypeKind::Array { elem: inner, .. } => {
+                            cur = inner;
+                        }
+                        TypeKind::Named(n) => {
+                            if !visited.contains(n) && library.definitions.contains_key(n) {
+                                worklist.push(n.clone());
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
             }
         }
-    }
+    };
+    let collect_seed_type_names = |ret_ty: &str,
+                                   params: &[(String, String)],
+                                   locals: &[LocalVarInfo],
+                                   pointees: &BTreeMap<String, TypeKind>,
+                                   k_sig: Option<&zeus_types::FunctionSignature>|
+     -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_from_c = |s: &str| {
+            for w in s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                if !w.is_empty() && library.definitions.contains_key(w) {
+                    out.push(w.to_owned());
+                }
+            }
+        };
+        fn push_tk(t: &TypeKind, lib: &TypeLibrary, out: &mut Vec<String>, d: u8) {
+            if d > 6 {
+                return;
+            }
+            match t {
+                TypeKind::Named(n) if lib.definitions.contains_key(n) => out.push(n.clone()),
+                TypeKind::Pointer(i) | TypeKind::Array { elem: i, .. } => {
+                    push_tk(i, lib, out, d + 1);
+                }
+                _ => {}
+            }
+        }
+        push_from_c(ret_ty);
+        for (_, pty) in params {
+            push_from_c(pty);
+        }
+        for info in locals {
+            push_from_c(&info.c_type);
+        }
+        for pty in pointees.values() {
+            push_tk(pty, library, &mut out, 0);
+        }
+        if let Some(sig) = k_sig {
+            push_tk(&sig.return_type, library, &mut out, 0);
+            for (_, pt) in &sig.params {
+                push_tk(pt, library, &mut out, 0);
+            }
+        }
+        out
+    };
+    let initial_type_seeds = collect_seed_type_names(
+        &ret_c_type,
+        &param_decls,
+        &raw_local_vars,
+        &var_pointee_types,
+        known_signature,
+    );
+    populate_lib_struct_fields(&mut struct_field_types, initial_type_seeds);
     let packed_struct_fields = collect_packed_struct_fields(&synthesized_struct_defs);
     let packed_struct_fields_post = packed_struct_fields.clone();
     if known_signature.is_none()
@@ -5634,6 +5805,14 @@ pub fn decompile_ssa_with_options(
         &mut var_pointee_types,
         &mut raw_local_vars,
     );
+    let post_type_seeds = collect_seed_type_names(
+        &ret_c_type,
+        &param_decls,
+        &raw_local_vars,
+        &var_pointee_types,
+        known_signature,
+    );
+    populate_lib_struct_fields(&mut struct_field_types, post_type_seeds);
     for buf_name in &stack_buffer_names {
         typed_pointer_elems.insert(buf_name.clone(), (1, true));
     }
@@ -6162,8 +6341,12 @@ pub fn decompile_ssa_with_options(
         drop(ctx.inlined_addrs);
         drop(ctx.dce_elided_addrs);
     }
-    let (mut struct_fields_post, union_fields_post, global_structs_post, array_structs_post) =
-        (ctx.struct_fields, ctx.union_fields, ctx.global_structs, ctx.array_structs);
+    let (mut struct_fields_post, union_fields_post, global_structs_post, array_structs_post) = (
+        ctx.struct_fields,
+        ctx.union_fields,
+        ctx.global_structs,
+        ctx.array_structs,
+    );
     let mut var_c_types = ctx.var_c_types;
     let called_externs = ctx.called_externs.into_inner();
     let mut used_uefi = ctx.used_uefi.into_inner();
@@ -6264,6 +6447,7 @@ pub fn decompile_ssa_with_options(
         &ret_c_type,
         &self_fn_ident_pre,
         &param_decls,
+        library,
     );
     promote_semantic_local_types_with_texts(
         &hir,
@@ -6375,6 +6559,7 @@ pub fn decompile_ssa_with_options(
         &ret_c_type,
         &self_fn_ident_pre,
         &param_decls,
+        library,
     );
     drop(stmt_texts);
     let mut void_ptr_externs = void_ptr_externs_extra;
@@ -6427,6 +6612,7 @@ pub fn decompile_ssa_with_options(
         }
         let builtin_sigs = default_type_library();
         for (cname, cty) in pre_externs {
+            let sig_opt = library.get_function_with_builtins(&cname);
             let builtin_sig = builtin_sigs.get_function_with_builtins(&cname);
             if pre_excluded.contains(cname.as_str())
                 || cname.starts_with("g_")
@@ -6466,23 +6652,29 @@ pub fn decompile_ssa_with_options(
             {
                 continue;
             }
-            if let Some(sig) = builtin_sig {
+            if let Some(sig) = sig_opt {
                 match sig.return_type.as_ref() {
-                    zeus_types::TypeKind::Int { .. } => {
+                    zeus_types::TypeKind::Int { .. } | zeus_types::TypeKind::Bool => {
                         if !void_ptr_externs.contains(&cname) {
-                            int_returning_externs.insert(cname);
+                            int_returning_externs.insert(cname.clone());
                         }
                     }
                     zeus_types::TypeKind::Pointer(inner)
-                        if matches!(inner.as_ref(), zeus_types::TypeKind::Void)
-                            || matches!(
-                                cname.as_str(),
-                                "__errno_location" | "__ctype_toupper_loc" | "__ctype_tolower_loc"
-                            ) =>
+                        if builtin_sig.is_some()
+                            && (matches!(inner.as_ref(), zeus_types::TypeKind::Void)
+                                || matches!(
+                                    cname.as_str(),
+                                    "__errno_location"
+                                        | "__ctype_toupper_loc"
+                                        | "__ctype_tolower_loc"
+                                )) =>
                     {
-                        void_ptr_externs.insert(cname);
+                        void_ptr_externs.insert(cname.clone());
                     }
                     _ => {}
+                }
+                if builtin_sig.is_none() {
+                    unprototyped_externs.insert(cname);
                 }
                 continue;
             }
@@ -6588,119 +6780,124 @@ pub fn decompile_ssa_with_options(
                 continue;
             }
             for sep in ["->field_", ".field_"] {
-            let mut from = 0usize;
-            while let Some(rel) = txt[from..].find(sep) {
-                let sep_pos = from + rel;
-                let fname_start = sep_pos + 1 + usize::from(sep.starts_with("->"));
-                let fname_len = txt[fname_start..]
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count();
-                let fname = &txt[fname_start..fname_start + fname_len];
-                let base_end = txt[..sep_pos].trim_end();
-                let base_len = base_end
-                    .bytes()
-                    .rev()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count();
-                let base = &base_end[base_end.len() - base_len..];
-                let after = txt[fname_start + fname_len..].trim_start();
-                let before = base_end[..base_end.len() - base_len].trim_end();
-                from = fname_start + fname_len;
-                let Some(bty) = cast_var_types.get(base) else {
-                    continue;
-                };
-                let sname = bty
-                    .trim()
-                    .trim_end_matches('*')
-                    .trim()
-                    .strip_prefix("const ")
-                    .unwrap_or_else(|| bty.trim().trim_end_matches('*').trim())
-                    .trim();
-                if !sname.starts_with("struct auto_s_") || sname.ends_with('*') {
-                    continue;
-                }
-                let key = (sname.to_owned(), fname.to_owned());
-                if struct_field_types.get(&key).map(String::as_str) != Some("uint8_t *") {
-                    continue;
-                }
-                let mut eff_b = before;
-                let mut eff_a = after;
-                while eff_b.ends_with('(') && eff_a.starts_with(')') {
-                    eff_b = eff_b[..eff_b.len() - 1].trim_end();
-                    eff_a = eff_a[1..].trim_start();
-                }
-                let bad_deref = (eff_b.ends_with('*')
-                    && !eff_b[..eff_b.len() - 1]
-                        .trim_end()
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| {
-                            c.is_ascii_alphanumeric() || matches!(c, '_' | ')' | ']')
-                        }))
-                    || eff_a.starts_with(['[', '.'])
-                    || eff_a.starts_with("->")
-                    || (eff_a.starts_with('+') && !eff_a.starts_with("++"))
-                    || (eff_a.starts_with('-') && !eff_a.starts_with("--"))
-                    || eff_a.starts_with("++")
-                    || eff_a.starts_with("--")
-                    || eff_a.starts_with("+=")
-                    || eff_a.starts_with("-=")
-                    || eff_a.starts_with("<=")
-                    || eff_a.starts_with(">=")
-                    || (eff_a.starts_with('<') && !eff_a.starts_with("<<"))
-                    || (eff_a.starts_with('>') && !eff_a.starts_with(">>"))
-                    || (eff_b.ends_with('&') && !eff_b.ends_with("&&"));
-                if bad_deref {
-                    field_disq.insert(key);
-                    continue;
-                }
-                if eff_b.ends_with(')')
-                    && let Some(op) = eff_b[..eff_b.len() - 1].rfind('(')
-                {
-                    let cty = eff_b[op + 1..eff_b.len() - 1].trim();
-                    if is_pointer_c_type(cty) && !cty.contains("(*)") && cty != "uint8_t *" {
-                        field_cast_hits.insert(key);
-                    } else if matches!(
-                        cty,
-                        "uintptr_t" | "intptr_t" | "uint64_t" | "int64_t" | "uint32_t" | "int32_t"
-                    ) {
-                        field_disq.insert(key);
+                let mut from = 0usize;
+                while let Some(rel) = txt[from..].find(sep) {
+                    let sep_pos = from + rel;
+                    let fname_start = sep_pos + 1 + usize::from(sep.starts_with("->"));
+                    let fname_len = txt[fname_start..]
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        .count();
+                    let fname = &txt[fname_start..fname_start + fname_len];
+                    let base_end = txt[..sep_pos].trim_end();
+                    let base_len = base_end
+                        .bytes()
+                        .rev()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        .count();
+                    let base = &base_end[base_end.len() - base_len..];
+                    let after = txt[fname_start + fname_len..].trim_start();
+                    let before = base_end[..base_end.len() - base_len].trim_end();
+                    from = fname_start + fname_len;
+                    let Some(bty) = cast_var_types.get(base) else {
+                        continue;
+                    };
+                    let sname = bty
+                        .trim()
+                        .trim_end_matches('*')
+                        .trim()
+                        .strip_prefix("const ")
+                        .unwrap_or_else(|| bty.trim().trim_end_matches('*').trim())
+                        .trim();
+                    if !sname.starts_with("struct auto_s_") || sname.ends_with('*') {
+                        continue;
                     }
-                } else if eff_a.starts_with('=')
-                    && !eff_a.starts_with("==")
-                    && let Some(rhs_raw) = eff_a.strip_prefix('=')
-                {
-                    let rhs_t = rhs_raw.trim().trim_end_matches(';').trim();
-                    if let Some((cty, inner_raw)) = split_whole_ptr_cast(rhs_t)
-                        && cty.trim() == "uint8_t *"
+                    let key = (sname.to_owned(), fname.to_owned());
+                    if struct_field_types.get(&key).map(String::as_str) != Some("uint8_t *") {
+                        continue;
+                    }
+                    let mut eff_b = before;
+                    let mut eff_a = after;
+                    while eff_b.ends_with('(') && eff_a.starts_with(')') {
+                        eff_b = eff_b[..eff_b.len() - 1].trim_end();
+                        eff_a = eff_a[1..].trim_start();
+                    }
+                    let bad_deref = (eff_b.ends_with('*')
+                        && !eff_b[..eff_b.len() - 1]
+                            .trim_end()
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '_' | ')' | ']')
+                            }))
+                        || eff_a.starts_with(['[', '.'])
+                        || eff_a.starts_with("->")
+                        || (eff_a.starts_with('+') && !eff_a.starts_with("++"))
+                        || (eff_a.starts_with('-') && !eff_a.starts_with("--"))
+                        || eff_a.starts_with("++")
+                        || eff_a.starts_with("--")
+                        || eff_a.starts_with("+=")
+                        || eff_a.starts_with("-=")
+                        || eff_a.starts_with("<=")
+                        || eff_a.starts_with(">=")
+                        || (eff_a.starts_with('<') && !eff_a.starts_with("<<"))
+                        || (eff_a.starts_with('>') && !eff_a.starts_with(">>"))
+                        || (eff_b.ends_with('&') && !eff_b.ends_with("&&"));
+                    if bad_deref {
+                        field_disq.insert(key);
+                        continue;
+                    }
+                    if eff_b.ends_with(')')
+                        && let Some(op) = eff_b[..eff_b.len() - 1].rfind('(')
                     {
-                        let inner = strip_outer_parens(inner_raw).trim();
-                        if let Some(ity) =
-                            expr_c_type_with_fields(inner, &cast_var_types, &struct_field_types)
-                        {
-                            let norm = normalize_c_type(&ity);
-                            if norm.starts_with("const ") && is_pointer_c_type(&norm) {
-                                field_disq.insert(key);
-                            } else if is_pointer_c_type(&norm)
-                                && !norm.contains("(*)")
-                                && norm != "uint8_t *"
-                            {
-                                field_cast_hits.insert(key);
-                            }
-                        }
-                    } else if let Some(rty) = expr_c_type_with_fields(
-                        strip_outer_parens(rhs_t).trim(),
-                        &cast_var_types,
-                        &struct_field_types,
-                    ) {
-                        let norm = normalize_c_type(&rty);
-                        if norm.starts_with("const ") && is_pointer_c_type(&norm) {
+                        let cty = eff_b[op + 1..eff_b.len() - 1].trim();
+                        if is_pointer_c_type(cty) && !cty.contains("(*)") && cty != "uint8_t *" {
+                            field_cast_hits.insert(key);
+                        } else if matches!(
+                            cty,
+                            "uintptr_t"
+                                | "intptr_t"
+                                | "uint64_t"
+                                | "int64_t"
+                                | "uint32_t"
+                                | "int32_t"
+                        ) {
                             field_disq.insert(key);
                         }
+                    } else if eff_a.starts_with('=')
+                        && !eff_a.starts_with("==")
+                        && let Some(rhs_raw) = eff_a.strip_prefix('=')
+                    {
+                        let rhs_t = rhs_raw.trim().trim_end_matches(';').trim();
+                        if let Some((cty, inner_raw)) = split_whole_ptr_cast(rhs_t)
+                            && cty.trim() == "uint8_t *"
+                        {
+                            let inner = strip_outer_parens(inner_raw).trim();
+                            if let Some(ity) =
+                                expr_c_type_with_fields(inner, &cast_var_types, &struct_field_types)
+                            {
+                                let norm = normalize_c_type(&ity);
+                                if norm.starts_with("const ") && is_pointer_c_type(&norm) {
+                                    field_disq.insert(key);
+                                } else if is_pointer_c_type(&norm)
+                                    && !norm.contains("(*)")
+                                    && norm != "uint8_t *"
+                                {
+                                    field_cast_hits.insert(key);
+                                }
+                            }
+                        } else if let Some(rty) = expr_c_type_with_fields(
+                            strip_outer_parens(rhs_t).trim(),
+                            &cast_var_types,
+                            &struct_field_types,
+                        ) {
+                            let norm = normalize_c_type(&rty);
+                            if norm.starts_with("const ") && is_pointer_c_type(&norm) {
+                                field_disq.insert(key);
+                            }
+                        }
                     }
                 }
-            }
             }
         }
         for key in field_cast_hits {
@@ -6970,12 +7167,13 @@ pub fn decompile_ssa_with_options(
                         let repl_u = format!("*{gname} = ");
                         for st in &mut hir.statements {
                             if let StatementKind::Instruction { instruction } = &mut st.kind {
-                                let orig = instruction.format_override.clone().unwrap_or_else(|| {
-                                    crate::hir::printer::render_instruction(
-                                        &hir.expressions,
-                                        instruction,
-                                    )
-                                });
+                                let orig =
+                                    instruction.format_override.clone().unwrap_or_else(|| {
+                                        crate::hir::printer::render_instruction(
+                                            &hir.expressions,
+                                            instruction,
+                                        )
+                                    });
                                 let next = orig
                                     .replace(&pat_u32, &repl_u)
                                     .replace(&pat_u64, &repl_u)
@@ -7852,7 +8050,9 @@ pub fn decompile_ssa_with_options(
                                     .ok()
                                 })
                                 .or_else(|| {
-                                    rhs.trim_end_matches(['U', 'L', 'u', 'l']).parse::<u64>().ok()
+                                    rhs.trim_end_matches(['U', 'L', 'u', 'l'])
+                                        .parse::<u64>()
+                                        .ok()
                                 })
                             {
                                 if lit > u64::from(u32::MAX) {
@@ -8180,8 +8380,11 @@ pub fn decompile_ssa_with_options(
                     }
                     let rt = strip_outer_parens(rhs.trim_end_matches(';').trim()).trim();
                     if rt == v
-                        && let Some(lty) =
-                            expr_c_type_with_fields(lhs.trim(), &cast_var_types, &struct_field_types)
+                        && let Some(lty) = expr_c_type_with_fields(
+                            lhs.trim(),
+                            &cast_var_types,
+                            &struct_field_types,
+                        )
                         && is_pointer_c_type(&lty)
                         && !is_fn_ptr_c_type(&lty)
                     {
@@ -8282,8 +8485,7 @@ pub fn decompile_ssa_with_options(
                     || !(hay.as_bytes()[p - 1].is_ascii_alphanumeric()
                         || hay.as_bytes()[p - 1] == b'_');
                 let a_ok = e == hay.len()
-                    || !(hay.as_bytes()[e].is_ascii_alphanumeric()
-                        || hay.as_bytes()[e] == b'_');
+                    || !(hay.as_bytes()[e].is_ascii_alphanumeric() || hay.as_bytes()[e] == b'_');
                 if b_ok && a_ok {
                     return true;
                 }
@@ -8364,7 +8566,10 @@ pub fn decompile_ssa_with_options(
                 ok = false;
                 break;
             }
-            if ok && call_hits >= 1 && let Some((base, off, is_const)) = src_info {
+            if ok
+                && call_hits >= 1
+                && let Some((base, off, is_const)) = src_info
+            {
                 let new_ty = if is_const { "const void *" } else { "void *" };
                 cast_var_types.insert(v.clone(), new_ty.to_owned());
                 var_c_types.insert(v.clone(), new_ty.to_owned());
@@ -8412,8 +8617,9 @@ pub fn decompile_ssa_with_options(
                 }
                 let t = s4_texts[lines[0]].trim();
                 if let Some((lhs, rhs)) = split_top_level_assign(t)
-                    && let Some((ct, inn)) =
-                        split_whole_ptr_cast(strip_outer_parens(rhs.trim_end_matches(';').trim()).trim())
+                    && let Some((ct, inn)) = split_whole_ptr_cast(
+                        strip_outer_parens(rhs.trim_end_matches(';').trim()).trim(),
+                    )
                     && strip_outer_parens(inn).trim() == pname
                     && !ct.contains("(*)")
                     && !ct.trim_start().starts_with("const ")
@@ -8429,7 +8635,10 @@ pub fn decompile_ssa_with_options(
                     for st in &mut hir.statements {
                         if let StatementKind::Instruction { instruction } = &mut st.kind {
                             let orig = instruction.format_override.clone().unwrap_or_else(|| {
-                                crate::hir::printer::render_instruction(&hir.expressions, instruction)
+                                crate::hir::printer::render_instruction(
+                                    &hir.expressions,
+                                    instruction,
+                                )
                             });
                             if let Some((l, r)) = split_top_level_assign(orig.trim())
                                 && l.trim() == lhs_t
@@ -8553,7 +8762,9 @@ pub fn decompile_ssa_with_options(
                         )
                         && !ct.contains("(*)")
                         && !ct.trim_start().starts_with("const ")
-                        && out_promoted.iter().any(|v| v == strip_outer_parens(inn).trim())
+                        && out_promoted
+                            .iter()
+                            .any(|v| v == strip_outer_parens(inn).trim())
                     {
                         let inner_v = strip_outer_parens(inn).trim();
                         instruction.format_override = Some(format!("{} = {inner_v};", lhs.trim()));
@@ -8567,17 +8778,27 @@ pub fn decompile_ssa_with_options(
         // and there is no recursive self-call.
         if known_signature.is_none()
             && ret_c_type.trim() == "uint8_t *"
-            && !s4_texts
-                .iter()
-                .any(|t| !self_fn_ident_pre.is_empty() && t.contains(&format!("{self_fn_ident_pre}(")))
+            && !s4_texts.iter().any(|t| {
+                !self_fn_ident_pre.is_empty() && t.contains(&format!("{self_fn_ident_pre}("))
+            })
         {
             let mut non_u8_ptr_ret = 0usize;
             let mut ok_ret = true;
             let mut carrier_ret: Option<String> = None;
             let mut ok_carrier = true;
             for t in &s4_texts {
-                let tn = t.split("/*").next().unwrap_or(t).split("//").next().unwrap_or(t).trim();
-                let Some(re) = tn.strip_prefix("return ").map(|s| s.trim_end_matches(';').trim()) else {
+                let tn = t
+                    .split("/*")
+                    .next()
+                    .unwrap_or(t)
+                    .split("//")
+                    .next()
+                    .unwrap_or(t)
+                    .trim();
+                let Some(re) = tn
+                    .strip_prefix("return ")
+                    .map(|s| s.trim_end_matches(';').trim())
+                else {
                     continue;
                 };
                 let rt = strip_outer_parens(re).trim();
@@ -8586,8 +8807,7 @@ pub fn decompile_ssa_with_options(
                 }
                 if ok_carrier
                     && raw_local_vars.iter().any(|i| {
-                        i.display_name == rt
-                            && matches!(i.c_type.trim(), "void *" | "uint8_t *")
+                        i.display_name == rt && matches!(i.c_type.trim(), "void *" | "uint8_t *")
                     })
                     && !param_decls.iter().any(|(p, _)| p == rt)
                 {
@@ -8623,9 +8843,7 @@ pub fn decompile_ssa_with_options(
                 ok_ret = false;
             }
             let mut fired_const_carrier = false;
-            if ok_carrier
-                && let Some(ret_v) = carrier_ret
-            {
+            if ok_carrier && let Some(ret_v) = carrier_ret {
                 let mut const_assigns = 0usize;
                 let mut ok_v = true;
                 for &li in s4_idx.get(ret_v.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
@@ -8682,11 +8900,9 @@ pub fn decompile_ssa_with_options(
                             && ct.trim() == "uint8_t *"
                         {
                             let inner = strip_outer_parens(inn).trim();
-                            if let Some(ity) = expr_c_type_with_fields(
-                                inner,
-                                &cast_var_types,
-                                &struct_field_types,
-                            ) && is_pointer_c_type(&ity)
+                            if let Some(ity) =
+                                expr_c_type_with_fields(inner, &cast_var_types, &struct_field_types)
+                                && is_pointer_c_type(&ity)
                                 && !ity.contains("(*)")
                                 && ity.trim_start().starts_with("const ")
                             {
@@ -8758,6 +8974,163 @@ pub fn decompile_ssa_with_options(
                 (analysis.layout.bits / 8) as u16,
                 analysis.layout.endian == zeus_core::arch::Endian::Little,
             );
+        }
+    }
+    // Promote local `uint64_t *` / `int64_t *` holders that only take the address of
+    // `uint8_t *` / `void *` objects (e.g. `v = (uint64_t *)&arg0->field_10; ... *(uint8_t **)v`)
+    // to `uint8_t **` / `void **` so both redundant casts disappear.
+    {
+        let pp_texts = collect_hir_stmt_texts(&hir);
+        let pp_idx = build_ident_line_index(&pp_texts);
+        let param_set: BTreeSet<&str> = param_decls.iter().map(|(n, _)| n.as_str()).collect();
+        let pp_cands: Vec<String> = cast_var_types
+            .iter()
+            .filter(|(n, t)| {
+                matches!(t.trim(), "uint64_t *" | "int64_t *")
+                    && !param_set.contains(n.as_str())
+                    && !stack_buffer_names.contains(n.as_str())
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        for v in pp_cands {
+            let Some(lines) = pp_idx.get(v.as_str()) else {
+                continue;
+            };
+            let mut target_ptr_ty: Option<&'static str> = None;
+            let mut cast_assigns = 0usize;
+            let mut safe = true;
+            for &li in lines {
+                let t = pp_texts[li].trim();
+                if t.contains(&format!("&{v}")) {
+                    safe = false;
+                    break;
+                }
+                if let Some((lhs, rhs_raw)) = split_top_level_assign(t)
+                    && lhs.trim() == v
+                {
+                    let rhs = rhs_raw.trim().trim_end_matches(';').trim();
+                    if rhs == "0" || rhs == "NULL" {
+                        continue;
+                    }
+                    let inner_addr = rhs
+                        .strip_prefix("(uint64_t *)&")
+                        .or_else(|| rhs.strip_prefix("(int64_t *)&"))
+                        .or_else(|| rhs.strip_prefix("(uint64_t *) &"))
+                        .or_else(|| rhs.strip_prefix("(int64_t *) &"))
+                        .map(str::trim);
+                    if let Some(inner) = inner_addr
+                        && let Some(ity) =
+                            expr_c_type_with_fields(inner, &cast_var_types, &struct_field_types)
+                        && let Some(norm) = match ity.trim() {
+                            "uint8_t *" => Some("uint8_t *"),
+                            "void *" => Some("void *"),
+                            _ => None,
+                        }
+                    {
+                        if target_ptr_ty.is_some_and(|prev| prev != norm) {
+                            safe = false;
+                            break;
+                        }
+                        target_ptr_ty = Some(norm);
+                        cast_assigns += 1;
+                        continue;
+                    }
+                    safe = false;
+                    break;
+                }
+                // Non-assignment line: require every occurrence of `v` to be `*(uint8_t **)v`,
+                // `*(void **)v`, or bare `*v` in a safe pointer context.
+                let mut rest_idx = 0usize;
+                let vb = v.as_bytes();
+                let tb = t.as_bytes();
+                while let Some(rel) = t[rest_idx..].find(&v) {
+                    let pos = rest_idx + rel;
+                    let end = pos + vb.len();
+                    rest_idx = end;
+                    let prev_ok =
+                        pos == 0 || !(tb[pos - 1].is_ascii_alphanumeric() || tb[pos - 1] == b'_');
+                    let next_ok =
+                        end == tb.len() || !(tb[end].is_ascii_alphanumeric() || tb[end] == b'_');
+                    if !prev_ok || !next_ok {
+                        continue;
+                    }
+                    let before = t[..pos].trim_end();
+                    let after = t[end..].trim_start();
+                    let is_typed_deref =
+                        before.ends_with("*(uint8_t **)") || before.ends_with("*(void **)");
+                    let is_plain_deref = before.ends_with('*')
+                        && !before.ends_with("*/")
+                        && !before.ends_with("->")
+                        && after.starts_with([')', ',', ';', '=']);
+                    if is_typed_deref {
+                        continue;
+                    }
+                    if is_plain_deref {
+                        // Only safe for equality checks or call args, not integer math.
+                        if after.starts_with("==") || after.starts_with("!=") {
+                            continue;
+                        }
+                        if after.starts_with([')', ',']) {
+                            continue;
+                        }
+                    }
+                    safe = false;
+                    break;
+                }
+                if !safe {
+                    break;
+                }
+            }
+            if !safe || cast_assigns == 0 {
+                continue;
+            }
+            let Some(pty) = target_ptr_ty else {
+                continue;
+            };
+            let new_ty = format!("{pty}*");
+            cast_var_types.insert(v.clone(), new_ty.clone());
+            var_c_types.insert(v.clone(), new_ty.clone());
+            if let Some(info) = raw_local_vars.iter_mut().find(|i| i.display_name == v) {
+                info.c_type = new_ty;
+            }
+            let typed_deref_pat = if pty == "void *" {
+                format!("*(void **){v}")
+            } else {
+                format!("*(uint8_t **){v}")
+            };
+            let repl_deref = format!("*{v}");
+            for st in &mut hir.statements {
+                if let StatementKind::Instruction { instruction } = &mut st.kind {
+                    let orig = instruction.format_override.clone().unwrap_or_else(|| {
+                        crate::hir::printer::render_instruction(&hir.expressions, instruction)
+                    });
+                    if !orig.contains(&v) {
+                        continue;
+                    }
+                    let mut next = orig.clone();
+                    if let Some((lhs, _)) = split_top_level_assign(next.trim())
+                        && lhs.trim() == v
+                    {
+                        for pat in [
+                            "(uint64_t *)&",
+                            "(int64_t *)&",
+                            "(uint64_t *) &",
+                            "(int64_t *) &",
+                        ] {
+                            if let Some(pos) = next.find(pat) {
+                                next.replace_range(pos..pos + pat.len(), "&");
+                                break;
+                            }
+                        }
+                    }
+                    if next.contains(&typed_deref_pat) {
+                        next = next.replace(&typed_deref_pat, &repl_deref);
+                    }
+                    if next != orig {
+                        instruction.format_override = Some(next);
+                    }
+                }
+            }
         }
     }
     fold_vtable_slot_loads(
@@ -10117,12 +10490,92 @@ pub fn decompile_ssa_with_options(
                 seed_type_words(sty);
             }
         }
-        for (eid, expr) in hir.expressions.iter().enumerate() {
-            if reachable_exprs.get(eid).copied().unwrap_or(false)
-                && let ExpressionKind::Cast { target_type, .. } = &expr.kind
-            {
-                seed_type_words(target_type);
+        let seed_cast_type_idents = |ov: &str, lib: &TypeLibrary, out: &mut BTreeSet<String>| {
+            let bytes = ov.as_bytes();
+            let mut i = 0usize;
+            let mut in_q: Option<u8> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = in_q {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        in_q = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    in_q = Some(b);
+                    i += 1;
+                    continue;
+                }
+                if b == b'(' {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    for pfx in ["const ", "struct ", "union ", "enum "] {
+                        if ov[j..].starts_with(pfx) {
+                            j += pfx.len();
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                        }
+                    }
+                    let start = j;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if j > start {
+                        let tok = &ov[start..j];
+                        let mut k = j;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        let mut saw_star = false;
+                        while k < bytes.len() && bytes[k] == b'*' {
+                            saw_star = true;
+                            k += 1;
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                        }
+                        if saw_star
+                            && k < bytes.len()
+                            && bytes[k] == b')'
+                            && lib.definitions.contains_key(tok)
+                        {
+                            out.insert(tok.to_owned());
+                        }
+                    }
+                }
+                i += 1;
             }
+        };
+        let mut extra_cast_types: BTreeSet<String> = BTreeSet::new();
+        for (eid, expr) in hir.expressions.iter().enumerate() {
+            if reachable_exprs.get(eid).copied().unwrap_or(false) {
+                if let ExpressionKind::Cast { target_type, .. } = &expr.kind {
+                    seed_type_words(target_type);
+                }
+                if let Some(ov) = &expr.format_override {
+                    seed_cast_type_idents(ov, library, &mut extra_cast_types);
+                }
+            }
+        }
+        for st in &hir.statements {
+            if let StatementKind::Instruction { instruction } = &st.kind
+                && let Some(ov) = &instruction.format_override
+            {
+                seed_cast_type_idents(ov, library, &mut extra_cast_types);
+            }
+        }
+        for tok in extra_cast_types {
+            seed_type_words(&tok);
         }
         for (&gaddr, gty) in &library.data_object_types {
             if uefi_ctx.globals.contains_key(&gaddr) || uefi_ctx.known_guids.contains_key(&gaddr) {
@@ -13151,15 +13604,11 @@ fn retype_locals_post_hir(
             if a.starts_with('"') || (a.starts_with("strerror(") && a.ends_with(')')) {
                 return true;
             }
-            crate::ssa_decompile::types_structs::expr_c_type_with_fields(
-                a,
-                vt,
-                struct_field_types,
-            )
-            .is_some_and(|t| {
-                t.trim_start().starts_with("const ")
-                    && crate::ssa_decompile::types_structs::is_pointer_c_type(&t)
-            })
+            crate::ssa_decompile::types_structs::expr_c_type_with_fields(a, vt, struct_field_types)
+                .is_some_and(|t| {
+                    t.trim_start().starts_with("const ")
+                        && crate::ssa_decompile::types_structs::is_pointer_c_type(&t)
+                })
         };
         let mut const_promoted: Vec<String> = Vec::new();
         for v in vp_cands {
@@ -13225,10 +13674,9 @@ fn retype_locals_post_hir(
                 if let Some((lhs, rhs)) = split_top_level_assign(txt)
                     && lhs.trim() == v
                 {
-                    let rt = crate::hir::printer::strip_outer_parens(
-                        rhs.trim_end_matches(';').trim(),
-                    )
-                    .trim();
+                    let rt =
+                        crate::hir::printer::strip_outer_parens(rhs.trim_end_matches(';').trim())
+                            .trim();
                     if let Some((_, arms)) = rt.split_once('?')
                         && let Some((a1, a2)) = arms.split_once(':')
                     {
@@ -13480,28 +13928,28 @@ fn retype_locals_post_hir(
                 for (li, t) in all_stmt_texts_int.iter().enumerate() {
                     if t.trim() == format!("return {v};") {
                         saw_ret = true;
-                        let ok_prev = li > 0
-                            && split_top_level_assign(all_stmt_texts_int[li - 1].trim()).is_some_and(
-                                |(pl, pr)| {
-                                    pl.trim() == v
-                                        && expr_c_type_with_fields(
-                                            pr.trim_end_matches(';').trim(),
-                                            cast_var_types,
-                                            struct_field_types,
-                                        )
-                                        .is_some_and(|pt| {
-                                            matches!(
-                                                pt.trim(),
-                                                "uint8_t"
-                                                    | "int8_t"
-                                                    | "uint16_t"
-                                                    | "int16_t"
-                                                    | "uint32_t"
-                                                    | "int32_t"
+                        let ok_prev =
+                            li > 0
+                                && split_top_level_assign(all_stmt_texts_int[li - 1].trim())
+                                    .is_some_and(|(pl, pr)| {
+                                        pl.trim() == v
+                                            && expr_c_type_with_fields(
+                                                pr.trim_end_matches(';').trim(),
+                                                cast_var_types,
+                                                struct_field_types,
                                             )
-                                        })
-                                },
-                            );
+                                            .is_some_and(|pt| {
+                                                matches!(
+                                                    pt.trim(),
+                                                    "uint8_t"
+                                                        | "int8_t"
+                                                        | "uint16_t"
+                                                        | "int16_t"
+                                                        | "uint32_t"
+                                                        | "int32_t"
+                                                )
+                                            })
+                                    });
                         if !ok_prev {
                             all_ret_preceded_by_narrow = false;
                             break;
@@ -15425,7 +15873,14 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
             let mut ok = true;
             for &li in lines {
                 let txt = &texts_p2[li];
-                let t_nc = txt.split("/*").next().unwrap_or(txt).split("//").next().unwrap_or(txt).trim();
+                let t_nc = txt
+                    .split("/*")
+                    .next()
+                    .unwrap_or(txt)
+                    .split("//")
+                    .next()
+                    .unwrap_or(txt)
+                    .trim();
                 for clause in split_inline_assign_clauses(t_nc) {
                     let ct = clause.trim();
                     if let Some((lhs_raw, rhs_raw)) = ct.split_once(" = ") {
@@ -15463,8 +15918,8 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
                         }
                         if has_ident_word(rhs, v) {
                             let r_t = strip_outer_parens(rhs).trim();
-                            let cast_to_nonconst_obj_ptr = split_whole_ptr_cast(r_t)
-                                .is_some_and(|(ct, inn)| {
+                            let cast_to_nonconst_obj_ptr =
+                                split_whole_ptr_cast(r_t).is_some_and(|(ct, inn)| {
                                     strip_outer_parens(inn).trim() == v
                                         && !ct.contains("(*)")
                                         && !ct.trim_start().starts_with("const ")
@@ -15540,7 +15995,8 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
                         if let Some((lhs_s, rhs_s)) = split_top_level_assign(&s)
                             && lhs_s.trim() == v
                         {
-                            let r_in = strip_outer_parens(rhs_s.trim_end_matches(';').trim()).trim();
+                            let r_in =
+                                strip_outer_parens(rhs_s.trim_end_matches(';').trim()).trim();
                             if let Some(after_u) = r_in.strip_prefix("(uintptr_t)") {
                                 let inner = strip_outer_parens(after_u).trim();
                                 if let Some((b_raw, off_raw)) = inner.split_once(" + ")
@@ -15558,8 +16014,9 @@ pub(super) fn propagate_stdlib_char_and_string_locals(
                     }
                     if *ty == "void *"
                         && let Some((lhs_s, rhs_s)) = split_top_level_assign(&s)
-                        && let Some((ct, inn)) =
-                            split_whole_ptr_cast(strip_outer_parens(rhs_s.trim_end_matches(';').trim()).trim())
+                        && let Some((ct, inn)) = split_whole_ptr_cast(
+                            strip_outer_parens(rhs_s.trim_end_matches(';').trim()).trim(),
+                        )
                         && strip_outer_parens(inn).trim() == v
                         && !ct.contains("(*)")
                         && !ct.trim_start().starts_with("const ")
@@ -15887,9 +16344,7 @@ fn fold_rodata_byte_array_indexing(
         }
         match var_c_types.get(g).map(|t| t.trim()) {
             Some("const uint8_t *" | "uint8_t *" | "const char *" | "char *") => true,
-            Some(other) => {
-                other.starts_with("const uint8_t[") || other.starts_with("uint8_t[")
-            }
+            Some(other) => other.starts_with("const uint8_t[") || other.starts_with("uint8_t["),
             None => true,
         }
     };
@@ -16193,7 +16648,8 @@ fn narrow_32bit_only_params_post_hir(
                     safe = false;
                     break;
                 }
-                let lhs_ty = expr_c_type_with_fields(lhs.trim(), cast_var_types, struct_field_types);
+                let lhs_ty =
+                    expr_c_type_with_fields(lhs.trim(), cast_var_types, struct_field_types);
                 let rhs_clean = rhs.trim_end_matches(';').trim();
                 let rhs_narrow_ok = rhs_clean == pname
                     || rhs_clean == format!("(uint32_t){pname}")
@@ -16306,7 +16762,9 @@ fn prune_int_assigned_void_ptr_externs(
             )
             || builtin_sigs
                 .get_function_with_builtins(cname)
-                .is_some_and(|sig| matches!(sig.return_type.as_ref(), zeus_types::TypeKind::Pointer(_)))
+                .is_some_and(|sig| {
+                    matches!(sig.return_type.as_ref(), zeus_types::TypeKind::Pointer(_))
+                })
         {
             continue;
         }
@@ -16504,7 +16962,11 @@ fn complete_pointer_only_struct_fields(
         if !sname.starts_with("auto_s_") || blocked.contains(&sname) {
             return None;
         }
-        let body = body_raw.trim().strip_suffix("};")?.trim().replace('\n', " ");
+        let body = body_raw
+            .trim()
+            .strip_suffix("};")?
+            .trim()
+            .replace('\n', " ");
         if body.contains("union ") || body.contains("struct ") && !body.contains('*') {
             return None;
         }
@@ -16597,9 +17059,7 @@ fn complete_pointer_only_struct_fields(
     let mut additions: BTreeMap<String, BTreeMap<u64, (u64, String)>> = BTreeMap::new();
     let mut conflicts: BTreeSet<(String, u64)> = BTreeSet::new();
     for txt in &texts {
-        if !(txt.contains("(uint8_t *)") || txt.contains("(uintptr_t)"))
-            || !txt.contains(" + ")
-        {
+        if !(txt.contains("(uint8_t *)") || txt.contains("(uintptr_t)")) || !txt.contains(" + ") {
             continue;
         }
         let mut sf = 0usize;
@@ -16854,9 +17314,7 @@ fn promote_pointer_only_int_struct_fields(
                 let matched_old = ptr_int_tys.iter().find(|old| {
                     st.starts_with(*old)
                         && st[old.len()..].starts_with(' ')
-                        && st[old.len()..]
-                            .split(',')
-                            .any(|item| item.trim() == key.1)
+                        && st[old.len()..].split(',').any(|item| item.trim() == key.1)
                 });
                 if let Some(old_ty) = matched_old {
                     let items: Vec<&str> = st[old_ty.len()..]

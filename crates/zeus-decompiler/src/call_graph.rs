@@ -499,16 +499,20 @@ pub(crate) fn collect_with_budget<'a>(
         .noreturn
         .extend(analysis.noreturn_functions.iter().copied());
     for target in all_targets {
-        if analysis
-            .display_name(target)
-            .or_else(|| {
-                analysis
-                    .layout
-                    .elf_got_imports
-                    .get(&target)
-                    .map(String::as_str)
-            })
-            .is_some_and(is_known_noreturn_name)
+        if graph
+            .signatures
+            .get(&target)
+            .is_some_and(|sig| sig.noreturn)
+            || analysis
+                .display_name(target)
+                .or_else(|| {
+                    analysis
+                        .layout
+                        .elf_got_imports
+                        .get(&target)
+                        .map(String::as_str)
+                })
+                .is_some_and(is_known_noreturn_name)
             || summaries_map
                 .and_then(|m| m.get(&target))
                 .is_some_and(|s| s.noreturn)

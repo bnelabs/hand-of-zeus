@@ -1601,7 +1601,7 @@ impl LibcStubKind {
 }
 
 fn stub_strict_fault(emu: &mut ZirEmulator, ptr: u64, len: usize, fn_name: &str) -> bool {
-    if emu.strict_memory_bounds && !emu.is_strict_address_mapped(ptr, len.max(1)) {
+    if ptr == 0 || (emu.strict_memory_bounds && !emu.is_strict_address_mapped(ptr, len.max(1))) {
         emu.chk_fail = Some(ChkFail {
             function: fn_name.to_owned(),
             address: emu.cpu.pc,

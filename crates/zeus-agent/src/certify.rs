@@ -56,6 +56,7 @@ const C_CAND_PREAMBLE: &str = r#"#include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #if defined(__unix__) || defined(__APPLE__)
 #include <strings.h>
 #endif
@@ -115,12 +116,16 @@ return((double)((int32_t)(hoz_splitmix64(&st)&0xffffULL)-32768))*0.0625;
 static uint32_t hoz_seed_f32_bits(int k,int slot){return hoz_canon_f32(hoz_f32_to_bits((float)hoz_seed_f64_val(k,slot)));}
 static uint64_t hoz_seed_f64_bits(int k,int slot){return hoz_canon_f64(hoz_f64_to_bits(hoz_seed_f64_val(k,slot)));}
 static uint64_t hoz_stack_anchor=0,hoz_brk_anchor=0,hoz_libc_base=0,hoz_libc_end=0,hoz_self_cand_addr=0,hoz_self_target_addr=0;
+struct hoz_dso_range { uint64_t lo, hi, tag; };
+static struct hoz_dso_range hoz_dsos[64];
+static int hoz_ndsos = 0;
 static uint64_t hoz_norm_ptr_ex(uint64_t val,uint64_t ab,uint64_t bb,uint64_t sb,uint64_t se){
 if(hoz_self_cand_addr!=0&&val==hoz_self_cand_addr)val=hoz_self_target_addr;
 if(val>=ab&&val<ab+32ULL*512ULL)return 0xCAFE000000000000ULL|(val-ab);
 if(bb!=0&&val>=bb&&val<bb+HOZ_BUMP_SIZE)return 0xBEEF000000000000ULL|(val-bb);
 if(sb!=0&&se>sb&&val>=sb&&val<se)return 0x1DA7000000000000ULL|(val-sb);
 if(hoz_libc_base!=0&&hoz_libc_end>hoz_libc_base&&val>=hoz_libc_base&&val<hoz_libc_end)return 0x11BC000000000000ULL|(val-hoz_libc_base);
+for(int di=0;di<hoz_ndsos;di++){if(val>=hoz_dsos[di].lo&&val<hoz_dsos[di].hi)return 0x11B0000000000000ULL|hoz_dsos[di].tag|((val-hoz_dsos[di].lo)&0xFFFFFFFFULL);}
 if(hoz_brk_anchor>0x40000ULL&&val>=hoz_brk_anchor-0x40000ULL&&val<hoz_brk_anchor+0x1000000ULL)return 0xB8E0000000000000ULL|(val-(hoz_brk_anchor-0x40000ULL));
 if(hoz_stack_anchor>0x40000ULL&&val>=hoz_stack_anchor-0x40000ULL&&val<=hoz_stack_anchor+0x40000ULL)return 0x57AC000000000000ULL;
 if(hoz_stack_anchor==0&&ab>0x20000ULL&&val>=ab-0x20000ULL&&val<ab)return 0x57AC000000000000ULL;
@@ -516,6 +521,9 @@ int memcmp(const void *a, const void *b, size_t n) {
 
 const C_DL_PHDR_HELPER: &str = r#"struct hoz_phdr_ctx{const char *target;uint64_t base;uint64_t map_start;uint64_t end;int found;};
 static int hoz_libc_phdr_cb(struct dl_phdr_info *info,size_t sz,void *data){(void)sz;(void)data;if(!info->dlpi_name||!strstr(info->dlpi_name,"libc.so"))return 0;uint64_t base=(uint64_t)info->dlpi_addr,lo=UINT64_MAX,hi=0;for(int i=0;i<info->dlpi_phnum;i++){if(info->dlpi_phdr[i].p_type==PT_LOAD){uint64_t s=base+info->dlpi_phdr[i].p_vaddr,e=s+info->dlpi_phdr[i].p_memsz;if(s<lo)lo=s;if(e>hi)hi=e;}}if(hi>lo){hoz_libc_base=lo;hoz_libc_end=hi;return 1;}return 0;}
+static const char *hoz_skip_dso_base=NULL;
+static int hoz_dso_phdr_cb(struct dl_phdr_info *info,size_t sz,void *data){(void)sz;(void)data;if(hoz_ndsos>=64||!info->dlpi_name||!*info->dlpi_name)return 0;if(strstr(info->dlpi_name,"libc.so")||strstr(info->dlpi_name,"vdso"))return 0;const char *bn=strrchr(info->dlpi_name,'/');bn=bn?bn+1:info->dlpi_name;if(hoz_skip_dso_base&&strcmp(bn,hoz_skip_dso_base)==0)return 0;uint64_t base=(uint64_t)info->dlpi_addr,lo=UINT64_MAX,hi=0;for(int i=0;i<info->dlpi_phnum;i++){if(info->dlpi_phdr[i].p_type==PT_LOAD){uint64_t s=base+info->dlpi_phdr[i].p_vaddr,e=s+info->dlpi_phdr[i].p_memsz;if(s<lo)lo=s;if(e>hi)hi=e;}}if(hi>lo){uint64_t h=hoz_fnv1a_64((const uint8_t *)bn,strlen(bn),0xcbf29ce484222325ULL);hoz_dsos[hoz_ndsos].lo=lo;hoz_dsos[hoz_ndsos].hi=hi;hoz_dsos[hoz_ndsos].tag=(h&0xFFFFULL)<<32;hoz_ndsos++;}return 0;}
+static void hoz_refresh_dso_anchors(const char *skip_target){hoz_ndsos=0;const char *bn=skip_target?strrchr(skip_target,'/'):NULL;hoz_skip_dso_base=skip_target?(bn?bn+1:skip_target):NULL;dl_iterate_phdr(hoz_dso_phdr_cb,NULL);}
 #ifdef __linux__
 static void hoz_init_runtime_anchors(void){hoz_brk_anchor=(uint64_t)(uintptr_t)sbrk(0);dl_iterate_phdr(hoz_libc_phdr_cb,NULL);}
 #else
@@ -936,6 +944,32 @@ return 0;
 (void)path;(void)is_qemu;return 2;
 #endif
 }
+#ifdef __x86_64__
+extern uint64_t hoz_x64_invoke(uintptr_t fn, const uint64_t *args);
+__asm__(
+  ".text\n"
+  ".globl hoz_x64_invoke\n"
+  ".type hoz_x64_invoke,@function\n"
+  "hoz_x64_invoke:\n"
+  "  sub $24,%rsp\n"
+  "  mov %rdi,%r11\n"
+  "  mov %rsi,%r10\n"
+  "  mov 48(%r10),%rax\n"
+  "  mov %rax,0(%rsp)\n"
+  "  mov 56(%r10),%rax\n"
+  "  mov %rax,8(%rsp)\n"
+  "  mov 0(%r10),%rdi\n"
+  "  mov 8(%r10),%rsi\n"
+  "  mov 16(%r10),%rdx\n"
+  "  mov 24(%r10),%rcx\n"
+  "  mov 32(%r10),%r8\n"
+  "  mov 40(%r10),%r9\n"
+  "  xor %eax,%eax\n"
+  "  call *%r11\n"
+  "  add $24,%rsp\n"
+  "  ret\n"
+);
+#endif
 static int hoz_run_oracle_child(const char *so_path,uint64_t va,int ret_bits,int ret_is_ptr,int count,unsigned int ptr_mask,unsigned int active_slots,unsigned int null_root_mask,const char *edge_spec,int is_qemu,unsigned int str_mask,const char *ghash_spec,unsigned int nz_mask,const char *precond_spec,int is_static,int is_thumb){
 #ifdef __linux__
 hoz_init_runtime_anchors();
@@ -954,6 +988,7 @@ return 2;
 }else{
 handle=dlopen(so_path,RTLD_NOW|RTLD_LOCAL);if(!handle){const char *e=dlerror();fprintf(stderr,"DLOPEN_ERR:%s\n",e?e:"unknown");fflush(stderr);return 2;}
 dl_iterate_phdr(hoz_phdr_cb,&ctx);if(!ctx.found){dlclose(handle);return 2;}
+hoz_refresh_dso_anchors(so_path);
 }
 uintptr_t fn_addr=(uintptr_t)(ctx.base+va)|(is_thumb?(uintptr_t)1u:(uintptr_t)0u);hoz_install_trap_signals();
 struct hoz_ghash_entry { uint8_t *ptr; size_t len; uint8_t saved[256]; };
@@ -974,11 +1009,19 @@ hoz_arg_t a0=(hoz_arg_t)args[0],a1=(hoz_arg_t)args[1],a2=(hoz_arg_t)args[2],a3=(
 if(sigsetjmp(hoz_jmp,1)!=0){hoz_interpose_active=0;alarm(0);for(int gi=0;gi<nghash;gi++)memcpy(ghash[gi].ptr,ghash[gi].saved,ghash[gi].len);printf("TRAP %d\n",k);fflush(stdout);continue;}
 hoz_bump_cur=(hoz_bump_cur+15)&~(size_t)15;hoz_bump_vec_start=hoz_bump_cur;uint64_t bump_base=(uint64_t)(uintptr_t)&hoz_bump[hoz_bump_vec_start];hoz_interpose_active=1;alarm(1);uint64_t raw_ret=0;
 if(ret_is_ptr&&sizeof(void*)==4)ret_bits=32;
+#ifdef __x86_64__
+raw_ret=hoz_x64_invoke(fn_addr,args);
+if(ret_bits==0)raw_ret=0;
+else if(ret_bits<=8)raw_ret&=0xffULL;
+else if(ret_bits<=16)raw_ret&=0xffffULL;
+else if(ret_bits<=32)raw_ret&=0xffffffffULL;
+#else
 if(ret_bits==0)((fn0_t)fn_addr)(a0,a1,a2,a3,a4,a5,a6,a7);
 else if(ret_bits<=8)raw_ret=(uint64_t)((fn8_t)fn_addr)(a0,a1,a2,a3,a4,a5,a6,a7);
 else if(ret_bits<=16)raw_ret=(uint64_t)((fn16_t)fn_addr)(a0,a1,a2,a3,a4,a5,a6,a7);
 else if(ret_bits<=32)raw_ret=(uint64_t)((fn32_t)fn_addr)(a0,a1,a2,a3,a4,a5,a6,a7);
 else raw_ret=((fn64_t)fn_addr)(a0,a1,a2,a3,a4,a5,a6,a7);
+#endif
 alarm(0);hoz_interpose_active=0;
 if(ret_is_ptr&&raw_ret!=0)raw_ret=hoz_norm_ptr_ex(raw_ret,arena_base,bump_base,ctx.map_start,ctx.end);
 uint64_t buf_hash=hoz_hash_arena_ex(arena,active_slots,arena_base,bump_base,ctx.map_start,ctx.end,0xcbf29ce484222325ULL);
@@ -4164,6 +4207,7 @@ struct PreparedCand {
     native_global_binds: Vec<NativeGlobalBind>,
     zir_stubs: Vec<ZirCalleeStub>,
     has_unmodeled_intrinsic: bool,
+    bin_va_range: Option<(u64, u64)>,
 }
 
 fn push_unique_va(vas: &mut Vec<u64>, va: u64) {
@@ -4961,8 +5005,15 @@ fn prepare_cand_c(
                         continue;
                     }
                     if !is_u8_ptr
-                        && let Some(raw_bytes) =
-                            read_mapped_bytes_for_global(analysis, va, byte_len)
+                        && let Some(raw_bytes) = read_mapped_bytes_for_global(
+                            analysis,
+                            va,
+                            if elem_sz == 1 {
+                                byte_len.max(4096)
+                            } else {
+                                byte_len
+                            },
+                        )
                         && raw_bytes.iter().any(|&b| b != 0)
                     {
                         if is_u64 {
@@ -4984,7 +5035,13 @@ fn prepare_cand_c(
                             let mut gname = String::with_capacity(2 + hex.len());
                             gname.push_str("g_");
                             gname.push_str(hex);
-                            write_c_byte_array(&mut body_buf, "    ", &gname, cnt, &raw_bytes);
+                            write_c_byte_array(
+                                &mut body_buf,
+                                "    ",
+                                &gname,
+                                cnt.max(4096).max(raw_bytes.len()),
+                                &raw_bytes,
+                            );
                         } else {
                             let _ = write!(body_buf, "    static {elem_ty} g_{hex}[{cnt}] = {{ ");
                             for idx in 0..cnt {
@@ -5107,6 +5164,10 @@ fn prepare_cand_c(
                 if !macro_rhs.is_empty() {
                     let _ = writeln!(callee_macros, "#define {sym}(...) {macro_rhs}");
                 }
+            } else if native_mode
+                && matches!(sym.as_str(), "__ctype_toupper_loc" | "__ctype_tolower_loc")
+            {
+                let _ = writeln!(callee_macros, "#define {sym}() ((void *)({sym})())");
             }
             continue;
         }
@@ -5304,6 +5365,18 @@ fn prepare_cand_c(
     cand_src.push_str(&callee_macros);
     cand_src.push_str(&body_buf);
 
+    let bin_va_range = analysis
+        .layout
+        .sections
+        .iter()
+        .filter(|s| s.address >= 0x10000 && s.size > 0)
+        .fold(None::<(u64, u64)>, |acc, s| {
+            let end = s.address.saturating_add(s.size);
+            Some(match acc {
+                None => (s.address, end),
+                Some((lo, hi)) => (lo.min(s.address), hi.max(end)),
+            })
+        });
     PreparedCand {
         cand_src,
         entry_sym,
@@ -5311,6 +5384,7 @@ fn prepare_cand_c(
         native_global_binds,
         zir_stubs,
         has_unmodeled_intrinsic,
+        bin_va_range,
     }
 }
 
@@ -5322,6 +5396,7 @@ if(v>=ab&&v<ab+32ULL*512ULL)return 0xCAFE000000000000ULL|(v-ab);
 if(v>=bb&&v<bb+65536ULL)return 0xBEEF000000000000ULL|(v-bb);
 if(hoz_stack_anchor>0x40000ULL&&v>=hoz_stack_anchor-0x40000ULL&&v<=hoz_stack_anchor+0x40000ULL)return 0x57AC000000000000ULL;
 if(hoz_stack_anchor==0&&ab>0x20000ULL&&v>=ab-0x20000ULL&&v<=ab+0x20000ULL)return 0x57AC000000000000ULL;
+if(v>=0x10000ULL&&hoz_bin_hi>hoz_bin_lo&&v>=hoz_bin_lo&&v<hoz_bin_hi)return 0xDA7A000000000000ULL;
 if(bb>0x1000000ULL&&v>=bb-0x1000000ULL&&v<=bb+0x1000000ULL)return 0xDA7A000000000000ULL;
 return v;
 }
@@ -5481,6 +5556,7 @@ fn build_c_driver_src(
     native_binds: Option<(&str, &[NativeCalleeBind], &[NativeGlobalBind])>,
     zir_stubs: &[ZirCalleeStub],
     target_va: Option<u64>,
+    bin_va_range: Option<(u64, u64)>,
 ) -> String {
     let callee_expr = if fp_oracle.is_some() {
         "((hoz_fp_fn_t)fn_addr)"
@@ -5531,7 +5607,11 @@ fn build_c_driver_src(
             s.push_str(C_DL_PHDR_HELPER);
             s.push_str(C_NATIVE_LIBC_INTERPOSE);
         } else {
-            s.push_str("static uint64_t hoz_cur_arena_base = 0;\n");
+            let (blo, bhi) = bin_va_range.unwrap_or((0, 0));
+            let _ = writeln!(
+                s,
+                "static uint64_t hoz_cur_arena_base = 0;\nstatic uint64_t hoz_bin_lo = 0x{blo:X}ULL, hoz_bin_hi = 0x{bhi:X}ULL;"
+            );
             s.push_str(C_ZIR_RUNTIME_HELPERS);
             for st in zir_stubs {
                 let ret_line = match st.ret_ty.as_str() {
@@ -5569,7 +5649,7 @@ fn build_c_driver_src(
         } else {
             let _ = writeln!(
                 s,
-                "    void *h = dlopen(\"{so_lit}\", RTLD_NOW | RTLD_LOCAL);\n    if (!h) return 2;\n    struct hoz_phdr_ctx ctx = {{ \"{so_lit}\", 0, 0, 0, 0 }};\n    dl_iterate_phdr(hoz_phdr_cb, &ctx);\n    if (!ctx.found) return 2;\n    uintptr_t fn_addr = (uintptr_t)(ctx.base + 0x{va:X}ULL){thumb_bit};"
+                "    void *h = dlopen(\"{so_lit}\", RTLD_NOW | RTLD_LOCAL);\n    if (!h) return 2;\n    struct hoz_phdr_ctx ctx = {{ \"{so_lit}\", 0, 0, 0, 0 }};\n    dl_iterate_phdr(hoz_phdr_cb, &ctx);\n    if (!ctx.found) return 2;\n    hoz_refresh_dso_anchors(\"{so_lit}\");\n    uintptr_t fn_addr = (uintptr_t)(ctx.base + 0x{va:X}ULL){thumb_bit};"
             );
         }
     } else if let Some((so_lit, binds, gbinds)) = native_binds {
@@ -5581,7 +5661,7 @@ fn build_c_driver_src(
         } else {
             let _ = writeln!(
                 s,
-                "    void *hoz_dl = dlopen(\"{so_lit}\", RTLD_NOW | RTLD_LOCAL);\n    struct hoz_phdr_ctx hoz_ctx = {{ \"{so_lit}\", 0, 0, 0, 0 }};\n    if (hoz_dl) dl_iterate_phdr(hoz_phdr_cb, &hoz_ctx);"
+                "    void *hoz_dl = dlopen(\"{so_lit}\", RTLD_NOW | RTLD_LOCAL);\n    struct hoz_phdr_ctx hoz_ctx = {{ \"{so_lit}\", 0, 0, 0, 0 }};\n    if (hoz_dl) {{ dl_iterate_phdr(hoz_phdr_cb, &hoz_ctx); hoz_refresh_dso_anchors(\"{so_lit}\"); }}"
             );
         }
         if entry_sym == "hoz_cand_entry"
@@ -5770,6 +5850,7 @@ fn compile_and_run_c(
         native_binds,
         &prepared.zir_stubs,
         target_va,
+        prepared.bin_va_range,
     );
 
     let drv_c = dir.path().join("driver.c");
@@ -5980,6 +6061,7 @@ fn run_native_oracle_fp(
         None,
         &[],
         Some(va),
+        None,
     );
     std::fs::write(&src_path, src).ok()?;
     let mut comp = Command::new(runner.compiler);
@@ -6277,7 +6359,8 @@ fn run_zir_oracle(
             (s.kind != zeus_core::arch::SymbolKind::Import && sb == bare)
                 .then_some(s.address)
                 .flatten()
-        }) {
+        }) && target_va != got_va
+        {
             got_data_seeds.push((got_va, target_va));
         }
     }
@@ -6538,9 +6621,14 @@ fn run_zir_oracle(
                         }
                     };
                     match sig.params.get(p).map(String::as_str).map(str::trim) {
-                        Some("int32_t" | "int") => raw & 0xFFFF_FFFF,
-                        Some("int16_t" | "short") => raw & 0xFFFF,
-                        Some("int8_t" | "signed char") => raw & 0xFF,
+                        Some("int32_t" | "int" | "uint32_t" | "unsigned int" | "unsigned") => {
+                            raw & 0xFFFF_FFFF
+                        }
+                        Some("int16_t" | "short" | "uint16_t" | "unsigned short") => raw & 0xFFFF,
+                        Some(
+                            "int8_t" | "signed char" | "uint8_t" | "unsigned char" | "char"
+                            | "bool" | "_Bool",
+                        ) => raw & 0xFF,
                         _ => raw,
                     }
                 }
@@ -12145,6 +12233,58 @@ uint8_t *sub_4FA50(uint8_t *arg0, uint64_t arg1) {
             !prep
                 .cand_src
                 .contains("extern void *realloc(void *, size_t);")
+        );
+    }
+
+    #[test]
+    fn prepare_cand_c_includes_ctype_and_expands_byte_tables() {
+        let mut layout = zeus_core::arch::Layout::new(
+            "ELF",
+            zeus_core::arch::Architecture::X86_64,
+            zeus_core::arch::Endian::Little,
+            64,
+        );
+        layout.sections.push(zeus_core::arch::Section {
+            group: "ELF".into(),
+            name: ".data".into(),
+            address: 0x20000,
+            size: 1024,
+            offset: 0,
+            file_size: 1024,
+            executable: false,
+            writable: true,
+            data: None,
+        });
+        let mut bytes = vec![0u8; 1024];
+        bytes[0] = 0x11;
+        bytes[512] = 0x77;
+        let analysis = Analysis::with_layout(Arc::from(bytes.as_slice()), layout, &mut |_| {});
+        let c_body = r#"#include <stdint.h>
+uint64_t sub_1000(uint32_t arg0) {
+    static uint8_t g_20000[64];
+    return g_20000[arg0];
+}
+"#;
+        let sig = parse_c_signature(c_body).expect("parse sig");
+        let prep = prepare_cand_c(&analysis, c_body, &sig, false);
+        assert!(prep.cand_src.contains("#include <ctype.h>"));
+        assert!(prep.cand_src.contains("static const uint8_t g_20000[4096]"));
+        assert!(prep.cand_src.contains("0x77"));
+        assert_eq!(prep.bin_va_range, Some((0x20000, 0x20400)));
+        let ctype_c = r#"#include <stdint.h>
+uint64_t sub_2000(uint8_t *arg0) {
+    __attribute__((weak)) extern void *__ctype_toupper_loc ( );
+    #define __ctype_toupper_loc(...) ((__ctype_toupper_loc) ? (__ctype_toupper_loc)(__VA_ARGS__) : 0)
+    uint64_t *p = __ctype_toupper_loc();
+    return (uint64_t)(uintptr_t)p;
+}
+"#;
+        let ctype_sig = parse_c_signature(ctype_c).expect("parse ctype sig");
+        let ctype_prep = prepare_cand_c(&analysis, ctype_c, &ctype_sig, true);
+        assert!(
+            ctype_prep
+                .cand_src
+                .contains("#define __ctype_toupper_loc() ((void *)(__ctype_toupper_loc)())")
         );
     }
 }

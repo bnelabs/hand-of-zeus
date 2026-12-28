@@ -3119,6 +3119,12 @@ impl ZirEmulator {
                         let target = self.stub_redirects.get(&target).copied().unwrap_or(target);
                         if let Some(stub) = self.call_stubs.get(&target).cloned() {
                             let value = stub(self);
+                            if let Some(chk) = self.chk_fail.take() {
+                                break EmuStopReason::CheckFailed {
+                                    function: chk.function,
+                                    address: chk.address,
+                                };
+                            }
                             if let Some(frame) = call_stack.pop() {
                                 match resume(self, frame, &mut call_stack, &mut funcs, value) {
                                     Ok(next) => {

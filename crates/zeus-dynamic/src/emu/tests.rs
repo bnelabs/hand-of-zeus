@@ -2058,3 +2058,50 @@ fn hexagon_vliw_parallel_swap_and_endloop0_execute_bit_exact() {
         "QDSP6 silicon leaves lc0 == 1 on loop exit"
     );
 }
+
+#[test]
+fn tail_jump_libc_stub_propagates_null_check_failure() {
+    // x86-64: jmp 0x2000 (tail-call to strcmp@plt with rdi=0, rsi=0).
+    let code = [0xe9u8, 0xfb, 0x0f, 0x00, 0x00]; // from 0x1000 -> 0x2000
+    let mut layout = zeus_core::arch::Layout::new("ELF", Architecture::X86_64, Endian::Little, 64);
+    layout.sections.push(zeus_core::arch::Section {
+        group: "ELF".into(),
+        name: ".text".into(),
+        address: 0x1000,
+        size: code.len() as u64,
+        offset: 0,
+        file_size: code.len(),
+        executable: true,
+        writable: false,
+        data: None,
+    });
+    layout.symbols.push(zeus_core::arch::Symbol {
+        name: "strcmp".into(),
+        address: Some(0x2000),
+        size: 0,
+        kind: zeus_core::arch::SymbolKind::Import,
+    });
+    let mut bytes = vec![0u8; 0x2000];
+    bytes[..code.len()].copy_from_slice(&code);
+    layout.slice = 0..bytes.len();
+    let mut analysis = Analysis::with_layout(Arc::from(bytes.as_slice()), layout, &mut |_| {});
+    assert!(
+        analysis.define_code(0x1000, code.len(), Some("sub_1000".into()))
+            || analysis.function(0x1000).is_some()
+    );
+    let mut emu = ZirEmulator::new(Architecture::X86_64, Endian::Little).with_max_steps(64);
+    emu.set_strict_memory_bounds(true);
+    emu.register_certify_libc_stubs(&analysis);
+    emu.set_reg("rdi", 0);
+    emu.set_reg("rsi", 0);
+    emu.stack_base = 0x5000_0008;
+    emu.set_reg("rsp", 0x5000_0008);
+    emu.add_rw_region(0x5000_0000..0x5000_1000);
+    emu.write_memory(0x5000_0008, &0xDEAD_BEEF_0000_0000u64.to_le_bytes());
+    let res = emu.run_with_analysis(&analysis, 0x1000, 4).expect("run");
+    assert!(
+        matches!(res.stop_reason, EmuStopReason::CheckFailed { .. }),
+        "expected CheckFailed for tail-call strcmp(NULL, NULL), got {:?}",
+        res.stop_reason
+    );
+}

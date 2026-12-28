@@ -23,6 +23,14 @@ pub struct Palette {
     pub blue: Color32,
     pub teal: Color32,
     pub warm: Color32,
+    pub danger: Color32,
+    pub success: Color32,
+    pub warning: Color32,
+    pub highlight: Color32,
+    pub wireframe: Color32,
+    pub ghost_stroke: Color32,
+    pub byte_zero: Color32,
+    pub byte_ff: Color32,
 }
 
 pub const LIGHT: Palette = Palette {
@@ -42,6 +50,14 @@ pub const LIGHT: Palette = Palette {
     blue: Color32::from_rgb(5, 80, 174),
     teal: Color32::from_rgb(17, 118, 92),
     warm: Color32::from_rgb(179, 89, 0),
+    danger: Color32::from_rgb(207, 34, 46),
+    success: Color32::from_rgb(26, 127, 55),
+    warning: Color32::from_rgb(154, 103, 0),
+    highlight: Color32::from_rgb(191, 135, 0),
+    wireframe: Color32::from_rgba_premultiplied(19, 24, 31, 110),
+    ghost_stroke: Color32::from_rgba_premultiplied(5, 54, 111, 130),
+    byte_zero: Color32::from_rgb(36, 41, 47),
+    byte_ff: Color32::from_rgb(220, 226, 234),
 };
 
 pub const DARK: Palette = Palette {
@@ -61,6 +77,14 @@ pub const DARK: Palette = Palette {
     blue: Color32::from_rgb(121, 192, 255),
     teal: Color32::from_rgb(63, 185, 148),
     warm: Color32::from_rgb(227, 160, 82),
+    danger: Color32::from_rgb(248, 81, 73),
+    success: Color32::from_rgb(63, 185, 80),
+    warning: Color32::from_rgb(210, 153, 34),
+    highlight: Color32::from_rgb(255, 220, 80),
+    wireframe: Color32::from_rgba_premultiplied(86, 88, 91, 95),
+    ghost_stroke: Color32::from_rgba_premultiplied(52, 95, 110, 110),
+    byte_zero: Color32::from_rgb(20, 22, 26),
+    byte_ff: Color32::from_rgb(235, 235, 242),
 };
 
 #[cfg(not(test))]
@@ -201,7 +225,7 @@ pub fn primary(ui: &mut Ui, title: &str) -> Response {
         }
         ui.add(
             egui::Button::new(RichText::new(title).strong().color(Color32::WHITE))
-                .min_size(Vec2::new(0.0, 30.0)),
+                .min_size(Vec2::new(0.0, 25.0)),
         )
     })
     .inner
@@ -225,7 +249,7 @@ pub fn tab(ui: &mut Ui, title: &str, selected: bool) -> Response {
             .selected(selected)
             .frame_when_inactive(selected)
             .stroke(Stroke::NONE)
-            .min_size(Vec2::new(0.0, 27.0)),
+            .min_size(Vec2::new(0.0, 24.0)),
     );
     if selected {
         let underline = response.rect.shrink2(Vec2::new(5.0, 0.0));
@@ -249,4 +273,21 @@ pub fn section_label(ui: &mut Ui, text: &str) {
 
 pub fn code_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_and_light_semantic_tokens_are_distinct_and_visible() {
+        for pal in [&DARK, &LIGHT] {
+            assert!(pal.wireframe.a() > 0);
+            assert!(pal.ghost_stroke.a() > 0);
+            assert_ne!(pal.byte_ff, pal.card);
+            assert_ne!(pal.byte_zero, pal.byte_ff);
+            assert_ne!(pal.danger, pal.success);
+            assert_ne!(pal.danger, pal.warning);
+        }
+    }
 }

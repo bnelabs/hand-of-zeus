@@ -2465,7 +2465,9 @@ mod tests {
         for i in 0..16 {
             src.push_str(&format!("  s += leaf_{i}(x + {i});\n"));
         }
-        src.push_str("  return s;\n}\nint main(int argc, char **argv) { (void)argv; return root(argc); }\n");
+        src.push_str(
+            "  return s;\n}\nint main(int argc, char **argv) { (void)argv; return root(argc); }\n",
+        );
 
         let dir = std::env::temp_dir().join(format!("zeus_ip_det_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

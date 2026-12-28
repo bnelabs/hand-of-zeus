@@ -23,7 +23,7 @@ fn main() -> std::process::ExitCode {
         "--help" | "-h" => {
             println!("{APP_NAME}");
             println!(
-                "Usage: zeus [--version] [--screenshot FILE.png] [--firmware] [--gui-socket PATH] [FILE | PROJECT.zeus.json | PROJECT.zeusdb]"
+                "Usage: zeus [--version] [--screenshot FILE.png] [--theme dark|light] [--view code|graph|pseudocode|bytes|overview|firmware|palette|update] [--firmware] [--gui-socket PATH] [FILE | PROJECT.zeus.json | PROJECT.zeusdb]"
             );
             println!("{}", zeus_agent::CLI_USAGE);
             println!("{}", zeus_agent::USAGE);
@@ -35,7 +35,12 @@ fn main() -> std::process::ExitCode {
             }
             let is_ui_launch = matches!(
                 command,
-                "--screenshot" | "--firmware" | "--ui-script" | "--gui-socket"
+                "--screenshot"
+                    | "--firmware"
+                    | "--ui-script"
+                    | "--gui-socket"
+                    | "--theme"
+                    | "--view"
             ) || (!command.starts_with('-')
                 && std::path::Path::new(command).exists());
             if is_ui_launch {

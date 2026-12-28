@@ -4,7 +4,7 @@
 //! - C Header / Type Library Editor
 
 use super::*;
-use eframe::egui::{Align2, Color32, Rect, RichText, ScrollArea, TextEdit, pos2, vec2};
+use eframe::egui::{Align2, Rect, RichText, ScrollArea, TextEdit, pos2, vec2};
 use zeus_analysis::{BinaryDiff, FlirtMatch, SignatureHit, YaraHit};
 use zeus_dynamic::{EmuResult, EmulatedDebugSession, IntervalReport, TaintReport, TraceOverlay};
 use zeus_firmware::{
@@ -612,11 +612,11 @@ impl Zeus {
                     for y in 0..map.side {
                         for x in 0..map.side {
                             let color = match map.cells[y * map.side + x] {
-                                ByteClass::Zero => Color32::from_rgb(20, 22, 26),
+                                ByteClass::Zero => palette().byte_zero,
                                 ByteClass::AsciiText => palette().teal,
                                 ByteClass::LowBinary => palette().blue,
                                 ByteClass::HighEntropyOrBinary => palette().warm,
-                                ByteClass::PaddingFF => Color32::from_rgb(235, 235, 242),
+                                ByteClass::PaddingFF => palette().byte_ff,
                             };
                             let min = pos2(rect.left() + x as f32 * cell_px, rect.top() + y as f32 * cell_px);
                             let max = pos2(min.x + cell_px + 0.5, min.y + cell_px + 0.5);

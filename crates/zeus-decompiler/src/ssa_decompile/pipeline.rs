@@ -6918,11 +6918,7 @@ pub fn decompile_ssa_with_options(
         for p in u8_ptr_cands {
             let mut u64_derefs = 0usize;
             let mut ok = true;
-            for &li in u8_ptr_idx
-                .get(p.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or(&[])
-            {
+            for &li in u8_ptr_idx.get(p.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
                 let t = all_txts[li].trim();
                 let mut from = 0usize;
                 while let Some(rel) = t[from..].find(&p) {
@@ -7158,11 +7154,7 @@ pub fn decompile_ssa_with_options(
                 let p_off = format!("*(uint8_t *)(*(uint64_t *){buf} + ");
                 let mut deref_hits = 0usize;
                 let mut ok = true;
-                for &li in buf8_idx
-                    .get(buf.as_str())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
-                {
+                for &li in buf8_idx.get(buf.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
                     let txt = &all_txts[li];
                     if !txt.contains(&buf) {
                         continue;
@@ -12129,7 +12121,11 @@ pub(super) fn replace_ident_word(hay: &str, w: &str, repl: &str) -> String {
     out
 }
 
-pub(super) fn strip_cast_around_ident_in_text(text: &str, cast_prefix: &str, ident: &str) -> String {
+pub(super) fn strip_cast_around_ident_in_text(
+    text: &str,
+    cast_prefix: &str,
+    ident: &str,
+) -> String {
     let mut out = text.to_owned();
     let direct = format!("{cast_prefix}{ident}");
     let paren = format!("{cast_prefix}({ident})");
@@ -12272,7 +12268,10 @@ fn inline_safe_short_rodata_strings(
 ) {
     let has_g_prefix = hir.expressions.iter().any(|e| match &e.kind {
         ExpressionKind::Variable { name, .. } => name.starts_with("g_"),
-        _ => e.format_override.as_deref().is_some_and(|s| s.contains("g_")),
+        _ => e
+            .format_override
+            .as_deref()
+            .is_some_and(|s| s.contains("g_")),
     }) || hir.statements.iter().any(|st| match &st.kind {
         StatementKind::Instruction { instruction } => instruction
             .format_override

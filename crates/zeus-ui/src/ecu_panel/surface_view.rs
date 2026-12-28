@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::{MapCellView, MapGridView};
+use crate::theme::palette;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -252,7 +253,7 @@ pub(super) fn draw_2d_curve(
 
     // Stock ghost curve when tuned differs
     if state.diff_mode == CalibrationDiffMode::Tuned {
-        let stock_col = Color32::from_rgba_unmultiplied(120, 210, 240, 140);
+        let stock_col = palette().ghost_stroke;
         let mut prev_stock: Option<Pos2> = None;
         let has_diff = slice_cells.iter().any(|c| c.tune_diff.is_some());
         if has_diff {
@@ -299,13 +300,13 @@ pub(super) fn draw_2d_curve(
         }
         let is_sel = (cell.x, cell.y) == (sel_x, sel_y);
         let fill = if cell.tune_diff.is_some() {
-            Color32::from_rgb(119, 239, 178)
+            palette().success
         } else {
             accent
         };
         painter.circle_filled(pt, if is_sel { 4.5 } else { 2.8 }, fill);
         if is_sel {
-            painter.circle_stroke(pt, 6.5, Stroke::new(1.8_f32, Color32::WHITE));
+            painter.circle_stroke(pt, 6.5, Stroke::new(1.8_f32, palette().fg));
         }
         prev_pt = Some(pt);
         points_drawn += 1;
@@ -489,7 +490,7 @@ pub(super) fn draw_3d_surface(
     }
     quads.sort_by(|a, b| a.depth.total_cmp(&b.depth));
 
-    let wire_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(230, 235, 245, 95));
+    let wire_stroke = Stroke::new(1.0_f32, palette().wireframe);
     for q in &quads {
         if state.shaded {
             painter.add(Shape::convex_polygon(
@@ -510,8 +511,7 @@ pub(super) fn draw_3d_surface(
     if state.diff_mode == CalibrationDiffMode::Tuned
         && grid.cells.iter().any(|c| c.tune_diff.is_some())
     {
-        let stock_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 220, 255, 110));
+        let stock_stroke = Stroke::new(1.0_f32, palette().ghost_stroke);
         let stock_pt = |x: usize, y: usize| -> Option<Pos2> {
             let cell = lookup[y * grid.nx + x]?;
             let sv = cell
@@ -553,8 +553,8 @@ pub(super) fn draw_3d_surface(
         && sy < grid.ny
         && let Some((pos, _, _, _)) = pts[sy * grid.nx + sx]
     {
-        painter.circle_filled(pos, 4.5, Color32::from_rgb(255, 220, 80));
-        painter.circle_stroke(pos, 6.5, Stroke::new(1.5_f32, Color32::BLACK));
+        painter.circle_filled(pos, 4.5, palette().highlight);
+        painter.circle_stroke(pos, 6.5, Stroke::new(1.5_f32, palette().fg));
     }
 
     if response.clicked()

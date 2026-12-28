@@ -75,61 +75,73 @@ impl Zeus {
             .map(|line| line.saturating_sub(3));
         let mut action = None;
         Frame::NONE
-            .inner_margin(Margin::symmetric(20, 15))
+            .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.add(
-                            Label::new(RichText::new(&name).size(23.0).strong().monospace())
-                                .truncate(),
-                        );
-                        ui.horizontal(|ui| {
-                            mono(ui, address_text(address), palette().accent);
-                            small(ui, function.source);
+                    let copy_reserve = if code.is_some() { 96.0 } else { 0.0 };
+                    let title_w = (ui.available_width() - copy_reserve).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(title_w, 38.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(title_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(
+                                Label::new(RichText::new(&name).size(17.5).strong().monospace())
+                                    .truncate(),
+                            );
+                            ui.horizontal(|ui| {
+                                mono(ui, address_text(address), palette().accent);
+                                small(ui, function.source);
+                            });
+                        },
+                    );
+                    if let Some(ref code) = code {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary(ui, "Copy code").clicked() {
+                                ui.ctx().copy_text(code.text(&name));
+                            }
                         });
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(ref code) = code
-                            && primary(ui, "Copy code").clicked()
-                        {
-                            ui.ctx().copy_text(code.text(&name));
-                        }
-                        if ui
-                            .button("Open assembly")
-                            .on_hover_text("Show the selected instruction in Code")
-                            .clicked()
-                        {
-                            action = Some(Action::Assembly);
-                        }
-                        if ui
-                            .button("Prototype (Y)")
-                            .on_hover_text("Edit C prototype and re-decompile")
-                            .clicked()
-                        {
-                            action = Some(Action::EditPrototype(raw_fn_name.clone()));
-                        }
-                        if ui
-                            .button("Variables (L)")
-                            .on_hover_text("Rename and retype local variables")
-                            .clicked()
-                        {
-                            action = Some(Action::EditLocalVars(address, name.clone()));
-                        }
-                        if ui
-                            .button("Rename (N)")
-                            .on_hover_text("Rename selected address or function")
-                            .clicked()
-                        {
-                            action = Some(Action::Rename(address));
-                        }
-                        if ui
-                            .button("Note (;)")
-                            .on_hover_text("Add or edit note at current address")
-                            .clicked()
-                        {
-                            action = Some(Action::Comment(self.address));
-                        }
-                    });
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                    if ui
+                        .button("Rename (N)")
+                        .on_hover_text("Rename selected address or function")
+                        .clicked()
+                    {
+                        action = Some(Action::Rename(address));
+                    }
+                    if ui
+                        .button("Variables (L)")
+                        .on_hover_text("Rename and retype local variables")
+                        .clicked()
+                    {
+                        action = Some(Action::EditLocalVars(address, name.clone()));
+                    }
+                    if ui
+                        .button("Prototype (Y)")
+                        .on_hover_text("Edit C prototype and re-decompile")
+                        .clicked()
+                    {
+                        action = Some(Action::EditPrototype(raw_fn_name.clone()));
+                    }
+                    if ui
+                        .button("Note (;)")
+                        .on_hover_text("Add or edit note at current address")
+                        .clicked()
+                    {
+                        action = Some(Action::Comment(self.address));
+                    }
+                    if ui
+                        .button("Open assembly")
+                        .on_hover_text("Show the selected instruction in Code")
+                        .clicked()
+                    {
+                        action = Some(Action::Assembly);
+                    }
                 });
                 ui.add_space(6.0);
                 // Multi-IL Stage Switcher (Disasm | ZIR | SSA | HIR | Pseudo-C)

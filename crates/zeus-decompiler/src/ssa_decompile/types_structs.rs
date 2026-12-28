@@ -8866,8 +8866,7 @@ pub(super) fn promote_void_ptr_and_const_locals(
                             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     {
                         let fname = rhs_t[..paren].trim();
-                        if let Some(sig) =
-                            default_type_library().get_function_with_builtins(fname)
+                        if let Some(sig) = default_type_library().get_function_with_builtins(fname)
                         {
                             match sig.return_type.as_ref() {
                                 TypeKind::Pointer(inner) => {

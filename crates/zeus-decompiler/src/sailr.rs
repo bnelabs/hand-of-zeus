@@ -1903,9 +1903,8 @@ pub(crate) fn structure_backward_goto_loop_cached(
             }
             if let Some(wend) = wrap_end
                 && wend > i + 1
-                && let Some(fwd_plan) = prepare_backward_loop_forwarding(
-                    events, eidx, &scopes, i, label, wend, true, 0,
-                )
+                && let Some(fwd_plan) =
+                    prepare_backward_loop_forwarding(events, eidx, &scopes, i, label, wend, true, 0)
             {
                 apply_backward_loop_forwarding(events, fwd_plan);
                 let open_addr = events[i + 1].address;

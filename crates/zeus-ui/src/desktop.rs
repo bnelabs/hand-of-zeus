@@ -7,29 +7,29 @@ use eframe::egui::{
 impl Zeus {
     pub(super) fn command_bar(&mut self, ctx: &Context, document: &Document) {
         egui::TopBottomPanel::top("menu")
-            .exact_height(42.0)
-            .frame(bar_frame(palette().bar, 6))
+            .exact_height(32.0)
+            .frame(bar_frame(palette().bar, 3))
             .show(ctx, |ui| self.main_menu(ui, ctx));
         let document_height = if !document.image_only() && document.analysis.layout.slices.len() > 1
         {
-            76.0
+            52.0
         } else {
-            64.0
+            46.0
         };
         egui::TopBottomPanel::top("document")
             .exact_height(document_height)
-            .frame(bar_frame(palette().header, 8))
+            .frame(bar_frame(palette().header, 5))
             .show(ctx, |ui| self.document_bar(ui, ctx, document));
         egui::TopBottomPanel::top("workspace-tabs")
-            .exact_height(36.0)
-            .frame(bar_frame(palette().bar, 5))
+            .exact_height(30.0)
+            .frame(bar_frame(palette().bar, 3))
             .show(ctx, |ui| self.workspace_tabs(ui, ctx, document));
     }
 
     fn main_menu(&mut self, ui: &mut Ui, ctx: &Context) {
         ui.horizontal_centered(|ui| {
             wordmark(ui, &self.icon);
-            ui.add_space(11.0);
+            ui.add_space(8.0);
             ui.separator();
             let toolbar_style = ui.style().clone();
             egui::MenuBar::new().ui(ui, |ui| {
@@ -152,7 +152,7 @@ impl Zeus {
                             available,
                             egui::Button::new("Save project")
                                 .selected(self.dirty)
-                                .min_size(vec2(0.0, 33.0)),
+                                .min_size(vec2(0.0, 25.0)),
                         )
                         .on_hover_text("Save names, notes, bookmarks, and the active mapping")
                         .clicked()
@@ -167,21 +167,21 @@ impl Zeus {
     fn document_bar(&mut self, ui: &mut Ui, ctx: &Context, document: &Document) {
         ui.horizontal_centered(|ui| {
             document_badge(ui);
-            let search_width = 274.0;
+            let search_width = 252.0;
             let title_width = (ui.available_width() - search_width - 12.0).max(100.0);
             ui.allocate_ui_with_layout(
-                vec2(title_width, 46.0),
+                vec2(title_width, 34.0),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(title_width);
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     let title = if self.dirty {
                         format!("{} •", document.title)
                     } else {
                         document.title.clone()
                     };
                     ui.add(
-                        Label::new(RichText::new(title).size(25.0).strong().color(palette().fg))
+                        Label::new(RichText::new(title).size(17.5).strong().color(palette().fg))
                             .truncate(),
                     )
                     .on_hover_text(document.path.as_deref().map_or_else(
@@ -552,8 +552,8 @@ impl Zeus {
 
     pub(super) fn status_bar(&mut self, ctx: &Context, analysis: &Analysis) {
         egui::TopBottomPanel::bottom("status")
-            .exact_height(32.0)
-            .frame(bar_frame(palette().bar, 3))
+            .exact_height(28.0)
+            .frame(bar_frame(palette().bar, 2))
             .show(ctx, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -678,10 +678,10 @@ impl Zeus {
 }
 
 fn wordmark(ui: &mut Ui, icon: &egui::TextureHandle) {
-    ui.image((icon.id(), vec2(33.0, 33.0)));
+    ui.image((icon.id(), vec2(22.0, 22.0)));
     ui.label(
         RichText::new(APP_NAME)
-            .size(18.0)
+            .size(14.5)
             .strong()
             .color(palette().fg),
     );
@@ -702,31 +702,31 @@ pub(super) fn menu_action(ui: &mut Ui, label: &str, keys: &str, enabled: bool) -
 fn bar_frame(fill: Color32, vertical: i8) -> Frame {
     Frame::NONE
         .fill(fill)
-        .inner_margin(Margin::symmetric(18, vertical))
+        .inner_margin(Margin::symmetric(14, vertical))
 }
 
 fn document_badge(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(45.0, 45.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 10, palette().selected);
+    p.rect_filled(rect, 7, palette().selected);
     let point = |x, y| rect.min + vec2(x, y);
     let stroke = Stroke::new(1.5_f32, palette().accent);
     p.add(Shape::closed_line(
         vec![
-            point(14.0, 11.0),
-            point(25.0, 11.0),
-            point(31.0, 17.0),
-            point(31.0, 34.0),
-            point(14.0, 34.0),
+            point(9.5, 7.5),
+            point(18.0, 7.5),
+            point(22.5, 12.0),
+            point(22.5, 24.5),
+            point(9.5, 24.5),
         ],
         stroke,
     ));
     p.add(Shape::line(
-        vec![point(25.0, 11.0), point(25.0, 17.0), point(31.0, 17.0)],
+        vec![point(18.0, 7.5), point(18.0, 12.0), point(22.5, 12.0)],
         stroke,
     ));
-    p.line_segment([point(18.0, 23.0), point(27.0, 23.0)], stroke);
-    p.line_segment([point(18.0, 28.0), point(25.0, 28.0)], stroke);
+    p.line_segment([point(12.5, 16.5), point(19.5, 16.5)], stroke);
+    p.line_segment([point(12.5, 20.0), point(17.5, 20.0)], stroke);
 }
 
 fn history_button(ui: &mut Ui, forward: bool, enabled: bool) -> egui::Response {
@@ -735,7 +735,7 @@ fn history_button(ui: &mut Ui, forward: bool, enabled: bool) -> egui::Response {
     } else {
         "Previous location (Alt+Left)"
     };
-    let response = ui.add_enabled(enabled, egui::Button::new("").min_size(vec2(30.0, 29.0)));
+    let response = ui.add_enabled(enabled, egui::Button::new("").min_size(vec2(26.0, 24.0)));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text));
     let center = response.rect.center();
     let direction = if forward { 1.0 } else { -1.0 };
@@ -758,25 +758,25 @@ fn history_button(ui: &mut Ui, forward: bool, enabled: bool) -> egui::Response {
 }
 
 fn search_button(ui: &mut Ui, width: f32) -> egui::Response {
-    let response = ui.add(egui::Button::new("").min_size(vec2(width, 36.0)));
+    let response = ui.add(egui::Button::new("").min_size(vec2(width, 28.0)));
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Search workspace")
     });
     let rect = response.rect;
     let p = ui.painter_at(rect);
-    let lens = pos2(rect.left() + 18.0, rect.center().y - 1.0);
+    let lens = pos2(rect.left() + 14.0, rect.center().y - 1.0);
     let stroke = Stroke::new(1.4_f32, palette().accent);
-    p.circle_stroke(lens, 4.5, stroke);
-    p.line_segment([lens + vec2(3.4, 3.4), lens + vec2(6.9, 6.9)], stroke);
+    p.circle_stroke(lens, 4.0, stroke);
+    p.line_segment([lens + vec2(3.0, 3.0), lens + vec2(6.0, 6.0)], stroke);
     p.text(
-        pos2(rect.left() + 34.0, rect.center().y),
+        pos2(rect.left() + 28.0, rect.center().y),
         Align2::LEFT_CENTER,
         "Search workspace",
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(12.5),
         palette().soft,
     );
-    let keys = Rect::from_center_size(pos2(rect.right() - 31.0, rect.center().y), vec2(44.0, 21.0));
-    p.rect_filled(keys, 5, palette().nav);
+    let keys = Rect::from_center_size(pos2(rect.right() - 27.0, rect.center().y), vec2(40.0, 18.0));
+    p.rect_filled(keys, 4, palette().nav);
     p.text(
         keys.center(),
         Align2::CENTER_CENTER,
@@ -785,7 +785,7 @@ fn search_button(ui: &mut Ui, width: f32) -> egui::Response {
         } else {
             "Ctrl K"
         },
-        code_font(10.5),
+        code_font(10.0),
         palette().muted,
     );
     response

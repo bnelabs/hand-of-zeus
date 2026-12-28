@@ -2,7 +2,7 @@
 //! Opt-in Software Update dialog (`Help → Check for Updates…`).
 
 use super::*;
-use eframe::egui::{Align2, RichText, ScrollArea, vec2};
+use eframe::egui::{Align2, Margin, RichText, ScrollArea, vec2};
 use zeus_core::updater::{self, ApplyOutcome, InstallKind, UpdateCheck, UpdateSource};
 
 enum UpdateJobResult {
@@ -124,8 +124,10 @@ impl Zeus {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .default_width(480.0)
+            .frame(egui::Frame::window(&ctx.style()).inner_margin(Margin::same(16)))
             .show(ctx, |ui| {
                 ui.set_width(480.0);
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Installed: v{current}")).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -157,7 +159,9 @@ impl Zeus {
                             });
                     });
                 });
+                ui.add_space(4.0);
                 ui.separator();
+                ui.add_space(4.0);
 
                 let mut trigger_apply: Option<UpdateCheck> = None;
                 let mut trigger_retry = false;
@@ -174,7 +178,9 @@ impl Zeus {
                         if !info.update_available {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Up to date").strong().color(palette().teal),
+                                    RichText::new("Up to date")
+                                        .strong()
+                                        .color(palette().success),
                                 );
                                 ui.label(format!(
                                     "v{} is the latest release on {}.",
@@ -185,6 +191,7 @@ impl Zeus {
                             if ui.button("Open Release Page").clicked() {
                                 open_url = Some(info.release_url.clone());
                             }
+                            ui.add_space(4.0);
                         } else {
                             ui.label(
                                 RichText::new(format!(

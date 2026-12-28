@@ -366,7 +366,10 @@ impl Zeus {
                     );
                     ui.add_space(8.0);
                 } else {
-                    let height = (ctx.content_rect().height() - 280.0).clamp(165.0, 380.0);
+                    let max_rows =
+                        (((ctx.content_rect().height() - 280.0) / 45.0).floor() as usize)
+                            .clamp(4, 8);
+                    let height = (max_rows as f32) * 45.0;
                     ScrollArea::vertical()
                         .max_height(height)
                         .auto_shrink([false, true])
@@ -385,7 +388,10 @@ impl Zeus {
                         });
                 }
                 ui.separator();
-                small(ui, "↑ ↓  Move      Enter  Execute / Jump      Esc  Close");
+                small(
+                    ui,
+                    "Up / Down  Move      Enter  Execute / Jump      Esc  Close",
+                );
                 chosen
             });
         if let Some(action) = modal.inner {
@@ -929,7 +935,11 @@ fn result_row(ui: &mut Ui, item: &Match, selected: bool) -> egui::Response {
             palette().muted
         },
     );
-    response.on_hover_text(format!("{}\n{}", item.title, item.detail))
+    if item.title.len() > 48 || item.detail.len() > 56 {
+        response.on_hover_text(format!("{}\n{}", item.title, item.detail))
+    } else {
+        response
+    }
 }
 
 #[cfg(test)]

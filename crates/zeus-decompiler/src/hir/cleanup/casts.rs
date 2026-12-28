@@ -59,11 +59,8 @@ pub(crate) fn simplify_redundant_casts(
     };
 
     // 1. Simplify expressions with explicit format_override (preserves AST links).
-    let needs_expr_rewrite = |s: &str| {
-        s.contains(['(', '=', '<', '>'])
-            || s.contains("0 - ")
-            || s.contains("0xFF")
-    };
+    let needs_expr_rewrite =
+        |s: &str| s.contains(['(', '=', '<', '>']) || s.contains("0 - ") || s.contains("0xFF");
     for expr in &mut hir.expressions {
         if let Some(ov) = expr.format_override.clone()
             && needs_expr_rewrite(&ov)

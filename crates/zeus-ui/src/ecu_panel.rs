@@ -2386,11 +2386,11 @@ impl Zeus {
 
 fn severity_color(severity: AuditSeverity) -> Color32 {
     match severity {
-        AuditSeverity::Critical => Color32::from_rgb(220, 60, 60),
-        AuditSeverity::High => Color32::from_rgb(235, 130, 50),
-        AuditSeverity::Medium => Color32::from_rgb(225, 190, 65),
-        AuditSeverity::Low => Color32::from_rgb(100, 175, 230),
-        AuditSeverity::Info => Color32::from_rgb(150, 155, 165),
+        AuditSeverity::Critical => palette().danger,
+        AuditSeverity::High => palette().warm,
+        AuditSeverity::Medium => palette().warning,
+        AuditSeverity::Low => palette().blue,
+        AuditSeverity::Info => palette().muted,
     }
 }
 
@@ -2408,9 +2408,9 @@ fn draw_security(ui: &mut Ui, panel: &EcuPanelState, action: &mut Option<PanelAc
                 "Global checksum: FAIL"
             };
             let color = if valid {
-                Color32::from_rgb(90, 210, 120)
+                palette().success
             } else {
-                Color32::from_rgb(225, 70, 70)
+                palette().danger
             };
             ui.label(RichText::new(text).color(color));
         }
@@ -2700,9 +2700,9 @@ fn draw_calibration(
                             };
                             let is_sel = sel_cell == Some((cell.x, cell.y));
                             let border = if is_sel {
-                                Stroke::new(2.2_f32, Color32::from_rgb(255, 220, 80))
+                                Stroke::new(2.2_f32, palette().highlight)
                             } else if cell.tune_diff.is_some() || cell.overlay.is_some() {
-                                Stroke::new(2.0_f32, Color32::from_rgb(119, 239, 178))
+                                Stroke::new(2.0_f32, palette().success)
                             } else {
                                 Stroke::NONE
                             };

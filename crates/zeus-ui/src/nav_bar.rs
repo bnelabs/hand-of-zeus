@@ -2,7 +2,7 @@
 //! active patches, and the current cursor address.
 
 use super::*;
-use eframe::egui::{Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
+use eframe::egui::{CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 
 impl Zeus {
     pub(super) fn navigation_band(&mut self, ctx: &Context, document: &Document) {
@@ -81,7 +81,7 @@ impl Zeus {
                                 pos2(x + 1.5, rect.bottom()),
                             ),
                             0,
-                            Color32::from_rgb(245, 194, 17),
+                            palette().warning,
                         );
                     }
                 }
@@ -93,7 +93,7 @@ impl Zeus {
                         pos2(cursor_x, rect.top() - 1.0),
                         pos2(cursor_x, rect.bottom() + 1.0),
                     ],
-                    Stroke::new(2.0_f32, Color32::from_rgb(220, 38, 38)),
+                    Stroke::new(2.0_f32, palette().danger),
                 );
 
                 // Click or drag to jump to proportional address

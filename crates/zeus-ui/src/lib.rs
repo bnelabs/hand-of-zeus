@@ -562,6 +562,44 @@ impl Zeus {
             View::Pseudocode => self.show_pseudocode(ctx, false),
             _ => self.set_view(view),
         }
+        if self.workstation.dock.enabled {
+            match view {
+                View::Disassembly => {
+                    let pane = if self.graph_mode {
+                        dock::PaneKind::CfgGraph
+                    } else {
+                        dock::PaneKind::Disassembly
+                    };
+                    self.workstation.dock.focus_or_open_pane(pane);
+                }
+                View::Flow => {
+                    self.workstation
+                        .dock
+                        .focus_or_open_pane(dock::PaneKind::CfgGraph);
+                }
+                View::Pseudocode => {
+                    self.workstation
+                        .dock
+                        .focus_or_open_pane(dock::PaneKind::Pseudocode);
+                }
+                View::Hex => {
+                    self.workstation
+                        .dock
+                        .focus_or_open_pane(dock::PaneKind::Hex);
+                }
+                View::Strings => {
+                    self.workstation
+                        .dock
+                        .focus_or_open_pane(dock::PaneKind::Strings);
+                }
+                View::Names => {
+                    self.workstation
+                        .dock
+                        .focus_or_open_pane(dock::PaneKind::Symbols);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn selected_address(&self) -> Option<u64> {
@@ -576,6 +614,14 @@ impl Zeus {
     fn set_graph_mode(&mut self, graph: bool) {
         self.graph_mode = graph;
         self.set_view(self.preferred_code(self.address));
+        if self.workstation.dock.enabled {
+            let pane = if graph {
+                dock::PaneKind::CfgGraph
+            } else {
+                dock::PaneKind::Disassembly
+            };
+            self.workstation.dock.focus_or_open_pane(pane);
+        }
     }
 
     fn operand_target(&self, address: u64) -> Option<u64> {
@@ -2541,7 +2587,12 @@ impl Zeus {
         self.navigation_band(ctx, &document);
         self.status_bar(ctx, &document.analysis);
         self.output_pane(ctx);
-        let dock_mode = self.workstation.dock.enabled && !document.image_only();
+        let dock_mode = self.workstation.dock.enabled
+            && !document.image_only()
+            && !matches!(
+                self.view,
+                View::Overview | View::Notes | View::File | View::Firmware | View::Contents
+            );
         let dock_has_functions = dock_mode
             && self
                 .workstation
@@ -2853,10 +2904,20 @@ fn open_project(path: PathBuf, stage: &mut dyn FnMut(&'static str)) -> OpenResul
     })
 }
 
-fn initial() -> Result<(Opened, Option<PathBuf>, Option<PathBuf>), String> {
+struct LaunchOptions {
+    opened: Opened,
+    screenshot: Option<PathBuf>,
+    gui_socket: Option<PathBuf>,
+    dark_theme: Option<bool>,
+    initial_view: Option<String>,
+}
+
+fn initial() -> Result<LaunchOptions, String> {
     let mut args = env::args_os().skip(1);
     let mut screenshot = None;
     let mut gui_socket = None;
+    let mut dark_theme = None;
+    let mut initial_view = None;
     let mut input = None;
     let mut firmware = None;
     while let Some(arg) = args.next() {
@@ -2868,11 +2929,33 @@ fn initial() -> Result<(Opened, Option<PathBuf>, Option<PathBuf>), String> {
             gui_socket = Some(PathBuf::from(
                 args.next().ok_or("Give --gui-socket a socket path.")?,
             ));
+        } else if arg == "--theme" && dark_theme.is_none() {
+            let val = args
+                .next()
+                .ok_or("Give --theme 'dark' or 'light'.")?
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            dark_theme = match val.as_str() {
+                "dark" => Some(true),
+                "light" => Some(false),
+                _ => {
+                    return Err(format!(
+                        "Unknown --theme value '{val}'. Use 'dark' or 'light'."
+                    ));
+                }
+            };
+        } else if arg == "--view" && initial_view.is_none() {
+            let val = args
+                .next()
+                .ok_or("Give --view a workspace view name.")?
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            initial_view = Some(val);
         } else if arg == "--firmware" && firmware.is_none() {
             firmware = Some(FirmwareMapping::Image);
         } else if arg.to_string_lossy().starts_with('-') || input.is_some() {
             return Err(
-                "Usage: zeus [--screenshot FILE.png] [--firmware] [--gui-socket PATH] [FILE | PROJECT.zeus.json]"
+                "Usage: zeus [--screenshot FILE.png] [--theme dark|light] [--view code|graph|pseudocode|bytes|overview|firmware|palette|update] [--firmware] [--gui-socket PATH] [FILE | PROJECT.zeus.json]"
                     .into(),
             );
         } else {
@@ -2902,7 +2985,13 @@ fn initial() -> Result<(Opened, Option<PathBuf>, Option<PathBuf>), String> {
             project: None,
         },
     };
-    Ok((opened, screenshot, gui_socket))
+    Ok(LaunchOptions {
+        opened,
+        screenshot,
+        gui_socket,
+        dark_theme,
+        initial_view,
+    })
 }
 
 /// Open a real binary in the headless desktop UI, switch to Graph view at `function_va`,
@@ -2995,7 +3084,13 @@ pub fn run() -> ExitCode {
         };
     }
 
-    let (opened, screenshot, gui_socket) = match initial() {
+    let LaunchOptions {
+        opened,
+        screenshot,
+        gui_socket,
+        dark_theme,
+        initial_view,
+    } = match initial() {
         Ok(value) => value,
         Err(error) => {
             eprintln!("{error}");
@@ -3039,6 +3134,43 @@ pub fn run() -> ExitCode {
             #[cfg(target_os = "macos")]
             icon::set_dock_icon();
             let mut app = Zeus::new(&cc.egui_ctx, opened, capture);
+            if let Some(dark) = dark_theme {
+                app.workstation.dark_theme = dark;
+                configure_theme(&cc.egui_ctx, dark);
+            }
+            if let Some(view) = initial_view.as_deref() {
+                match view {
+                    "code" | "disasm" => {
+                        app.set_view(View::Disassembly);
+                        app.set_graph_mode(false);
+                    }
+                    "graph" | "flow" => {
+                        app.set_view(View::Flow);
+                        app.set_graph_mode(true);
+                    }
+                    "pseudocode" => {
+                        app.open_view(&cc.egui_ctx, View::Pseudocode);
+                    }
+                    "bytes" | "hex" => {
+                        app.open_view(&cc.egui_ctx, View::Hex);
+                    }
+                    "overview" => {
+                        app.open_view(&cc.egui_ctx, View::Overview);
+                    }
+                    "firmware" => {
+                        app.open_view(&cc.egui_ctx, View::Firmware);
+                    }
+                    "palette" => {
+                        app.open_search();
+                    }
+                    "update" => {
+                        app.open_update_dialog(&cc.egui_ctx);
+                    }
+                    other => {
+                        app.notify(format!("Unknown initial view '{other}'."), true);
+                    }
+                }
+            }
             if let Some(sock) = gui_socket
                 && let Err(err) = app.attach_gui_bridge(&sock)
             {
@@ -4158,5 +4290,36 @@ mod tests {
             restored.annotations[&restored.address].label,
             "consensus_fn"
         );
+    }
+
+    #[test]
+    fn dock_view_switching_focuses_graph_and_preserves_dock_for_overview() {
+        let context = Context::default();
+        let document = Document::sample().unwrap();
+        let mut app = Zeus::new(
+            &context,
+            Opened {
+                document,
+                project: None,
+            },
+            None,
+        );
+        app.workstation.dock.enabled = true;
+        app.workstation
+            .dock
+            .apply_preset(dock::LayoutPreset::StaticTriage);
+
+        app.set_graph_mode(true);
+        let cfg_leaf = app
+            .workstation
+            .dock
+            .find_leaf_for_pane(dock::PaneKind::CfgGraph)
+            .expect("CFG graph leaf present");
+        assert_eq!(app.workstation.dock.focused_leaf, cfg_leaf);
+        assert_eq!(app.view, View::Flow);
+
+        app.open_view(&context, View::Overview);
+        assert_eq!(app.view, View::Overview);
+        assert!(app.workstation.dock.enabled);
     }
 }

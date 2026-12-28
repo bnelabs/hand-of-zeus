@@ -8,6 +8,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.5.7] - 2026-12-28
+
+Embedded import- and content-scoped type libraries, 3GPP and AUTOSAR E2E crypto/CRC fingerprints with anchor-string function identification, stack-spilled variadic recovery, `.eh_frame` split-function parent resolution, ARM64 RCPC2 lifting, cleaner C11 output with over 40% fewer redundant casts, zero-clone type resolution for faster sweeps, and desktop CFG layout polish.
+
+### Added
+- **Embedded sharded type libraries (`crates/zeus-types`):** Added 9 lazily decoded, zlib-compressed binary type shards (`378,605 B` compressed, `12,100` function signatures, `4,302` types including `3,639` composite `struct`/`union`/`enum` definitions) covering Win32 Core/GUI (MIT `marlersoft/win32json`), OpenSSL `3.5.5` (Apache-2.0), POSIX/C11, zlib/zstd/sqlite3/libcurl, IoT/RTOS (FreeRTOS, Zephyr, lwIP, mbedTLS, ESP-IDF, STM32 CMSIS, OP-TEE), telecom/networking (OpenWrt, dropbear, hostapd, 3GPP public specs), automotive ECU/QNX (AUTOSAR, UDS, DoIP, SOME/IP), and macOS SDK interfaces. Shards are selected strictly by binary format, imports, architecture, or static firmware markers so cold `triage` incurs zero decompression overhead.
+- **Signature metadata (`noreturn`, `format_arg_index`):** Extended `FunctionSignature` with `noreturn` and `format_arg_index` fields, populated canonical standard-library tables, parsed `_Noreturn` / `__attribute__((noreturn))`, and wired them into call-graph pruning, differential verification, and variadic call-site recovery.
+- **3GPP & AUTOSAR E2E fingerprints and anchor-string identification (`zeus-analysis`, `zeus_signatures`):** Added 20 public-spec byte rules (SNOW 3G `S_Q`, ZUC `S0`/`S1`/`EK_d`, KASUMI `S7`/`S9`, AUTOSAR E2E `CRC-8`, `CRC-8H2F`, `CRC-16-CCITT`, `CRC-32P4`, `CRC-64-ECMA`) and ISA-independent `identify_functions_by_anchors_and_crypto` using direct code-to-data cross-references with non-overlapping signature spans.
+- **Reproducible shard generator & attribution:** Added `scripts/build_embedded_type_shards.py` and updated `CREDITS.md` with full permissive and public-specification source provenance.
+
+### Changed
+- **Cross-architecture cast reduction & type propagation:** Reduced redundant casts across stripped multi-architecture binaries by eliding unnecessary `return (uint32_t)(int_fn(...))` casts, propagating multi-hop `void` tail-call signatures, promoting address-of-pointer `uint64_t *` / `int64_t *` local holders to `uint8_t **` / `void **`, handling shard-typed extern return/parameter types safely without breaking strict C11, and emitting forward-declared opaque handles (such as `X509_NAME`) as opaque structs instead of `uint64_t`.
+- **Zero-clone type lookups & sweep throughput/RSS bounds:** Eliminated per-local `TypeLibrary::clone()` calls inside `stack_cfg` C-type parsing and redundant empty debug-type clones in the decompiler pipeline, made library struct-field population and C11 typedef emission demand-driven, and tuned x86 sweep worker caps. Direct sweep peak memory on `7zz` dropped from `208.37 MiB` to `156.83 MiB`, and `putty.exe` direct sweep runs in `2.21s` (`130.89 MiB`, `0` errors) with `openssl` in `1.09s` (`0` errors).
+- **Desktop CFG node layout polish:** Measured basic-block text width dynamically (clamped to `[305px, 560px]` scaled by zoom) with clean ellipsis fallback (`fit_text_to_width`) so long branch targets such as `-> __libc_start_main@plt` render without right-edge clipping in both Dark and Light themes.
+
+### Fixed
+- **Strict C11 validity & prototype hygiene:** Resolved ternary pointer/integer mismatches, self-recursive symbol collisions and pointer coercions, thunk arity mismatches, and false typedef emission from string-literal words inside `format_override`.
+- **Stack-spilled variadic recovery & call-site arity:** Recovered stack-spilled variadic arguments (such as `BIO_printf` format arguments beyond register slots) and refined call-site arity inference across stripped ELF and PE binaries.
+- **Differential verification (`zeus certify`) accuracy:** Fixed tail-call fault propagation (`__chk_fail`), ASLR-invariant DSO pointer normalization, `ctype` macro handling in native oracle mode, `R_X86_64_COPY` global self-seeding, sub-64-bit unsigned argument masking, and harness symbol interception.
+- **Split functions, sectionless MIPS32 BE, & ARM64 lifting:** Resolved `.eh_frame` cold split-fragment parents (`.text.unlikely`), filtered sectionless MIPS32 BE GOT entries to eliminate sweep errors on stripped firmware binaries (`dropbear`: `0` errors), and lifted ARM64 RCPC2 instructions.
+
+---
+
 ## [0.5.6] - 2026-12-28
 
 Full function discovery by default in `zeus sweep`, deeper C11 decompiler lowering and cast reduction, higher differential-verification accuracy, faster parallel indexing and sweeps, and desktop workstation UI polish.

@@ -1,6 +1,6 @@
 # Maintainer: Hand of Zeus <https://github.com/bnelabs/hand-of-zeus>
 pkgname=hand-of-zeus
-pkgver=0.5.6
+pkgver=0.5.7
 pkgrel=1
 pkgdesc="Open-source reverse-engineering toolkit, SSA decompiler, and MCP server."
 arch=('x86_64' 'aarch64')

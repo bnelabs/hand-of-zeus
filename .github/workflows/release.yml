@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release version tag (e.g. v0.5.6)"
+        description: "Release version tag (e.g. v0.5.7)"
         required: true
-        default: "v0.5.6"
+        default: "v0.5.7"
       draft:
         description: "Create or update release as a draft"
         type: boolean

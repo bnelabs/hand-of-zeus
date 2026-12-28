@@ -61,7 +61,8 @@ use emitter::Emitter;
 #[allow(unused_imports)]
 use pipeline::*;
 pub(crate) use pipeline::{
-    PreparedSsaFunction, prepare_ssa_function, prepare_ssa_function_with_summaries,
+    PreparedSsaFunction, default_type_library, prepare_ssa_function,
+    prepare_ssa_function_with_summaries,
 };
 pub use pipeline::{decompile_ssa_with_options, decompile_zir_function, extract_interproc_summary};
 use stack_cfg::*;

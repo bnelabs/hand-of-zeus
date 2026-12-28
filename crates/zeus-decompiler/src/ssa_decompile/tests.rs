@@ -6059,3 +6059,67 @@ int main(int argc, char **argv) {
     );
     assert!(saw_clean_strcmp, "expected version flag helper function");
 }
+
+#[test]
+fn utf8_string_literals_in_post_hir_helpers_do_not_panic() {
+    let sample = "v0 = \"caf\u{00c3}\u{00a9} v0 \\\"v0\\\"\"; bar(v0);";
+    assert!(has_ident_word(sample, "v0"));
+    assert!(!has_ident_word(sample, "caf"));
+    let replaced = replace_ident_word(sample, "v0", "msg");
+    assert_eq!(
+        replaced,
+        "msg = \"caf\u{00c3}\u{00a9} v0 \\\"v0\\\"\"; bar(msg);"
+    );
+    let cast_line = "puts((char *)\"caf\u{00c3}\u{00a9}\"); v1 = (char *)v0;";
+    let stripped = strip_cast_around_ident_in_text(cast_line, "(char *)", "v0");
+    assert_eq!(stripped, "puts((char *)\"caf\u{00c3}\u{00a9}\"); v1 = v0;");
+
+    let make_ev = |sid: usize, ov: &str| {
+        Event::new(
+            0x1000 + sid as u64,
+            0,
+            EventKind::Statement(StatementKind::Instruction {
+                instruction: crate::hir::Instruction {
+                    op: Op::Copy,
+                    note: None,
+                    result: None,
+                    operands: vec![],
+                    format_override: Some(ov.into()),
+                    needs_review: false,
+                    line_kind: crate::LineKind::Statement,
+                },
+            }),
+        )
+    };
+    let events = vec![
+        make_ev(
+            0,
+            "v0 = (int8_t *)\"caf\u{00c3}\u{00a9} \u{00e2}\u{0080}\u{0094} ok\";",
+        ),
+        make_ev(1, "strlen(v0);"),
+    ];
+    let mut hir = HirFunction::from_events("utf8_test".into(), 0x1000, events, vec![]).unwrap();
+    let mut params = Vec::new();
+    let mut locals = vec![LocalVarInfo {
+        key: "k0".into(),
+        display_name: "v0".into(),
+        c_type: "int8_t *".into(),
+    }];
+    let mut cast_vt = BTreeMap::from([("v0".into(), "int8_t *".into())]);
+    let mut var_vt = cast_vt.clone();
+    propagate_stdlib_char_and_string_locals(
+        &mut hir,
+        &mut params,
+        &mut locals,
+        &mut cast_vt,
+        &mut var_vt,
+        &BTreeMap::new(),
+        "void",
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        8,
+        true,
+    );
+    assert_eq!(locals[0].c_type, "char *");
+}

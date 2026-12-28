@@ -50,6 +50,59 @@ pub struct IndexMetadata {
     pub counts: IndexCounts,
 }
 
+pub struct IndexBulkTx<'txn> {
+    rows: redb::Table<'txn, (u8, u64, u64), &'static [u8]>,
+    outgoing: redb::Table<'txn, (u64, u64, u8), ()>,
+    incoming: redb::Table<'txn, (u64, u64, u8), ()>,
+}
+
+impl IndexBulkTx<'_> {
+    pub fn append_sorted(
+        &mut self,
+        entries: &mut [IndexEntry],
+        references: &mut [IndexReference],
+    ) -> Result<(u64, u64, u64), String> {
+        entries.sort_unstable_by_key(|e| (e.kind as u8, e.address, e.ordinal));
+        references.sort_unstable();
+        let (mut instructions, mut strings, mut added_references) = (0, 0, 0);
+        let mut prev_key: Option<(u8, u64, u64)> = None;
+        for entry in entries.iter() {
+            let key = (entry.kind as u8, entry.address, entry.ordinal);
+            if prev_key == Some(key) {
+                continue;
+            }
+            prev_key = Some(key);
+            if self
+                .rows
+                .insert(key, entry.data.as_slice())
+                .map_err(describe)?
+                .is_none()
+            {
+                instructions += u64::from(matches!(entry.kind, IndexKind::Instruction));
+                strings += u64::from(matches!(entry.kind, IndexKind::String));
+            }
+        }
+        let mut prev_ref: Option<IndexReference> = None;
+        let mut incoming_refs = Vec::with_capacity(references.len());
+        for &(from, to, kind) in references.iter() {
+            let r = (from, to, kind);
+            if prev_ref == Some(r) {
+                continue;
+            }
+            prev_ref = Some(r);
+            if self.outgoing.insert(r, ()).map_err(describe)?.is_none() {
+                incoming_refs.push((to, from, kind));
+                added_references += 1;
+            }
+        }
+        incoming_refs.sort_unstable();
+        for inc in incoming_refs {
+            self.incoming.insert(inc, ()).map_err(describe)?;
+        }
+        Ok((instructions, strings, added_references))
+    }
+}
+
 /// A published index is immutable. Project annotations and settings are written separately.
 pub struct ProjectIndex {
     db: ReadOnlyDatabase,
@@ -243,6 +296,38 @@ impl ZeusDb {
         }
         write.commit().map_err(describe)?;
         Ok((instructions, strings, added_references))
+    }
+
+    /// Commit a pre-collected index in a single sorted `WriteTransaction` for sequential B-tree inserts.
+    pub fn append_index_bulk(
+        &self,
+        entries: &mut [IndexEntry],
+        references: &mut [IndexReference],
+    ) -> Result<(u64, u64, u64), String> {
+        self.with_index_bulk_writer(|tx| tx.append_sorted(entries, references))
+    }
+
+    /// Open a single `WriteTransaction` with `Durability::None` so chunked callers can stream
+    /// bounded sorted batches without paying per-batch commit overhead.
+    pub fn with_index_bulk_writer<T>(
+        &self,
+        f: impl FnOnce(&mut IndexBulkTx<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut write = self.db.begin_write().map_err(describe)?;
+        write.set_durability(Durability::None).map_err(describe)?;
+        let result = {
+            let rows = write.open_table(ROWS).map_err(describe)?;
+            let outgoing = write.open_table(OUTGOING).map_err(describe)?;
+            let incoming = write.open_table(INCOMING).map_err(describe)?;
+            let mut tx = IndexBulkTx {
+                rows,
+                outgoing,
+                incoming,
+            };
+            f(&mut tx)?
+        };
+        write.commit().map_err(describe)?;
+        Ok(result)
     }
 
     pub fn copy_workspace_edits(&self, source: &Self) -> Result<(), String> {

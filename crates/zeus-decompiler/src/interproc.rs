@@ -1637,7 +1637,7 @@ pub fn compute_whole_binary_summaries(
     analysis: &Analysis,
     workers: usize,
 ) -> HashMap<u64, StoredInterprocSummary> {
-    let funcs: Vec<&Function> = analysis
+    let mut funcs: Vec<&Function> = analysis
         .functions
         .iter()
         .filter(|f| !is_stub_section(analysis, f.start))
@@ -1645,16 +1645,25 @@ pub fn compute_whole_binary_summaries(
     if funcs.is_empty() {
         return HashMap::new();
     }
+    funcs.sort_unstable_by(|a, b| {
+        let sa = a.end.saturating_sub(a.start);
+        let sb = b.end.saturating_sub(b.start);
+        sb.cmp(&sa).then_with(|| a.start.cmp(&b.start))
+    });
     let library = shared_default_type_library();
-    let worker_count = workers.clamp(1, 10).min(funcs.len());
-    let chunk_size = funcs.len().div_ceil(worker_count);
+    let worker_count = workers.clamp(1, 16).min(funcs.len());
+    let next_idx = AtomicUsize::new(0);
 
     let local_chunks: Vec<Vec<(u64, LocalSummaryFacts)>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
-        for chunk in funcs.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                let mut out = Vec::with_capacity(chunk.len());
-                for f in chunk {
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| {
+                let mut out = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(&f) = funcs.get(idx) else {
+                        break;
+                    };
                     out.push((f.start, extract_local_facts(analysis, f, library)));
                 }
                 out
@@ -2441,6 +2450,47 @@ mod tests {
         assert!(
             eval_local_noreturn(&facts, &nr_yes),
             "tail call to noreturn callee must mark caller noreturn"
+        );
+    }
+
+    #[test]
+    fn compute_whole_binary_summaries_is_deterministic_across_worker_counts() {
+        let mut src = String::new();
+        for i in 0..16 {
+            src.push_str(&format!(
+                "__attribute__((noinline)) int leaf_{i}(int x) {{ return x + {i}; }}\n"
+            ));
+        }
+        src.push_str("__attribute__((noinline)) int root(int x) { int s = 0;\n");
+        for i in 0..16 {
+            src.push_str(&format!("  s += leaf_{i}(x + {i});\n"));
+        }
+        src.push_str("  return s;\n}\nint main(int argc, char **argv) { (void)argv; return root(argc); }\n");
+
+        let dir = std::env::temp_dir().join(format!("zeus_ip_det_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let c_path = dir.join("det.c");
+        let bin_path = dir.join("det");
+        std::fs::write(&c_path, src).expect("write c");
+        let status = std::process::Command::new("gcc")
+            .args(["-O2", "-s"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .expect("gcc");
+        assert!(status.success(), "gcc failed");
+        let raw = std::fs::read(&bin_path).expect("read bin");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let analysis = Analysis::analyze(std::sync::Arc::from(raw), None, None).expect("analyze");
+        let sum_one = compute_whole_binary_summaries(&analysis, 1);
+        let sum_four = compute_whole_binary_summaries(&analysis, 4);
+        assert!(!sum_one.is_empty(), "expected non-empty summaries");
+        assert_eq!(
+            sum_one, sum_four,
+            "summaries must match across workers=1 and workers=4"
         );
     }
 }

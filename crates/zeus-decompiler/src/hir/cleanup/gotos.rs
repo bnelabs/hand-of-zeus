@@ -1193,16 +1193,22 @@ pub(super) fn fold_consecutive_same_target_gotos(
     changed
 }
 
+#[cfg(test)]
 pub(super) fn inline_single_use_blocks(
     events: &mut Vec<Event>,
     expressions: &[HirExpression],
 ) -> bool {
     let eidx = EventIndex::build(events);
-    let scopes = breakable_scopes_at(events);
-    for start in 0..events.len() {
-        let Some(label) = events[start].label() else {
-            continue;
-        };
+    inline_single_use_blocks_cached(events, expressions, &eidx)
+}
+
+pub(super) fn inline_single_use_blocks_cached(
+    events: &mut Vec<Event>,
+    expressions: &[HirExpression],
+    eidx: &EventIndex,
+) -> bool {
+    let mut scopes_opt: Option<Vec<(Option<usize>, Option<usize>)>> = None;
+    for &(start, label) in &eidx.labels_in_order {
         if eidx.goto_count(label) != 1 {
             continue;
         }
@@ -1564,7 +1570,7 @@ pub(super) fn inline_single_use_blocks(
         let mut append_fallthrough_goto: Option<usize> = None;
         if let Some(dst) = fallthrough_label {
             let falls_to_dst = if cond_info.is_none() {
-                trace_if_fallthrough_merge(events, &eidx, caller + 1)
+                trace_if_fallthrough_merge(events, eidx, caller + 1)
                     .is_some_and(|p| events[p..].iter().map_while(Event::label).any(|l| l == dst))
                     || if_fallthrough_reaches_label_or_goto(
                         events,
@@ -1652,106 +1658,110 @@ pub(super) fn inline_single_use_blocks(
                 _ => {}
             }
         }
-        if needs_loop
-            && (scopes[start].0.is_none()
-                || !scopes[caller].0.is_some_and(|cl| {
-                    cont_scopes_equiv(
-                        events,
-                        expressions,
-                        &eidx,
-                        &scopes,
-                        cl,
-                        scopes[start].0.unwrap(),
-                    )
-                }))
-        {
-            continue;
-        }
         let mut resolved_final_break: Option<Event> = None;
-        if needs_break
-            && (scopes[start].1.is_none()
-                || !scopes[caller].1.is_some_and(|cb| {
-                    break_scopes_equiv(
-                        events,
-                        expressions,
-                        &eidx,
-                        &scopes,
-                        cb,
-                        scopes[start].1.unwrap(),
-                    )
-                }))
-        {
-            if !ft_mode
-                && break_only_at_end
-                && let Some(brk_open) = scopes[start].1
-                && let Some(brk_close) = eidx.open_to_close[brk_open]
-                && let Some(nx) = events.get(brk_close + 1)
+        if needs_loop || needs_break {
+            let scopes = scopes_opt.get_or_insert_with(|| breakable_scopes_at(events));
+            if needs_loop
+                && (scopes[start].0.is_none()
+                    || !scopes[caller].0.is_some_and(|cl| {
+                        cont_scopes_equiv(
+                            events,
+                            expressions,
+                            eidx,
+                            scopes,
+                            cl,
+                            scopes[start].0.unwrap(),
+                        )
+                    }))
             {
-                if matches!(
-                    nx.kind,
-                    EventKind::Statement(StatementKind::Instruction {
-                        instruction: Instruction { op: Op::Return, .. }
-                    })
-                ) || is_noreturn_hir_call(expressions, nx)
+                continue;
+            }
+            if needs_break
+                && (scopes[start].1.is_none()
+                    || !scopes[caller].1.is_some_and(|cb| {
+                        break_scopes_equiv(
+                            events,
+                            expressions,
+                            eidx,
+                            scopes,
+                            cb,
+                            scopes[start].1.unwrap(),
+                        )
+                    }))
+            {
+                if !ft_mode
+                    && break_only_at_end
+                    && let Some(brk_open) = scopes[start].1
+                    && let Some(brk_close) = eidx.open_to_close[brk_open]
+                    && let Some(nx) = events.get(brk_close + 1)
                 {
-                    let mut repl = nx.clone();
-                    repl.indent = block_indent;
-                    resolved_final_break = Some(repl);
-                } else if matches!(
-                    nx.kind,
-                    EventKind::Statement(StatementKind::Jump {
-                        jump: Jump::Continue
-                    })
-                ) && let Some(nx_c) = scopes[brk_close + 1].0
-                    && scopes[caller].0.is_some_and(|cl| {
-                        cont_scopes_equiv(events, expressions, &eidx, &scopes, cl, nx_c)
-                    })
-                {
-                    resolved_final_break = Some(Event::new(
-                        nx.address,
-                        block_indent,
+                    if matches!(
+                        nx.kind,
+                        EventKind::Statement(StatementKind::Instruction {
+                            instruction: Instruction { op: Op::Return, .. }
+                        })
+                    ) || is_noreturn_hir_call(expressions, nx)
+                    {
+                        let mut repl = nx.clone();
+                        repl.indent = block_indent;
+                        resolved_final_break = Some(repl);
+                    } else if matches!(
+                        nx.kind,
                         EventKind::Statement(StatementKind::Jump {
-                            jump: Jump::Continue,
-                        }),
-                    ));
-                } else if matches!(
-                    nx.kind,
-                    EventKind::Statement(StatementKind::Jump { jump: Jump::Break })
-                ) && let Some(nx_b) = scopes[brk_close + 1].1
-                    && scopes[caller].1.is_some_and(|cb| {
-                        break_scopes_equiv(events, expressions, &eidx, &scopes, cb, nx_b)
-                    })
-                {
-                    resolved_final_break = Some(Event::new(
-                        nx.address,
-                        block_indent,
-                        EventKind::Statement(StatementKind::Jump { jump: Jump::Break }),
-                    ));
-                } else if matches!(nx.kind, EventKind::Close(None))
-                    && let Some(lo) = eidx.close_to_open[brk_close + 1]
-                    && matches!(
-                        events[lo].kind,
-                        EventKind::Open(Region::While { .. } | Region::For { .. })
-                    )
-                    && scopes[caller].0.is_some_and(|cl| {
-                        cont_scopes_equiv(events, expressions, &eidx, &scopes, cl, lo)
-                    })
-                {
-                    resolved_final_break = Some(Event::new(
-                        nx.address,
-                        block_indent,
-                        EventKind::Statement(StatementKind::Jump {
-                            jump: Jump::Continue,
-                        }),
-                    ));
+                            jump: Jump::Continue
+                        })
+                    ) && let Some(nx_c) = scopes[brk_close + 1].0
+                        && scopes[caller].0.is_some_and(|cl| {
+                            cont_scopes_equiv(events, expressions, eidx, scopes, cl, nx_c)
+                        })
+                    {
+                        resolved_final_break = Some(Event::new(
+                            nx.address,
+                            block_indent,
+                            EventKind::Statement(StatementKind::Jump {
+                                jump: Jump::Continue,
+                            }),
+                        ));
+                    } else if matches!(
+                        nx.kind,
+                        EventKind::Statement(StatementKind::Jump { jump: Jump::Break })
+                    ) && let Some(nx_b) = scopes[brk_close + 1].1
+                        && scopes[caller].1.is_some_and(|cb| {
+                            break_scopes_equiv(events, expressions, eidx, scopes, cb, nx_b)
+                        })
+                    {
+                        resolved_final_break = Some(Event::new(
+                            nx.address,
+                            block_indent,
+                            EventKind::Statement(StatementKind::Jump { jump: Jump::Break }),
+                        ));
+                    } else if matches!(nx.kind, EventKind::Close(None))
+                        && let Some(lo) = eidx.close_to_open[brk_close + 1]
+                        && matches!(
+                            events[lo].kind,
+                            EventKind::Open(Region::While { .. } | Region::For { .. })
+                        )
+                        && scopes[caller].0.is_some_and(|cl| {
+                            cont_scopes_equiv(events, expressions, eidx, scopes, cl, lo)
+                        })
+                    {
+                        resolved_final_break = Some(Event::new(
+                            nx.address,
+                            block_indent,
+                            EventKind::Statement(StatementKind::Jump {
+                                jump: Jump::Continue,
+                            }),
+                        ));
+                    } else {
+                        continue;
+                    }
                 } else {
                     continue;
                 }
-            } else {
-                continue;
             }
         }
         if let Some((ref term_ev, term_pos)) = appended_term {
+            let scopes = scopes_opt.get_or_insert_with(|| breakable_scopes_at(events));
             match &term_ev.kind {
                 EventKind::Statement(StatementKind::Jump {
                     jump: Jump::Continue,
@@ -1760,8 +1770,8 @@ pub(super) fn inline_single_use_blocks(
                         cont_scopes_equiv(
                             events,
                             expressions,
-                            &eidx,
-                            &scopes,
+                            eidx,
+                            scopes,
                             cl,
                             scopes[term_pos].0.unwrap(),
                         )
@@ -1775,8 +1785,8 @@ pub(super) fn inline_single_use_blocks(
                             break_scopes_equiv(
                                 events,
                                 expressions,
-                                &eidx,
-                                &scopes,
+                                eidx,
+                                scopes,
                                 cb,
                                 scopes[term_pos].1.unwrap(),
                             )

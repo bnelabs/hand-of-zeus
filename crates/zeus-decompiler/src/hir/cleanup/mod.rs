@@ -26,25 +26,105 @@ use loops::*;
 pub(crate) use stores::compact_hir_stores_and_copies;
 use switches::*;
 
+#[derive(Default)]
+pub(crate) struct UsizeFxHasher(u64);
+
+impl std::hash::Hasher for UsizeFxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (v as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<UsizeFxHasher>>;
+
 pub(crate) struct EventIndex {
     pub(crate) open_to_close: Vec<Option<usize>>,
     pub(crate) close_to_open: Vec<Option<usize>>,
     pub(crate) else_of_open: Vec<Option<usize>>,
     pub(crate) else_to_close: Vec<Option<usize>>,
-    pub(crate) goto_sites: HashMap<usize, Vec<usize>>,
-    pub(crate) label_pos: HashMap<usize, usize>,
+    pub(crate) goto_sites: FastMap<usize, Vec<usize>>,
+    pub(crate) label_pos: FastMap<usize, usize>,
+    pub(crate) labels_in_order: Vec<(usize, usize)>,
+}
+
+pub(crate) struct EventIndexCache {
+    index: EventIndex,
+    dirty: bool,
+}
+
+impl EventIndexCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            index: EventIndex {
+                open_to_close: Vec::new(),
+                close_to_open: Vec::new(),
+                else_of_open: Vec::new(),
+                else_to_close: Vec::new(),
+                goto_sites: HashMap::with_hasher(Default::default()),
+                label_pos: HashMap::with_hasher(Default::default()),
+                labels_in_order: Vec::new(),
+            },
+            dirty: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    #[inline]
+    pub(crate) fn get(&mut self, events: &[Event]) -> &EventIndex {
+        if self.dirty {
+            self.index.rebuild(events);
+            self.dirty = false;
+        }
+        &self.index
+    }
 }
 
 impl EventIndex {
     pub(crate) fn build(events: &[Event]) -> Self {
+        let mut idx = Self {
+            open_to_close: Vec::new(),
+            close_to_open: Vec::new(),
+            else_of_open: Vec::new(),
+            else_to_close: Vec::new(),
+            goto_sites: HashMap::with_hasher(Default::default()),
+            label_pos: HashMap::with_hasher(Default::default()),
+            labels_in_order: Vec::new(),
+        };
+        idx.rebuild(events);
+        idx
+    }
+
+    pub(crate) fn rebuild(&mut self, events: &[Event]) {
         let n = events.len();
-        let mut open_to_close = vec![None; n];
-        let mut close_to_open = vec![None; n];
-        let mut else_of_open = vec![None; n];
-        let mut else_to_close = vec![None; n];
-        let mut goto_sites: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut label_pos: HashMap<usize, usize> = HashMap::new();
-        let mut stack: Vec<(usize, Option<usize>)> = Vec::new();
+        self.open_to_close.clear();
+        self.open_to_close.resize(n, None);
+        self.close_to_open.clear();
+        self.close_to_open.resize(n, None);
+        self.else_of_open.clear();
+        self.else_of_open.resize(n, None);
+        self.else_to_close.clear();
+        self.else_to_close.resize(n, None);
+        self.goto_sites.clear();
+        self.label_pos.clear();
+        self.labels_in_order.clear();
+        let mut stack: Vec<(usize, Option<usize>)> = Vec::with_capacity(32);
         for (idx, ev) in events.iter().enumerate() {
             match &ev.kind {
                 EventKind::Open(_) => stack.push((idx, None)),
@@ -53,20 +133,21 @@ impl EventIndex {
                         && else_slot.is_none()
                     {
                         *else_slot = Some(idx);
-                        else_of_open[*open_idx] = Some(idx);
+                        self.else_of_open[*open_idx] = Some(idx);
                     }
                 }
                 EventKind::Close(_) => {
                     if let Some((open_idx, else_slot)) = stack.pop() {
-                        open_to_close[open_idx] = Some(idx);
-                        close_to_open[idx] = Some(open_idx);
+                        self.open_to_close[open_idx] = Some(idx);
+                        self.close_to_open[idx] = Some(open_idx);
                         if let Some(e_idx) = else_slot {
-                            else_to_close[e_idx] = Some(idx);
+                            self.else_to_close[e_idx] = Some(idx);
                         }
                     }
                 }
                 EventKind::Statement(StatementKind::Label { block }) => {
-                    label_pos.entry(*block).or_insert(idx);
+                    self.label_pos.entry(*block).or_insert(idx);
+                    self.labels_in_order.push((idx, *block));
                 }
                 EventKind::Statement(
                     StatementKind::Jump {
@@ -77,18 +158,10 @@ impl EventIndex {
                         ..
                     },
                 ) => {
-                    goto_sites.entry(*target).or_default().push(idx);
+                    self.goto_sites.entry(*target).or_default().push(idx);
                 }
                 _ => {}
             }
-        }
-        Self {
-            open_to_close,
-            close_to_open,
-            else_of_open,
-            else_to_close,
-            goto_sites,
-            label_pos,
         }
     }
 
@@ -191,6 +264,11 @@ pub(crate) fn cleanup_control_flow_bounded(
             || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     };
 
+    let prof = crate::ssa_decompile::profile_enabled();
+    let t_outer = prof.then(Instant::now);
+    let mut eidx_cache = EventIndexCache::new();
+    let start_events_len = events.len();
+    let mut outer_iters_run = 0usize;
     let max_heavy_iters = if events.len() > 24_000 { 192 } else { 512 };
     let max_outer_iters = if events.len() > max_heavy_events {
         32
@@ -198,6 +276,7 @@ pub(crate) fn cleanup_control_flow_bounded(
         512
     };
     for iter in 0..max_outer_iters {
+        outer_iters_run += 1;
         if deadline_hit() {
             partial = true;
             break;
@@ -289,80 +368,220 @@ pub(crate) fn cleanup_control_flow_bounded(
         if rewrite_loop_header_and_exit_gotos(events, expressions) {
             changed = true;
         }
+        eidx_cache.invalidate();
         let allow_heavy =
             iter < max_heavy_iters && events.len() <= max_heavy_events && !deadline_hit();
         if allow_heavy {
             let has_gotos = events.iter().any(|e| e.goto().is_some());
             if has_gotos {
-                changed |= collapse_single_jump_if_to_cond_jump(events);
-                changed |= coalesce_adjacent_labels(events);
-                changed |= fold_consecutive_same_target_gotos(events, expressions);
+                let c = collapse_single_jump_if_to_cond_jump(events);
+                changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
+                let c = coalesce_adjacent_labels(events);
+                changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
+                let c = fold_consecutive_same_target_gotos(events, expressions);
+                changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
             }
-            changed |= strip_empty_if_else(events, expressions, &mut invert);
-            changed |= inline_one_tail(events);
-            changed |= uninvert_backward_if_label(events, expressions, &mut invert);
-            changed |= flatten_if_followed_by_term(events, expressions, &mut invert);
-            changed |= absorb_terminating_else_post_suffix(events, expressions);
-            changed |= absorb_if_else_branch_skip_goto(events, expressions);
+            let c = strip_empty_if_else(events, expressions, &mut invert);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = inline_one_tail(events);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = uninvert_backward_if_label(events, expressions, &mut invert);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = flatten_if_followed_by_term(events, expressions, &mut invert);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = absorb_terminating_else_post_suffix(events, expressions);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = absorb_if_else_branch_skip_goto(events, expressions);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
             if has_gotos {
                 for _ in 0..16 {
-                    if deadline_hit() || !inline_single_use_blocks(events, expressions) {
+                    if deadline_hit()
+                        || !inline_single_use_blocks_cached(
+                            events,
+                            expressions,
+                            eidx_cache.get(events),
+                        )
+                    {
                         break;
                     }
+                    eidx_cache.invalidate();
                     changed = true;
                 }
-                changed |= duplicate_sibling_fallthrough_joins(events);
+                let c = duplicate_sibling_fallthrough_joins(events);
+                changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
             }
-            changed |= collapse_ternary_diamonds(events, expressions);
-            changed |= rewrite_loop_header_and_exit_gotos(events, expressions);
-            changed |= hoist_label_before_else(events);
-            changed |= absorb_post_loop_exit_arm(events, expressions, &mut invert);
+            let c = collapse_ternary_diamonds(events, expressions);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = rewrite_loop_header_and_exit_gotos(events, expressions);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = hoist_label_before_else(events);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = absorb_post_loop_exit_arm(events, expressions, &mut invert);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
             if has_gotos {
-                changed |= hoist_while_one_dominant_exit_goto(events, expressions);
-                changed |= hoist_switch_dominant_exit_goto(events, expressions, false);
-                changed |= duplicate_resolving_prefixes(events, expressions);
+                let c = hoist_while_one_dominant_exit_goto(events, expressions);
+                changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
+                let c = hoist_switch_dominant_exit_goto(events, expressions, false);
+                changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
+                let c = duplicate_resolving_prefixes(events, expressions);
+                changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
             }
-            changed |= strip_stack_chk_fail_epilogue(events, expressions);
+            let c = strip_stack_chk_fail_epilogue(events, expressions);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
             if enable_sailr {
                 let ef = crate::sailr::eager_return_fold(events, expressions, &mut invert);
                 if ef > 0 {
                     eager_folded += ef;
                     changed = true;
+                    eidx_cache.invalidate();
                 }
                 let tm = crate::sailr::shared_exit_tail_merge(events, expressions);
                 if tm > 0 {
                     tails_merged += tm;
                     changed = true;
+                    eidx_cache.invalidate();
                 }
             }
-            changed |= drop_else_after_terminating_then(events);
-            changed |= invert_if_with_terminating_else(events, expressions, &mut invert);
-            changed |= flatten_tail_if_else_via_scope_exit(events, expressions);
-            changed |= fold_assign_before_return(events, expressions);
-            changed |= normalize_labeled_do_while_latch(events, expressions, &mut invert);
+            let c = drop_else_after_terminating_then(events);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = invert_if_with_terminating_else(events, expressions, &mut invert);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = flatten_tail_if_else_via_scope_exit(events, expressions);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = fold_assign_before_return(events, expressions);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = normalize_labeled_do_while_latch(events, expressions, &mut invert);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
             if has_gotos {
                 if enable_sailr {
                     for _ in 0..16 {
                         if deadline_hit()
-                            || crate::sailr::duplicate_sailr_tails(events, expressions, false) == 0
+                            || crate::sailr::duplicate_sailr_tails_cached(
+                                events,
+                                expressions,
+                                false,
+                                eidx_cache.get(events),
+                            ) == 0
                         {
                             break;
                         }
+                        eidx_cache.invalidate();
                         changed = true;
                     }
-                    changed |= crate::sailr::eliminate_trailing_region_fallthrough_goto(
+                    let c = crate::sailr::eliminate_trailing_region_fallthrough_goto(
                         events,
                         expressions,
                     ) > 0;
-                    changed |= crate::sailr::structure_if_goto_else(events) > 0;
-                    changed |= crate::sailr::structure_backward_goto_loop(events, expressions) > 0;
+                    changed |= c;
+                    if c {
+                        eidx_cache.invalidate();
+                    }
+                    let c = crate::sailr::structure_if_goto_else(events) > 0;
+                    changed |= c;
+                    if c {
+                        eidx_cache.invalidate();
+                    }
+                    let c = crate::sailr::structure_backward_goto_loop_cached(
+                        events,
+                        expressions,
+                        eidx_cache.get(events),
+                    ) > 0;
+                    changed |= c;
+                    if c {
+                        eidx_cache.invalidate();
+                    }
                 } else {
-                    changed |= duplicate_trivial_tails(events, expressions);
+                    let c = duplicate_trivial_tails(events, expressions);
+                    changed |= c;
+                    if c {
+                        eidx_cache.invalidate();
+                    }
                 }
-                changed |= structure_forward_gotos(events, expressions, &mut invert);
-                changed |= structure_if_end_forward_gotos(events, expressions);
+                let c = structure_forward_gotos(events, expressions, &mut invert);
+                changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
+                let c = structure_if_end_forward_gotos(events, expressions);
+                changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
             }
-            changed |= normalize_bottom_tested_while(events, expressions, &mut invert);
+            let c = normalize_bottom_tested_while(events, expressions, &mut invert);
+            changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
         } else if deadline_hit() {
             partial = true;
             break;
@@ -371,13 +590,26 @@ pub(crate) fn cleanup_control_flow_bounded(
             break;
         }
     }
+    if let Some(t) = t_outer {
+        eprintln!(
+            "[cleanup] outer={}ms iters={} events={}->{}",
+            t.elapsed().as_millis(),
+            outer_iters_run,
+            start_events_len,
+            events.len()
+        );
+    }
+    let t_late = prof.then(Instant::now);
+    let mut late_iters_run = 0usize;
     if !partial && !deadline_hit() && events.len() <= max_heavy_events {
         lift_for_loops(events, expressions);
         lift_while_latch_to_for(events, expressions);
         lift_while_one_labeled_post_test(events, expressions, &mut invert);
         normalize_labeled_do_while_latch(events, expressions, &mut invert);
+        eidx_cache.invalidate();
         let max_late_iters = if events.len() > 24_000 { 96 } else { 256 };
         for _ in 0..max_late_iters {
+            late_iters_run += 1;
             if deadline_hit() {
                 break;
             }
@@ -401,68 +633,151 @@ pub(crate) fn cleanup_control_flow_bounded(
             late_changed |= flatten_tail_if_else_via_scope_exit(events, expressions);
             late_changed |= flatten_deep_else_chain_to_dowhile0(events, expressions);
             late_changed |= uninvert_if_else_cross_goto(events, expressions, &mut invert);
+            if late_changed {
+                eidx_cache.invalidate();
+            }
             if has_gotos {
                 for _ in 0..12 {
                     if deadline_hit() || !wrap_forward_cleanup_do_while_zero(events, expressions) {
                         break;
                     }
+                    eidx_cache.invalidate();
                     late_changed = true;
                 }
                 for _ in 0..8 {
                     if deadline_hit() || !hoist_while_one_dominant_exit_goto(events, expressions) {
                         break;
                     }
+                    eidx_cache.invalidate();
                     late_changed = true;
                 }
-                late_changed |= hoist_switch_dominant_exit_goto(events, expressions, true);
-                late_changed |= wrap_switch_second_exit_in_do_while_zero(events, expressions);
+                let c = hoist_switch_dominant_exit_goto(events, expressions, true);
+                late_changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
+                let c = wrap_switch_second_exit_in_do_while_zero(events, expressions);
+                late_changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
                 for _ in 0..12 {
                     if deadline_hit()
-                        || !wrap_same_target_subrange_do_while_zero(events, expressions)
+                        || !wrap_same_target_subrange_do_while_zero_cached(
+                            events,
+                            expressions,
+                            eidx_cache.get(events),
+                        )
                     {
                         break;
                     }
+                    eidx_cache.invalidate();
                     late_changed = true;
                 }
             }
-            late_changed |= rewrite_loop_header_and_exit_gotos(events, expressions);
-            late_changed |= lift_while_latch_to_for(events, expressions);
-            late_changed |= lift_while_one_labeled_post_test(events, expressions, &mut invert);
-            late_changed |= normalize_labeled_do_while_latch(events, expressions, &mut invert);
-            late_changed |= hoist_label_before_else(events);
+            let c = rewrite_loop_header_and_exit_gotos(events, expressions);
+            late_changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = lift_while_latch_to_for(events, expressions);
+            late_changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = lift_while_one_labeled_post_test(events, expressions, &mut invert);
+            late_changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = normalize_labeled_do_while_latch(events, expressions, &mut invert);
+            late_changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
+            let c = hoist_label_before_else(events);
+            late_changed |= c;
+            if c {
+                eidx_cache.invalidate();
+            }
             if has_gotos {
-                late_changed |= duplicate_resolving_prefixes(events, expressions);
+                let c = duplicate_resolving_prefixes(events, expressions);
+                late_changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
                 for _ in 0..8 {
                     if deadline_hit() || !duplicate_trivial_loop_tails(events, expressions) {
                         break;
                     }
+                    eidx_cache.invalidate();
                     late_changed = true;
                 }
                 for _ in 0..16 {
-                    if deadline_hit() || !inline_single_use_blocks(events, expressions) {
+                    if deadline_hit()
+                        || !inline_single_use_blocks_cached(
+                            events,
+                            expressions,
+                            eidx_cache.get(events),
+                        )
+                    {
                         break;
                     }
+                    eidx_cache.invalidate();
                     late_changed = true;
                 }
-                late_changed |= duplicate_sibling_fallthrough_joins(events);
+                let c = duplicate_sibling_fallthrough_joins(events);
+                late_changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
                 if enable_sailr {
-                    late_changed |= crate::sailr::eliminate_trailing_region_fallthrough_goto(
+                    let c = crate::sailr::eliminate_trailing_region_fallthrough_goto(
                         events,
                         expressions,
                     ) > 0;
-                    late_changed |= crate::sailr::structure_if_goto_else(events) > 0;
+                    late_changed |= c;
+                    if c {
+                        eidx_cache.invalidate();
+                    }
+                    let c = crate::sailr::structure_if_goto_else(events) > 0;
+                    late_changed |= c;
+                    if c {
+                        eidx_cache.invalidate();
+                    }
                 }
-                late_changed |= structure_forward_gotos(events, expressions, &mut invert);
-                late_changed |= structure_if_end_forward_gotos(events, expressions);
+                let c = structure_forward_gotos(events, expressions, &mut invert);
+                late_changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
+                let c = structure_if_end_forward_gotos(events, expressions);
+                late_changed |= c;
+                if c {
+                    eidx_cache.invalidate();
+                }
                 if enable_sailr {
-                    late_changed |=
-                        crate::sailr::structure_backward_goto_loop(events, expressions) > 0;
+                    let c = crate::sailr::structure_backward_goto_loop_cached(
+                        events,
+                        expressions,
+                        eidx_cache.get(events),
+                    ) > 0;
+                    late_changed |= c;
+                    if c {
+                        eidx_cache.invalidate();
+                    }
                     for _ in 0..16 {
                         if deadline_hit()
-                            || crate::sailr::duplicate_sailr_tails(events, expressions, true) == 0
+                            || crate::sailr::duplicate_sailr_tails_cached(
+                                events,
+                                expressions,
+                                true,
+                                eidx_cache.get(events),
+                            ) == 0
                         {
                             break;
                         }
+                        eidx_cache.invalidate();
                         late_changed = true;
                     }
                 }
@@ -476,7 +791,16 @@ pub(crate) fn cleanup_control_flow_bounded(
                     .label()
                     .is_none_or(|label| needed_late.contains(&label))
             });
+            eidx_cache.invalidate();
         }
+    }
+    if let Some(t) = t_late {
+        eprintln!(
+            "[cleanup] late={}ms iters={} events={}",
+            t.elapsed().as_millis(),
+            late_iters_run,
+            events.len()
+        );
     }
     unwrap_redundant_do_while_zero(events, expressions);
     rewrite_loop_header_and_exit_gotos(events, expressions);

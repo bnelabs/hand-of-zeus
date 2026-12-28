@@ -1490,12 +1490,24 @@ pub(super) fn wrap_forward_cleanup_do_while_zero(
     true
 }
 
+#[cfg(test)]
 pub(super) fn wrap_same_target_subrange_do_while_zero(
     events: &mut Vec<Event>,
     expressions: &mut Vec<HirExpression>,
 ) -> bool {
     let eidx = EventIndex::build(events);
-    let scopes = breakable_scopes_at(events);
+    wrap_same_target_subrange_do_while_zero_cached(events, expressions, &eidx)
+}
+
+pub(super) fn wrap_same_target_subrange_do_while_zero_cached(
+    events: &mut Vec<Event>,
+    expressions: &mut Vec<HirExpression>,
+    eidx: &EventIndex,
+) -> bool {
+    if eidx.goto_sites.is_empty() {
+        return false;
+    }
+    let mut scopes_opt: Option<Vec<(Option<usize>, Option<usize>)>> = None;
     let mut parent_ranges: Vec<(usize, usize, usize)> = Vec::new();
     if !events.is_empty() {
         parent_ranges.push((0, events.len(), 1));
@@ -1512,7 +1524,7 @@ pub(super) fn wrap_same_target_subrange_do_while_zero(
         }
         let inner_indent = ev.indent + 1;
         if matches!(region, Region::If { .. })
-            && let Some(el) = find_top_level_else_hir(events, o, c)
+            && let Some(el) = eidx.else_of_open[o]
         {
             parent_ranges.push((o + 1, el, inner_indent));
             parent_ranges.push((el + 1, c, inner_indent));
@@ -1762,37 +1774,45 @@ pub(super) fn wrap_same_target_subrange_do_while_zero(
                         }
                         let outer_break = if unnested_breaks.is_empty() {
                             None
-                        } else if let Some(ob) = scopes[span_start].1
-                            && let Some(oc) = eidx.open_to_close[ob]
-                            && try_end <= oc
-                        {
-                            Some((ob, oc, unnested_breaks))
                         } else {
-                            continue;
+                            let scopes =
+                                scopes_opt.get_or_insert_with(|| breakable_scopes_at(events));
+                            if let Some(ob) = scopes[span_start].1
+                                && let Some(oc) = eidx.open_to_close[ob]
+                                && try_end <= oc
+                            {
+                                Some((ob, oc, unnested_breaks))
+                            } else {
+                                continue;
+                            }
                         };
                         let outer_cont = if unnested_conts.is_empty() {
                             None
-                        } else if let Some(ol) = scopes[span_start].0
-                            && let Some(olc) = eidx.open_to_close[ol]
-                            && try_end <= olc
-                        {
-                            match &events[ol].kind {
-                                EventKind::Open(Region::While { .. } | Region::For { .. }) => {
-                                    Some((ol, olc, false, unnested_conts))
-                                }
-                                EventKind::Open(Region::DoWhile)
-                                    if matches!(
-                                        &events[olc].kind,
-                                        EventKind::Close(Some(pt))
-                                            if is_const_zero_pred(expressions, pt)
-                                    ) =>
-                                {
-                                    Some((ol, olc, true, unnested_conts))
-                                }
-                                _ => continue,
-                            }
                         } else {
-                            continue;
+                            let scopes =
+                                scopes_opt.get_or_insert_with(|| breakable_scopes_at(events));
+                            if let Some(ol) = scopes[span_start].0
+                                && let Some(olc) = eidx.open_to_close[ol]
+                                && try_end <= olc
+                            {
+                                match &events[ol].kind {
+                                    EventKind::Open(Region::While { .. } | Region::For { .. }) => {
+                                        Some((ol, olc, false, unnested_conts))
+                                    }
+                                    EventKind::Open(Region::DoWhile)
+                                        if matches!(
+                                            &events[olc].kind,
+                                            EventKind::Close(Some(pt))
+                                                if is_const_zero_pred(expressions, pt)
+                                        ) =>
+                                    {
+                                        Some((ol, olc, true, unnested_conts))
+                                    }
+                                    _ => continue,
+                                }
+                            } else {
+                                continue;
+                            }
                         };
                         let ends_term =
                             prev_event_terminates_ex(events, Some(expressions), try_end)

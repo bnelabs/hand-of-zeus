@@ -40,7 +40,9 @@ pub use dsc_index::{
     DscSelectorEntry, DscSelectorQueryResult, DscSelectorRole, DscSelectorRow, DscSymbolMatch,
     DscSymbolQueryResult, DscSymbolRole, DscSymbolRow,
 };
-pub use index::{IndexCounts, IndexEntry, IndexKind, IndexMetadata, IndexReference, ProjectIndex};
+pub use index::{
+    IndexBulkTx, IndexCounts, IndexEntry, IndexKind, IndexMetadata, IndexReference, ProjectIndex,
+};
 pub use store::{
     STORE_SCHEMA_VERSION, StoreHeader, StoredDecompiledFn, StoredFunction, StoredInterprocSummary,
     StoredString, ZeusStore,

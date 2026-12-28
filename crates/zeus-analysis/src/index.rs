@@ -23,7 +23,7 @@ use zeus_core::{
 
 const INDEX_VERSION: u32 = 2;
 const BODY_BATCH: usize = 32;
-const ROW_BATCH: usize = 4096;
+const ROW_BATCH: usize = 65_536;
 
 mod codec;
 use codec::{
@@ -210,13 +210,6 @@ pub fn build_project_index(
         }
         let analysis = &document.analysis;
         let payload = &analysis.bytes[analysis.layout.slice.clone()];
-        let mut writer = IndexWriter {
-            db,
-            layout: &analysis.layout,
-            entries: Vec::new(),
-            references: Vec::new(),
-            counts: IndexCounts::default(),
-        };
         stage("discover_index_functions");
         let (functions, indirect_references) = if analysis.is_on_demand() {
             discover_functions(analysis)
@@ -224,127 +217,292 @@ pub fn build_project_index(
             (analysis.functions.clone(), BTreeSet::new())
         };
         stage("index_instructions_and_references");
-        if analysis.is_on_demand() {
-            for batch in functions.chunks(BODY_BATCH) {
-                let decoded: Vec<_> = batch
-                    .par_iter()
-                    .map(|function| {
-                        let (rows, coverage) = decode_body(
-                            &analysis.layout,
-                            payload,
-                            function,
-                            &analysis.noreturn_functions,
-                            FUNCTION_BUDGET,
-                        );
-                        let mut references = collect_references(&rows, &analysis.layout, payload);
-                        references.extend(discover_jump_tables(&rows, &analysis.layout, payload));
-                        references.sort_unstable();
-                        references.dedup();
-                        (rows, coverage, references)
-                    })
-                    .collect();
-                for (function, (rows, coverage, references)) in batch.iter().zip(decoded) {
-                    writer.function(function, coverage, &rows, &references)?;
-                    writer.code(&rows, &references)?;
+        let counts = db.with_index_bulk_writer(|bulk_tx| {
+            let mut writer = IndexWriter {
+                tx: bulk_tx,
+                layout: &analysis.layout,
+                entries: Vec::new(),
+                references: Vec::new(),
+                counts: IndexCounts::default(),
+            };
+            if analysis.is_on_demand() {
+                for batch in functions.chunks(BODY_BATCH) {
+                    let decoded: Vec<_> = batch
+                        .par_iter()
+                        .map(|function| {
+                            let (rows, coverage) = decode_body(
+                                &analysis.layout,
+                                payload,
+                                function,
+                                &analysis.noreturn_functions,
+                                FUNCTION_BUDGET,
+                            );
+                            let mut references =
+                                collect_references(&rows, &analysis.layout, payload);
+                            references.extend(discover_jump_tables(
+                                &rows,
+                                &analysis.layout,
+                                payload,
+                            ));
+                            references.sort_unstable();
+                            references.dedup();
+                            (rows, coverage, references)
+                        })
+                        .collect();
+                    for (function, (rows, coverage, references)) in batch.iter().zip(decoded) {
+                        writer.function(function, coverage, &rows, &references)?;
+                        writer.code(&rows, &references)?;
+                    }
+                }
+                writer.code(&[], &indirect_references.into_iter().collect::<Vec<_>>())?;
+            } else if analysis.has_compact_instructions() {
+                let compact = &analysis.compact_instructions;
+                let mut fn_ranges: Vec<(&Function, usize, usize)> =
+                    Vec::with_capacity(functions.len());
+                let mut covered_ranges: Vec<(usize, usize)> = Vec::with_capacity(functions.len());
+                for function in &functions {
+                    let lo = compact.partition_point(|c| c.address < function.start);
+                    let hi = compact.partition_point(|c| c.address < function.end);
+                    fn_ranges.push((function, lo, hi));
+                    if lo < hi {
+                        covered_ranges.push((lo, hi));
+                    }
+                }
+                covered_ranges.sort_unstable();
+                let mut gap_ranges: Vec<(usize, usize)> = Vec::new();
+                let mut cursor = 0usize;
+                for (lo, hi) in covered_ranges {
+                    if cursor < lo {
+                        gap_ranges.push((cursor, lo));
+                    }
+                    cursor = cursor.max(hi);
+                }
+                if cursor < compact.len() {
+                    gap_ranges.push((cursor, compact.len()));
+                }
+                const COMPACT_FN_CHUNK: usize = 256;
+                for batch in fn_ranges.chunks(COMPACT_FN_CHUNK) {
+                    let fn_results = batch
+                        .par_iter()
+                        .map(
+                            |&(function, lo, hi)| -> Result<(Vec<IndexEntry>, IndexCounts), String> {
+                                let raw_rows = analysis.decode_compact_slice(&compact[lo..hi]);
+                                let fn_refs = analysis.outgoing(function.start, function.end);
+                                let trimmed = (raw_rows.len() > FUNCTION_BUDGET)
+                                    .then(|| {
+                                        crate::analysis::trim_to_reachable_span(
+                                            &raw_rows,
+                                            fn_refs,
+                                            [],
+                                            FUNCTION_BUDGET,
+                                        )
+                                    })
+                                    .flatten();
+                                let rows =
+                                    trimmed.map_or(raw_rows.as_slice(), |len| &raw_rows[..len]);
+                                let cap = rows.len().min(FUNCTION_BUDGET);
+                                let end = rows[..cap]
+                                    .last()
+                                    .map_or(function.start, |row| {
+                                        row.address + u64::from(row.size)
+                                    });
+                                let coverage = BodyCoverage {
+                                    end,
+                                    capped: rows.len() > cap,
+                                    budget: cap,
+                                };
+                                let mut local_entries = Vec::with_capacity(raw_rows.len() + 8);
+                                let mut local_counts = IndexCounts::default();
+                                for row in &raw_rows {
+                                    local_entries.push(IndexEntry {
+                                        kind: IndexKind::Instruction,
+                                        address: row.address,
+                                        ordinal: 0,
+                                        data: pack_instruction(row)?,
+                                    });
+                                }
+                                if let Some(section) = analysis.layout.sections.iter().find(
+                                    |section| {
+                                        section.executable
+                                            && analysis
+                                                .layout
+                                                .contains_file_address(section, function.start)
+                                    },
+                                ) {
+                                    let unit =
+                                        u64::from(analysis.layout.address_unit_bytes().max(1));
+                                    let sec_file_end = section
+                                        .address
+                                        .saturating_add((section.backed_size() as u64) / unit);
+                                    let limit = function.end.min(sec_file_end);
+                                    if limit > function.start {
+                                        let fn_end = if coverage.capped
+                                            || coverage.end <= function.start
+                                        {
+                                            limit
+                                        } else {
+                                            limit.min(coverage.end)
+                                        };
+                                        let mut clamped_cov = coverage;
+                                        clamped_cov.end = clamped_cov.end.min(fn_end);
+                                        local_entries.push(IndexEntry {
+                                            kind: IndexKind::Function,
+                                            address: function.start,
+                                            ordinal: 0,
+                                            data: pack_function(&IndexedFunction {
+                                                start: function.start,
+                                                end: fn_end,
+                                                limit,
+                                                name: function.name.clone(),
+                                                source: function.source.into(),
+                                                coverage: clamped_cov,
+                                            }),
+                                        });
+                                        local_counts.functions += 1;
+                                        local_counts.capped_functions +=
+                                            u64::from(clamped_cov.capped);
+                                        local_counts.undecoded_functions +=
+                                            u64::from(rows.is_empty());
+                                        if let Ok(graph) =
+                                            Graph::from_rows(rows, fn_refs, 0, usize::MAX)
+                                        {
+                                            for (position, node) in graph.nodes.iter().enumerate() {
+                                                let first = graph
+                                                    .edges
+                                                    .partition_point(|edge| edge.from < position);
+                                                let successors = graph.edges[first..]
+                                                    .iter()
+                                                    .take_while(|edge| edge.from == position)
+                                                    .map(|edge| {
+                                                        (graph.nodes[edge.to].address, edge.kind)
+                                                    })
+                                                    .collect();
+                                                local_entries.push(IndexEntry {
+                                                    kind: IndexKind::Block,
+                                                    address: function.start,
+                                                    ordinal: node.address,
+                                                    data: pack_block(&IndexedBlock {
+                                                        start: node.address,
+                                                        last: rows[node.instructions.end - 1]
+                                                            .address,
+                                                        instructions: node.instructions.len(),
+                                                        successors,
+                                                    })?,
+                                                });
+                                                local_counts.blocks += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok((local_entries, local_counts))
+                            },
+                        )
+                        .collect::<Result<Vec<_>, String>>()?;
+                    for (local_entries, local_counts) in fn_results {
+                        writer.entries.extend(local_entries);
+                        writer.counts.functions += local_counts.functions;
+                        writer.counts.capped_functions += local_counts.capped_functions;
+                        writer.counts.undecoded_functions += local_counts.undecoded_functions;
+                        writer.counts.blocks += local_counts.blocks;
+                        if writer.entries.len() >= ROW_BATCH {
+                            writer.flush()?;
+                        }
+                    }
+                }
+                for batch in gap_ranges.chunks(COMPACT_FN_CHUNK) {
+                    let gap_results = batch
+                        .par_iter()
+                        .map(|&(lo, hi)| -> Result<Vec<IndexEntry>, String> {
+                            let rows = analysis.decode_compact_slice(&compact[lo..hi]);
+                            let mut local_entries = Vec::with_capacity(rows.len());
+                            for row in &rows {
+                                local_entries.push(IndexEntry {
+                                    kind: IndexKind::Instruction,
+                                    address: row.address,
+                                    ordinal: 0,
+                                    data: pack_instruction(row)?,
+                                });
+                            }
+                            Ok(local_entries)
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    for local_entries in gap_results {
+                        writer.entries.extend(local_entries);
+                        if writer.entries.len() >= ROW_BATCH {
+                            writer.flush()?;
+                        }
+                    }
+                }
+                for reference in analysis.outgoing(0, u64::MAX) {
+                    writer
+                        .references
+                        .push((reference.from, reference.to, reference.kind as u8));
+                    if writer.references.len() >= ROW_BATCH {
+                        writer.flush()?;
+                    }
+                }
+            } else {
+                writer.code(&analysis.instructions, analysis.outgoing(0, u64::MAX))?;
+                for function in &functions {
+                    let raw_rows = &analysis.instructions
+                        [analysis.instruction_range(function.start, function.end)];
+                    let trimmed = (raw_rows.len() > FUNCTION_BUDGET)
+                        .then(|| {
+                            crate::analysis::trim_to_reachable_span(
+                                raw_rows,
+                                analysis.outgoing(function.start, function.end),
+                                [],
+                                FUNCTION_BUDGET,
+                            )
+                        })
+                        .flatten();
+                    let rows = trimmed.map_or(raw_rows, |len| &raw_rows[..len]);
+                    let cap = rows.len().min(FUNCTION_BUDGET);
+                    let end = rows[..cap]
+                        .last()
+                        .map_or(function.start, |row| row.address + u64::from(row.size));
+                    let coverage = BodyCoverage {
+                        end,
+                        capped: rows.len() > cap,
+                        budget: cap,
+                    };
+                    writer.function(
+                        function,
+                        coverage,
+                        rows,
+                        analysis.outgoing(function.start, function.end),
+                    )?;
                 }
             }
-            writer.code(&[], &indirect_references.into_iter().collect::<Vec<_>>())?;
-        } else if analysis.has_compact_instructions() {
-            for chunk in analysis.compact_instructions.chunks(4096) {
-                let rows = analysis.decode_compact_slice(chunk);
-                writer.code(&rows, &[])?;
+            stage("index_strings");
+            visit_strings(&analysis.layout, payload, None, |value| {
+                let wide = value.encoding == "UTF-16";
+                writer.string(value.address, &value.text, value.length, wide)?;
+                Ok::<_, String>(true)
+            })?;
+            stage("index_types");
+            for class in &analysis.metadata.cpp_classes {
+                writer.debug_type(class)?;
             }
-            writer.code(&[], analysis.outgoing(0, u64::MAX))?;
-            for function in &functions {
-                let raw_rows = analysis.decode_range(function.start, function.end);
-                let trimmed = (raw_rows.len() > FUNCTION_BUDGET)
-                    .then(|| {
-                        crate::analysis::trim_to_reachable_span(
-                            &raw_rows,
-                            analysis.outgoing(function.start, function.end),
-                            [],
-                            FUNCTION_BUDGET,
-                        )
-                    })
-                    .flatten();
-                let rows = trimmed.map_or(raw_rows.as_ref(), |len| &raw_rows[..len]);
-                let cap = rows.len().min(FUNCTION_BUDGET);
-                let end = rows[..cap]
-                    .last()
-                    .map_or(function.start, |row| row.address + u64::from(row.size));
-                let coverage = BodyCoverage {
-                    end,
-                    capped: rows.len() > cap,
-                    budget: cap,
-                };
-                writer.function(
-                    function,
-                    coverage,
-                    rows,
-                    analysis.outgoing(function.start, function.end),
-                )?;
+            zeus_formats::debuginfo::visit_dwarf_types(&analysis.bytes, &analysis.layout, |ty| {
+                writer.debug_type(&ty)
+            })?;
+            if analysis.layout.format == "PE"
+                && let Some(path) = document.path.as_deref()
+            {
+                let path = path.with_extension("pdb");
+                if path.is_file() {
+                    zeus_formats::debuginfo::visit_pdb_types(&path, |ty| writer.debug_type(&ty))?;
+                }
             }
-        } else {
-            writer.code(&analysis.instructions, analysis.outgoing(0, u64::MAX))?;
-            for function in &functions {
-                let raw_rows = &analysis.instructions
-                    [analysis.instruction_range(function.start, function.end)];
-                let trimmed = (raw_rows.len() > FUNCTION_BUDGET)
-                    .then(|| {
-                        crate::analysis::trim_to_reachable_span(
-                            raw_rows,
-                            analysis.outgoing(function.start, function.end),
-                            [],
-                            FUNCTION_BUDGET,
-                        )
-                    })
-                    .flatten();
-                let rows = trimmed.map_or(raw_rows, |len| &raw_rows[..len]);
-                let cap = rows.len().min(FUNCTION_BUDGET);
-                let end = rows[..cap]
-                    .last()
-                    .map_or(function.start, |row| row.address + u64::from(row.size));
-                let coverage = BodyCoverage {
-                    end,
-                    capped: rows.len() > cap,
-                    budget: cap,
-                };
-                writer.function(
-                    function,
-                    coverage,
-                    rows,
-                    analysis.outgoing(function.start, function.end),
-                )?;
-            }
-        }
-        stage("index_strings");
-        visit_strings(&analysis.layout, payload, None, |value| {
-            let wide = value.encoding == "UTF-16";
-            writer.string(value.address, &value.text, value.length, wide)?;
-            Ok::<_, String>(true)
+            writer.flush()?;
+            Ok(writer.counts)
         })?;
-        stage("index_types");
-        for class in &analysis.metadata.cpp_classes {
-            writer.debug_type(class)?;
-        }
-        zeus_formats::debuginfo::visit_dwarf_types(&analysis.bytes, &analysis.layout, |ty| {
-            writer.debug_type(&ty)
-        })?;
-        if analysis.layout.format == "PE"
-            && let Some(path) = document.path.as_deref()
-        {
-            let path = path.with_extension("pdb");
-            if path.is_file() {
-                zeus_formats::debuginfo::visit_pdb_types(&path, |ty| writer.debug_type(&ty))?;
-            }
-        }
-        writer.flush()?;
         if analysis.layout.format == "PE" && source_identity()? != fingerprint {
             return Err(
                 "The companion PDB changed while indexing. Reopen it and rebuild the index.".into(),
             );
         }
-        let counts = writer.counts;
         let metadata = IndexMetadata {
             identity: fingerprint,
             counts: counts.clone(),
@@ -489,15 +647,15 @@ fn discover_functions(analysis: &Analysis) -> (Vec<Function>, BTreeSet<Reference
     (bounded, indirect_references)
 }
 
-struct IndexWriter<'a> {
-    db: &'a ZeusDb,
+struct IndexWriter<'a, 'txn> {
+    tx: &'a mut zeus_core::db::IndexBulkTx<'txn>,
     layout: &'a Layout,
     entries: Vec<IndexEntry>,
     references: Vec<IndexReference>,
     counts: IndexCounts,
 }
 
-impl IndexWriter<'_> {
+impl IndexWriter<'_, '_> {
     fn encoded_row(
         &mut self,
         kind: IndexKind,
@@ -511,7 +669,7 @@ impl IndexWriter<'_> {
             ordinal,
             data,
         });
-        if self.entries.len() >= ROW_BATCH {
+        if self.entries.len() >= ROW_BATCH * 4 {
             self.flush()?;
         }
         Ok(())
@@ -623,13 +781,99 @@ impl IndexWriter<'_> {
     }
 
     fn flush(&mut self) -> Result<(), String> {
-        let (instructions, strings, references) =
-            self.db.append_index(&self.entries, &self.references)?;
+        if self.entries.is_empty() && self.references.is_empty() {
+            return Ok(());
+        }
+        let (instructions, strings, references) = self
+            .tx
+            .append_sorted(&mut self.entries, &mut self.references)?;
         self.counts.instructions += instructions;
         self.counts.strings += strings;
         self.counts.references += references;
         self.entries.clear();
         self.references.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn compact_project_index_is_deterministic_across_repeated_builds() {
+        let mut src = String::new();
+        for i in 0..32 {
+            src.push_str(&format!(
+                "__attribute__((noinline)) int fn_{i}(int x) {{ return (x * {}) + {i}; }}\n",
+                i + 3
+            ));
+        }
+        src.push_str("int main(int argc, char **argv) { (void)argv; int s = argc;\n");
+        for i in 0..32 {
+            src.push_str(&format!("  s ^= fn_{i}(s);\n"));
+        }
+        src.push_str("  return s;\n}\n");
+
+        let dir = std::env::temp_dir().join(format!("zeus_idx_det_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let c_path = dir.join("sample.c");
+        let bin_path = dir.join("sample");
+        let db1 = dir.join("a.zeusdb");
+        let db2 = dir.join("b.zeusdb");
+        std::fs::write(&c_path, src).expect("write c");
+        let status = std::process::Command::new("gcc")
+            .args(["-O2", "-s"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .expect("gcc");
+        assert!(status.success(), "gcc failed");
+        let raw = std::fs::read(&bin_path).expect("read bin");
+        let analysis = Analysis::analyze(Arc::from(raw), None, None).expect("analyze");
+        let doc = Document::from_analysis("sample".into(), Some(bin_path.clone()), analysis);
+        let project = doc.project(doc.start_address(), BTreeMap::new());
+        let mut noop = |_s: &'static str| {};
+        let c1 = build_project_index(&doc, &project, None, &db1, &mut noop).expect("index 1");
+        let c2 = build_project_index(&doc, &project, None, &db2, &mut noop).expect("index 2");
+        assert_eq!(c1.functions, c2.functions);
+        assert_eq!(c1.blocks, c2.blocks);
+        assert_eq!(c1.instructions, c2.instructions);
+        assert_eq!(c1.references, c2.references);
+        assert_eq!(c1.strings, c2.strings);
+        assert!(c1.functions >= 32, "expected indexed functions");
+
+        let ident = identity(
+            &doc.analysis.hash,
+            &doc.analysis.layout,
+            doc.selection().firmware,
+            doc.path.as_deref(),
+        )
+        .expect("identity");
+        let idx_a = ProjectIndex::open(&db1, &ident)
+            .expect("open 1")
+            .expect("index 1");
+        let idx_b = ProjectIndex::open(&db2, &ident)
+            .expect("open 2")
+            .expect("index 2");
+        let mut rows1 = Vec::new();
+        let mut rows2 = Vec::new();
+        idx_a
+            .scan(IndexKind::Function, 0..=u64::MAX, |a, d| {
+                rows1.push((a, d.to_vec()));
+                Ok(true)
+            })
+            .expect("scan 1");
+        idx_b
+            .scan(IndexKind::Function, 0..=u64::MAX, |a, d| {
+                rows2.push((a, d.to_vec()));
+                Ok(true)
+            })
+            .expect("scan 2");
+        assert_eq!(rows1, rows2, "function records must be byte-identical");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

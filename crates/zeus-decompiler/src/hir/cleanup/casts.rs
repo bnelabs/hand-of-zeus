@@ -59,8 +59,15 @@ pub(crate) fn simplify_redundant_casts(
     };
 
     // 1. Simplify expressions with explicit format_override (preserves AST links).
+    let needs_expr_rewrite = |s: &str| {
+        s.contains(['(', '=', '<', '>'])
+            || s.contains("0 - ")
+            || s.contains("0xFF")
+    };
     for expr in &mut hir.expressions {
-        if let Some(ov) = expr.format_override.clone() {
+        if let Some(ov) = expr.format_override.clone()
+            && needs_expr_rewrite(&ov)
+        {
             let simplified = rewrite(&ov, &mut cast_free_cache, false, None);
             if simplified != ov {
                 expr.format_override = Some(simplified);
@@ -117,6 +124,9 @@ pub(crate) fn simplify_redundant_casts(
     }
     for eid in pred_roots {
         let rendered = crate::hir::printer::render_expr(&hir.expressions, eid);
+        if !needs_expr_rewrite(&rendered) {
+            continue;
+        }
         let simplified = rewrite(&rendered, &mut cast_free_cache, false, None);
         if simplified != rendered
             && let Some(e) = hir.expressions.get_mut(eid)
@@ -2423,9 +2433,32 @@ pub(super) fn simplify_casts_in_c_text(
     allow_const_strip: bool,
     is_little_endian: bool,
 ) -> String {
+    if !input.contains('(') {
+        if !input.contains('=')
+            && !input.contains(" << ")
+            && !input.contains('<')
+            && !input.contains('>')
+        {
+            return input.to_owned();
+        }
+        let res = simplify_top_level_assign_stmt(
+            input,
+            var_c_types,
+            field_types,
+            void_ptr_externs,
+            int_returning_externs,
+            unprototyped_externs,
+        );
+        return enforce_c11_uintptr_cast_hygiene(&res, var_c_types, field_types);
+    }
     let mut current = unwrap_single_ident_parens(input, var_c_types);
     for _pass in 0..4 {
-        current = unwrap_paren_around_single_cast(&current);
+        if !current.contains('(') {
+            break;
+        }
+        if current.contains("((") {
+            current = unwrap_paren_around_single_cast(&current);
+        }
         let mut out = String::with_capacity(current.len());
         let bytes = current.as_bytes();
         let mut i = 0usize;
@@ -6451,7 +6484,7 @@ fn is_definitely_integer_expr_depth(
         if void_ptr_externs.contains(fname) {
             return false;
         }
-        return zeus_types::TypeLibrary::default()
+        return crate::ssa_decompile::default_type_library()
             .get_function_with_builtins(fname)
             .is_some_and(|sig| {
                 matches!(
@@ -6558,7 +6591,7 @@ fn is_definitely_integer_expr_depth(
             }
             if next.starts_with('(') {
                 if void_ptr_externs.contains(ident)
-                    || zeus_types::TypeLibrary::default()
+                    || crate::ssa_decompile::default_type_library()
                         .get_function_with_builtins(ident)
                         .is_some_and(|sig| {
                             !matches!(
@@ -6858,7 +6891,7 @@ pub(super) fn simplify_top_level_assign_stmt(
                                 | "memset"
                                 | "memchr"
                         )
-                        && !zeus_types::TypeLibrary::default()
+                        && !crate::ssa_decompile::default_type_library()
                             .get_function_with_builtins(fname)
                             .is_some_and(|sig| {
                                 matches!(
@@ -7665,6 +7698,14 @@ pub(crate) fn simplify_bg3_pointer_idioms(
     input: &str,
     var_c_types: &BTreeMap<String, String>,
 ) -> String {
+    if !input.contains("((&")
+        && !input.contains("uint8_t")
+        && !input.contains("int8_t")
+        && !input.contains("char *")
+        && !input.contains('[')
+    {
+        return input.to_owned();
+    }
     let mut s = input.to_owned();
     // 1. Unwrap `((&ident))` -> `&ident` and `((&ident))` inside expressions.
     while let Some(pos) = s.find("((&") {

@@ -1627,7 +1627,7 @@ fn detect_go_multi_return(
     (ret_blocks > 0).then_some((r0, r1))
 }
 
-fn default_type_library() -> &'static TypeLibrary {
+pub(crate) fn default_type_library() -> &'static TypeLibrary {
     static DEFAULT: std::sync::OnceLock<TypeLibrary> = std::sync::OnceLock::new();
     DEFAULT.get_or_init(TypeLibrary::default)
 }
@@ -6004,15 +6004,24 @@ pub fn decompile_ssa_with_options(
     hir.aggregate_layouts = inferred_types.aggregates;
     sanitize_scalar_uses_of_struct_locals(&mut hir, &stack_struct_locals, &stack_buffer_names);
     let (pre_idents, _) = hir.collect_used_idents_and_value_return();
+    let mut data_sym_idents: Option<std::collections::HashSet<String>> = None;
     for ident in &pre_idents {
         if !var_c_types.contains_key(ident.as_str())
             && (ident.starts_with("g_")
                 || (!param_decls.iter().any(|(p, _)| p == ident)
                     && !raw_local_vars.iter().any(|r| r.display_name == *ident)
                     && !global_structs_post.values().any(|(_, gn, _)| gn == ident)
-                    && analysis.layout.symbols.iter().any(|s| {
-                        s.kind == zeus_core::arch::SymbolKind::Data && identifier(&s.name) == *ident
-                    })))
+                    && data_sym_idents
+                        .get_or_insert_with(|| {
+                            analysis
+                                .layout
+                                .symbols
+                                .iter()
+                                .filter(|s| s.kind == zeus_core::arch::SymbolKind::Data)
+                                .map(|s| identifier(&s.name))
+                                .collect()
+                        })
+                        .contains(ident.as_str())))
         {
             var_c_types.insert(ident.clone(), "uint8_t *".into());
         } else if !param_decls.iter().any(|(p, _)| p == ident)
@@ -6034,8 +6043,10 @@ pub fn decompile_ssa_with_options(
     for (base_disp, struct_ty) in &stack_struct_locals {
         var_c_types.insert(base_disp.clone(), struct_ty.clone());
     }
+    let mut stmt_texts = collect_hir_stmt_texts(&hir);
     demote_int_biased_byte_ptr_locals(
         &hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
@@ -6045,8 +6056,9 @@ pub fn decompile_ssa_with_options(
         &identifier(&function.name),
         (analysis.layout.bits / 8) as u16,
     );
-    promote_unsigned_biased_int_locals(
+    promote_unsigned_biased_int_locals_with_texts(
         &hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
@@ -6057,6 +6069,7 @@ pub fn decompile_ssa_with_options(
     let self_fn_ident_pre = identifier(&function.name);
     let void_ptr_externs = collect_safe_void_ptr_externs(
         &hir,
+        &stmt_texts,
         &called_externs,
         &var_c_types,
         &struct_field_types,
@@ -6064,8 +6077,9 @@ pub fn decompile_ssa_with_options(
         &self_fn_ident_pre,
         &param_decls,
     );
-    promote_semantic_local_types(
+    promote_semantic_local_types_with_texts(
         &hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
@@ -6076,8 +6090,9 @@ pub fn decompile_ssa_with_options(
         &void_ptr_externs,
         (analysis.layout.bits / 8) as u16,
     );
-    promote_deref_typed_pointers(
+    promote_deref_typed_pointers_with_texts(
         &mut hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
@@ -6087,8 +6102,9 @@ pub fn decompile_ssa_with_options(
         &struct_field_types,
         &void_ptr_externs,
     );
-    align_local_signedness(
+    align_local_signedness_with_texts(
         &mut hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
@@ -6097,6 +6113,7 @@ pub fn decompile_ssa_with_options(
     );
     narrow_32bit_cast_biased_locals(
         &mut hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
@@ -6106,6 +6123,7 @@ pub fn decompile_ssa_with_options(
     );
     narrow_8bit_16bit_cast_biased_locals(
         &mut hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
@@ -6115,6 +6133,7 @@ pub fn decompile_ssa_with_options(
     );
     promote_void_ptr_and_const_locals(
         &mut hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
@@ -6124,17 +6143,21 @@ pub fn decompile_ssa_with_options(
         &struct_field_types,
         &void_ptr_externs,
     );
-    promote_typed_deref_byte_ptrs(
+    if promote_typed_deref_byte_ptrs(
         &mut hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
         &stack_buffer_names,
         &ret_c_type,
         &void_ptr_externs,
-    );
+    ) {
+        stmt_texts = collect_hir_stmt_texts(&hir);
+    }
     demote_int_biased_byte_ptr_locals(
         &hir,
+        &stmt_texts,
         &mut var_c_types,
         &mut raw_local_vars,
         &param_decls,
@@ -6146,6 +6169,7 @@ pub fn decompile_ssa_with_options(
     );
     let void_ptr_externs_extra = collect_safe_void_ptr_externs(
         &hir,
+        &stmt_texts,
         &called_externs,
         &var_c_types,
         &struct_field_types,
@@ -6153,6 +6177,7 @@ pub fn decompile_ssa_with_options(
         &self_fn_ident_pre,
         &param_decls,
     );
+    drop(stmt_texts);
     let mut void_ptr_externs = void_ptr_externs;
     void_ptr_externs.extend(void_ptr_externs_extra);
     reconcile_hir_c11_types(
@@ -6202,7 +6227,7 @@ pub fn decompile_ssa_with_options(
         for gname in global_fn_ptrs.values() {
             pre_excluded.insert(gname.as_str());
         }
-        let builtin_sigs = zeus_types::TypeLibrary::default();
+        let builtin_sigs = default_type_library();
         for (cname, cty) in pre_externs {
             let builtin_sig = builtin_sigs.get_function_with_builtins(&cname);
             if pre_excluded.contains(cname.as_str())
@@ -6706,6 +6731,7 @@ pub fn decompile_ssa_with_options(
                 stmt_texts.push(txt);
             }
         }
+        let rodata_idx = build_ident_line_index(&stmt_texts);
         let parse_u32_table_idx = |after_gname: &str| -> Option<(usize, String)> {
             let rest = after_gname.strip_prefix(" + ")?;
             // Balance parens starting at depth 1 (just after `*(uint32_t *)(`).
@@ -6760,7 +6786,12 @@ pub fn decompile_ssa_with_options(
             let pat = format!("*(uint32_t *)({gname} + ");
             let mut total_refs = 0usize;
             let mut matched_refs = 0usize;
-            for txt in &stmt_texts {
+            for &li in rodata_idx
+                .get(gname.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let txt = &stmt_texts[li];
                 let mut from = 0usize;
                 while let Some(rel) = txt[from..].find(&gname) {
                     let pos = from + rel;
@@ -6844,35 +6875,16 @@ pub fn decompile_ssa_with_options(
             })
             .map(|i| i.display_name.clone())
             .collect();
-        let mut all_txts: Vec<String> = Vec::new();
-        for st in &hir.statements {
-            match &st.kind {
-                StatementKind::Instruction { instruction } => {
-                    let s = instruction.format_override.clone().unwrap_or_else(|| {
-                        crate::hir::printer::render_instruction(&hir.expressions, instruction)
-                    });
-                    all_txts.push(s);
-                }
-                StatementKind::ConditionalJump { test, .. } => {
-                    all_txts.push(crate::hir::printer::render_predicate(
-                        &hir.expressions,
-                        test,
-                    ));
-                }
-                StatementKind::Region {
-                    header, post_test, ..
-                } => {
-                    all_txts.push(crate::hir::printer::render_region_header(
-                        &hir.expressions,
-                        header,
-                    ));
-                    if let Some(pt) = post_test {
-                        all_txts.push(crate::hir::printer::render_predicate(&hir.expressions, pt));
-                    }
-                }
-                _ => {}
-            }
-        }
+        let all_txts = if u8_ptr_cands.is_empty() {
+            Vec::new()
+        } else {
+            collect_hir_stmt_texts(&hir)
+        };
+        let u8_ptr_idx = if u8_ptr_cands.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            build_ident_line_index(&all_txts)
+        };
         let parse_const_u64 = |tok: &str| -> Option<i64> {
             let t = tok.trim();
             t.strip_prefix("0x")
@@ -6906,8 +6918,12 @@ pub fn decompile_ssa_with_options(
         for p in u8_ptr_cands {
             let mut u64_derefs = 0usize;
             let mut ok = true;
-            for txt in &all_txts {
-                let t = txt.trim();
+            for &li in u8_ptr_idx
+                .get(p.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let t = all_txts[li].trim();
                 let mut from = 0usize;
                 while let Some(rel) = t[from..].find(&p) {
                     let pos = from + rel;
@@ -7134,42 +7150,20 @@ pub fn decompile_ssa_with_options(
             .map(|i| i.display_name.clone())
             .collect();
         if !buf8_cands.is_empty() {
-            let mut all_txts: Vec<String> = Vec::new();
-            for st in &hir.statements {
-                match &st.kind {
-                    StatementKind::Instruction { instruction } => {
-                        all_txts.push(instruction.format_override.clone().unwrap_or_else(|| {
-                            crate::hir::printer::render_instruction(&hir.expressions, instruction)
-                        }));
-                    }
-                    StatementKind::ConditionalJump { test, .. } => {
-                        all_txts.push(crate::hir::printer::render_predicate(
-                            &hir.expressions,
-                            test,
-                        ));
-                    }
-                    StatementKind::Region {
-                        header, post_test, ..
-                    } => {
-                        all_txts.push(crate::hir::printer::render_region_header(
-                            &hir.expressions,
-                            header,
-                        ));
-                        if let Some(pt) = post_test {
-                            all_txts
-                                .push(crate::hir::printer::render_predicate(&hir.expressions, pt));
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let all_txts = collect_hir_stmt_texts(&hir);
+            let buf8_idx = build_ident_line_index(&all_txts);
             for buf in buf8_cands {
                 let p_zero = format!("*(uint64_t *){buf}");
                 let p_dd = format!("**(uint8_t **){buf}");
                 let p_off = format!("*(uint8_t *)(*(uint64_t *){buf} + ");
                 let mut deref_hits = 0usize;
                 let mut ok = true;
-                for txt in &all_txts {
+                for &li in buf8_idx
+                    .get(buf.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                {
+                    let txt = &all_txts[li];
                     if !txt.contains(&buf) {
                         continue;
                     }
@@ -7334,7 +7328,7 @@ pub fn decompile_ssa_with_options(
         excluded_rodata_addrs.extend(used_uefi.guids.keys().copied());
         inline_safe_short_rodata_strings(&mut hir, analysis, &excluded_rodata_addrs);
     }
-    propagate_stdlib_char_and_string_locals(
+    let mut need_post_prop_simplify = propagate_stdlib_char_and_string_locals(
         &mut hir,
         &mut param_decls,
         &mut raw_local_vars,
@@ -7348,13 +7342,14 @@ pub fn decompile_ssa_with_options(
         (analysis.layout.bits / 8) as u16,
         analysis.layout.endian == zeus_core::arch::Endian::Little,
     );
-    if elide_stack_buffer_array_decay_casts(
+    need_post_prop_simplify |= elide_stack_buffer_array_decay_casts(
         &mut hir,
         &stack_buffer_names,
         &raw_local_vars,
         &cast_var_types,
         &unprototyped_externs,
-    ) {
+    );
+    if need_post_prop_simplify {
         crate::hir::cleanup::simplify_redundant_casts(
             &mut hir,
             &cast_var_types,
@@ -7369,7 +7364,7 @@ pub fn decompile_ssa_with_options(
     }
     {
         let param_names: BTreeSet<&str> = param_decls.iter().map(|(p, _)| p.as_str()).collect();
-        let i8_cands: Vec<String> = raw_local_vars
+        let i8_cands: BTreeSet<String> = raw_local_vars
             .iter()
             .filter(|i| {
                 let n = i.display_name.as_str();
@@ -7377,41 +7372,50 @@ pub fn decompile_ssa_with_options(
             })
             .map(|i| i.display_name.clone())
             .collect();
-        for v in i8_cands {
-            let pat = format!("{v} = (int8_t *)\"");
-            let mut str_hits = 0usize;
+        if !i8_cands.is_empty() {
+            let mut hits: BTreeSet<String> = BTreeSet::new();
             for st in &hir.statements {
                 if let StatementKind::Instruction { instruction } = &st.kind
                     && let Some(ov) = &instruction.format_override
-                    && ov.contains(&pat)
+                    && ov.contains(" = (int8_t *)\"")
                 {
-                    str_hits += 1;
-                }
-            }
-            if str_hits >= 1 {
-                cast_var_types.insert(v.clone(), "char *".to_owned());
-                var_c_types.insert(v.clone(), "char *".to_owned());
-                for info in &mut raw_local_vars {
-                    if info.display_name == v {
-                        info.c_type = "char *".to_owned();
+                    for v in &i8_cands {
+                        if !hits.contains(v) && ov.contains(&format!("{v} = (int8_t *)\"")) {
+                            hits.insert(v.clone());
+                        }
                     }
                 }
-                let pat_ge = format!("{v} = (int8_t *)(getenv(");
+            }
+            if !hits.is_empty() {
+                for v in &hits {
+                    cast_var_types.insert(v.clone(), "char *".to_owned());
+                    var_c_types.insert(v.clone(), "char *".to_owned());
+                    for info in &mut raw_local_vars {
+                        if info.display_name == *v {
+                            info.c_type = "char *".to_owned();
+                        }
+                    }
+                }
                 for st in &mut hir.statements {
                     if let StatementKind::Instruction { instruction } = &mut st.kind
                         && let Some(ov) = &mut instruction.format_override
+                        && ov.contains(" = (int8_t *)")
                     {
-                        if ov.contains(&pat) {
-                            *ov = ov.replace(&pat, &format!("{v} = \""));
-                        }
-                        if ov.contains(&pat_ge)
-                            && let Some(pos) = ov.find(&pat_ge)
-                            && let Some(end_p) = ov[pos + pat_ge.len()..].find("))")
-                        {
-                            let arg_part =
-                                ov[pos + pat_ge.len()..pos + pat_ge.len() + end_p].to_owned();
-                            let repl = format!("{v} = getenv({arg_part})");
-                            ov.replace_range(pos..pos + pat_ge.len() + end_p + 2, &repl);
+                        for v in &hits {
+                            let pat = format!("{v} = (int8_t *)\"");
+                            if ov.contains(&pat) {
+                                *ov = ov.replace(&pat, &format!("{v} = \""));
+                            }
+                            let pat_ge = format!("{v} = (int8_t *)(getenv(");
+                            if ov.contains(&pat_ge)
+                                && let Some(pos) = ov.find(&pat_ge)
+                                && let Some(end_p) = ov[pos + pat_ge.len()..].find("))")
+                            {
+                                let arg_part =
+                                    ov[pos + pat_ge.len()..pos + pat_ge.len() + end_p].to_owned();
+                                let repl = format!("{v} = getenv({arg_part})");
+                                ov.replace_range(pos..pos + pat_ge.len() + end_p + 2, &repl);
+                            }
                         }
                     }
                 }
@@ -9901,8 +9905,7 @@ pub fn decompile_zir_function(
     let conv = default_convention(arch, analysis.layout.format);
     let ptr_bytes = u64::from(arch.bits() / 8).max(2);
     let abi_regs = param_registers(conv);
-    let default_types = TypeLibrary::default();
-    let library = types.unwrap_or(&default_types);
+    let library = types.unwrap_or(default_type_library());
 
     let before = zir_in.instruction_count();
     let zir_lines = format_zir_stage_lines(zir_in);
@@ -11107,6 +11110,7 @@ fn retype_locals_post_hir(
     };
 
     let all_stmt_texts = collect_texts(hir);
+    let all_stmt_ident_idx = build_ident_line_index(&all_stmt_texts);
     let non_insn_texts: Vec<String> = hir
         .statements
         .iter()
@@ -11127,6 +11131,7 @@ fn retype_locals_post_hir(
             _ => None,
         })
         .collect();
+    let non_insn_ident_idx = build_ident_line_index(&non_insn_texts);
 
     let ptr_retype_cands: Vec<String> = raw_local_vars
         .iter()
@@ -11160,12 +11165,14 @@ fn retype_locals_post_hir(
         let idx_pat = format!("{v}[");
         let mut all_assign_rhs: Vec<String> = Vec::new();
         // If `v` appears in non-instruction predicates, only keep ok_same_w if all such uses are null compares.
-        let non_insn_has_v = non_insn_texts.iter().any(|t| has_word(t, v));
+        let non_insn_lines = non_insn_ident_idx
+            .get(v.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let non_insn_has_v = !non_insn_lines.is_empty();
         if non_insn_has_v {
-            let safe_non_insn = non_insn_texts.iter().all(|t| {
-                if !has_word(t, v) {
-                    return true;
-                }
+            let safe_non_insn = non_insn_lines.iter().all(|&li| {
+                let t = &non_insn_texts[li];
                 let stripped = t
                     .replace(&format!("{v} == 0"), "")
                     .replace(&format!("{v} != 0"), "")
@@ -11179,10 +11186,12 @@ fn retype_locals_post_hir(
                 ok_opaque = false;
             }
         }
-        for txt in &all_stmt_texts {
-            if !has_word(txt, v) {
-                continue;
-            }
+        for &li in all_stmt_ident_idx
+            .get(v.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            let txt = &all_stmt_texts[li];
             if has_word(txt, &addr_pat) {
                 ok_const_u8 = false;
                 ok_struct = false;
@@ -11659,6 +11668,7 @@ fn retype_locals_post_hir(
     // Pass 1C: Narrow `uint64_t` / `int64_t` locals strictly used as 32-bit values,
     // and align `uint32_t` <-> `int32_t` signedness when strictly unambiguous.
     let all_stmt_texts_int = collect_texts(hir);
+    let all_stmt_int_idx = build_ident_line_index(&all_stmt_texts_int);
     let int_cands: Vec<(String, String)> = raw_local_vars
         .iter()
         .filter(|i| {
@@ -11692,10 +11702,12 @@ fn retype_locals_post_hir(
                 .then(|| n.to_owned())
             };
             let mut saw_u64_cast_on_v = false;
-            for txt in &all_stmt_texts_int {
-                if !has_word(txt, &v) {
-                    continue;
-                }
+            for &li in all_stmt_int_idx
+                .get(v.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let txt = &all_stmt_texts_int[li];
                 if txt.contains(&format!("(uint64_t){v}")) {
                     saw_u64_cast_on_v = true;
                 }
@@ -11871,10 +11883,12 @@ fn retype_locals_post_hir(
             let mut opp_hits = 0usize;
             let mut same_hits = 0usize;
             let mut bare_sign_sensitive = false;
-            for txt in &all_stmt_texts_int {
-                if !has_word(txt, &v) {
-                    continue;
-                }
+            for &li in all_stmt_int_idx
+                .get(v.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let txt = &all_stmt_texts_int[li];
                 opp_hits += txt.matches(&opp_cast).count();
                 same_hits += txt.matches(&same_cast).count();
                 let masked = txt.replace(&opp_cast, "__CAST_V__");
@@ -11986,38 +12000,106 @@ fn stdlib_string_return_type(callee: &str) -> Option<&'static str> {
     }
 }
 
-fn has_ident_word(hay: &str, w: &str) -> bool {
-    let mut from = 0usize;
-    let bytes = hay.as_bytes();
-    while let Some(rel) = hay[from..].find(w) {
-        let pos = from + rel;
-        let end = pos + w.len();
-        let b_ok = pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
-        let a_ok =
-            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if b_ok && a_ok {
-            return true;
+fn build_ident_line_index(texts: &[String]) -> std::collections::HashMap<&str, Vec<usize>> {
+    let mut index: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (line_idx, txt) in texts.iter().enumerate() {
+        let bytes = txt.as_bytes();
+        let mut i = 0usize;
+        let mut in_q: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_q {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_q = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                in_q = Some(b);
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let s = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &txt[s..i];
+                let entry = index.entry(tok).or_default();
+                if entry.last().copied() != Some(line_idx) {
+                    entry.push(line_idx);
+                }
+                continue;
+            }
+            i += 1;
         }
-        from = pos + w.len().max(1);
+    }
+    index
+}
+
+pub(super) fn has_ident_word(hay: &str, w: &str) -> bool {
+    let bytes = hay.as_bytes();
+    let wb = w.as_bytes();
+    if wb.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut in_q: Option<u8> = None;
+    while i + wb.len() <= bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_q {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_q = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_q = Some(b);
+            i += 1;
+            continue;
+        }
+        if &bytes[i..i + wb.len()] == wb {
+            let end = i + wb.len();
+            let b_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let a_ok =
+                end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if b_ok && a_ok {
+                return true;
+            }
+        }
+        i += 1;
     }
     false
 }
 
-fn replace_ident_word(hay: &str, w: &str, repl: &str) -> String {
+pub(super) fn replace_ident_word(hay: &str, w: &str, repl: &str) -> String {
+    let bytes = hay.as_bytes();
+    let wb = w.as_bytes();
+    if wb.is_empty() {
+        return hay.to_owned();
+    }
     let mut out = String::with_capacity(hay.len());
     let mut cur = 0usize;
-    let bytes = hay.as_bytes();
     while cur < bytes.len() {
         if bytes[cur] == b'"' || bytes[cur] == b'\'' {
+            let q_start = cur;
             let q = bytes[cur];
-            out.push(q as char);
             cur += 1;
             while cur < bytes.len() {
                 let b = bytes[cur];
-                out.push(b as char);
                 cur += 1;
                 if b == b'\\' && cur < bytes.len() {
-                    out.push(bytes[cur] as char);
                     cur += 1;
                     continue;
                 }
@@ -12025,10 +12107,11 @@ fn replace_ident_word(hay: &str, w: &str, repl: &str) -> String {
                     break;
                 }
             }
+            out.push_str(&hay[q_start..cur]);
             continue;
         }
-        if hay[cur..].starts_with(w) {
-            let end = cur + w.len();
+        if bytes[cur..].starts_with(wb) {
+            let end = cur + wb.len();
             let b_ok =
                 cur == 0 || !(bytes[cur - 1].is_ascii_alphanumeric() || bytes[cur - 1] == b'_');
             let a_ok =
@@ -12046,23 +12129,25 @@ fn replace_ident_word(hay: &str, w: &str, repl: &str) -> String {
     out
 }
 
-fn strip_cast_around_ident_in_text(text: &str, cast_prefix: &str, ident: &str) -> String {
+pub(super) fn strip_cast_around_ident_in_text(text: &str, cast_prefix: &str, ident: &str) -> String {
     let mut out = text.to_owned();
     let direct = format!("{cast_prefix}{ident}");
     let paren = format!("{cast_prefix}({ident})");
     if out.contains(&paren) {
         let mut rebuilt = String::with_capacity(out.len());
         let mut cur = 0usize;
-        while let Some(rel) = out[cur..].find(&paren) {
+        let pb = paren.as_bytes();
+        let bytes = out.as_bytes();
+        while let Some(rel) = bytes[cur..].windows(pb.len()).position(|win| win == pb) {
             let pos = cur + rel;
-            let end = pos + paren.len();
-            let b_ok = pos == 0 || !out.as_bytes()[pos - 1].is_ascii_alphabetic();
+            let end = pos + pb.len();
+            let b_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphabetic();
             if b_ok {
                 rebuilt.push_str(&out[cur..pos]);
                 rebuilt.push_str(ident);
                 cur = end;
             } else {
-                rebuilt.push_str(&out[cur..pos + paren.len()]);
+                rebuilt.push_str(&out[cur..end]);
                 cur = end;
             }
         }
@@ -12072,10 +12157,11 @@ fn strip_cast_around_ident_in_text(text: &str, cast_prefix: &str, ident: &str) -
     if out.contains(&direct) {
         let mut rebuilt = String::with_capacity(out.len());
         let mut cur = 0usize;
+        let db = direct.as_bytes();
         let bytes = out.as_bytes();
-        while let Some(rel) = out[cur..].find(&direct) {
+        while let Some(rel) = bytes[cur..].windows(db.len()).position(|win| win == db) {
             let pos = cur + rel;
-            let end = pos + direct.len();
+            let end = pos + db.len();
             let a_ok =
                 end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
             let b_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphabetic();
@@ -12084,7 +12170,7 @@ fn strip_cast_around_ident_in_text(text: &str, cast_prefix: &str, ident: &str) -
                 rebuilt.push_str(ident);
                 cur = end;
             } else {
-                rebuilt.push_str(&out[cur..pos + direct.len()]);
+                rebuilt.push_str(&out[cur..end]);
                 cur = end;
             }
         }
@@ -12184,7 +12270,21 @@ fn inline_safe_short_rodata_strings(
     analysis: &Analysis,
     excluded_addrs: &BTreeSet<u64>,
 ) {
+    let has_g_prefix = hir.expressions.iter().any(|e| match &e.kind {
+        ExpressionKind::Variable { name, .. } => name.starts_with("g_"),
+        _ => e.format_override.as_deref().is_some_and(|s| s.contains("g_")),
+    }) || hir.statements.iter().any(|st| match &st.kind {
+        StatementKind::Instruction { instruction } => instruction
+            .format_override
+            .as_deref()
+            .is_some_and(|s| s.contains("g_")),
+        _ => false,
+    });
+    if !has_g_prefix {
+        return;
+    }
     let texts = collect_hir_texts_for_rodata(hir);
+    let rodata_line_idx = build_ident_line_index(&texts);
     let mut g_idents: BTreeMap<String, u64> = BTreeMap::new();
     for txt in &texts {
         let bytes = txt.as_bytes();
@@ -12273,7 +12373,12 @@ fn inline_safe_short_rodata_strings(
         let mut all_refs_safe = true;
         let mut saw_ref = false;
         let mut saw_c_str_call = false;
-        for txt in &texts {
+        for &li in rodata_line_idx
+            .get(gname.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            let txt = &texts[li];
             let bytes = txt.as_bytes();
             let mut i = 0usize;
             let mut in_q: Option<u8> = None;
@@ -12295,7 +12400,7 @@ fn inline_safe_short_rodata_strings(
                     i += 1;
                     continue;
                 }
-                if txt[i..].starts_with(&gname) {
+                if bytes[i..].starts_with(gname.as_bytes()) {
                     let end = i + gname.len();
                     let b_ok =
                         i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
@@ -12375,6 +12480,9 @@ fn inline_safe_short_rodata_strings(
     }
 
     let rewrite_str = |src: &str| -> String {
+        if !src.contains("g_") {
+            return src.to_owned();
+        }
         let mut s = src.to_owned();
         for (gname, lit) in &inline_map {
             if !s.contains(gname.as_str()) {
@@ -12404,9 +12512,17 @@ fn inline_safe_short_rodata_strings(
 
     for st in &mut hir.statements {
         if let StatementKind::Instruction { instruction } = &mut st.kind {
+            if let Some(ov) = &instruction.format_override
+                && !ov.contains("g_")
+            {
+                continue;
+            }
             let orig = instruction.format_override.clone().unwrap_or_else(|| {
                 crate::hir::printer::render_instruction(&hir.expressions, instruction)
             });
+            if !orig.contains("g_") {
+                continue;
+            }
             let next = rewrite_str(&orig);
             if next != orig {
                 instruction.format_override = Some(next);
@@ -12414,7 +12530,9 @@ fn inline_safe_short_rodata_strings(
         }
     }
     for expr in &mut hir.expressions {
-        if let Some(ov) = &mut expr.format_override {
+        if let Some(ov) = &mut expr.format_override
+            && ov.contains("g_")
+        {
             let next = rewrite_str(ov);
             if next != *ov {
                 *ov = next;
@@ -12623,7 +12741,7 @@ fn elide_stack_buffer_array_decay_casts(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn propagate_stdlib_char_and_string_locals(
+pub(super) fn propagate_stdlib_char_and_string_locals(
     hir: &mut HirFunction,
     param_decls: &mut [(String, String)],
     raw_local_vars: &mut [LocalVarInfo],
@@ -12636,7 +12754,13 @@ fn propagate_stdlib_char_and_string_locals(
     unprototyped_externs: &BTreeSet<String>,
     pointer_bytes: u16,
     is_little_endian: bool,
-) {
+) -> bool {
+    let _ = (
+        struct_field_types,
+        int_returning_externs,
+        pointer_bytes,
+        is_little_endian,
+    );
     let mut changed_any = false;
     let mut promoted_to_char_ptr: BTreeSet<String> = BTreeSet::new();
     let mut promoted_to_const_char_ptr: BTreeSet<String> = BTreeSet::new();
@@ -12717,8 +12841,6 @@ fn propagate_stdlib_char_and_string_locals(
 
     // Pass 1: Fixed-point promotion for `int8_t *` / `const int8_t *` / `int8_t **` params and locals.
     for _iter in 0..4 {
-        let texts = collect_hir_texts_for_rodata(hir);
-        let mut iter_changed = false;
         let candidates: Vec<(String, String, bool)> = param_decls
             .iter()
             .filter(|(_, ty)| matches!(ty.trim(), "int8_t *" | "const int8_t *" | "int8_t **"))
@@ -12739,6 +12861,9 @@ fn propagate_stdlib_char_and_string_locals(
         if candidates.is_empty() {
             break;
         }
+        let texts = collect_hir_texts_for_rodata(hir);
+        let texts_idx = build_ident_line_index(&texts);
+        let mut iter_changed = false;
         for (name, cur_ty, is_param) in candidates {
             let is_pp = cur_ty == "int8_t **";
             let is_const = cur_ty.starts_with("const ");
@@ -12746,10 +12871,12 @@ fn propagate_stdlib_char_and_string_locals(
             let mut disqualified = false;
             let mut written_through = false;
             let mut assigned_from_const = false;
-            for txt in &texts {
-                if !has_ident_word(txt, &name) {
-                    continue;
-                }
+            for &li in texts_idx
+                .get(name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let txt = &texts[li];
                 for clause in split_inline_assign_clauses(txt) {
                     if let Some((lhs_raw, rhs_raw)) = clause.split_once(" = ") {
                         let lhs = lhs_raw.trim();
@@ -12857,7 +12984,7 @@ fn propagate_stdlib_char_and_string_locals(
                         cur += 1;
                         continue;
                     }
-                    if txt[cur..].starts_with(&name) {
+                    if bytes[cur..].starts_with(name.as_bytes()) {
                         let end = cur + name.len();
                         let b_ok = cur == 0
                             || !(bytes[cur - 1].is_ascii_alphanumeric() || bytes[cur - 1] == b'_');
@@ -13132,7 +13259,6 @@ fn propagate_stdlib_char_and_string_locals(
                     || nt.contains("double")
             })
     };
-    let texts_p2 = collect_hir_texts_for_rodata(hir);
     let ret_is_int = !ret_c_type.contains('*') && ret_c_type.trim() != "void";
     let all_int_cands: BTreeSet<String> = raw_local_vars
         .iter()
@@ -13142,6 +13268,11 @@ fn propagate_stdlib_char_and_string_locals(
         })
         .map(|i| i.display_name.clone())
         .collect();
+    if all_int_cands.is_empty() {
+        return changed_any;
+    }
+    let texts_p2 = collect_hir_texts_for_rodata(hir);
+    let texts_p2_idx = build_ident_line_index(&texts_p2);
     let mut viable_p2: BTreeSet<String> = all_int_cands.clone();
     let mut dep_edges_p2: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut cand_meta_p2: BTreeMap<String, (bool, bool, bool, bool, bool)> = BTreeMap::new();
@@ -13156,10 +13287,12 @@ fn propagate_stdlib_char_and_string_locals(
         let mut bad_for_str = false;
         let mut bad_for_ptr = false;
         let mut deps: BTreeSet<String> = BTreeSet::new();
-        for txt in &texts_p2 {
-            if !has_ident_word(txt, v) {
-                continue;
-            }
+        for &li in texts_p2_idx
+            .get(v.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            let txt = &texts_p2[li];
             for clause in split_inline_assign_clauses(txt) {
                 if let Some((lhs_raw, rhs_raw)) = clause.split_once(" = ") {
                     let lhs = lhs_raw.trim();
@@ -13252,10 +13385,29 @@ fn propagate_stdlib_char_and_string_locals(
                 }
             }
             let bytes = txt.as_bytes();
+            let vb = v.as_bytes();
             let mut cur = 0usize;
+            let mut in_q: Option<u8> = None;
             while cur < bytes.len() {
-                if txt[cur..].starts_with(v.as_str()) {
-                    let end = cur + v.len();
+                let b = bytes[cur];
+                if let Some(q) = in_q {
+                    if b == b'\\' && cur + 1 < bytes.len() {
+                        cur += 2;
+                        continue;
+                    }
+                    if b == q {
+                        in_q = None;
+                    }
+                    cur += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    in_q = Some(b);
+                    cur += 1;
+                    continue;
+                }
+                if bytes[cur..].starts_with(vb) {
+                    let end = cur + vb.len();
                     let b_ok = cur == 0
                         || !(bytes[cur - 1].is_ascii_alphanumeric() || bytes[cur - 1] == b'_');
                     let a_ok = end == bytes.len()
@@ -13544,17 +13696,5 @@ fn propagate_stdlib_char_and_string_locals(
         }
     }
 
-    if changed_any {
-        crate::hir::cleanup::simplify_redundant_casts(
-            hir,
-            cast_var_types,
-            struct_field_types,
-            ret_c_type,
-            void_ptr_externs,
-            int_returning_externs,
-            unprototyped_externs,
-            pointer_bytes,
-            is_little_endian,
-        );
-    }
+    changed_any
 }

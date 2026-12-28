@@ -7001,7 +7001,7 @@ pub(super) fn rewrite_ptr_bit_complement(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn collect_hir_stmt_texts(hir: &HirFunction) -> Vec<String> {
+pub(super) fn collect_hir_stmt_texts(hir: &HirFunction) -> Vec<String> {
     let mut texts = Vec::with_capacity(hir.statements.len());
     for st in &hir.statements {
         match &st.kind {
@@ -7066,6 +7066,7 @@ fn apply_local_type_updates(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn demote_int_biased_byte_ptr_locals(
     hir: &HirFunction,
+    texts: &[String],
     var_c_types: &mut BTreeMap<String, String>,
     raw_local_vars: &mut [crate::LocalVarInfo],
     param_decls: &[(String, String)],
@@ -7075,6 +7076,7 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
     self_fn_ident: &str,
     pointer_bytes: u16,
 ) {
+    let _ = hir;
     let candidates: BTreeSet<String> = var_c_types
         .iter()
         .filter(|(name, ty)| {
@@ -7095,8 +7097,6 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
     let mut int_saved_casts: BTreeMap<String, usize> = BTreeMap::new();
     let mut same_byte_ptr_assigns: BTreeMap<String, usize> = BTreeMap::new();
     let ret_is_ptr = is_pointer_c_type(ret_c_type);
-
-    let texts = collect_hir_stmt_texts(hir);
 
     let call_span_contains_std_or_self = |txt: &str, span_start: usize| -> bool {
         let b = txt.as_bytes();
@@ -7126,7 +7126,7 @@ pub(super) fn demote_int_biased_byte_ptr_locals(
         false
     };
 
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         let bytes = txt.as_bytes();
         let mut i = 0usize;
@@ -7484,8 +7484,34 @@ fn bare_adjacent_64_or_ptr(
     false
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn promote_unsigned_biased_int_locals(
     hir: &HirFunction,
+    var_c_types: &mut BTreeMap<String, String>,
+    raw_local_vars: &mut [crate::LocalVarInfo],
+    param_decls: &[(String, String)],
+    stack_buffer_names: &BTreeSet<String>,
+    ret_c_type: &str,
+    field_types: &BTreeMap<(String, String), String>,
+) {
+    let texts = collect_hir_stmt_texts(hir);
+    promote_unsigned_biased_int_locals_with_texts(
+        hir,
+        &texts,
+        var_c_types,
+        raw_local_vars,
+        param_decls,
+        stack_buffer_names,
+        ret_c_type,
+        field_types,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn promote_unsigned_biased_int_locals_with_texts(
+    hir: &HirFunction,
+    texts: &[String],
     var_c_types: &mut BTreeMap<String, String>,
     raw_local_vars: &mut [crate::LocalVarInfo],
     param_decls: &[(String, String)],
@@ -7522,7 +7548,6 @@ pub(super) fn promote_unsigned_biased_int_locals(
         || scalar_c_int_bits(ret_c_type).is_some_and(|(b, _)| b >= 64)
         || matches!(ret_c_type.trim(), "float" | "double");
 
-    let texts = collect_hir_stmt_texts(hir);
     if ret_is_wide_or_ptr {
         for st in &hir.statements {
             if let StatementKind::Instruction { instruction } = &st.kind
@@ -7539,7 +7564,7 @@ pub(super) fn promote_unsigned_biased_int_locals(
     }
 
     // Lexical / type-context checks across all rendered texts.
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         if let Some(ret_rhs) = trimmed
             .strip_prefix("return ")
@@ -7754,8 +7779,10 @@ pub(super) fn promote_unsigned_biased_int_locals(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn narrow_32bit_cast_biased_locals(
     hir: &mut HirFunction,
+    texts: &[String],
     var_c_types: &mut BTreeMap<String, String>,
     raw_local_vars: &mut [crate::LocalVarInfo],
     param_decls: &[(String, String)],
@@ -7838,7 +7865,7 @@ pub(super) fn narrow_32bit_cast_biased_locals(
                         | "fopen"
                 )
             {
-                let lib_ok = zeus_types::TypeLibrary::default()
+                let lib_ok = default_type_library()
                     .get_function_with_builtins(fname)
                     .is_none_or(|sig| match sig.return_type.as_ref() {
                         zeus_types::TypeKind::Int { bits, .. } => *bits <= 32,
@@ -7959,9 +7986,8 @@ pub(super) fn narrow_32bit_cast_biased_locals(
     let mut i32_casts: BTreeMap<String, usize> = BTreeMap::new();
     let mut disq: BTreeSet<String> = BTreeSet::new();
     let mut dep_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let texts = collect_hir_stmt_texts(hir);
 
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         if let Some(ret_rhs) = trimmed
             .strip_prefix("return ")
@@ -8113,13 +8139,14 @@ pub(super) fn narrow_32bit_cast_biased_locals(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn promote_typed_deref_byte_ptrs(
     hir: &mut HirFunction,
+    texts: &[String],
     var_c_types: &mut BTreeMap<String, String>,
     raw_local_vars: &mut [crate::LocalVarInfo],
     param_decls: &[(String, String)],
     stack_buffer_names: &BTreeSet<String>,
     ret_c_type: &str,
     void_ptr_externs: &BTreeSet<String>,
-) {
+) -> bool {
     let raw_names: BTreeSet<&str> = raw_local_vars
         .iter()
         .map(|i| i.display_name.as_str())
@@ -8136,7 +8163,7 @@ pub(super) fn promote_typed_deref_byte_ptrs(
         .map(|(n, _)| n.clone())
         .collect();
     if cands.is_empty() {
-        return;
+        return false;
     }
 
     let scalar_elem_size = |ty: &str| -> Option<u64> {
@@ -8148,13 +8175,12 @@ pub(super) fn promote_typed_deref_byte_ptrs(
         }
     };
 
-    let texts = collect_hir_stmt_texts(hir);
     let mut deref_ty: BTreeMap<String, String> = BTreeMap::new();
     let mut deref_cnt: BTreeMap<String, usize> = BTreeMap::new();
     let mut assign_extra_casts: BTreeMap<String, usize> = BTreeMap::new();
     let mut disq: BTreeSet<String> = BTreeSet::new();
 
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         if let Some((lhs_raw, rhs_raw)) = split_top_level_assign(trimmed) {
             let lhs_t = strip_outer_parens(lhs_raw).trim();
@@ -8335,10 +8361,11 @@ pub(super) fn promote_typed_deref_byte_ptrs(
         }
     }
     if promoted.is_empty() {
-        return;
+        return false;
     }
 
     // Rewrite assignment RHS for promoted variables so output stays 100% C11 clean.
+    let mut mutated = false;
     for st in &mut hir.statements {
         let StatementKind::Instruction { instruction } = &mut st.kind else {
             continue;
@@ -8383,13 +8410,17 @@ pub(super) fn promote_typed_deref_byte_ptrs(
         } else {
             format!("{lhs_t} = {new_rhs}")
         });
+        mutated = true;
     }
     apply_local_type_updates(hir, var_c_types, raw_local_vars, &promoted);
+    mutated
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn narrow_8bit_16bit_cast_biased_locals(
     hir: &mut HirFunction,
+    texts: &[String],
     var_c_types: &mut BTreeMap<String, String>,
     raw_local_vars: &mut [crate::LocalVarInfo],
     param_decls: &[(String, String)],
@@ -8416,7 +8447,6 @@ pub(super) fn narrow_8bit_16bit_cast_biased_locals(
         return;
     }
     let ret_bad = is_pointer_c_type(ret_c_type) || matches!(ret_c_type.trim(), "float" | "double");
-    let texts = collect_hir_stmt_texts(hir);
     let mut u8_ok: BTreeSet<String> = cands.clone();
     let mut u16_ok: BTreeSet<String> = cands.clone();
     let mut u8_hits: BTreeMap<String, usize> = BTreeMap::new();
@@ -8424,7 +8454,7 @@ pub(super) fn narrow_8bit_16bit_cast_biased_locals(
     let mut has_assign: BTreeSet<String> = BTreeSet::new();
     let mut disq: BTreeSet<String> = BTreeSet::new();
 
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         if ret_bad
             && let Some(ret_rhs) = trimmed
@@ -8578,10 +8608,11 @@ pub(super) fn narrow_8bit_16bit_cast_biased_locals(
     apply_local_type_updates(hir, var_c_types, raw_local_vars, &updates);
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn promote_void_ptr_and_const_locals(
     hir: &mut HirFunction,
+    texts: &[String],
     var_c_types: &mut BTreeMap<String, String>,
     raw_local_vars: &mut [crate::LocalVarInfo],
     param_decls: &[(String, String)],
@@ -8629,7 +8660,6 @@ pub(super) fn promote_void_ptr_and_const_locals(
     if int_cands.is_empty() && u8p_cands.is_empty() && opaque_ptr_cands.is_empty() {
         return;
     }
-    let texts = collect_hir_stmt_texts(hir);
     let ret_is_ptr = is_pointer_c_type(ret_c_type);
     let mut int_disq = BTreeSet::new();
     let mut int_ptr_assign: BTreeMap<String, usize> = BTreeMap::new();
@@ -8648,7 +8678,7 @@ pub(super) fn promote_void_ptr_and_const_locals(
     let mut opq_cast_hits: BTreeMap<String, usize> = BTreeMap::new();
     let mut opq_incompat_ptr = BTreeSet::new();
 
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         if let Some(ret_rhs) = trimmed
             .strip_prefix("return ")
@@ -8696,7 +8726,7 @@ pub(super) fn promote_void_ptr_and_const_locals(
                             && fnm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     })
                     .is_some_and(|fnm| {
-                        zeus_types::TypeLibrary::default()
+                        default_type_library()
                             .get_function_with_builtins(fnm)
                             .is_some_and(|sig| {
                                 matches!(sig.return_type.as_ref(), TypeKind::Pointer(_))
@@ -8837,7 +8867,7 @@ pub(super) fn promote_void_ptr_and_const_locals(
                     {
                         let fname = rhs_t[..paren].trim();
                         if let Some(sig) =
-                            zeus_types::TypeLibrary::default().get_function_with_builtins(fname)
+                            default_type_library().get_function_with_builtins(fname)
                         {
                             match sig.return_type.as_ref() {
                                 TypeKind::Pointer(inner) => {
@@ -9068,6 +9098,27 @@ pub(super) fn align_local_signedness(
     ret_c_type: &str,
     field_types: &BTreeMap<(String, String), String>,
 ) {
+    let texts = collect_hir_stmt_texts(hir);
+    align_local_signedness_with_texts(
+        hir,
+        &texts,
+        var_c_types,
+        raw_local_vars,
+        param_decls,
+        ret_c_type,
+        field_types,
+    );
+}
+
+pub(super) fn align_local_signedness_with_texts(
+    hir: &mut HirFunction,
+    texts: &[String],
+    var_c_types: &mut BTreeMap<String, String>,
+    raw_local_vars: &mut [crate::LocalVarInfo],
+    param_decls: &[(String, String)],
+    ret_c_type: &str,
+    field_types: &BTreeMap<(String, String), String>,
+) {
     let raw_names: BTreeSet<&str> = raw_local_vars
         .iter()
         .map(|i| i.display_name.as_str())
@@ -9090,13 +9141,11 @@ pub(super) fn align_local_signedness(
         || scalar_c_int_bits(ret_c_type).is_some_and(|(b, _)| b >= 64)
         || matches!(ret_c_type.trim(), "float" | "double");
 
-    let texts = collect_hir_stmt_texts(hir);
-
     let mut u32_casts: BTreeMap<String, usize> = BTreeMap::new();
     let mut i32_casts: BTreeMap<String, usize> = BTreeMap::new();
     let mut unsafe_vars: BTreeSet<String> = BTreeSet::new();
 
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         if let Some(ret_rhs) = trimmed
             .strip_prefix("return ")
@@ -10453,7 +10502,7 @@ fn is_void_ptr_call_expr(expr: &str, void_ptr_externs: &BTreeSet<String>) -> boo
     ];
     BASE_VOID_PTR_FNS.contains(&callee)
         || void_ptr_externs.contains(callee)
-        || zeus_types::TypeLibrary::default()
+        || default_type_library()
             .get_function_with_builtins(callee)
             .is_some_and(|sig| matches!(sig.return_type.as_ref(), TypeKind::Pointer(_)))
 }
@@ -12259,8 +12308,10 @@ pub(super) fn format_ir_intrinsic(
     format!("{name}({operands})")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_safe_void_ptr_externs(
     hir: &HirFunction,
+    texts: &[String],
     called_externs: &BTreeMap<String, String>,
     var_c_types: &BTreeMap<String, String>,
     field_types: &BTreeMap<(String, String), String>,
@@ -12268,7 +12319,7 @@ pub(super) fn collect_safe_void_ptr_externs(
     self_fn_ident: &str,
     param_decls: &[(String, String)],
 ) -> BTreeSet<String> {
-    let builtin_sigs = zeus_types::TypeLibrary::default();
+    let builtin_sigs = default_type_library();
     let mut cands: BTreeSet<String> = BTreeSet::new();
     for (cname, cty) in called_externs {
         if cty == "uintptr_t"
@@ -12330,13 +12381,11 @@ pub(super) fn collect_safe_void_ptr_externs(
         return BTreeSet::new();
     }
 
-    let texts = collect_hir_stmt_texts(hir);
-
     let mut pos_ptr: BTreeSet<String> = BTreeSet::new();
     let mut disq: BTreeSet<String> = BTreeSet::new();
     let ret_is_ptr = is_pointer_c_type(ret_c_type) && !ret_c_type.contains("(*)");
 
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         let assign_lhs = split_top_level_assign(trimmed).map(|(lhs, rhs)| (lhs.trim(), rhs.trim()));
         let bytes = trimmed.as_bytes();
@@ -12463,9 +12512,40 @@ pub(super) fn collect_safe_void_ptr_externs(
     pos_ptr.difference(&disq).cloned().collect()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn promote_semantic_local_types(
     hir: &HirFunction,
+    var_c_types: &mut BTreeMap<String, String>,
+    raw_local_vars: &mut [crate::LocalVarInfo],
+    param_decls: &[(String, String)],
+    stack_buffer_names: &BTreeSet<String>,
+    local_struct_names: &BTreeSet<String>,
+    ret_c_type: &str,
+    field_types: &BTreeMap<(String, String), String>,
+    void_ptr_externs: &BTreeSet<String>,
+    pointer_bytes: u16,
+) {
+    let texts = collect_hir_stmt_texts(hir);
+    promote_semantic_local_types_with_texts(
+        hir,
+        &texts,
+        var_c_types,
+        raw_local_vars,
+        param_decls,
+        stack_buffer_names,
+        local_struct_names,
+        ret_c_type,
+        field_types,
+        void_ptr_externs,
+        pointer_bytes,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn promote_semantic_local_types_with_texts(
+    _hir: &HirFunction,
+    texts: &[String],
     var_c_types: &mut BTreeMap<String, String>,
     raw_local_vars: &mut [crate::LocalVarInfo],
     param_decls: &[(String, String)],
@@ -12554,8 +12634,6 @@ pub(super) fn promote_semantic_local_types(
     {
         return;
     }
-
-    let texts = collect_hir_stmt_texts(hir);
 
     fn unwrap_cast_prefix(mut s: &str) -> &str {
         loop {
@@ -12795,7 +12873,7 @@ pub(super) fn promote_semantic_local_types(
     let mut used_vars: BTreeSet<String> = BTreeSet::new();
     let mut read_vars: BTreeSet<String> = BTreeSet::new();
 
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         if let Some(ret_rhs) = trimmed
             .strip_prefix("return ")
@@ -13248,7 +13326,7 @@ pub(super) fn promote_semantic_local_types(
         .collect();
     if !void_ptr_locals.is_empty() {
         let mut unsafe_void_locals: BTreeSet<String> = BTreeSet::new();
-        for txt in &texts {
+        for txt in texts {
             let trimmed = txt.trim();
             let bytes = trimmed.as_bytes();
             let mut i = 0usize;
@@ -13339,10 +13417,40 @@ pub(super) fn promote_semantic_local_types(
 
 /// Promote pointer or integer locals whose offset-0 uses are predominantly uniform `*(T *)v`
 /// dereferences into typed pointers `T *` whenever doing so strictly reduces total casts.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn promote_deref_typed_pointers(
     hir: &mut HirFunction,
+    var_c_types: &mut BTreeMap<String, String>,
+    raw_local_vars: &mut [crate::LocalVarInfo],
+    param_decls: &[(String, String)],
+    stack_buffer_names: &BTreeSet<String>,
+    local_struct_names: &BTreeSet<String>,
+    ret_c_type: &str,
+    field_types: &BTreeMap<(String, String), String>,
+    void_ptr_externs: &BTreeSet<String>,
+) {
+    let texts = collect_hir_stmt_texts(hir);
+    promote_deref_typed_pointers_with_texts(
+        hir,
+        &texts,
+        var_c_types,
+        raw_local_vars,
+        param_decls,
+        stack_buffer_names,
+        local_struct_names,
+        ret_c_type,
+        field_types,
+        void_ptr_externs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn promote_deref_typed_pointers_with_texts(
+    hir: &mut HirFunction,
+    texts: &[String],
     var_c_types: &mut BTreeMap<String, String>,
     raw_local_vars: &mut [crate::LocalVarInfo],
     param_decls: &[(String, String)],
@@ -13375,8 +13483,6 @@ pub(super) fn promote_deref_typed_pointers(
     if cands.is_empty() {
         return;
     }
-
-    let texts = collect_hir_stmt_texts(hir);
 
     let is_zero_lit = |s: &str| {
         matches!(
@@ -13452,7 +13558,7 @@ pub(super) fn promote_deref_typed_pointers(
     let mut has_return: BTreeSet<String> = BTreeSet::new();
     let ret_norm = normalize_c_type(ret_c_type.trim());
 
-    for txt in &texts {
+    for txt in texts {
         let trimmed = txt.trim();
         if let Some(ret_rhs) = trimmed
             .strip_prefix("return ")

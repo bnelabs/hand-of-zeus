@@ -1770,15 +1770,27 @@ fn apply_backward_loop_forwarding(events: &mut Vec<Event>, mut plan: BackwardLoo
     }
 }
 
+#[cfg(test)]
 pub(crate) fn structure_backward_goto_loop(
     events: &mut Vec<Event>,
     expressions: &mut Vec<HirExpression>,
 ) -> usize {
     let eidx = EventIndex::build(events);
+    structure_backward_goto_loop_cached(events, expressions, &eidx)
+}
+
+pub(crate) fn structure_backward_goto_loop_cached(
+    events: &mut Vec<Event>,
+    expressions: &mut Vec<HirExpression>,
+    eidx: &EventIndex,
+) -> usize {
     let scopes = crate::hir::cleanup::breakable_scopes_at(events);
 
-    for i in 0..events.len() {
-        let EventKind::Statement(StatementKind::Label { block: label }) = events[i].kind else {
+    for &(i, label) in &eidx.labels_in_order {
+        let Some(sites) = eidx.goto_sites.get(&label) else {
+            continue;
+        };
+        let Some(&max_site) = sites.iter().filter(|&&s| s > i).max() else {
             continue;
         };
         let Some(first_body) = events.get(i + 1) else {
@@ -1803,6 +1815,9 @@ pub(crate) fn structure_backward_goto_loop(
         let mut loop_depth_stack: Vec<bool> = Vec::new();
         let mut last_nested_back: Option<(usize, usize)> = None;
         for (k, ev) in events.iter().enumerate().skip(i + 1) {
+            if k > max_site {
+                break;
+            }
             if ev.indent < base_indent
                 && !matches!(ev.kind, EventKind::Statement(StatementKind::Label { .. }))
             {
@@ -1889,7 +1904,7 @@ pub(crate) fn structure_backward_goto_loop(
             if let Some(wend) = wrap_end
                 && wend > i + 1
                 && let Some(fwd_plan) = prepare_backward_loop_forwarding(
-                    events, &eidx, &scopes, i, label, wend, true, 0,
+                    events, eidx, &scopes, i, label, wend, true, 0,
                 )
             {
                 apply_backward_loop_forwarding(events, fwd_plan);
@@ -1975,7 +1990,7 @@ pub(crate) fn structure_backward_goto_loop(
 
         let Some(fwd_plan) = prepare_backward_loop_forwarding(
             events,
-            &eidx,
+            eidx,
             &scopes,
             i,
             label,
@@ -2277,6 +2292,7 @@ fn resolve_fallthrough_continuation(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn duplicate_sailr_tails(
     events: &mut Vec<Event>,
     expressions: &[HirExpression],
@@ -2286,11 +2302,20 @@ pub(crate) fn duplicate_sailr_tails(
         return 0;
     }
     let eidx = EventIndex::build(events);
+    duplicate_sailr_tails_cached(events, expressions, allow_loop_close_continue, &eidx)
+}
+
+pub(crate) fn duplicate_sailr_tails_cached(
+    events: &mut Vec<Event>,
+    expressions: &[HirExpression],
+    allow_loop_close_continue: bool,
+    eidx: &EventIndex,
+) -> usize {
+    if events.len() > 48_000 {
+        return 0;
+    }
     let scopes = crate::hir::cleanup::breakable_scopes_at(events);
-    for start in 0..events.len() {
-        let EventKind::Statement(StatementKind::Label { block: label }) = events[start].kind else {
-            continue;
-        };
+    for &(start, label) in &eidx.labels_in_order {
         let count = eidx.goto_count(label);
         if count == 0 || count > 128 {
             continue;
@@ -2313,7 +2338,7 @@ pub(crate) fn duplicate_sailr_tails(
             if let Some(cont) = resolve_fallthrough_continuation(
                 events,
                 expressions,
-                &eidx,
+                eidx,
                 &scopes,
                 start + 1,
                 allow_loop_close_continue,
@@ -2336,7 +2361,7 @@ pub(crate) fn duplicate_sailr_tails(
                                 crate::hir::cleanup::break_scopes_equiv(
                                     events,
                                     expressions,
-                                    &eidx,
+                                    eidx,
                                     &scopes,
                                     ib,
                                     bs,
@@ -2367,7 +2392,7 @@ pub(crate) fn duplicate_sailr_tails(
                                 crate::hir::cleanup::cont_scopes_equiv(
                                     events,
                                     expressions,
-                                    &eidx,
+                                    eidx,
                                     &scopes,
                                     ic,
                                     cs,
@@ -2395,7 +2420,7 @@ pub(crate) fn duplicate_sailr_tails(
                                 crate::hir::cleanup::cont_scopes_equiv(
                                     events,
                                     expressions,
-                                    &eidx,
+                                    eidx,
                                     &scopes,
                                     ic,
                                     loop_open,
@@ -2512,7 +2537,7 @@ pub(crate) fn duplicate_sailr_tails(
                         crate::hir::cleanup::break_scopes_equiv(
                             events,
                             expressions,
-                            &eidx,
+                            eidx,
                             &scopes,
                             ib,
                             do_open,
@@ -2603,7 +2628,7 @@ pub(crate) fn duplicate_sailr_tails(
                         && let Some(cont) = resolve_fallthrough_continuation(
                             events,
                             expressions,
-                            &eidx,
+                            eidx,
                             &scopes,
                             start + 1 + offset,
                             allow_loop_close_continue,
@@ -2807,7 +2832,7 @@ pub(crate) fn duplicate_sailr_tails(
                         && let Some(cont) = resolve_fallthrough_continuation(
                             events,
                             expressions,
-                            &eidx,
+                            eidx,
                             &scopes,
                             start + 1 + offset,
                             allow_loop_close_continue,
@@ -3261,7 +3286,7 @@ pub(crate) fn duplicate_sailr_tails(
                             crate::hir::cleanup::cont_scopes_equiv(
                                 events,
                                 expressions,
-                                &eidx,
+                                eidx,
                                 &scopes,
                                 ic,
                                 scopes[start].0.unwrap(),
@@ -3273,7 +3298,7 @@ pub(crate) fn duplicate_sailr_tails(
                                 crate::hir::cleanup::break_scopes_equiv(
                                     events,
                                     expressions,
-                                    &eidx,
+                                    eidx,
                                     &scopes,
                                     ib,
                                     scopes[start].1.unwrap(),
@@ -3284,7 +3309,7 @@ pub(crate) fn duplicate_sailr_tails(
                             crate::hir::cleanup::cont_scopes_equiv(
                                 events,
                                 expressions,
-                                &eidx,
+                                eidx,
                                 &scopes,
                                 ic,
                                 cs,
@@ -3296,7 +3321,7 @@ pub(crate) fn duplicate_sailr_tails(
                             crate::hir::cleanup::break_scopes_equiv(
                                 events,
                                 expressions,
-                                &eidx,
+                                eidx,
                                 &scopes,
                                 ib,
                                 bs,
@@ -3360,7 +3385,7 @@ pub(crate) fn duplicate_sailr_tails(
                     resolve_fallthrough_continuation(
                         events,
                         expressions,
-                        &eidx,
+                        eidx,
                         &scopes,
                         brk_close + 1,
                         allow_loop_close_continue,
@@ -3406,7 +3431,7 @@ pub(crate) fn duplicate_sailr_tails(
                 resolve_fallthrough_continuation(
                     events,
                     expressions,
-                    &eidx,
+                    eidx,
                     &scopes,
                     brk_close + 1,
                     allow_loop_close_continue,

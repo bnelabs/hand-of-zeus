@@ -11,7 +11,7 @@ use zeus_arch::{CompactInsn, Decoder, Flow, Instruction, x86 as arch_x86};
 use zeus_core::arch::{Architecture, Endian, Layout, SymbolKind};
 
 const COMPACT_MAX_INSTRUCTIONS: usize = 4_000_000;
-const PARALLEL_COMPACT_THRESHOLD: usize = 2 * 1024 * 1024;
+const PARALLEL_COMPACT_THRESHOLD: usize = 256 * 1024;
 
 pub(crate) type CompactDecodeOutput = (
     Vec<CompactInsn>,

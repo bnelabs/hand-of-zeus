@@ -433,18 +433,20 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
     let is_fast_lazy_embedded = document.analysis.is_fast_lazy() && is_embedded_arch;
     let rss_cap_workers = if is_fast_lazy_embedded && !cfg.explicit_workers {
         2
+    } else if is_x86 && total_exec_bytes < 1_024 * 1024 {
+        6
     } else if document.analysis.functions.len() >= 15_000
         || (is_x86 && (document.analysis.functions.len() >= 7_000 || huge_count >= 25))
     {
-        6
+        8
     } else {
-        10
+        12
     };
     let auto_workers = if is_fast_lazy_embedded {
         cfg.workers.clamp(1, rss_cap_workers)
     } else {
-        (total_exec_bytes / (128 * 1024))
-            .max(4)
+        (total_exec_bytes / (48 * 1024))
+            .max(6)
             .min(cfg.workers.clamp(1, rss_cap_workers))
     };
     let _ = total_exec_bytes;
@@ -461,7 +463,7 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
         } else if is_fast_lazy_embedded {
             auto_workers.min(2)
         } else {
-            auto_workers.min(6)
+            auto_workers.min(12)
         };
         let sums = zeus_decompiler::interproc::compute_whole_binary_summaries(
             &document.analysis,

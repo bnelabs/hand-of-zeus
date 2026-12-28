@@ -20,7 +20,7 @@ The codebase does not depend on external disassembly engines. It is designed for
 
 ## Download & Install
 
-Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, **Windows (`x86_64`, `arm64`)**, and **FreeBSD (`amd64`)** are attached to the `v0.5.5` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (mirrored on [GitLab](https://gitlab.com/bnelabs/hand-of-zeus/-/releases/v0.5.5)) along with `SHA256SUMS.txt`.
+Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, **Windows (`x86_64`, `arm64`)**, and **FreeBSD (`amd64`)** are attached to the `v0.5.6` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (mirrored on [GitLab](https://gitlab.com/bnelabs/hand-of-zeus/-/releases/v0.5.6)) along with `SHA256SUMS.txt`.
 
 | Platform | Architectures | Artifacts |
 |---|---|---|
@@ -35,7 +35,7 @@ Verify downloaded packages with `sha256sum -c SHA256SUMS.txt`. Installed copies 
 
 ---
 
-## Scope & Limits (`v0.5.5`)
+## Scope & Limits (`v0.5.6`)
 
 See [docs/LIMITS.md](docs/LIMITS.md) for full architecture tiers and boundaries.
 

@@ -8,6 +8,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.5.6] - 2026-12-28
+
+Full function discovery by default in `zeus sweep`, deeper C11 decompiler lowering and cast reduction, higher differential-verification accuracy, faster parallel indexing and sweeps, and desktop workstation UI polish.
+
+### Added
+- **Opt-in seed-only sweep (`--lazy`):** Added `--lazy` to `zeus sweep` and `zeus-headless sweep` for fast entry/seed-only sweeps when full discovery is not required.
+- **Desktop launch flags:** Added `--theme dark|light` and `--view code|graph|pseudocode|bytes|overview|firmware|palette|update` to `zeus` for reproducible workspace launch and screenshot capture.
+- **Provenance walkthrough:** Added a Rust walkthrough documenting per-instruction provenance (`Fate`) in [docs/articles/per-instruction-provenance.md](docs/articles/per-instruction-provenance.md).
+
+### Changed
+- **Full function discovery by default in `zeus sweep`:** Direct sweeps on stripped ELF PIE (`ET_DYN`) and other executables now run full function discovery automatically instead of sweeping only entry/seed functions.
+- **Cleaner C11 output & cast reduction:** Propagated standard-library string parameter types (`char *`, `const char *`, `char **`), folded register-held and cold-fallthrough stack canaries, isolated caller heap-struct synthesis from callee allocator wrappers, elided redundant array-decay, narrowing, and shift casts, and safely inlined short printable ASCII `.rodata` string literals.
+- **Faster indexing & parallel sweep throughput:** Switched compact project indexing to a streaming single-transaction bulk writer, moved interprocedural summary analysis to work-stealing scheduling, cached control-flow cleanup indices, and added post-HIR fast paths while keeping peak memory bounded on desktop and embedded targets.
+- **Desktop workstation chrome & theme tokens:** Compacted the top menu bar, document header, workspace tabs, and status bar with unified button heights, consolidated dark and light semantic palette tokens across panels and visualizations, and refined Command Palette row alignment and Software Update modal padding.
+
+### Fixed
+- **Decompiler lowering fidelity:** Wired `x86` string-instruction (`rep stos*`) operands and stack buffers into `memset` lowering, resolved constant-register Linux `x86_64` and `ARM64` syscalls with typed arguments, folded `x86` decrement-flag predicates into plain C comparisons, and explicitly marked functions with unresolved live-in registers as `partial`.
+- **Differential verification (`zeus certify`) accuracy:** Preserved scaled pointer steps, propagated `void` callee signatures, sized escaped stack buffers, and hardened array-lvalue globals to eliminate C11 compilation and semantic-equivalence mismatches.
+- **UTF-8 safety on non-ASCII string literals:** Fixed character-boundary slicing in post-HIR identifier and string-literal helpers on binaries containing multi-byte UTF-8 data.
+- **Desktop layout & dock synchronization:** Replaced the overflowing single-row Pseudocode pane header with a non-colliding title and wrapped action toolbar (resolving header overlap and left-edge code clipping), synchronized top workspace tabs with dock pane focus and full-canvas views (`Overview`, `Notes`, `Segments`, `Firmware`, `Contents`), and replaced unsupported arrow glyphs in the Command Palette footer.
+
+---
+
 ## [0.5.5] - 2026-12-27
 
 Added opt-in, SHA-256-verified self-update support for CLI and desktop UI with no background network calls.

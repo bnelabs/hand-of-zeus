@@ -464,8 +464,8 @@ pub(super) fn collect_vararg_format_hints(
     lifted: &ZirFunction,
     conv: CallingConvention,
     abi_regs: &[&str],
-    variadic: &BTreeSet<u64>,
-    fixed_vararg_arities: &BTreeMap<u64, usize>,
+    variadic: &mut BTreeSet<u64>,
+    fixed_vararg_arities: &mut BTreeMap<u64, usize>,
 ) -> BTreeMap<u64, Vec<VarargKind>> {
     let mut hints = BTreeMap::new();
     if lifted.blocks.is_empty() || abi_regs.is_empty() {
@@ -558,7 +558,7 @@ pub(super) fn collect_vararg_format_hints(
                 Op::Call => {
                     if let Some(target) = insn.inputs.first().filter(|v| v.space == Space::Constant)
                     {
-                        let known_fmt = analysis
+                        let raw_import_name = analysis
                             .display_name(target.offset)
                             .or_else(|| {
                                 analysis
@@ -567,17 +567,26 @@ pub(super) fn collect_vararg_format_hints(
                                     .get(&target.offset)
                                     .map(String::as_str)
                             })
-                            .and_then(|name| {
-                                format_arg_index_for_import(normalize_import_name_for_vararg(name))
-                            })
                             .or_else(|| {
-                                variadic
-                                    .contains(&target.offset)
-                                    .then(|| fixed_vararg_arities.get(&target.offset).copied())
-                                    .flatten()
-                                    .filter(|&arity| arity >= 1)
-                                    .map(|arity| (arity - 1, false))
+                                super::resolve_single_jump_thunk_symbol(analysis, target.offset)
                             });
+                        let import_fmt = raw_import_name.and_then(|name| {
+                            format_arg_index_for_import(normalize_import_name_for_vararg(name))
+                        });
+                        if let Some((fmt_idx, _is_scanf)) = import_fmt {
+                            variadic.insert(target.offset);
+                            fixed_vararg_arities
+                                .entry(target.offset)
+                                .or_insert(fmt_idx + 1);
+                        }
+                        let known_fmt = import_fmt.or_else(|| {
+                            variadic
+                                .contains(&target.offset)
+                                .then(|| fixed_vararg_arities.get(&target.offset).copied())
+                                .flatten()
+                                .filter(|&arity| arity >= 1)
+                                .map(|arity| (arity - 1, false))
+                        });
                         if let Some((fmt_idx, is_scanf)) = known_fmt
                             && let Some(fmt_reg) = canon_abi.get(fmt_idx)
                             && let Some(vas) = reg_vals.get(fmt_reg)
@@ -602,6 +611,28 @@ pub(super) fn collect_vararg_format_hints(
                             }
                             if valid && let Some(specs) = agreed {
                                 hints.insert(insn.address, specs);
+                            }
+                        } else if known_fmt.is_none()
+                            && conv == CallingConvention::SysVAmd64
+                            && reg_vals
+                                .get("rax")
+                                .is_some_and(|vs| vs.len() == 1 && vs[0] == 0)
+                        {
+                            for (fmt_idx, fmt_reg) in canon_abi.iter().enumerate().take(4) {
+                                if let Some(vas) = reg_vals.get(fmt_reg)
+                                    && vas.len() == 1
+                                    && let Some(fmt_str) = analysis.string_or_rodata_at(vas[0])
+                                {
+                                    let specs = parse_format_specifiers(&fmt_str, false);
+                                    if specs.len() >= 2 {
+                                        variadic.insert(target.offset);
+                                        fixed_vararg_arities
+                                            .entry(target.offset)
+                                            .or_insert(fmt_idx + 1);
+                                        hints.insert(insn.address, specs);
+                                        break;
+                                    }
+                                }
                             }
                         } else if conv == CallingConvention::SysVAmd64
                             && variadic.contains(&target.offset)
@@ -675,6 +706,9 @@ pub(super) fn collect_vararg_format_hints(
                         let resolved: Option<Vec<u64>> = match (insn.op, insn.inputs.as_slice()) {
                             (Op::Copy, [src]) if src.space == Space::Constant => {
                                 Some(vec![src.offset])
+                            }
+                            (Op::Xor, [a, b]) if a.space == b.space && a.offset == b.offset => {
+                                Some(vec![0])
                             }
                             (Op::Copy, [src]) if src.space == Space::Register => src
                                 .name
@@ -3177,8 +3211,8 @@ where
         &lifted,
         conv,
         abi_regs,
-        &calls.variadic,
-        &fixed_vararg_arities,
+        &mut calls.variadic,
+        &mut fixed_vararg_arities,
     );
     let is_darwin = analysis.layout.format == "Mach-O";
     let uefi_is_entry = analysis.layout.is_uefi() && analysis.layout.entry == Some(function.start);

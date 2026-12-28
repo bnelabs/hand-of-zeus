@@ -478,17 +478,19 @@ fn should_clear_void_returns(
 
 pub(crate) fn format_arg_index_for_import(norm_name: &str) -> Option<(usize, bool)> {
     match norm_name {
-        "printf" | "vprintf" | "SDL_SetError" | "SDL_SetError_REAL" | "sqlite3_mprintf" => {
-            Some((0, false))
-        }
-        "fprintf" | "sprintf" | "dprintf" | "sqlite3ErrorMsg" | "asprintf" => Some((1, false)),
-        "snprintf" | "sqlite3_snprintf" | "ERR_set_error" | "error" => Some((2, false)),
+        "printf" | "vprintf" | "wprintf" | "SDL_SetError" | "SDL_SetError_REAL"
+        | "sqlite3_mprintf" => Some((0, false)),
+        "fprintf" | "sprintf" | "dprintf" | "asprintf" | "sqlite3ErrorMsg" | "BIO_printf"
+        | "err" | "errx" | "warn" | "warnx" | "syslog" | "wsprintfA" | "wsprintfW"
+        | "_sprintf_p" => Some((1, false)),
+        "snprintf" | "_snprintf" | "swprintf" | "_snwprintf" | "sqlite3_snprintf"
+        | "BIO_snprintf" | "ERR_set_error" | "error" => Some((2, false)),
         "__printf_chk" => Some((1, false)),
         "__fprintf_chk" => Some((2, false)),
         "__sprintf_chk" => Some((3, false)),
         "__snprintf_chk" => Some((4, false)),
-        "sscanf" | "fscanf" => Some((1, true)),
-        "scanf" => Some((0, true)),
+        "sscanf" | "fscanf" | "swscanf" | "fwscanf" => Some((1, true)),
+        "scanf" | "wscanf" => Some((0, true)),
         _ => None,
     }
 }
@@ -1120,6 +1122,18 @@ impl CallBindings<'_> {
                     .layouts
                     .get(target)
                     .is_some_and(|layout| layout.variadic)
+                    && !(matches!(
+                        self.convention,
+                        CallingConvention::SysVAmd64
+                            | CallingConvention::Win64
+                            | CallingConvention::Aapcs64
+                    ) && code.blocks.iter().flat_map(|b| &b.insns).any(|i| {
+                        i.op == Op::Call
+                            && i.inputs
+                                .first()
+                                .is_some_and(|v| v.space == Space::Constant && v.offset == *target)
+                            && self.vararg_hints.contains_key(&i.address)
+                    }))
             })
             .collect();
         if self.convention == CallingConvention::XtensaAbi {
@@ -1209,6 +1223,7 @@ impl CallBindings<'_> {
         }
         let has_stack = has_indirect_stack_conv
             || has_x86_calls
+            || !self.variadic.is_empty()
             || self.layouts.values().any(|layout| {
                 layout.variadic
                     || layout
@@ -1950,15 +1965,46 @@ fn apply_sysv_varargs(
         {
             return Some(captured);
         }
-        sp.and_then(|sp_off| {
-            outgoing_stack_arg_or_load(
+        if let Some(sp_off) = sp
+            && let Some(val) = outgoing_stack_arg_or_load(
                 prepared,
                 call_addr,
                 sp_off.saturating_add(rel),
                 temporaries,
                 next_temp,
             )
-        })
+        {
+            return Some(val);
+        }
+        let target_note = format!("sp_arg:{rel}");
+        let min_j = prepared.len().saturating_sub(32);
+        for j in (min_j..prepared.len()).rev() {
+            let prev = &prepared[j];
+            if matches!(
+                prev.op,
+                Op::Call | Op::CallInd | Op::Branch | Op::CBranch | Op::BranchInd | Op::Return
+            ) {
+                break;
+            }
+            if prev.op == Op::Store
+                && prev.inputs.len() >= 2
+                && prev.note.as_deref() == Some(target_note.as_str())
+            {
+                let val_var = prev.inputs[1].clone();
+                while !temporaries.insert(*next_temp) {
+                    *next_temp -= 1;
+                }
+                let captured = VarNode::temp(*next_temp, val_var.size);
+                *next_temp -= 1;
+                let store = &mut prepared[j];
+                store.op = Op::Copy;
+                store.output = Some(captured.clone());
+                store.inputs = vec![val_var];
+                store.note = None;
+                return Some(captured);
+            }
+        }
+        None
     };
     if let Some(specs) = expected_specs {
         let mut gp_idx = fixed_gp;

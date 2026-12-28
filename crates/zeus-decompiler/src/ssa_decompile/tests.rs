@@ -6185,3 +6185,24 @@ fn nested_ternary_and_self_recursive_call_coercion_produce_valid_c11() {
     .expect("expected pointer-arithmetic return coercion");
     assert_eq!(ret_rw, "return (uintptr_t)(sum + i);");
 }
+
+#[test]
+fn format_arg_index_covers_openssl_and_bsd_variadics() {
+    assert_eq!(format_arg_index_for_import("BIO_printf"), Some((1, false)));
+    assert_eq!(
+        format_arg_index_for_import("BIO_snprintf"),
+        Some((2, false))
+    );
+    assert_eq!(format_arg_index_for_import("errx"), Some((1, false)));
+    assert_eq!(format_arg_index_for_import("warnx"), Some((1, false)));
+    assert_eq!(format_arg_index_for_import("syslog"), Some((1, false)));
+    assert_eq!(format_arg_index_for_import("wsprintfW"), Some((1, false)));
+    assert_eq!(
+        parse_format_specifiers(
+            "%s:%s:%d:CMP %s: Failed to delete %s, which should be done to indicate there is no %s%s\n",
+            false
+        )
+        .len(),
+        7
+    );
+}

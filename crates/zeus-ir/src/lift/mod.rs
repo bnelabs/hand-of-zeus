@@ -627,10 +627,81 @@ fn attach_call_arguments_impl(
         canon_abi.iter().position(|r| r == &canon)
     };
 
-    // RPO forward dataflow tracking locally-written ABI argument registers (bitmask `u16`).
+    // Compute backward liveness of explicit non-call reads of ABI argument registers
+    // so values carried into a sibling branch aren't leaked as extra arguments on calls.
     let n = func.blocks.len();
     let order = compute_rpo(func);
+    let mut use_before_def: Vec<u16> = vec![0; n];
+    let mut def_or_call: Vec<u16> = vec![0; n];
+    for (bid, block) in func.blocks.iter().enumerate() {
+        let mut killed: u16 = 0;
+        let mut used: u16 = 0;
+        for insn in &block.insns {
+            if matches!(insn.op, Op::Call | Op::CallInd) {
+                killed = u16::MAX;
+                continue;
+            }
+            for inp in &insn.inputs {
+                if let Some(slot) = reg_slot(inp)
+                    && (killed & (1u16 << slot)) == 0
+                {
+                    used |= 1u16 << slot;
+                }
+            }
+            if let Some(out) = &insn.output
+                && let Some(slot) = reg_slot(out)
+            {
+                killed |= 1u16 << slot;
+            }
+        }
+        use_before_def[bid] = used;
+        def_or_call[bid] = killed;
+    }
+    let mut live_in: Vec<u16> = use_before_def.clone();
+    for _ in 0..8 {
+        let mut changed = false;
+        for &bid in order.iter().rev() {
+            let mut live_out: u16 = 0;
+            for &succ in &func.blocks[bid].successors {
+                if let Some(&li) = live_in.get(succ) {
+                    live_out |= li;
+                }
+            }
+            let new_li = use_before_def[bid] | (live_out & !def_or_call[bid]);
+            if new_li != live_in[bid] {
+                live_in[bid] = new_li;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 
+    // Track whether a prior call ran, whether slot 0 was overwritten, and whether slot 0 was tested.
+    let mut had_prior_call_in: Vec<bool> = vec![false; n];
+    let mut had_prior_call_out: Vec<bool> = vec![false; n];
+    let mut slot0_overwritten_in: Vec<bool> = vec![false; n];
+    let mut slot0_overwritten_out: Vec<bool> = vec![false; n];
+    let mut slot0_tested_in: Vec<bool> = vec![false; n];
+    let mut slot0_tested_out: Vec<bool> = vec![false; n];
+    let is_slot0_test = |insn: &ZirInsn| -> bool {
+        matches!(
+            insn.op,
+            Op::Eq
+                | Op::Ne
+                | Op::SLt
+                | Op::SLe
+                | Op::ULt
+                | Op::ULe
+                | Op::And
+                | Op::CBranch
+                | Op::X86Flags(_)
+                | Op::Arm64Flags(_)
+        ) && insn.inputs.iter().any(|v| reg_slot(v) == Some(0))
+    };
+
+    // RPO forward dataflow tracking locally-written ABI argument registers (bitmask `u16`).
     let mut mask_in: Vec<Option<u16>> = vec![None; n];
     let mut mask_out: Vec<Option<u16>> = vec![None; n];
     mask_in[func.entry] = Some(0);
@@ -644,9 +715,22 @@ fn attach_call_arguments_impl(
                 let mut acc: Option<u16> = None;
                 for &p in &func.blocks[bid].predecessors {
                     if let Some(m) = mask_out.get(p).copied().flatten() {
+                        let edge_mask = if func.blocks[p].successors.len() >= 2 {
+                            let mut sibling_live: u16 = 0;
+                            for &other in &func.blocks[p].successors {
+                                if other != bid
+                                    && let Some(&li) = live_in.get(other)
+                                {
+                                    sibling_live |= li;
+                                }
+                            }
+                            m & !sibling_live
+                        } else {
+                            m
+                        };
                         acc = Some(match acc {
-                            None => m,
-                            Some(cur) => cur & m,
+                            None => edge_mask,
+                            Some(cur) => cur & edge_mask,
                         });
                     }
                 }
@@ -657,18 +741,87 @@ fn attach_call_arguments_impl(
                 changed = true;
             }
             let mut cur = incoming.unwrap_or(0);
+            let mut local_written: u16 = 0;
+            let mut prior_call = if bid == func.entry {
+                false
+            } else {
+                func.blocks[bid]
+                    .predecessors
+                    .iter()
+                    .any(|&p| had_prior_call_out.get(p).copied().unwrap_or(false))
+            };
+            let mut s0_over = if bid == func.entry {
+                false
+            } else {
+                func.blocks[bid]
+                    .predecessors
+                    .iter()
+                    .any(|&p| slot0_overwritten_out.get(p).copied().unwrap_or(false))
+            };
+            let mut s0_test = if bid == func.entry {
+                false
+            } else {
+                func.blocks[bid]
+                    .predecessors
+                    .iter()
+                    .any(|&p| slot0_tested_out.get(p).copied().unwrap_or(false))
+            };
+            if prior_call != had_prior_call_in[bid] {
+                had_prior_call_in[bid] = prior_call;
+                changed = true;
+            }
+            if s0_over != slot0_overwritten_in[bid] {
+                slot0_overwritten_in[bid] = s0_over;
+                changed = true;
+            }
+            if s0_test != slot0_tested_in[bid] {
+                slot0_tested_in[bid] = s0_test;
+                changed = true;
+            }
             for insn in &func.blocks[bid].insns {
                 if matches!(insn.op, Op::Call | Op::CallInd) {
                     // Calls clobber caller-saved argument registers.
                     cur = 0;
-                } else if let Some(out) = &insn.output
-                    && let Some(slot) = reg_slot(out)
-                {
-                    cur |= 1u16 << slot;
+                    local_written = 0;
+                    prior_call = true;
+                    s0_over = true;
+                } else {
+                    if !s0_over && is_slot0_test(insn) {
+                        s0_test = true;
+                    }
+                    if let Some(out) = &insn.output
+                        && let Some(slot_dst) = reg_slot(out)
+                    {
+                        if matches!(insn.op, Op::Copy | Op::ZExt | Op::SExt | Op::Trunc)
+                            && let [src] = insn.inputs.as_slice()
+                            && let Some(slot_src) = reg_slot(src)
+                            && slot_src > slot_dst
+                            && (local_written & (1u16 << slot_src)) == 0
+                        {
+                            cur &= !(1u16 << slot_src);
+                        }
+                        cur |= 1u16 << slot_dst;
+                        local_written |= 1u16 << slot_dst;
+                        if slot_dst == 0 {
+                            s0_over = true;
+                        }
+                    }
                 }
             }
             if mask_out[bid] != Some(cur) {
                 mask_out[bid] = Some(cur);
+                changed = true;
+            }
+            if prior_call != had_prior_call_out[bid] {
+                had_prior_call_out[bid] = prior_call;
+                changed = true;
+            }
+            if s0_over != slot0_overwritten_out[bid] {
+                slot0_overwritten_out[bid] = s0_over;
+                changed = true;
+            }
+            if s0_test != slot0_tested_out[bid] {
+                slot0_tested_out[bid] = s0_test;
                 changed = true;
             }
         }
@@ -691,6 +844,12 @@ fn attach_call_arguments_impl(
     let mut next_capture = u64::MAX;
     for (bid, block) in func.blocks.iter_mut().enumerate() {
         let mut cur = mask_in[bid].unwrap_or(0);
+        let mut local_written: u16 = 0;
+        let mut prior_call = had_prior_call_in[bid];
+        let mut s0_over = slot0_overwritten_in[bid];
+        let mut s0_test = slot0_tested_in[bid];
+        let mut s0_saved_stack: Vec<u64> = Vec::new();
+        let mut s0_saved_regs: Vec<String> = Vec::new();
         let insn_len = block.insns.len();
         for idx in 0..insn_len {
             let op = block.insns[idx].op;
@@ -706,7 +865,7 @@ fn attach_call_arguments_impl(
                         .map(|n| n.min(max_tracked));
                     let is_vararg_callee =
                         target_addr.is_some_and(|addr| vararg_targets.contains(&addr));
-                    let arg_count = match arity {
+                    let mut arg_count = match arity {
                         Some(known) if written_only => (0..known.min(max_tracked))
                             .take_while(|&i| (cur & (1u16 << i)) != 0)
                             .count(),
@@ -721,6 +880,43 @@ fn attach_call_arguments_impl(
                             .take_while(|&i| (cur & (1u16 << i)) != 0)
                             .count(),
                     };
+                    if arity.is_none() && !written_only && arg_count == 0 && !prior_call && !s0_over
+                    {
+                        let reloaded_after = (!s0_saved_stack.is_empty()
+                            || !s0_saved_regs.is_empty())
+                            && block.insns[idx + 1..]
+                                .iter()
+                                .take(12)
+                                .take_while(|p| {
+                                    !matches!(
+                                        p.op,
+                                        Op::Call
+                                            | Op::CallInd
+                                            | Op::Branch
+                                            | Op::CBranch
+                                            | Op::Return
+                                    )
+                                })
+                                .any(|p| {
+                                    p.output.as_ref().is_some_and(|o| reg_slot(o) == Some(0))
+                                        && match (p.op, p.inputs.as_slice()) {
+                                            (Op::Load, [ptr]) if ptr.space == Space::Stack => {
+                                                s0_saved_stack.contains(&ptr.offset)
+                                            }
+                                            (Op::Copy, [src]) if src.space == Space::Register => {
+                                                src.name.as_deref().is_some_and(|n| {
+                                                    let c =
+                                                        canonical_reg_name(func.architecture, n);
+                                                    s0_saved_regs.iter().any(|r| r == &c)
+                                                })
+                                            }
+                                            _ => false,
+                                        }
+                                });
+                        if s0_test || reloaded_after {
+                            arg_count = 1;
+                        }
+                    }
                     if block.insns[idx].inputs.len() == 1 && arg_count > 0 {
                         for reg in &canon_abi[..arg_count] {
                             block.insns[idx].inputs.push(VarNode::reg(reg.clone(), w));
@@ -786,6 +982,9 @@ fn attach_call_arguments_impl(
                         }
                     }
                     cur = 0;
+                    local_written = 0;
+                    prior_call = true;
+                    s0_over = true;
                 }
                 Op::CallInd => {
                     let arg_count = (0..max_tracked.min(4))
@@ -797,12 +996,52 @@ fn attach_call_arguments_impl(
                         }
                     }
                     cur = 0;
+                    local_written = 0;
+                    prior_call = true;
+                    s0_over = true;
                 }
                 _ => {
-                    if let Some(out) = &block.insns[idx].output
-                        && let Some(slot) = reg_slot(out)
+                    let insn = &block.insns[idx];
+                    if !s0_over && is_slot0_test(insn) {
+                        s0_test = true;
+                    }
+                    if !s0_over && !prior_call {
+                        if insn.op == Op::Store
+                            && let [ptr, val] = insn.inputs.as_slice()
+                            && ptr.space == Space::Stack
+                            && reg_slot(val) == Some(0)
+                            && !s0_saved_stack.contains(&ptr.offset)
+                        {
+                            s0_saved_stack.push(ptr.offset);
+                        } else if insn.op == Op::Copy
+                            && let [src] = insn.inputs.as_slice()
+                            && reg_slot(src) == Some(0)
+                            && let Some(out) = &insn.output
+                            && out.space == Space::Register
+                            && let Some(on) = out.name.as_deref()
+                        {
+                            let c = canonical_reg_name(func.architecture, on);
+                            if !s0_saved_regs.iter().any(|r| r == &c) {
+                                s0_saved_regs.push(c);
+                            }
+                        }
+                    }
+                    if let Some(out) = &insn.output
+                        && let Some(slot_dst) = reg_slot(out)
                     {
-                        cur |= 1u16 << slot;
+                        if matches!(insn.op, Op::Copy | Op::ZExt | Op::SExt | Op::Trunc)
+                            && let [src] = insn.inputs.as_slice()
+                            && let Some(slot_src) = reg_slot(src)
+                            && slot_src > slot_dst
+                            && (local_written & (1u16 << slot_src)) == 0
+                        {
+                            cur &= !(1u16 << slot_src);
+                        }
+                        cur |= 1u16 << slot_dst;
+                        local_written |= 1u16 << slot_dst;
+                        if slot_dst == 0 {
+                            s0_over = true;
+                        }
                     }
                 }
             }

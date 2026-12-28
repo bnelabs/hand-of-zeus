@@ -1586,3 +1586,162 @@ fn riscv_zicond_zbb_and_word_shifts_lift_cleanly() {
     );
     assert!(insns.iter().any(|i| i.address == 0x1010 && i.op == Op::And));
 }
+
+#[test]
+fn attach_call_arguments_preserves_entry_tested_arg0_and_avoids_leaking_branch_or_copy_regs() {
+    let sysv = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+
+    // 1. Entry-tested arg0 is passed to the first unknown call (e.g. X509_get_issuer_name(arg0)).
+    let mut f1 = ZirFunction {
+        name: "f_entry_arg0".into(),
+        architecture: Architecture::X86_64,
+        entry: 0,
+        is_ssa: false,
+        blocks: vec![
+            ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![1, 2],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Eq,
+                        output: Some(VarNode::temp(1, 1)),
+                        inputs: vec![VarNode::reg("rdi", 8), VarNode::constant(0, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1002,
+                        op: Op::CBranch,
+                        output: None,
+                        inputs: vec![VarNode::temp(1, 1)],
+                        note: None,
+                    },
+                ],
+            },
+            ZirBlock {
+                id: 1,
+                start_address: 0x1010,
+                predecessors: vec![0],
+                successors: vec![],
+                insns: vec![ZirInsn {
+                    address: 0x1010,
+                    op: Op::Call,
+                    output: Some(VarNode::reg("rax", 8)),
+                    inputs: vec![VarNode::constant(0x2000, 8)],
+                    note: None,
+                }],
+            },
+            ZirBlock {
+                id: 2,
+                start_address: 0x1020,
+                predecessors: vec![0],
+                successors: vec![],
+                insns: vec![ZirInsn {
+                    address: 0x1020,
+                    op: Op::Return,
+                    output: None,
+                    inputs: vec![VarNode::constant(1, 8)],
+                    note: None,
+                }],
+            },
+        ],
+    };
+    attach_call_arguments_with_varargs(&mut f1, &sysv, &BTreeMap::new(), &BTreeSet::new());
+    assert_eq!(f1.blocks[1].insns[0].inputs.len(), 2);
+    assert_eq!(f1.blocks[1].insns[0].inputs[1].name.as_deref(), Some("rdi"));
+
+    // 2. Branch-carried rdx read in sibling successor does not leak into 2-arg call.
+    let mut f2 = ZirFunction {
+        name: "f_branch_rdx".into(),
+        architecture: Architecture::X86_64,
+        entry: 0,
+        is_ssa: false,
+        blocks: vec![
+            ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![1, 2],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Copy,
+                        output: Some(VarNode::reg("rdx", 8)),
+                        inputs: vec![VarNode::reg("rax", 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1003,
+                        op: Op::CBranch,
+                        output: None,
+                        inputs: vec![VarNode::reg("rbx", 8)],
+                        note: None,
+                    },
+                ],
+            },
+            ZirBlock {
+                id: 1,
+                start_address: 0x1010,
+                predecessors: vec![0],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1010,
+                        op: Op::Copy,
+                        output: Some(VarNode::reg("rsi", 8)),
+                        inputs: vec![VarNode::reg("rbx", 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1013,
+                        op: Op::Copy,
+                        output: Some(VarNode::reg("rdi", 8)),
+                        inputs: vec![VarNode::reg("r14", 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1016,
+                        op: Op::Call,
+                        output: Some(VarNode::reg("rax", 8)),
+                        inputs: vec![VarNode::constant(0x3000, 8)],
+                        note: None,
+                    },
+                ],
+            },
+            ZirBlock {
+                id: 2,
+                start_address: 0x1020,
+                predecessors: vec![0],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1020,
+                        op: Op::Copy,
+                        output: Some(VarNode::reg("rsi", 8)),
+                        inputs: vec![VarNode::reg("rdx", 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1023,
+                        op: Op::Copy,
+                        output: Some(VarNode::reg("rdi", 8)),
+                        inputs: vec![VarNode::reg("r15", 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1026,
+                        op: Op::Call,
+                        output: Some(VarNode::reg("rax", 8)),
+                        inputs: vec![VarNode::constant(0x4000, 8)],
+                        note: None,
+                    },
+                ],
+            },
+        ],
+    };
+    attach_call_arguments_with_varargs(&mut f2, &sysv, &BTreeMap::new(), &BTreeSet::new());
+    assert_eq!(f2.blocks[1].insns[2].inputs.len(), 3); // callee + rdi + rsi (no leaked rdx)
+    assert_eq!(f2.blocks[2].insns[2].inputs.len(), 3); // callee + rdi + rsi (rdx cleared by mov rdx->rsi)
+}

@@ -1002,6 +1002,15 @@ fn run_decompile_cli(args: impl Iterator<Item = OsString>) -> Result<CliOutput, 
         .into_value()?;
     let sig = val["signature"].as_str().unwrap_or("");
     let mut code = String::new();
+    if let (Some(parent), Some(queried)) = (
+        val["cold_fragment_of"].as_str(),
+        val["queried_address"].as_str(),
+    ) {
+        let name = val["function"].as_str().unwrap_or("parent");
+        code.push_str(&format!(
+            "/* {queried} is a cold split fragment of {name} ({parent}) */\n"
+        ));
+    }
     if !sig.is_empty() {
         code.push_str(sig);
         code.push('\n');
@@ -1019,7 +1028,7 @@ fn run_decompile_cli(args: impl Iterator<Item = OsString>) -> Result<CliOutput, 
     }
     let code = prepend_standalone_c_headers(&code);
     if json_out {
-        Ok(CliOutput::Json(json!({
+        let mut obj = json!({
             "va": val["address"],
             "name": val["function"],
             "signature": val["signature"],
@@ -1028,7 +1037,15 @@ fn run_decompile_cli(args: impl Iterator<Item = OsString>) -> Result<CliOutput, 
             "epistemic": val["epistemic"],
             "provenance": val["provenance"],
             "store_hit": val["store_hit"].as_bool().unwrap_or(false),
-        })))
+        });
+        if let (Some(parent), Some(queried)) = (
+            val["cold_fragment_of"].as_str(),
+            val["queried_address"].as_str(),
+        ) {
+            obj["cold_fragment_of"] = json!(parent);
+            obj["queried_address"] = json!(queried);
+        }
+        Ok(CliOutput::Json(obj))
     } else {
         Ok(CliOutput::Text(code))
     }

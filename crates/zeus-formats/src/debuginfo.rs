@@ -132,6 +132,7 @@ pub fn parse_eh_frame_starts(
 pub(crate) struct EhFrameRange {
     pub range: Range<u64>,
     pub lsda: Option<u64>,
+    pub is_cold_split: bool,
 }
 
 pub(crate) fn eh_frame_ranges(
@@ -172,9 +173,30 @@ fn collect_eh_frame<R: Reader<Offset = usize>>(
     let bases = BaseAddresses::default().set_eh_frame(eh_frame_vaddr);
     let mut entries = eh_frame.entries(&bases);
     let mut cies = BTreeMap::new();
+    let mut cie_cold = BTreeMap::new();
     while let Ok(Some(entry)) = entries.next() {
         match entry {
             gimli::CieOrFde::Cie(cie) => {
+                let mut reg_ops = 0usize;
+                let mut cfa_ops = 0usize;
+                let mut insns = cie.instructions(&eh_frame, &bases);
+                while let Ok(Some(inst)) = insns.next() {
+                    match inst {
+                        gimli::CallFrameInstruction::Offset { .. }
+                        | gimli::CallFrameInstruction::ValOffset { .. }
+                        | gimli::CallFrameInstruction::Register { .. } => {
+                            reg_ops += 1;
+                        }
+                        gimli::CallFrameInstruction::DefCfa { .. }
+                        | gimli::CallFrameInstruction::DefCfaRegister { .. }
+                        | gimli::CallFrameInstruction::DefCfaOffset { .. } => {
+                            cfa_ops += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                let is_cold = reg_ops >= 2 || cfa_ops >= 2;
+                cie_cold.insert(cie.offset(), is_cold);
                 cies.insert(cie.offset(), cie);
             }
             gimli::CieOrFde::Fde(partial) => {
@@ -187,12 +209,59 @@ fn collect_eh_frame<R: Reader<Offset = usize>>(
                     if start != 0
                         && let Some(end) = start.checked_add(fde.len())
                     {
+                        let cie_is_cold =
+                            cie_cold.get(&fde.cie().offset()).copied().unwrap_or(false);
+                        let mut pc_delta = 0u64;
+                        let mut def_cfa_at_zero = false;
+                        let mut def_cfa_at_le1 = false;
+                        let mut offsets_at_zero = 0usize;
+                        let mut offsets_at_le1 = 0usize;
+                        let mut insns = fde.instructions(&eh_frame, &bases);
+                        let code_align = fde.cie().code_alignment_factor();
+                        while let Ok(Some(inst)) = insns.next() {
+                            match inst {
+                                gimli::CallFrameInstruction::AdvanceLoc { delta } => {
+                                    pc_delta =
+                                        pc_delta.saturating_add(u64::from(delta) * code_align);
+                                }
+                                gimli::CallFrameInstruction::SetLoc { address } => {
+                                    if address >= start {
+                                        pc_delta = address - start;
+                                    }
+                                }
+                                gimli::CallFrameInstruction::DefCfa { .. }
+                                | gimli::CallFrameInstruction::DefCfaRegister { .. } => {
+                                    if pc_delta == 0 {
+                                        def_cfa_at_zero = true;
+                                    }
+                                    if pc_delta <= 1 {
+                                        def_cfa_at_le1 = true;
+                                    }
+                                }
+                                gimli::CallFrameInstruction::Offset { .. }
+                                | gimli::CallFrameInstruction::ValOffset { .. }
+                                | gimli::CallFrameInstruction::Register { .. } => {
+                                    if pc_delta == 0 {
+                                        offsets_at_zero += 1;
+                                    }
+                                    if pc_delta <= 1 {
+                                        offsets_at_le1 += 1;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let is_cold_split = cie_is_cold
+                            || def_cfa_at_zero
+                            || offsets_at_zero > 0
+                            || (def_cfa_at_le1 && offsets_at_le1 >= 2);
                         out.push(EhFrameRange {
                             range: start..end,
                             lsda: fde.lsda().and_then(|pointer| match pointer {
                                 gimli::Pointer::Direct(address) => Some(address),
                                 gimli::Pointer::Indirect(_) => None,
                             }),
+                            is_cold_split,
                         });
                     }
                 }

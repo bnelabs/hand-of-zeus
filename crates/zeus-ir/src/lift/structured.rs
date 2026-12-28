@@ -3301,18 +3301,37 @@ fn lift_arm64_structured(
     }
     if matches!(
         mnem,
-        "ldar" | "ldarb" | "ldarh" | "ldxr" | "ldxrb" | "ldxrh" | "ldaxr" | "ldaxrb" | "ldaxrh"
+        "ldar"
+            | "ldarb"
+            | "ldarh"
+            | "ldxr"
+            | "ldxrb"
+            | "ldxrh"
+            | "ldaxr"
+            | "ldaxrb"
+            | "ldaxrh"
+            | "ldapr"
+            | "ldaprb"
+            | "ldaprh"
+            | "ldapur"
+            | "ldapurb"
+            | "ldapurh"
+            | "ldapursb"
+            | "ldapursh"
+            | "ldapursw"
     ) && s.operands.len() >= 2
         && let OpKind::Reg(dst) = &s.operands[0]
         && let Some((ptr, mem_opt)) =
             eval_atomic_ptr(&s.operands[1], addr, insn.data_target, frame, seq, out)
     {
         let bytes = match mnem {
-            "ldarb" | "ldxrb" | "ldaxrb" => 1,
-            "ldarh" | "ldxrh" | "ldaxrh" => 2,
+            "ldarb" | "ldxrb" | "ldaxrb" | "ldaprb" | "ldapurb" | "ldapursb" => 1,
+            "ldarh" | "ldxrh" | "ldaxrh" | "ldaprh" | "ldapurh" | "ldapursh" => 2,
+            "ldapursw" => 4,
             _ => dst.bytes(),
         };
-        let aop = if mnem.starts_with("ldar") {
+        let signed = matches!(mnem, "ldapursb" | "ldapursh" | "ldapursw");
+        let aop = if mnem.starts_with("ldar") || mnem.starts_with("ldap") {
             AtomicOp::LoadAcquire
         } else {
             AtomicOp::LoadExclusive
@@ -3330,7 +3349,7 @@ fn lift_arm64_structured(
                 });
                 out.push(ZirInsn {
                     address: addr,
-                    op: Op::ZExt,
+                    op: if signed { Op::SExt } else { Op::ZExt },
                     output: Some(dst_var),
                     inputs: vec![tmp],
                     note: None,
@@ -3350,15 +3369,17 @@ fn lift_arm64_structured(
         }
         return true;
     }
-    if matches!(mnem, "stlr" | "stlrb" | "stlrh")
-        && s.operands.len() >= 2
+    if matches!(
+        mnem,
+        "stlr" | "stlrb" | "stlrh" | "stlur" | "stlurb" | "stlurh"
+    ) && s.operands.len() >= 2
         && let OpKind::Reg(src) = &s.operands[0]
         && let Some((ptr, mem_opt)) =
             eval_atomic_ptr(&s.operands[1], addr, insn.data_target, frame, seq, out)
     {
         let bytes = match mnem {
-            "stlrb" => 1,
-            "stlrh" => 2,
+            "stlrb" | "stlurb" => 1,
+            "stlrh" | "stlurh" => 2,
             _ => src.bytes(),
         };
         let mut val = read_reg_op(Architecture::Arm64, addr, seq, src, out);

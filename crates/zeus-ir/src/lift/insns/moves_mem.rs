@@ -204,17 +204,19 @@ pub(super) fn try_lift(
             });
         }
         "ldr" | "ldrb" | "ldrh" | "ldur" | "ldurb" | "ldurh" | "ldrsw" | "ldursw" | "ldrsb"
-        | "ldursb" | "ldrsh" | "ldursh" | "ldar" | "ldarb" | "ldarh" | "ldxr" | "ldaxr" | "lw"
-        | "ld" | "lwu" | "lh" | "lb" | "lbu" | "lhu" | "c.lw" | "c.ld"
+        | "ldursb" | "ldrsh" | "ldursh" | "ldar" | "ldarb" | "ldarh" | "ldxr" | "ldaxr"
+        | "ldapr" | "ldaprb" | "ldaprh" | "ldapur" | "ldapurb" | "ldapurh" | "ldapursb"
+        | "ldapursh" | "ldapursw" | "lw" | "ld" | "lwu" | "lh" | "lb" | "lbu" | "lhu" | "c.lw"
+        | "c.ld"
             if ops.len() >= 2 =>
         {
             let dst = parse_atom(arch, ops[0]);
             let (bytes, signed) = match mnem {
-                "ldrb" | "ldurb" | "ldarb" | "lbu" => (1, false),
-                "ldrsb" | "ldursb" | "lb" => (1, true),
-                "ldrh" | "ldurh" | "ldarh" | "lhu" => (2, false),
-                "ldrsh" | "ldursh" | "lh" => (2, true),
-                "ldrsw" | "ldursw" | "lw" | "c.lw" => (4, true),
+                "ldrb" | "ldurb" | "ldarb" | "ldaprb" | "ldapurb" | "lbu" => (1, false),
+                "ldrsb" | "ldursb" | "ldapursb" | "lb" => (1, true),
+                "ldrh" | "ldurh" | "ldarh" | "ldaprh" | "ldapurh" | "lhu" => (2, false),
+                "ldrsh" | "ldursh" | "ldapursh" | "lh" => (2, true),
+                "ldrsw" | "ldursw" | "ldapursw" | "lw" | "c.lw" => (4, true),
                 "lwu" => (4, false),
                 "c.ld" => (8, false),
                 _ => (dst.size, false),
@@ -263,13 +265,13 @@ pub(super) fn try_lift(
             });
         }
         "str" | "strb" | "strh" | "stur" | "sturb" | "sturh" | "stlr" | "stlrb" | "stlrh"
-        | "sw" | "sd" | "sh" | "sb" | "c.sw" | "c.sd"
+        | "stlur" | "stlurb" | "stlurh" | "sw" | "sd" | "sh" | "sb" | "c.sw" | "c.sd"
             if ops.len() >= 2 =>
         {
             let mut val = parse_atom(arch, ops[0]);
-            if matches!(mnem, "strb" | "sturb" | "stlrb" | "sb") {
+            if matches!(mnem, "strb" | "sturb" | "stlrb" | "stlurb" | "sb") {
                 val.size = 1;
-            } else if matches!(mnem, "strh" | "sturh" | "stlrh" | "sh") {
+            } else if matches!(mnem, "strh" | "sturh" | "stlrh" | "stlurh" | "sh") {
                 val.size = 2;
             } else if matches!(mnem, "sw" | "c.sw") {
                 val.size = 4;

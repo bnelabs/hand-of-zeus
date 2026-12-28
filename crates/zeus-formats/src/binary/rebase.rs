@@ -98,6 +98,21 @@ pub fn rebase_elf(data: &[u8], layout: &Layout, new_base: u64) -> Result<Layout,
     for fn_start in &mut rebased.function_starts {
         *fn_start = shift(*fn_start);
     }
+    rebased.unwind_ends = layout
+        .unwind_ends
+        .iter()
+        .map(|(&s, &e)| (shift(s), shift(e)))
+        .collect();
+    rebased.cold_fragment_parents = layout
+        .cold_fragment_parents
+        .iter()
+        .map(|(&s, &(e, p))| (shift(s), (shift(e), shift(p))))
+        .collect();
+    rebased.cold_fragment_candidates = layout
+        .cold_fragment_candidates
+        .iter()
+        .map(|(&s, &(e, p))| (shift(s), (shift(e), shift(p))))
+        .collect();
     let mut new_got = BTreeMap::new();
     for (&slot_va, name) in &layout.elf_got_imports {
         new_got.insert(shift(slot_va), name.clone());
@@ -228,6 +243,21 @@ pub fn rebase_macho(data: &[u8], layout: &Layout, new_base: u64) -> Result<Layou
     for fn_start in &mut rebased.function_starts {
         *fn_start = shift(*fn_start);
     }
+    rebased.unwind_ends = layout
+        .unwind_ends
+        .iter()
+        .map(|(&s, &e)| (shift(s), shift(e)))
+        .collect();
+    rebased.cold_fragment_parents = layout
+        .cold_fragment_parents
+        .iter()
+        .map(|(&s, &(e, p))| (shift(s), (shift(e), shift(p))))
+        .collect();
+    rebased.cold_fragment_candidates = layout
+        .cold_fragment_candidates
+        .iter()
+        .map(|(&s, &(e, p))| (shift(s), (shift(e), shift(p))))
+        .collect();
     let mut new_got = BTreeMap::new();
     for (&slot_va, name) in &layout.macho_got_imports {
         new_got.insert(shift(slot_va), name.clone());

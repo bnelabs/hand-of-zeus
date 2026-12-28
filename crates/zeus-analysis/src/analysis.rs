@@ -3386,7 +3386,7 @@ impl Analysis {
             {
                 target_fn.end = target_fn.end.max(end);
             }
-            let cold_ok = |addr: u64| self.is_cold_chunk_target(addr);
+            let cold_ok = |addr: u64| self.is_cold_chunk_target_for(function.start, addr);
             let cold_noreturn_ok = |addr: u64| self.is_cold_noreturn_target(addr);
             let (rows, coverage) = demand::decode_body_with_options(
                 &self.layout,
@@ -3510,6 +3510,26 @@ impl Analysis {
         })
     }
 
+    fn is_owned_cold_target(&self, owner_start: u64, target: u64) -> bool {
+        self.layout
+            .cold_fragment_parent(target)
+            .is_some_and(|(_, _, parent)| parent == owner_start)
+            || self
+                .layout
+                .cold_fragment_candidate(target)
+                .is_some_and(|(_, _, parent)| parent == owner_start)
+    }
+
+    fn is_cold_chunk_target_for(&self, owner_start: u64, target: u64) -> bool {
+        if self.is_owned_cold_target(owner_start, target) {
+            return self
+                .layout
+                .section(target)
+                .is_some_and(|s| s.executable && !s.name.starts_with(".plt"));
+        }
+        self.is_cold_chunk_target(target)
+    }
+
     fn is_cold_chunk_target(&self, target: u64) -> bool {
         self.layout
             .section(target)
@@ -3561,8 +3581,6 @@ impl Analysis {
         base_rows: &[Instruction],
         instruction_limit: usize,
     ) -> Vec<Instruction> {
-        const MAX_COLD_SEEDS: usize = 8;
-        const MAX_COLD_CHUNK_INSNS: usize = 64;
         if self.layout.format == "PE" || base_rows.len() >= instruction_limit {
             return Vec::new();
         }
@@ -3572,15 +3590,17 @@ impl Analysis {
         let unit = usize::from(self.layout.address_unit_bytes().max(1));
         let mut seeds: BTreeSet<u64> = BTreeSet::new();
         for row in base_rows {
-            if seeds.len() >= MAX_COLD_SEEDS {
-                break;
-            }
-            if row.flow == Flow::Conditional
+            if matches!(row.flow, Flow::Conditional | Flow::Jump)
                 && let Some(target) = row.target
                 && !(function.start..function.end).contains(&target)
-                && self.is_cold_chunk_target(target)
+                && self.is_cold_chunk_target_for(function.start, target)
             {
-                seeds.insert(target);
+                let owned_cold = self.is_owned_cold_target(function.start, target);
+                if (row.flow == Flow::Conditional || owned_cold)
+                    && seeds.len() < if owned_cold { 32 } else { 8 }
+                {
+                    seeds.insert(target);
+                }
             }
         }
         if seeds.is_empty() {
@@ -3592,6 +3612,8 @@ impl Analysis {
             if base_rows.len() + extra.len() >= instruction_limit {
                 break;
             }
+            let owned_seed = self.is_owned_cold_target(function.start, seed);
+            let max_cold_insns = if owned_seed { 256usize } else { 64usize };
             let Some(section) = self
                 .layout
                 .sections
@@ -3609,7 +3631,7 @@ impl Analysis {
             let mut chunk_pending = VecDeque::from([seed]);
             let mut chunk_count = 0usize;
             while let Some(mut addr) = chunk_pending.pop_front() {
-                while chunk_count < MAX_COLD_CHUNK_INSNS
+                while chunk_count < max_cold_insns
                     && base_rows.len() + extra.len() < instruction_limit
                 {
                     if (function.start..function.end).contains(&addr)
@@ -3639,11 +3661,13 @@ impl Analysis {
                     if is_trap {
                         break;
                     }
-                    if flow == Flow::Conditional
+                    if matches!(flow, Flow::Conditional | Flow::Jump)
                         && let Some(t) = tgt
                         && !(function.start..function.end).contains(&t)
                         && self.layout.contains_file_address(section, t)
-                        && self.is_cold_chunk_target(t)
+                        && self.is_cold_chunk_target_for(function.start, t)
+                        && (flow == Flow::Conditional
+                            || self.is_owned_cold_target(function.start, t))
                     {
                         chunk_pending.push_back(t);
                     }
@@ -3954,7 +3978,68 @@ impl Analysis {
         Ok(Cow::Borrowed(&live[..count]))
     }
 
+    pub fn resolved_cold_fragment_parent(&self, address: u64) -> Option<(u64, u64, u64)> {
+        if let Some(hit) = self.layout.cold_fragment_parent(address) {
+            return Some(hit);
+        }
+        let (c_start, c_end, parent) = self.layout.cold_fragment_candidate(address)?;
+        let parent_end = self
+            .layout
+            .unwind_ends
+            .get(&parent)
+            .copied()
+            .or_else(|| {
+                self.function_index
+                    .get(&parent)
+                    .map(|&idx| self.functions[idx].end)
+            })
+            .filter(|&e| e > parent)?;
+        let section = self
+            .layout
+            .sections
+            .iter()
+            .find(|s| s.executable && self.layout.contains_file_address(s, parent))?;
+        let payload = self.bytes.get(self.layout.slice.clone())?;
+        let sec_bytes = section.bytes(payload);
+        let unit = usize::from(self.layout.address_unit_bytes().max(1));
+        let start_off = (parent - section.address) as usize * unit;
+        let end_off = parent_end
+            .saturating_sub(section.address)
+            .saturating_mul(unit as u64)
+            .min(sec_bytes.len() as u64) as usize;
+        let slice = sec_bytes.get(start_off..end_off)?;
+        let mut decoder =
+            Decoder::for_layout(&self.layout, self.layout.architecture_at(parent)).ok()?;
+        let mut cur = 0usize;
+        let mut count = 0usize;
+        while cur < slice.len() && count < 4096 {
+            let addr = parent + (cur / unit) as u64;
+            let Some(row) = decoder
+                .decode_one(&slice[cur..], addr)
+                .filter(|r| r.size > 0 && usize::from(r.size) * unit <= slice.len() - cur)
+            else {
+                break;
+            };
+            if matches!(row.flow, Flow::Conditional | Flow::Jump)
+                && row.target.is_some_and(|t| (c_start..c_end).contains(&t))
+            {
+                return Some((c_start, c_end, parent));
+            }
+            cur += usize::from(row.size) * unit;
+            count += 1;
+        }
+        None
+    }
+
     pub fn function(&self, address: u64) -> Option<&Function> {
+        if let Some((_, _, parent)) = self.resolved_cold_fragment_parent(address)
+            && let Some((&_, &index)) = self.function_index.range(..=parent).next_back()
+        {
+            let function = &self.functions[index];
+            if parent < function.end {
+                return Some(function);
+            }
+        }
         let (&_, &index) = self.function_index.range(..=address).next_back()?;
         let function = &self.functions[index];
         (address < function.end).then_some(function)
@@ -4808,6 +4893,37 @@ pub(crate) fn collect_functions(
             }
         }
         for addr in tiny_thunks {
+            seeds.remove(&addr);
+        }
+    }
+    if layout.elf_sectionless
+        && let Some(bytes) = payload
+    {
+        let mut undecodable = Vec::new();
+        for (&start, (_, _, source)) in &seeds {
+            if *source != "Function starts table" || Some(start) == layout.entry {
+                continue;
+            }
+            let can_decode = layout
+                .sections
+                .iter()
+                .find(|s| s.executable && layout.contains_file_address(s, start))
+                .and_then(|sec| {
+                    let unit = usize::from(layout.address_unit_bytes().max(1));
+                    let sec_bytes = sec.bytes(bytes);
+                    let off = (start - sec.address) as usize * unit;
+                    let tail = sec_bytes.get(off..)?;
+                    let mut dec =
+                        Decoder::for_layout(layout, layout.architecture_at(start)).ok()?;
+                    dec.decode_one(tail, start)
+                        .filter(|r| r.size > 0 && usize::from(r.size) * unit <= tail.len())
+                })
+                .is_some();
+            if !can_decode {
+                undecodable.push(start);
+            }
+        }
+        for addr in undecodable {
             seeds.remove(&addr);
         }
     }
@@ -10417,5 +10533,40 @@ mod tests {
             Some(leaf_va),
             "expected Thumb leaf starting with cbnz at 0x{leaf_va:x} to be discovered"
         );
+    }
+
+    #[test]
+    fn cold_fragment_parent_resolves_owning_function() {
+        let mut code = vec![0x90u8; 0x200];
+        // Parent function at 0x2000: ret (0xC3)
+        code[0x100] = 0xC3;
+        // Cold fragment at 0x1F40 (outside parent range): ud2 (0x0F 0x0B)
+        code[0x40] = 0x0F;
+        code[0x41] = 0x0B;
+        let mut layout = Layout::new("ELF", Architecture::X86_64, Endian::Little, 64);
+        layout.slice = 0..code.len();
+        layout.sections.push(Section {
+            group: "ELF".into(),
+            name: ".text".into(),
+            address: 0x1F00,
+            size: code.len() as u64,
+            offset: 0,
+            file_size: code.len(),
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        layout.function_starts.push(0x2000);
+        layout.unwind_ends.insert(0x2000, 0x2020);
+        layout
+            .cold_fragment_parents
+            .insert(0x1F40, (0x1F60, 0x2000));
+        let analysis = Analysis::with_layout(Arc::from(code), layout, &mut |_| {});
+        assert_eq!(analysis.function(0x1F48).map(|f| f.start), Some(0x2000));
+        assert_eq!(
+            analysis.layout.cold_fragment_parent(0x1F48),
+            Some((0x1F40, 0x1F60, 0x2000))
+        );
+        assert_eq!(analysis.layout.cold_fragment_parent(0x1F60), None);
     }
 }

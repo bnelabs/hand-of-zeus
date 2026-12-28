@@ -952,9 +952,62 @@ fn harvest_eh_frame_and_dwarf(payload: &[u8], layout: &mut Layout) {
             ));
         }
     }
+    let sym_addrs: std::collections::BTreeSet<u64> = layout
+        .symbols
+        .iter()
+        .filter(|s| !s.name.ends_with(".cold") && !s.name.contains(".cold."))
+        .filter_map(|s| s.address)
+        .collect();
+    let is_regular_exec = |l: &Layout, addr: u64| {
+        l.section(addr).is_some_and(|s| {
+            s.executable
+                && !matches!(
+                    s.name.as_str(),
+                    ".plt" | ".plt.sec" | ".plt.got" | ".init" | ".fini"
+                )
+        })
+    };
+    let mut last_hot: Option<(u64, u64)> = None;
     for frame in eh_ranges {
         let range = frame.range;
-        record_unwind_range(layout, range.start, range.end);
+        let exec_ok = is_regular_exec(layout, range.start);
+        let attach_to_parent = if frame.is_cold_split
+            && exec_ok
+            && Some(range.start) != layout.entry
+            && !sym_addrs.contains(&range.start)
+            && let Some((prev_start, prev_end)) = last_hot
+            && range.start != prev_end
+            && range.start != prev_start
+        {
+            Some(prev_start)
+        } else {
+            None
+        };
+        if let Some(parent_start) = attach_to_parent {
+            record_unwind_fragment(layout, range.start, range.end);
+            if range.end > range.start {
+                layout
+                    .cold_fragment_parents
+                    .insert(range.start, (range.end, parent_start));
+            }
+        } else {
+            record_unwind_range(layout, range.start, range.end);
+            if exec_ok {
+                if let Some((prev_start, _)) = last_hot
+                    && range.start < prev_start
+                    && Some(range.start) != layout.entry
+                    && !sym_addrs.contains(&range.start)
+                    && range.end > range.start
+                {
+                    layout
+                        .cold_fragment_candidates
+                        .insert(range.start, (range.end, prev_start));
+                }
+                if !frame.is_cold_split {
+                    last_hot = Some((range.start, range.end));
+                }
+            }
+        }
         if let Some(table) = frame.lsda
             && layout.unwind_ends.get(&range.start) == Some(&range.end)
             && layout.section(table).is_some_and(|section| {
@@ -1905,6 +1958,7 @@ fn harvest_mips_static_got(
                 raw
             };
             if target > 0x100
+                && ((target & 0xFFFF) != 0 || Some(target) == layout.entry)
                 && layout
                     .sections
                     .iter()
@@ -2196,7 +2250,15 @@ fn harvest_elf_dynamic_phdrs(
             for idx in 2..count {
                 if let Some(raw) = rdr.word(idx * ptr_size, wide) {
                     let t = mask_target(raw);
-                    if t > 0x100 && is_exec(t) {
+                    let is_known_root =
+                        Some(t) == layout.entry || Some(t) == init_va || Some(t) == fini_va;
+                    if t > 0x100
+                        && is_exec(t)
+                        && ((t & 0xFFFF) != 0 || is_known_root)
+                        && (!no_section_headers
+                            || (!init_va.is_some_and(|iv| t < iv)
+                                && !fini_va.is_some_and(|fv| t > fv)))
+                    {
                         layout.function_starts.push(t);
                     }
                 }
@@ -5739,5 +5801,71 @@ mod tests {
         assert!(!larm.function_starts.contains(&0x180001010));
         assert_eq!(larm.unwind_ends.get(&0x180001000), Some(&0x180001010));
         assert_eq!(larm.unwind_ends.get(&0x180001010), Some(&0x180001020));
+    }
+
+    #[test]
+    fn elf_mips32_be_sectionless_filters_page_base_and_rodata_got_entries() {
+        let mut elf = vec![0u8; 0x32000];
+        let put16 = |b: &mut [u8], off: usize, v: u16| {
+            b[off..off + 2].copy_from_slice(&v.to_be_bytes());
+        };
+        let put32 = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+        };
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 1; // ELF32
+        elf[5] = 2; // BE
+        elf[6] = 1;
+        put16(&mut elf, 16, 3); // ET_DYN
+        put16(&mut elf, 18, 8); // EM_MIPS
+        put32(&mut elf, 20, 1);
+        put32(&mut elf, 24, 0x4990); // e_entry
+        put32(&mut elf, 28, 52); // e_phoff
+        put16(&mut elf, 42, 32); // e_phentsize
+        put16(&mut elf, 44, 2); // e_phnum (0 section headers)
+        // PT_LOAD covering [0, 0x31000) RX
+        let p0 = 52;
+        put32(&mut elf, p0, 1); // PT_LOAD
+        put32(&mut elf, p0 + 4, 0);
+        put32(&mut elf, p0 + 8, 0);
+        put32(&mut elf, p0 + 12, 0);
+        put32(&mut elf, p0 + 16, 0x31000);
+        put32(&mut elf, p0 + 20, 0x31000);
+        put32(&mut elf, p0 + 24, 5); // PF_R | PF_X
+        put32(&mut elf, p0 + 28, 0x10000);
+        // PT_DYNAMIC at 0x200
+        let p1 = 52 + 32;
+        put32(&mut elf, p1, 2); // PT_DYNAMIC
+        put32(&mut elf, p1 + 4, 0x200);
+        put32(&mut elf, p1 + 8, 0x200);
+        put32(&mut elf, p1 + 12, 0x200);
+        put32(&mut elf, p1 + 16, 8 * 8);
+        put32(&mut elf, p1 + 20, 8 * 8);
+        put32(&mut elf, p1 + 24, 6);
+        put32(&mut elf, p1 + 28, 4);
+
+        let got_va = 0x30800u32;
+        let dyn_entries = [
+            (12u32, 0x202cu32),     // DT_INIT
+            (13u32, 0x2e860u32),    // DT_FINI
+            (3u32, got_va),         // DT_PLTGOT
+            (0x7000_000Au32, 6u32), // DT_MIPS_LOCAL_GOTNO
+            (0u32, 0u32),
+        ];
+        for (i, (tag, val)) in dyn_entries.into_iter().enumerate() {
+            put32(&mut elf, 0x200 + i * 8, tag);
+            put32(&mut elf, 0x200 + i * 8 + 4, val);
+        }
+        // Local GOT slots [2..6]
+        put32(&mut elf, got_va as usize + 8, 0x10000); // page base -> skip
+        put32(&mut elf, got_va as usize + 12, 0x30000); // > DT_FINI (.rodata) -> skip
+        put32(&mut elf, got_va as usize + 16, 0x01000); // < DT_INIT (headers) -> skip
+        put32(&mut elf, got_va as usize + 20, 0x05200); // real code -> keep
+
+        let layout = parse(&elf, None, None).expect("parse sectionless mips32 be");
+        assert!(layout.function_starts.contains(&0x05200));
+        assert!(!layout.function_starts.contains(&0x10000));
+        assert!(!layout.function_starts.contains(&0x30000));
+        assert!(!layout.function_starts.contains(&0x01000));
     }
 }

@@ -812,6 +812,35 @@ pub(crate) fn collect_functions_compact(
             seeds.remove(&addr);
         }
     }
+    if layout.elf_sectionless {
+        let mut undecodable = Vec::new();
+        for (&start, (_, _, source)) in &seeds {
+            if *source != "Function starts table" || Some(start) == layout.entry {
+                continue;
+            }
+            let can_decode = layout
+                .sections
+                .iter()
+                .find(|s| s.executable && layout.contains_file_address(s, start))
+                .and_then(|sec| {
+                    let unit = usize::from(layout.address_unit_bytes().max(1));
+                    let sec_bytes = sec.bytes(bytes);
+                    let off = (start - sec.address) as usize * unit;
+                    let tail = sec_bytes.get(off..)?;
+                    let mut dec =
+                        Decoder::for_layout(layout, layout.architecture_at(start)).ok()?;
+                    dec.decode_one(tail, start)
+                        .filter(|r| r.size > 0 && usize::from(r.size) * unit <= tail.len())
+                })
+                .is_some();
+            if !can_decode {
+                undecodable.push(start);
+            }
+        }
+        for addr in undecodable {
+            seeds.remove(&addr);
+        }
+    }
 
     let mut declared_ranges = BTreeMap::new();
     for (&address, (_, size, _)) in &seeds {

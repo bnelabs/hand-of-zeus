@@ -1493,6 +1493,15 @@ pub(crate) fn render_decompile_ssa(
         provenance_mode,
     )?)
     .map_err(|error| error.to_string())?;
+    if let Some((_, _, parent)) = analysis.resolved_cold_fragment_parent(address)
+        && analysis
+            .function(address)
+            .is_some_and(|f| f.start == parent)
+        && let Some(map) = result.as_object_mut()
+    {
+        map.insert("cold_fragment_of".into(), json!(format!("0x{parent:X}")));
+        map.insert("queried_address".into(), json!(format!("0x{address:X}")));
+    }
     if let Some(path) = args.svd_path.as_deref() {
         let function = analysis.function(address).map(|function| function.start);
         let report = crate::ecu_tools::svd_references(analysis, path, function)?;

@@ -9512,7 +9512,17 @@ fn certify_one_function(
                         && let Some((val, _comment)) = rest.split_once("// return value unresolved")
                     {
                         let v = val.trim().trim_end_matches(';').trim();
-                        if matches!(v, "rax" | "eax" | "x0" | "w0" | "r0" | "v0" | "0") {
+                        if matches!(v, "rax" | "eax" | "x0" | "w0" | "r0" | "v0" | "0")
+                            || v.strip_prefix("0x")
+                                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                                .is_some_and(|va| {
+                                    analysis.layout.sections.iter().any(|s| {
+                                        s.address > 0
+                                            && va >= s.address
+                                            && va <= s.address.saturating_add(s.size)
+                                    })
+                                })
+                        {
                             saw_unresolved_ret = true;
                             continue;
                         }
@@ -9540,7 +9550,12 @@ fn certify_one_function(
     let has_direct_syscall = c_body.contains("extern int64_t sys_")
         || c_body.contains("x86_syscall(")
         || c_body.contains("arm64_svc(");
-    if prepared.has_unmodeled_intrinsic || missing_return || has_raw_va_jump || has_direct_syscall {
+    if prepared.has_unmodeled_intrinsic
+        || missing_return
+        || has_raw_va_jump
+        || has_direct_syscall
+        || is_zero_effect_unresolved_stub
+    {
         if prepared.has_unmodeled_intrinsic {
             blind_spots.push("unmodeled_decompiler_intrinsic".into());
         }

@@ -632,7 +632,12 @@ fn mcp_http_brief_tools_no_double_json_and_16_client_concurrency() {
                 );
                 assert_eq!(dec_rpc["result"]["isError"], false, "{dec_rpc}");
                 let sc = parse_tool_payload(&dec_rpc);
-                assert_eq!(sc["address"], *target);
+                if let Some(parent) = sc.get("cold_fragment_of") {
+                    assert_eq!(sc["queried_address"], *target);
+                    assert_eq!(sc["address"], *parent);
+                } else {
+                    assert_eq!(sc["address"], *target);
+                }
 
                 let (_, fn_rpc) = rpc_post(
                     addr,

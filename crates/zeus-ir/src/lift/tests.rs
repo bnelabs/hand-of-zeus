@@ -1745,3 +1745,43 @@ fn attach_call_arguments_preserves_entry_tested_arg0_and_avoids_leaking_branch_o
     assert_eq!(f2.blocks[1].insns[2].inputs.len(), 3); // callee + rdi + rsi (no leaked rdx)
     assert_eq!(f2.blocks[2].insns[2].inputs.len(), 3); // callee + rdi + rsi (rdx cleared by mov rdx->rsi)
 }
+
+#[test]
+fn arm64_rcpc2_ldapur_and_stlur_lift_without_opaque() {
+    use crate::AtomicOp;
+    use zeus_arch::decode::Decoder;
+    use zeus_core::arch::Endian;
+    let words: [u32; 4] = [
+        0xD941_02C0, // ldapur x0, [x22, #16]
+        0x199F_C020, // ldapursb x0, [x1, #-4]
+        0x9980_8020, // ldapursw x0, [x1, #8]
+        0xD901_02C0, // stlur x0, [x22, #16]
+    ];
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut dec = Decoder::new(Architecture::Arm64, Endian::Little).expect("arm64 decoder");
+    let mut rows = Vec::new();
+    dec.section(&bytes, 0x1000, 16, &mut rows);
+    assert_eq!(rows.len(), 4, "expected 4 decoded arm64 rcpc2 insns");
+    let ir = lift_blocks(
+        "rcpc2_test",
+        Architecture::Arm64,
+        &[(0x1000, &rows, vec![])],
+    );
+    let lifted = &ir.blocks[0].insns;
+    assert!(
+        !lifted.iter().any(|z| matches!(z.op, Op::Opaque)),
+        "unexpected Op::Opaque in {lifted:?}"
+    );
+    let acq_count = lifted
+        .iter()
+        .filter(|z| matches!(z.op, Op::Atomic(AtomicOp::LoadAcquire)))
+        .count();
+    let rel_count = lifted
+        .iter()
+        .filter(|z| matches!(z.op, Op::Atomic(AtomicOp::StoreRelease)))
+        .count();
+    let sext_count = lifted.iter().filter(|z| matches!(z.op, Op::SExt)).count();
+    assert_eq!(acq_count, 3, "expected 3 LoadAcquire ops in {lifted:?}");
+    assert_eq!(rel_count, 1, "expected 1 StoreRelease op in {lifted:?}");
+    assert_eq!(sext_count, 2, "expected 2 SExt ops in {lifted:?}");
+}

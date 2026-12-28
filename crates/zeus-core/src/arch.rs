@@ -605,6 +605,10 @@ pub struct Layout {
     pub libraries: Vec<String>,
     pub function_starts: Vec<u64>,
     pub unwind_ends: BTreeMap<u64, u64>,
+    /// Cold split fragments mapped as `cold_start -> (cold_end, parent_start)`.
+    pub cold_fragment_parents: BTreeMap<u64, (u64, u64)>,
+    /// Non-monotonic `.eh_frame` fragments awaiting on-demand parent branch verification.
+    pub cold_fragment_candidates: BTreeMap<u64, (u64, u64)>,
     /// File-backed Itanium exception tables referenced by a frame description.
     pub itanium_lsda: BTreeMap<u64, u64>,
     /// DWARF sections outside the virtual address space, relative to the selected slice.
@@ -718,6 +722,8 @@ impl Layout {
             libraries: Vec::new(),
             function_starts: Vec::new(),
             unwind_ends: BTreeMap::new(),
+            cold_fragment_parents: BTreeMap::new(),
+            cold_fragment_candidates: BTreeMap::new(),
             itanium_lsda: BTreeMap::new(),
             dwarf_sections: BTreeMap::new(),
             dwarf_decompressed: BTreeMap::new(),
@@ -787,6 +793,19 @@ impl Layout {
 
     pub fn is_uefi(&self) -> bool {
         self.format == "PE" && matches!(self.pe_subsystem, Some(10..=13))
+    }
+
+    pub fn cold_fragment_parent(&self, address: u64) -> Option<(u64, u64, u64)> {
+        let (&start, &(end, parent)) = self.cold_fragment_parents.range(..=address).next_back()?;
+        (address < end).then_some((start, end, parent))
+    }
+
+    pub fn cold_fragment_candidate(&self, address: u64) -> Option<(u64, u64, u64)> {
+        let (&start, &(end, parent)) = self
+            .cold_fragment_candidates
+            .range(..=address)
+            .next_back()?;
+        (address < end).then_some((start, end, parent))
     }
 
     pub fn uefi_subsystem_name(&self) -> Option<&'static str> {

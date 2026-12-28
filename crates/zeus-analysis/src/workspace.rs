@@ -2921,6 +2921,16 @@ fn rebase_layout_simple(layout: &mut Layout, slide: i64) {
         .iter()
         .map(|(&s, &e)| (shift(s), shift(e)))
         .collect();
+    layout.cold_fragment_parents = layout
+        .cold_fragment_parents
+        .iter()
+        .map(|(&s, &(e, p))| (shift(s), (shift(e), shift(p))))
+        .collect();
+    layout.cold_fragment_candidates = layout
+        .cold_fragment_candidates
+        .iter()
+        .map(|(&s, &(e, p))| (shift(s), (shift(e), shift(p))))
+        .collect();
     layout.itanium_lsda = layout
         .itanium_lsda
         .iter()

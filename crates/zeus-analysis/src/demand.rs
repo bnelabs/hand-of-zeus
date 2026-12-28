@@ -402,13 +402,22 @@ pub(crate) fn decode_body_with_options(
                 {
                     if can_branch_to(target) {
                         pending.push((target, trace.clone()));
-                    } else if flow == Flow::Conditional
+                    } else if matches!(flow, Flow::Conditional | Flow::Jump)
                         && !is_pe
-                        && cold_seeds.len() < 8
                         && layout.contains_file_address(section, target)
                         && cold_target_ok.is_some_and(|ok| ok(target))
                     {
-                        cold_seeds.insert(target);
+                        let owned_cold = layout
+                            .cold_fragment_parent(target)
+                            .is_some_and(|(_, _, p)| p == function.start)
+                            || layout
+                                .cold_fragment_candidate(target)
+                                .is_some_and(|(_, _, p)| p == function.start);
+                        if (flow == Flow::Conditional || owned_cold)
+                            && cold_seeds.len() < if owned_cold { 32 } else { 8 }
+                        {
+                            cold_seeds.insert(target);
+                        }
                     }
                 }
                 if delay_slots == 1 && matches!(flow, Flow::Conditional | Flow::Jump | Flow::Return)
@@ -463,16 +472,22 @@ pub(crate) fn decode_body_with_options(
         }
     }
     if !cold_seeds.is_empty() && !coverage.capped {
-        const MAX_COLD_CHUNK_INSNS: usize = 64;
         for seed in cold_seeds {
             if decoded.len() >= budget {
                 break;
             }
+            let owned_seed = layout
+                .cold_fragment_parent(seed)
+                .is_some_and(|(_, _, p)| p == function.start)
+                || layout
+                    .cold_fragment_candidate(seed)
+                    .is_some_and(|(_, _, p)| p == function.start);
+            let max_cold_insns = if owned_seed { 256usize } else { 64usize };
             let mut chunk_pending = VecDeque::from([seed]);
             let mut chunk_seen = BTreeSet::new();
             let mut chunk_count = 0usize;
             while let Some(mut addr) = chunk_pending.pop_front() {
-                while chunk_count < MAX_COLD_CHUNK_INSNS && decoded.len() < budget {
+                while chunk_count < max_cold_insns && decoded.len() < budget {
                     if (function.start..function.end).contains(&addr)
                         || !chunk_seen.insert(addr)
                         || !layout.contains_file_address(section, addr)
@@ -510,11 +525,18 @@ pub(crate) fn decode_body_with_options(
                     if is_trap {
                         break;
                     }
-                    if flow == Flow::Conditional
+                    if matches!(flow, Flow::Conditional | Flow::Jump)
                         && let Some(t) = tgt
                         && !(function.start..function.end).contains(&t)
                         && layout.contains_file_address(section, t)
                         && cold_target_ok.is_some_and(|ok| ok(t))
+                        && (flow == Flow::Conditional
+                            || layout
+                                .cold_fragment_parent(t)
+                                .is_some_and(|(_, _, p)| p == function.start)
+                            || layout
+                                .cold_fragment_candidate(t)
+                                .is_some_and(|(_, _, p)| p == function.start))
                     {
                         chunk_pending.push_back(t);
                     }

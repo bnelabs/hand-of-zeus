@@ -583,7 +583,7 @@ pub(crate) fn infer_with_analysis(
         });
     }
     for (&target, body) in &calls.bodies {
-        solver.record(target, body);
+        solver.record(target, body, false);
     }
     for (&target, summary) in &calls.summaries {
         if solver.boundaries.contains_key(&target) {
@@ -684,7 +684,7 @@ pub(crate) fn infer_with_analysis(
             }
         }
     }
-    let values = solver.record(address, function);
+    let values = solver.record(address, function, true);
     solver.propagate();
     solver.propagate_signedness_votes();
 
@@ -1140,7 +1140,7 @@ fn display_fact(fact: &TypeFact, width: u16) -> TypeFact {
 }
 
 impl Solver<'_> {
-    fn record(&mut self, address: u64, function: &ZirFunction) -> Values {
+    fn record(&mut self, address: u64, function: &ZirFunction, record_local_roots: bool) -> Values {
         let mut state = Values {
             input_widths: vec![0; self.registers.len()],
             non_phi_widths: vec![0; self.registers.len()],
@@ -1684,7 +1684,7 @@ impl Solver<'_> {
         for &obj_va in self.library.data_object_types.keys() {
             self.observations.record_global_barrier(obj_va);
         }
-        self.observations.record_with_roots(
+        self.observations.record_with_roots_opts(
             address,
             function,
             &dom,
@@ -1707,6 +1707,7 @@ impl Solver<'_> {
                     .and_then(|a| a.display_name(target))
                     .map(str::to_owned)
             },
+            record_local_roots,
         );
         state
     }

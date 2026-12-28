@@ -2319,10 +2319,12 @@ pub(super) fn unwrap_paren_around_single_cast(input: &str) -> String {
                     let inner_t = current[i + 1..cpos].trim();
                     let before_t = out.trim_end();
                     let after_t = current[cpos + 1..].trim_start();
-                    let before_bad = before_t.chars().next_back().is_some_and(|ch| {
-                        ch.is_ascii_alphanumeric()
-                            || matches!(ch, '_' | ')' | ']' | '*' | '&' | '~' | '!' | '-' | '+')
-                    });
+                    let before_bad = before_t.ends_with("++")
+                        || before_t.ends_with("--")
+                        || before_t.chars().next_back().is_some_and(|ch| {
+                            ch.is_ascii_alphanumeric()
+                                || matches!(ch, '_' | ')' | ']' | '*' | '&' | '~' | '!')
+                        });
                     let after_bad = after_t.starts_with(['[', '.', '('])
                         || after_t.starts_with("->")
                         || after_t.starts_with("++")
@@ -2712,6 +2714,29 @@ pub(super) fn simplify_casts_in_c_text(
                                                 unwrap_rodata_addr_of(inner, var_c_types)
                                             {
                                                 (g, Some("const uint8_t *".to_owned()))
+                                            } else if let Some(arr) = inner
+                                                .strip_prefix('&')
+                                                .filter(|s| !s.starts_with('&'))
+                                                .map(str::trim)
+                                                .filter(|a| {
+                                                    var_c_types.get(*a).is_some_and(|t| {
+                                                        t.contains('[')
+                                                            && !t.contains("][")
+                                                            && (t.starts_with("uint8_t[")
+                                                                || t.starts_with("int8_t[")
+                                                                || t.starts_with("char["))
+                                                    })
+                                                })
+                                            {
+                                                let at = var_c_types.get(arr).unwrap();
+                                                let elem_ptr = if at.starts_with("char[") {
+                                                    "char *"
+                                                } else if at.starts_with("int8_t[") {
+                                                    "int8_t *"
+                                                } else {
+                                                    "uint8_t *"
+                                                };
+                                                (arr, Some(elem_ptr.to_owned()))
                                             } else {
                                                 (
                                                     inner,
@@ -2726,6 +2751,29 @@ pub(super) fn simplify_casts_in_c_text(
                                                 unwrap_rodata_addr_of(rhs_inner, var_c_types)
                                             {
                                                 (g, Some("const uint8_t *".to_owned()))
+                                            } else if let Some(arr) = rhs_inner
+                                                .strip_prefix('&')
+                                                .filter(|s| !s.starts_with('&'))
+                                                .map(str::trim)
+                                                .filter(|a| {
+                                                    var_c_types.get(*a).is_some_and(|t| {
+                                                        t.contains('[')
+                                                            && !t.contains("][")
+                                                            && (t.starts_with("uint8_t[")
+                                                                || t.starts_with("int8_t[")
+                                                                || t.starts_with("char["))
+                                                    })
+                                                })
+                                            {
+                                                let at = var_c_types.get(arr).unwrap();
+                                                let elem_ptr = if at.starts_with("char[") {
+                                                    "char *"
+                                                } else if at.starts_with("int8_t[") {
+                                                    "int8_t *"
+                                                } else {
+                                                    "uint8_t *"
+                                                };
+                                                (arr, Some(elem_ptr.to_owned()))
                                             } else {
                                                 (
                                                     rhs_inner,
@@ -3009,11 +3057,34 @@ pub(super) fn simplify_casts_in_c_text(
                                         ),
                                         (Some((b1, _)), Some((b2, _))) if b1 == b2
                                     );
+                                let narrow_of_wider_int = !is_deref_cast
+                                    && matches!(
+                                        (
+                                            crate::ssa_decompile::types_structs::scalar_c_int_bits(cty),
+                                            crate::ssa_decompile::types_structs::scalar_c_int_bits(
+                                                inner_ty
+                                            ),
+                                        ),
+                                        (Some((nb, _)), Some((wb, _)))
+                                            if nb <= 16 && wb >= 32 && wb > nb
+                                    )
+                                    && !inner_body.contains('"')
+                                    && !inner_body.contains('&')
+                                    && !crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                        crate::hir::printer::strip_outer_parens(inner_body).trim(),
+                                        var_c_types,
+                                        field_types,
+                                    )
+                                    .is_some_and(|t| {
+                                        crate::ssa_decompile::types_structs::is_pointer_c_type(&t)
+                                            || matches!(t.trim(), "float" | "double")
+                                    });
                                 if same_ty
                                     || (both_ptr && !ptr_arith_adj)
                                     || ptr_of_uptr
                                     || u128_of_uint
                                     || same_bits_int
+                                    || narrow_of_wider_int
                                 {
                                     out.push('(');
                                     out.push_str(cty);
@@ -3169,6 +3240,204 @@ pub(super) fn simplify_casts_in_c_text(
                                     changed = true;
                                     continue;
                                 }
+                            }
+
+                            // Rule B-array-addr: `(uint8_t *)(&arr)` -> `arr`, `(char *)(&arr)` -> `arr`,
+                            // and `(uintptr_t)(&arr) + off` -> `arr + off` (in call arg / ptr-assign RHS)
+                            // for 1D byte arrays.
+                            if !is_deref_cast
+                                && !cty.contains("(*)")
+                                && let Some(arr_name) = inner
+                                    .strip_prefix('&')
+                                    .filter(|s| !s.starts_with('&'))
+                                    .map(str::trim)
+                                && !arr_name.is_empty()
+                                && arr_name
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                && let Some(arr_ty) = var_c_types.get(arr_name)
+                                && arr_ty.contains('[')
+                                && !arr_ty.contains("][")
+                            {
+                                let arr_elem = arr_ty.split('[').next().unwrap_or("").trim();
+                                let n_elem = norm_c_cast_name(arr_elem);
+                                let n_cty = norm_c_cast_name(cty);
+                                let arr_const = arr_elem.starts_with("const ");
+                                let exact_decay = n_cty == format!("{n_elem} *")
+                                    || n_cty == format!("const {n_elem} *")
+                                    || (!arr_const && n_cty == "void *")
+                                    || n_cty == "const void *";
+                                let after_t = after.trim_start();
+                                let uptr_add_call_arg = matches!(n_cty.as_str(), "uintptr_t")
+                                    && matches!(n_elem.as_str(), "uint8_t" | "int8_t" | "char")
+                                    && (after_t.starts_with(" + ") || after_t.starts_with("+"))
+                                    && (before.ends_with(',') || before.ends_with('('));
+                                let uptr_add_safe = uptr_add_call_arg && {
+                                    let mut depth = 0i32;
+                                    let bb = before.as_bytes();
+                                    let mut open_p = None;
+                                    let mut k = bb.len();
+                                    while k > 0 {
+                                        k -= 1;
+                                        match bb[k] {
+                                            b')' => depth += 1,
+                                            b'(' => {
+                                                if depth == 0 {
+                                                    open_p = Some(k);
+                                                    break;
+                                                }
+                                                depth -= 1;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    open_p.is_some_and(|op| {
+                                        let h = before[..op].trim_end();
+                                        let fl = h
+                                            .bytes()
+                                            .rev()
+                                            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                                            .count();
+                                        fl > 0 && {
+                                            let fn_n = &h[h.len() - fl..];
+                                            unprototyped_externs.contains(fn_n)
+                                                || matches!(
+                                                    fn_n,
+                                                    "vsnprintf"
+                                                        | "snprintf"
+                                                        | "sprintf"
+                                                        | "memcpy"
+                                                        | "memmove"
+                                                        | "memset"
+                                                        | "memcmp"
+                                                        | "mempcpy"
+                                                )
+                                        }
+                                    })
+                                };
+                                if exact_decay || uptr_add_safe {
+                                    out.push_str(arr_name);
+                                    i = op_end;
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+
+                            // Rule B-void-call-arg: strip redundant `(void *)`/`(const void *)`/`(uint8_t *)`
+                            // casts on non-function object pointers in stdlib `void *` / `const void *` call args.
+                            if !is_deref_cast
+                                && is_ptr_cast
+                                && !cty.contains("(*)")
+                                && !ptr_arith_adj
+                                && matches!(
+                                    norm_c_cast_name(cty).as_str(),
+                                    "void *" | "const void *" | "uint8_t *" | "const uint8_t *"
+                                )
+                                && after.trim_start().starts_with([',', ')'])
+                                && (before.ends_with(',') || before.ends_with('('))
+                                && let Some(actual_ty) =
+                                    crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                        inner,
+                                        var_c_types,
+                                        field_types,
+                                    )
+                                && crate::ssa_decompile::types_structs::is_pointer_c_type(
+                                    &actual_ty,
+                                )
+                                && !actual_ty.contains("(*)")
+                            {
+                                let n_act = norm_c_cast_name(&actual_ty);
+                                let act_is_const = n_act.starts_with("const ");
+                                let n_cty = norm_c_cast_name(cty);
+                                let cty_is_const = n_cty.starts_with("const ");
+                                let mut depth = 0i32;
+                                let mut slot = 0usize;
+                                let bb = before.as_bytes();
+                                let mut open_p = None;
+                                let mut k = bb.len();
+                                while k > 0 {
+                                    k -= 1;
+                                    match bb[k] {
+                                        b')' => depth += 1,
+                                        b'(' => {
+                                            if depth == 0 {
+                                                open_p = Some(k);
+                                                break;
+                                            }
+                                            depth -= 1;
+                                        }
+                                        b',' if depth == 0 => slot += 1,
+                                        _ => {}
+                                    }
+                                }
+                                let void_slot_ok = open_p.is_some_and(|op| {
+                                    let h = before[..op].trim_end();
+                                    let fl = h
+                                        .bytes()
+                                        .rev()
+                                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                                        .count();
+                                    if fl == 0 {
+                                        return false;
+                                    }
+                                    let fn_n = &h[h.len() - fl..];
+                                    matches!(
+                                        (fn_n, slot),
+                                        ("memcpy" | "memmove" | "mempcpy", 0)
+                                            | ("memset" | "free" | "realloc" | "fread", 0)
+                                            | ("qsort", 0)
+                                    ) || (cty_is_const
+                                        && matches!(
+                                            (fn_n, slot),
+                                            ("memcpy" | "memmove" | "mempcpy" | "memcmp", 1)
+                                                | ("memcmp" | "memchr" | "fwrite", 0)
+                                                | ("bsearch", 0 | 1)
+                                        ))
+                                });
+                                if void_slot_ok && (!act_is_const || cty_is_const) {
+                                    if needs_parens_around_unwrapped(inner, before, after) {
+                                        out.push('(');
+                                        out.push_str(inner);
+                                        out.push(')');
+                                    } else {
+                                        out.push_str(inner);
+                                    }
+                                    i = op_end;
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+
+                            // Rule B-shift-u8: `(uint32_t)(u8_expr) << k` -> `u8_expr << k` for `k <= 16`
+                            // (cannot overflow signed 32-bit `int` after C11 integer promotions).
+                            if !is_deref_cast
+                                && cty.trim() == "uint32_t"
+                                && !before.ends_with(['~', '!'])
+                                && let Some(sh_rest) = after.trim_start().strip_prefix("<<")
+                                && let Some(sh_tok) = sh_rest
+                                    .trim_start()
+                                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                    .next()
+                                && let Some(k) = parse_any_nonneg_u64_lit(sh_tok)
+                                && let Some(actual_ty) =
+                                    crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                                        inner,
+                                        var_c_types,
+                                        field_types,
+                                    )
+                                && ((actual_ty.trim() == "uint8_t" && k <= 16)
+                                    || (actual_ty.trim() == "uint16_t" && k <= 15))
+                            {
+                                if needs_parens_around_unwrapped(inner, before, after) {
+                                    out.push('(');
+                                    out.push_str(inner);
+                                    out.push(')');
+                                } else {
+                                    out.push_str(inner);
+                                }
+                                i = op_end;
+                                changed = true;
+                                continue;
                             }
 
                             // Rule B / B2: Same-type identity cast `(T)expr -> expr` (and `T * -> const T *`).
@@ -5969,15 +6238,30 @@ fn fix_c11_pointer_comparisons(
             let is_eq =
                 op_len == 4 && (input[i..].starts_with(" == ") || input[i..].starts_with(" != "));
             if !lhs_trim.is_empty() && !rhs_trim.is_empty() {
-                let lty = crate::ssa_decompile::types_structs::expr_c_type_with_fields(
-                    lhs_trim,
-                    var_c_types,
-                    field_types,
+                let decay_1d_array = |ty: Option<String>| -> Option<String> {
+                    let t = ty?;
+                    let tr = t.trim();
+                    if let Some((elem, rest)) = tr.split_once('[')
+                        && rest.ends_with(']')
+                        && !rest[..rest.len() - 1].contains('[')
+                    {
+                        return Some(format!("{} *", elem.trim()));
+                    }
+                    Some(t)
+                };
+                let lty = decay_1d_array(
+                    crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                        lhs_trim,
+                        var_c_types,
+                        field_types,
+                    ),
                 );
-                let rty = crate::ssa_decompile::types_structs::expr_c_type_with_fields(
-                    rhs_trim,
-                    var_c_types,
-                    field_types,
+                let rty = decay_1d_array(
+                    crate::ssa_decompile::types_structs::expr_c_type_with_fields(
+                        rhs_trim,
+                        var_c_types,
+                        field_types,
+                    ),
                 );
                 let l_ptr = lty
                     .as_deref()
@@ -8132,5 +8416,88 @@ mod bg3_tests {
         assert_eq!(s8, "x = cbuf[u_idx];");
         let s11 = simplify_bg3_pointer_idioms("x = cbuf[(int64_t)si];", &vars);
         assert_eq!(s11, "x = cbuf[si];");
+    }
+
+    #[test]
+    fn array_decay_nested_narrowing_shift_and_paren_cast_elision() {
+        let mut vars = BTreeMap::new();
+        vars.insert("buf".to_owned(), "uint8_t[128]".to_owned());
+        vars.insert("p".to_owned(), "uint8_t *".to_owned());
+        vars.insert("v4".to_owned(), "uint64_t".to_owned());
+        vars.insert("v6".to_owned(), "uint32_t".to_owned());
+        vars.insert("v7".to_owned(), "int32_t".to_owned());
+        vars.insert("b".to_owned(), "uint8_t".to_owned());
+        let fields = BTreeMap::new();
+        let empty = BTreeSet::new();
+
+        let n1 = simplify_casts_in_c_text(
+            "if ((uint8_t)((uint32_t)(v4 - 0x30)) > 9)",
+            &vars,
+            &fields,
+            None,
+            &empty,
+            &empty,
+            &empty,
+            8,
+            true,
+            true,
+        );
+        assert_eq!(n1, "if ((uint8_t)(v4 - 0x30) > 9)");
+
+        let n2 = simplify_casts_in_c_text(
+            "p = (uint8_t *)(&buf);",
+            &vars,
+            &fields,
+            None,
+            &empty,
+            &empty,
+            &empty,
+            8,
+            true,
+            true,
+        );
+        assert_eq!(n2, "p = buf;");
+
+        let n3 = simplify_casts_in_c_text(
+            "if ((uintptr_t)p != (uintptr_t)(&buf))",
+            &vars,
+            &fields,
+            None,
+            &empty,
+            &empty,
+            &empty,
+            8,
+            true,
+            true,
+        );
+        assert_eq!(n3, "if (p != buf)");
+
+        let n4 = simplify_casts_in_c_text(
+            "v6 = (uint32_t)(b) << 8;",
+            &vars,
+            &fields,
+            None,
+            &empty,
+            &empty,
+            &empty,
+            8,
+            true,
+            true,
+        );
+        assert_eq!(n4, "v6 = b << 8;");
+
+        let n5 = simplify_casts_in_c_text(
+            "v6 = v6 + ((uint32_t)v7);",
+            &vars,
+            &fields,
+            None,
+            &empty,
+            &empty,
+            &empty,
+            8,
+            true,
+            true,
+        );
+        assert_eq!(n5, "v6 = v6 + v7;");
     }
 }

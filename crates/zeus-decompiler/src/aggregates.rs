@@ -359,6 +359,7 @@ impl Observations {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn record_with_roots(
         &mut self,
@@ -370,6 +371,30 @@ impl Observations {
         is_global_addr: impl Fn(u64) -> bool,
         callee_name: impl Fn(u64) -> Option<String>,
     ) {
+        self.record_with_roots_opts(
+            function_address,
+            function,
+            dom,
+            storage,
+            constraints,
+            is_global_addr,
+            callee_name,
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_roots_opts(
+        &mut self,
+        function_address: u64,
+        function: &ZirFunction,
+        dom: &DomTree,
+        storage: &BTreeMap<Key, TypeVariable>,
+        constraints: &mut TypeConstraints,
+        is_global_addr: impl Fn(u64) -> bool,
+        callee_name: impl Fn(u64) -> Option<String>,
+        record_local_roots: bool,
+    ) {
         let lookup = |node: &VarNode| storage.get(&key(node)).copied();
         self.record_inner(
             function_address,
@@ -379,6 +404,7 @@ impl Observations {
             Some(constraints),
             &is_global_addr,
             &callee_name,
+            record_local_roots,
         );
     }
 
@@ -392,6 +418,7 @@ impl Observations {
         mut root_constraints: Option<&mut TypeConstraints>,
         is_global_addr: &dyn Fn(u64) -> bool,
         callee_name: &dyn Fn(u64) -> Option<String>,
+        record_local_roots: bool,
     ) {
         let instructions = || {
             function
@@ -421,7 +448,7 @@ impl Observations {
         let mut stack_base_set = BTreeSet::<i64>::new();
         let mut stack_slot_vars = BTreeMap::<i64, TypeVariable>::new();
 
-        if root_constraints.is_some() {
+        if record_local_roots && root_constraints.is_some() {
             for insn in instructions() {
                 if insn.op == Op::Copy
                     && insn.inputs.len() == 1
@@ -443,165 +470,167 @@ impl Observations {
 
         for insn in instructions() {
             if let Some(constraints) = root_constraints.as_deref_mut() {
-                if insn.op == Op::Call
-                    && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
-                    && let Some(tv) = variable(out)
-                {
-                    let is_alloc = insn
-                        .inputs
-                        .first()
-                        .filter(|t| t.space == Space::Constant)
-                        .and_then(|t| callee_name(t.offset))
-                        .is_some_and(|n| is_allocator_name(&n));
-                    let name = format!("heap_{:x}", insn.address);
-                    let key_tuple = (space_to_u8(out.space), out.offset, out.version);
-                    if !self.heap_roots.iter().any(|(_, _, v, _, _)| *v == tv) {
-                        self.heap_roots.push((name, key_tuple, tv, is_alloc, false));
-                    }
-                } else if insn.op == Op::Load
-                    && let Some(ptr) = insn.inputs.first()
-                    && !(ptr.space == Space::Stack && (ptr.offset as i64) < 0)
-                    && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
-                    && let Some(tv) = variable(out)
-                {
-                    let name = format!("heap_{:x}", insn.address);
-                    let key_tuple = (space_to_u8(out.space), out.offset, out.version);
-                    if !self.heap_roots.iter().any(|(_, _, v, _, _)| *v == tv) {
-                        self.heap_roots.push((name, key_tuple, tv, false, true));
-                    }
-                } else if insn.op == Op::Add
-                    && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
-                    && let Some(tv) = variable(out)
-                    && let Some((base, 0, Some(stride))) = offset(insn, definitions)
-                    && stride >= 8
-                    && base.space != Space::Stack
-                {
-                    let name = format!("elem_{:x}", insn.address);
-                    let key_tuple = (space_to_u8(out.space), out.offset, out.version);
-                    if !self.heap_roots.iter().any(|(_, _, v, _, _)| *v == tv) {
-                        self.heap_roots.push((name, key_tuple, tv, false, true));
-                    }
-                } else if insn.op == Op::Phi
-                    && insn.note.is_none()
-                    && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
-                    && let Some(tv) = variable(out)
-                {
-                    let has_scaled_or_induction = insn.inputs.iter().any(|inp| {
-                        trace_pointer_induction_step(inp, out, definitions, 4)
-                            .is_some_and(|step| step >= 8)
-                            || definitions.get(&key(inp)).is_some_and(|d| {
-                                d.op == Op::Add
-                                    && offset(d, definitions).is_some_and(|(b, delta, st)| {
-                                        delta == 0
-                                            && b.space != Space::Stack
-                                            && st.is_some_and(|s| s >= 8)
-                                    })
-                            })
-                    });
-                    if has_scaled_or_induction {
-                        let name = format!("phi_elem_{:x}", insn.address);
+                if record_local_roots {
+                    if insn.op == Op::Call
+                        && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
+                        && let Some(tv) = variable(out)
+                    {
+                        let is_alloc = insn
+                            .inputs
+                            .first()
+                            .filter(|t| t.space == Space::Constant)
+                            .and_then(|t| callee_name(t.offset))
+                            .is_some_and(|n| is_allocator_name(&n));
+                        let name = format!("heap_{:x}", insn.address);
+                        let key_tuple = (space_to_u8(out.space), out.offset, out.version);
+                        if !self.heap_roots.iter().any(|(_, _, v, _, _)| *v == tv) {
+                            self.heap_roots.push((name, key_tuple, tv, is_alloc, false));
+                        }
+                    } else if insn.op == Op::Load
+                        && let Some(ptr) = insn.inputs.first()
+                        && !(ptr.space == Space::Stack && (ptr.offset as i64) < 0)
+                        && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
+                        && let Some(tv) = variable(out)
+                    {
+                        let name = format!("heap_{:x}", insn.address);
                         let key_tuple = (space_to_u8(out.space), out.offset, out.version);
                         if !self.heap_roots.iter().any(|(_, _, v, _, _)| *v == tv) {
                             self.heap_roots.push((name, key_tuple, tv, false, true));
                         }
-                    }
-                }
-                if insn.op == Op::Copy
-                    && insn.inputs.len() == 1
-                    && insn.inputs[0].space == Space::Stack
-                    && (insn.inputs[0].offset as i64) < 0
-                    && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
-                    && let Some(dst_tv) = variable(out)
-                {
-                    let soff = insn.inputs[0].offset as i64;
-                    let root_tv = *self
-                        .stack_roots
-                        .entry(soff)
-                        .or_insert_with(|| constraints.variable(TypeFact::Unknown));
-                    self.forward(root_tv, dst_tv);
-                } else if matches!(insn.op, Op::Add | Op::Sub)
-                    && insn.inputs.len() >= 2
-                    && insn.inputs[0].space == Space::Stack
-                    && (insn.inputs[0].offset as i64) < 0
-                    && let Some(c) = constant_offset(insn.op, &insn.inputs[1])
-                    && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
-                    && let Some(dst_tv) = variable(out)
-                {
-                    let base_off = insn.inputs[0].offset as i64;
-                    let target_off = base_off.saturating_add(c);
-                    if let Some(&root_off) = stack_base_set
-                        .range(..=target_off)
-                        .next_back()
-                        .filter(|&&b| (target_off - b) >= 0 && (target_off - b) < 512)
+                    } else if insn.op == Op::Add
+                        && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
+                        && let Some(tv) = variable(out)
+                        && let Some((base, 0, Some(stride))) = offset(insn, definitions)
+                        && stride >= 8
+                        && base.space != Space::Stack
                     {
+                        let name = format!("elem_{:x}", insn.address);
+                        let key_tuple = (space_to_u8(out.space), out.offset, out.version);
+                        if !self.heap_roots.iter().any(|(_, _, v, _, _)| *v == tv) {
+                            self.heap_roots.push((name, key_tuple, tv, false, true));
+                        }
+                    } else if insn.op == Op::Phi
+                        && insn.note.is_none()
+                        && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
+                        && let Some(tv) = variable(out)
+                    {
+                        let has_scaled_or_induction = insn.inputs.iter().any(|inp| {
+                            trace_pointer_induction_step(inp, out, definitions, 4)
+                                .is_some_and(|step| step >= 8)
+                                || definitions.get(&key(inp)).is_some_and(|d| {
+                                    d.op == Op::Add
+                                        && offset(d, definitions).is_some_and(|(b, delta, st)| {
+                                            delta == 0
+                                                && b.space != Space::Stack
+                                                && st.is_some_and(|s| s >= 8)
+                                        })
+                                })
+                        });
+                        if has_scaled_or_induction {
+                            let name = format!("phi_elem_{:x}", insn.address);
+                            let key_tuple = (space_to_u8(out.space), out.offset, out.version);
+                            if !self.heap_roots.iter().any(|(_, _, v, _, _)| *v == tv) {
+                                self.heap_roots.push((name, key_tuple, tv, false, true));
+                            }
+                        }
+                    }
+                    if insn.op == Op::Copy
+                        && insn.inputs.len() == 1
+                        && insn.inputs[0].space == Space::Stack
+                        && (insn.inputs[0].offset as i64) < 0
+                        && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
+                        && let Some(dst_tv) = variable(out)
+                    {
+                        let soff = insn.inputs[0].offset as i64;
                         let root_tv = *self
                             .stack_roots
-                            .entry(root_off)
+                            .entry(soff)
                             .or_insert_with(|| constraints.variable(TypeFact::Unknown));
-                        self.connect(
-                            root_tv,
-                            Offset {
-                                target: dst_tv,
-                                delta: target_off - root_off,
-                                stride: None,
-                            },
-                        );
-                    }
-                }
-                if matches!(insn.op, Op::Load | Op::Store | Op::Atomic(_))
-                    && let Some(ptr) = insn.inputs.first()
-                    && ptr.space == Space::Stack
-                    && (ptr.offset as i64) < 0
-                {
-                    let slot_off = ptr.offset as i64;
-                    if let Some(&root_off) = stack_base_set
-                        .range(..=slot_off)
-                        .next_back()
-                        .filter(|&&b| (slot_off - b) >= 0 && (slot_off - b) < 512)
+                        self.forward(root_tv, dst_tv);
+                    } else if matches!(insn.op, Op::Add | Op::Sub)
+                        && insn.inputs.len() >= 2
+                        && insn.inputs[0].space == Space::Stack
+                        && (insn.inputs[0].offset as i64) < 0
+                        && let Some(c) = constant_offset(insn.op, &insn.inputs[1])
+                        && let Some(out) = insn.output.as_ref().filter(|o| o.size == pointer_bytes)
+                        && let Some(dst_tv) = variable(out)
                     {
-                        let root_tv = *self
-                            .stack_roots
-                            .entry(root_off)
-                            .or_insert_with(|| constraints.variable(TypeFact::Unknown));
-                        let slot_tv = if slot_off == root_off {
-                            root_tv
-                        } else {
-                            *stack_slot_vars.entry(slot_off).or_insert_with(|| {
-                                let v = constraints.variable(TypeFact::Unknown);
-                                self.connect(
-                                    root_tv,
-                                    Offset {
-                                        target: v,
-                                        delta: slot_off - root_off,
-                                        stride: None,
-                                    },
-                                );
-                                v
-                            })
-                        };
-                        let value = match insn.op {
-                            Op::Load => insn.output.as_ref(),
-                            Op::Store => insn.inputs.get(1),
-                            Op::Atomic(aop) if aop != zeus_ir::AtomicOp::Fence => match aop {
-                                zeus_ir::AtomicOp::LoadAcquire
-                                | zeus_ir::AtomicOp::LoadExclusive => insn.output.as_ref(),
-                                _ => insn.inputs.get(1),
-                            },
-                            _ => None,
-                        };
-                        if let Some(value) = value
-                            && self.memory.len() < MAX_FACTS
+                        let base_off = insn.inputs[0].offset as i64;
+                        let target_off = base_off.saturating_add(c);
+                        if let Some(&root_off) = stack_base_set
+                            .range(..=target_off)
+                            .next_back()
+                            .filter(|&&b| (target_off - b) >= 0 && (target_off - b) < 512)
                         {
-                            self.memory.push(Memory {
-                                base: slot_tv,
-                                bytes: value.size,
-                                value: variable(value),
-                                access: Access {
-                                    function: function_address,
-                                    address: insn.address,
-                                    write: insn.op == Op::Store,
+                            let root_tv = *self
+                                .stack_roots
+                                .entry(root_off)
+                                .or_insert_with(|| constraints.variable(TypeFact::Unknown));
+                            self.connect(
+                                root_tv,
+                                Offset {
+                                    target: dst_tv,
+                                    delta: target_off - root_off,
+                                    stride: None,
                                 },
-                            });
+                            );
+                        }
+                    }
+                    if matches!(insn.op, Op::Load | Op::Store | Op::Atomic(_))
+                        && let Some(ptr) = insn.inputs.first()
+                        && ptr.space == Space::Stack
+                        && (ptr.offset as i64) < 0
+                    {
+                        let slot_off = ptr.offset as i64;
+                        if let Some(&root_off) = stack_base_set
+                            .range(..=slot_off)
+                            .next_back()
+                            .filter(|&&b| (slot_off - b) >= 0 && (slot_off - b) < 512)
+                        {
+                            let root_tv = *self
+                                .stack_roots
+                                .entry(root_off)
+                                .or_insert_with(|| constraints.variable(TypeFact::Unknown));
+                            let slot_tv = if slot_off == root_off {
+                                root_tv
+                            } else {
+                                *stack_slot_vars.entry(slot_off).or_insert_with(|| {
+                                    let v = constraints.variable(TypeFact::Unknown);
+                                    self.connect(
+                                        root_tv,
+                                        Offset {
+                                            target: v,
+                                            delta: slot_off - root_off,
+                                            stride: None,
+                                        },
+                                    );
+                                    v
+                                })
+                            };
+                            let value = match insn.op {
+                                Op::Load => insn.output.as_ref(),
+                                Op::Store => insn.inputs.get(1),
+                                Op::Atomic(aop) if aop != zeus_ir::AtomicOp::Fence => match aop {
+                                    zeus_ir::AtomicOp::LoadAcquire
+                                    | zeus_ir::AtomicOp::LoadExclusive => insn.output.as_ref(),
+                                    _ => insn.inputs.get(1),
+                                },
+                                _ => None,
+                            };
+                            if let Some(value) = value
+                                && self.memory.len() < MAX_FACTS
+                            {
+                                self.memory.push(Memory {
+                                    base: slot_tv,
+                                    bytes: value.size,
+                                    value: variable(value),
+                                    access: Access {
+                                        function: function_address,
+                                        address: insn.address,
+                                        write: insn.op == Op::Store,
+                                    },
+                                });
+                            }
                         }
                     }
                 }
@@ -2722,5 +2751,66 @@ mod tests {
         let mut narrow = vec![mk_field(0, 4), mk_field(2, 4)];
         assert!(!prune_simd_bulk_overlaps(&mut narrow));
         assert_eq!(compute_union_groups(&narrow).len(), 1);
+    }
+
+    #[test]
+    fn record_with_roots_opts_skips_callee_local_roots() {
+        let mut constraints = TypeConstraints::default();
+        let func = ZirFunction {
+            name: "alloc_wrap".into(),
+            architecture: Architecture::X86_64,
+            is_ssa: true,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x4000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![ZirInsn {
+                    address: 0x4000,
+                    op: Op::Call,
+                    output: Some(VarNode::reg("rax", 8)),
+                    inputs: vec![VarNode::constant(0x5000, 8)],
+                    note: None,
+                }],
+            }],
+            entry: 0,
+        };
+        let dom = DomTree::compute(&func);
+        let mut storage = BTreeMap::new();
+        let rax = VarNode::reg("rax", 8);
+        storage.insert(key(&rax), constraints.variable(TypeFact::Unknown));
+
+        let mut obs_callee = Observations::default();
+        obs_callee.record_with_roots_opts(
+            0x4000,
+            &func,
+            &dom,
+            &storage,
+            &mut constraints,
+            |_| false,
+            |_| None,
+            false,
+        );
+        assert!(
+            obs_callee.heap_roots.is_empty(),
+            "callee recording must not populate heap_roots"
+        );
+        assert!(
+            obs_callee.stack_roots.is_empty(),
+            "callee recording must not populate stack_roots"
+        );
+
+        let mut obs_root = Observations::default();
+        obs_root.record_with_roots_opts(
+            0x4000,
+            &func,
+            &dom,
+            &storage,
+            &mut constraints,
+            |_| false,
+            |_| None,
+            true,
+        );
+        assert_eq!(obs_root.heap_roots.len(), 1);
     }
 }

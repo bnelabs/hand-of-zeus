@@ -1253,7 +1253,8 @@ pub(super) fn strip_stack_canary_epilogues(
             if b.insns[..ci].iter().any(|p| p.op == Op::Store) {
                 return false;
             }
-            // Must have no reachable `Op::Return` (noreturn sink).
+            // Must have no reachable `Op::Return` (noreturn sink). Allow deeper chains
+            // so cold assertion blocks following a stripped canary trap don't bail early.
             let mut seen = BTreeSet::new();
             let mut stack = vec![tid];
             let mut steps = 0usize;
@@ -1262,7 +1263,7 @@ pub(super) fn strip_stack_canary_epilogues(
                     continue;
                 }
                 steps += 1;
-                if steps > 4 || cur >= num_blocks {
+                if steps > 24 || cur >= num_blocks {
                     return false;
                 }
                 if zir.blocks[cur].insns.iter().any(|i| i.op == Op::Return) {
@@ -1329,7 +1330,7 @@ pub(super) fn strip_stack_canary_epilogues(
             let mut work = VecDeque::new();
             let mut seen_keys = BTreeSet::new();
             let mut saw_stack_slot = false;
-            let mut saw_tls_canary = false;
+            let mut tls_canary_loads = 0usize;
             if cond.is_ssa_trackable() && cond.version > 0 {
                 work.push_back((cond.space, cond.offset, cond.version));
             }
@@ -1344,7 +1345,7 @@ pub(super) fn strip_stack_canary_epilogues(
                         if is_frame_slot_ptr(&defs_all_struct, ptr) {
                             saw_stack_slot = true;
                         } else if is_tls_canary_ptr(&defs_all_struct, ptr) {
-                            saw_tls_canary = true;
+                            tls_canary_loads += 1;
                         }
                         continue;
                     }
@@ -1357,7 +1358,7 @@ pub(super) fn strip_stack_canary_epilogues(
                     }
                 }
             }
-            if saw_stack_slot && saw_tls_canary {
+            if (saw_stack_slot && tls_canary_loads >= 1) || tls_canary_loads >= 2 {
                 let t0 = is_structural_trap_block(s0);
                 let t1 = is_structural_trap_block(s1);
                 let found_trap = if t1 && !t0 {

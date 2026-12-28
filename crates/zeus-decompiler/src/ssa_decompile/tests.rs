@@ -5967,3 +5967,95 @@ fn escaped_multi_word_stack_slot_is_sized_before_adjacent_local() {
         "expected escaped 16-byte stack slot to be sized as uint8_t local_38[16]:\n{text}"
     );
 }
+
+#[test]
+fn heap_local_struct_and_stripped_canary_and_inline_rodata_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("hoz-clean-c11-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let src_path = dir.join("sample.c");
+    let bin_path = dir.join("sample");
+    std::fs::write(
+        &src_path,
+        r#"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint64_t a;
+    uint64_t b;
+    uint32_t c;
+    uint32_t d;
+} Pair;
+
+__attribute__((noinline))
+static Pair *alloc_pair(void) {
+    return (Pair *)calloc(1, sizeof(Pair));
+}
+
+__attribute__((noinline))
+Pair *init_pair(uint64_t x, uint32_t y) {
+    char guard[64];
+    volatile char *p = guard;
+    p[0] = (char)(y & 0xffu);
+    Pair *n = alloc_pair();
+    if (!n) return 0;
+    n->a = x;
+    n->b = x + 3;
+    n->c = y;
+    n->d = y ^ 1u;
+    return n;
+}
+
+__attribute__((noinline))
+int is_version_flag(const char *s) {
+    return strcmp(s, "-v") == 0;
+}
+
+int main(int argc, char **argv) {
+    const char *s = argc > 1 ? argv[1] : "-v";
+    if (is_version_flag(s)) return 0;
+    Pair *p = init_pair(7, 3);
+    int r = p ? (int)(p->a + p->c) : 1;
+    free(p);
+    return r & 0x7f;
+}
+"#,
+    )
+    .expect("write sample.c");
+    let st = std::process::Command::new("gcc")
+        .args(["-O2", "-fstack-protector-strong", "-s"])
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .expect("gcc");
+    assert!(st.success(), "gcc failed");
+    let raw = std::fs::read(&bin_path).expect("read sample");
+    let _ = std::fs::remove_dir_all(&dir);
+    let analysis = Analysis::analyze(Arc::from(raw), None, None).expect("analyze sample");
+    let mut saw_heap_struct = false;
+    let mut saw_clean_strcmp = false;
+    for f in &analysis.functions {
+        let Ok(res) = decompile_ssa(&analysis, f.start, None) else {
+            continue;
+        };
+        let text = res.pseudocode.text(&f.name);
+        if text.contains("struct auto_s_") && text.contains("->") {
+            saw_heap_struct = true;
+            assert!(
+                !text.contains("fs_base"),
+                "stripped static stack canary should fold away:\n{text}"
+            );
+        }
+        if text.contains("strcmp(") || (text.contains("0x2D") && text.contains("0x76")) {
+            saw_clean_strcmp = true;
+        }
+    }
+    assert!(
+        saw_heap_struct,
+        "expected HeapLocal struct synthesis through stripped allocator wrapper"
+    );
+    assert!(saw_clean_strcmp, "expected version flag helper function");
+}

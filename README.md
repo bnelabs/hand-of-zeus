@@ -49,7 +49,7 @@ See [docs/LIMITS.md](docs/LIMITS.md) for full architecture tiers and boundaries.
 - **Decompiler output:** Complex or large functions may retain extra casts, `goto` statements, conservative struct layouts, or unresolved indirect calls. Functions that hit per-function budgets or unmodeled instructions are marked `partial`.
 - **Embedded and WebAssembly coverage:** Some runtime dispatch tables stay typed function-pointer calls. WebAssembly exports using ambient host imports, `externref`, or `>2`-value multivalue shims remain `unchecked`. Thin built-in `.slaspec` definitions (`8051`, `s390x`, `SPARC`, `SuperH`) require external `.sla` files for full instruction coverage.
 - **Verification scope:** Host execution in `zeus certify` targets Linux `ET_DYN`/PIE ELFs (`--unsafe-host-exec`). Cross-ISA `ARM32`/`Thumb-2`/`MIPS` verification requires QEMU user-mode binaries on the host. Windows PE DLLs use the built-in ZIR emulator only.
-- **Binary size:** `zeus-headless` (`--no-default-features`) is `35.33 MiB` (`37,041,104 B`), with signature and type packs kept external.
+- **Binary size:** `zeus-headless` (`--no-default-features`) is `35.69 MiB` (`37,419,552 B`), with signature and type packs kept external.
 
 ---
 

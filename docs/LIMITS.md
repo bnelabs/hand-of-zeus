@@ -62,7 +62,7 @@ This document states **Hand of Zeus (`HoZ`)**'s current limits plainly: unsuppor
 
 ## 6. Binary Footprint & Payloads
 
-- **Release sizes (`v0.5.4`):** `zeus-headless` (`--no-default-features`) is **`37,041,104 B` (`35.33 MiB`)**, `zeus-sync` is **`972,632 B`**, and `zeus-stub` is **`704,920 B`**. Large signature and type packs remain external.
+- **Release sizes (`v0.5.6`):** `zeus-headless` (`--no-default-features`) is **`37,419,552 B` (`35.69 MiB`)**, `zeus-sync` is **`972,632 B`**, and `zeus-stub` is **`704,920 B`**. Large signature and type packs remain external.
 - **MCP payload modes (`zeus_decompile_ssa`):** Defaults to `provenance_mode = "compact"`. Use `"full"` for detailed per-line diagnostics, or `"summary"` / `"none"` for joined `"code"` strings.
 - **Whole-binary C11 export:** Streaming keeps memory bounded, but whole-binary exports can still write large C source trees. Use `--function VA` to limit output to specific call closures.
 

@@ -8,6 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.5.8] - 2026-12-30
+
+Differential verification sandbox hardening for modern glibc, strict low-virtual-address PIE memory bounds and `.rodata` symbolization, honest faulted-block coverage reporting, and ZIR-mode byte-array binding for external data symbols.
+
+### Fixed
+- **Seccomp `madvise` handling & harness signal hygiene (`zeus-agent`, `#41`):** Added an `#ifdef __NR_madvise` BPF rule returning `SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)` to `HOZ_BPF_COMMON` so glibc transparent-hugepage allocation hints (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`) no longer trigger `SIGSYS` oracle fallbacks or false `differs` results. Disabled lazy stdio buffer allocation (`setvbuf(..., NULL, _IONBF, 0)`) before installing seccomp across all sandboxed child entry points, and gated `siglongjmp` behind `hoz_jmp_armed` so signals outside the target function call restore `SIG_DFL` and terminate instead of masquerading as `TRAP k`.
+- **Section-aware low-VA strict memory bounds & honest block coverage (`zeus-dynamic`, `#40`):** Allowed strict-mode accesses below `0x1000` only when range-contained in a real non-`__PAGEZERO` backing segment (`Execute` requires executable permission; `Read`/`Write` additionally require `address != 0 && seg.base > 0` so `NULL`, small-offset ELF header dereferences, and `__PAGEZERO` still trap). Deferred `covered_blocks` and `edge_coverage_hashes` recording for the first instruction of a block until after `WinAccess::Execute` succeeds so faulted entry blocks are not reported as reached.
+- **Low-VA `.rodata` symbolization & ZIR-mode external array binding (`zeus-decompiler`, `zeus-agent`):** Allowed non-Wasm, read-only, non-metadata low-VA sections (`0 < addr < 0x1000`, `sec.address > 0`) to resolve table symbols, C strings, and UEFI data pointers when pointer-width constants are used, preventing raw `*(uint8_t *)(uintptr_t)(0x... + i)` dereferences in compiled candidates for ARM64 PIE binaries. Fixed `prepare_cand_c` in ZIR-only mode to bind `extern uint8_t <sym>[];` declarations to mapped `uint8_t` arrays instead of `uintptr_t` variables so `*(sym + i)` compiles cleanly.
+
+---
+
 ## [0.5.7] - 2026-12-28
 
 Embedded import- and content-scoped type libraries, 3GPP and AUTOSAR E2E crypto/CRC fingerprints with anchor-string function identification, stack-spilled variadic recovery, `.eh_frame` split-function parent resolution, ARM64 RCPC2 lifting, cleaner C11 output with over 40% fewer redundant casts, zero-clone type resolution for faster sweeps, and desktop CFG layout polish.

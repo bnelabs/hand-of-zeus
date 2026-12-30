@@ -2,7 +2,7 @@
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.5.7"
+  !define VERSION "0.5.8"
 !endif
 !ifndef ARCH
   !define ARCH "x86_64"

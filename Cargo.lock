@@ -6521,7 +6521,7 @@ dependencies = [
 
 [[package]]
 name = "zeus"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -6533,7 +6533,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-agent"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "lz4_flex",
  "rayon",
@@ -6557,7 +6557,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-analysis"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "aho-corasick",
  "flate2",
@@ -6581,7 +6581,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-android"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -6593,7 +6593,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-arch"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "disarm64",
  "iced-x86",
@@ -6607,7 +6607,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-core"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "getrandom 0.4.3",
  "lz4_flex",
@@ -6624,7 +6624,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-decompiler"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "serde",
  "wasmi",
@@ -6638,7 +6638,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-dotnet"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -6650,7 +6650,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-dynamic"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "iced-x86",
  "serde",
@@ -6666,7 +6666,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-firmware"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "backhand",
  "bzip2-rs",
@@ -6687,7 +6687,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-formats"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "cpp_demangle 0.6.0",
  "crc32fast",
@@ -6707,7 +6707,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-ir"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "serde",
  "zeus-arch",
@@ -6717,7 +6717,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-script"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "rhai",
  "serde",
@@ -6737,7 +6737,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-sleigh"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "flate2",
  "lz4_flex",
@@ -6750,7 +6750,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-stub"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "libc",
  "mach2",
@@ -6764,7 +6764,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-types"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "flate2",
  "redb",
@@ -6777,7 +6777,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-ui"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "eframe",
  "image",

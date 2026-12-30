@@ -6,7 +6,7 @@ Every real architecture carries a long tail of instructions. Between SIMD varian
 
 When an AI agent reads decompiled C through MCP, nobody is glancing at the disassembly beside it. If the decompiler skips an unmodeled instruction and returns tidy C, the agent trusts the page and builds an audit or rewrite on top of an omission.
 
-While building [Hand of Zeus (`HoZ`)](https://github.com/bnelabs/hand-of-zeus) (v0.5.7), a standalone reverse-engineering toolkit in pure Rust (`#![forbid(unsafe_code)]` across the SLEIGH engine, binary parsers, IR passes, and decompiler), we made per-instruction accounting a pipeline invariant rather than a debug log.
+While building [Hand of Zeus (`HoZ`)](https://github.com/bnelabs/hand-of-zeus) (v0.5.8), a standalone reverse-engineering toolkit in pure Rust (`#![forbid(unsafe_code)]` across the SLEIGH engine, binary parsers, IR passes, and decompiler), we made per-instruction accounting a pipeline invariant rather than a debug log.
 
 ## 1. Treating unmodeled instructions as explicit barriers (`Op::Opaque`)
 
@@ -68,7 +68,7 @@ Three small choices kept the accounting practical:
 
 ## 3. Real output on stripped Apple Silicon `arm64e` `/usr/bin/ssh`
 
-Running `zeus-headless` v0.5.7 on the stripped OpenSSH subprocess handler (`sub_100069D00`, `2040 B`), the MCP decompiler returns both the C11 output and a full accounting summary:
+Running `zeus-headless` v0.5.8 on the stripped OpenSSH subprocess handler (`sub_100069D00`, `2040 B`), the MCP decompiler returns both the C11 output and a full accounting summary:
 
 ```json
 {

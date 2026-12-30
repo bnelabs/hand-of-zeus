@@ -222,6 +222,11 @@ const SANDBOX_HELPERS_C: &str = r#"#ifdef __linux__
 #else
 #define HOZ_SCHED_YIELD_RULES
 #endif
+#ifdef __NR_madvise
+#define HOZ_MADVISE_RULES BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,__NR_madvise,0,1),BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(EPERM&SECCOMP_RET_DATA)),
+#else
+#define HOZ_MADVISE_RULES
+#endif
 #define HOZ_BPF_HEAD(deny) \
 BPF_STMT(BPF_LD|BPF_W|BPF_ABS,(unsigned)offsetof(struct seccomp_data,arch)),\
 BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,HOZ_AUDIT_ARCH,1,0),BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_KILL),\
@@ -236,7 +241,7 @@ BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),BPF_STMT(BPF_RET|BPF_K,(deny))
 HOZ_ALLOW_SYSCALL(__NR_brk),HOZ_ALLOW_SYSCALL(__NR_mmap),HOZ_ALLOW_SYSCALL(__NR_munmap),\
 HOZ_ALLOW_SYSCALL(__NR_futex),\
 HOZ_FSTAT_RULES HOZ_NEWFSTATAT_RULES HOZ_STATX_RULES \
-HOZ_GETRANDOM_RULES HOZ_CLOCK_GETTIME_RULES HOZ_GETPID_RULES HOZ_GETTID_RULES HOZ_SCHED_YIELD_RULES \
+HOZ_GETRANDOM_RULES HOZ_CLOCK_GETTIME_RULES HOZ_GETPID_RULES HOZ_GETTID_RULES HOZ_SCHED_YIELD_RULES HOZ_MADVISE_RULES \
 HOZ_ALLOW_SYSCALL(__NR_rt_sigaction),HOZ_ALLOW_SYSCALL(__NR_rt_sigprocmask),HOZ_ALLOW_SYSCALL(__NR_rt_sigreturn),\
 HOZ_ALARM_RULES HOZ_ALLOW_SYSCALL(__NR_setitimer),HOZ_ALLOW_SYSCALL(__NR_exit),HOZ_ALLOW_SYSCALL(__NR_exit_group)
 static int hoz_apply_rlimits(rlim_t mb){struct rlimit ra={mb,mb},rc={5,5},rf={1048576,1048576},rn={32,32},rco={0,0};setrlimit(RLIMIT_CORE,&rco);if(setrlimit(RLIMIT_AS,&ra)||setrlimit(RLIMIT_CPU,&rc)||setrlimit(RLIMIT_FSIZE,&rf)||setrlimit(RLIMIT_NOFILE,&rn)||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))return -1;return 0;}
@@ -295,7 +300,8 @@ return hoz_install_bpf(f,(unsigned short)(sizeof(f)/sizeof(f[0])),ae);
 }
 #endif
 static sigjmp_buf hoz_jmp;
-static void hoz_sig_handler(int s){(void)s;siglongjmp(hoz_jmp,1);}
+static volatile sig_atomic_t hoz_jmp_armed = 0;
+static void hoz_sig_handler(int s){if(!hoz_jmp_armed){signal(s,SIG_DFL);sigset_t m;sigemptyset(&m);sigaddset(&m,s);sigprocmask(SIG_UNBLOCK,&m,NULL);raise(s);_exit(128+(s&127));}hoz_jmp_armed=0;siglongjmp(hoz_jmp,1);}
 static void hoz_install_trap_signals(void){
 struct sigaction sa;memset(&sa,0,sizeof(sa));sa.sa_handler=hoz_sig_handler;sigemptyset(&sa.sa_mask);
 sigaction(SIGSEGV,&sa,NULL);sigaction(SIGFPE,&sa,NULL);sigaction(SIGBUS,&sa,NULL);sigaction(SIGALRM,&sa,NULL);sigaction(SIGILL,&sa,NULL);sigaction(SIGABRT,&sa,NULL);sigaction(SIGTRAP,&sa,NULL);
@@ -926,6 +932,7 @@ typedef uint16_t(*fn16_t)(hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_
 typedef uint8_t(*fn8_t)(hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t);
 typedef void(*fn0_t)(hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t,hoz_arg_t);
 static int hoz_probe_dlopen(const char *so_path,int is_qemu){
+setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
 #ifdef __linux__
 if(hoz_apply_rlimits((rlim_t)(512ULL*1024ULL*1024ULL))!=0||hoz_install_dlopen_seccomp(is_qemu)!=0)return 4;
 #else
@@ -936,6 +943,7 @@ struct hoz_phdr_ctx ctx={so_path,0,0,0,0};dl_iterate_phdr(hoz_phdr_cb,&ctx);if(!
 dlclose(handle);return 0;
 }
 static int hoz_probe_exec(const char *path,int is_qemu){
+setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
 #ifdef __linux__
 if(hoz_apply_rlimits((rlim_t)(512ULL*1024ULL*1024ULL))!=0||hoz_install_dlopen_seccomp(is_qemu)!=0)return 4;
 struct hoz_phdr_ctx ctx={path,0,0,0,0};const char *err=hoz_load_static_elf(path,&ctx);if(err){fprintf(stderr,"EXEC_LOAD_ERR:%s\n",err);fflush(stderr);return 2;}
@@ -971,6 +979,7 @@ __asm__(
 );
 #endif
 static int hoz_run_oracle_child(const char *so_path,uint64_t va,int ret_bits,int ret_is_ptr,int count,unsigned int ptr_mask,unsigned int active_slots,unsigned int null_root_mask,const char *edge_spec,int is_qemu,unsigned int str_mask,const char *ghash_spec,unsigned int nz_mask,const char *precond_spec,int is_static,int is_thumb){
+setvbuf(stdout,NULL,_IONBF,0);setvbuf(stderr,NULL,_IONBF,0);
 #ifdef __linux__
 hoz_init_runtime_anchors();
 if(hoz_apply_rlimits((rlim_t)(512ULL*1024ULL*1024ULL))!=0||hoz_install_dlopen_seccomp(is_qemu)!=0)return 4;
@@ -1006,8 +1015,8 @@ for(int k=0;k<count;k++){
 for(int gi=0;gi<nghash;gi++)memcpy(ghash[gi].ptr,ghash[gi].saved,ghash[gi].len);
 uint64_t args[8]={0};hoz_prep_vec(k,arena,active_slots,str_mask,edge_spec,ptr_mask,0,0,0,null_root_mask,nz_mask,precond_spec,args);
 hoz_arg_t a0=(hoz_arg_t)args[0],a1=(hoz_arg_t)args[1],a2=(hoz_arg_t)args[2],a3=(hoz_arg_t)args[3],a4=(hoz_arg_t)args[4],a5=(hoz_arg_t)args[5],a6=(hoz_arg_t)args[6],a7=(hoz_arg_t)args[7];
-if(sigsetjmp(hoz_jmp,1)!=0){hoz_interpose_active=0;alarm(0);for(int gi=0;gi<nghash;gi++)memcpy(ghash[gi].ptr,ghash[gi].saved,ghash[gi].len);printf("TRAP %d\n",k);fflush(stdout);continue;}
-hoz_bump_cur=(hoz_bump_cur+15)&~(size_t)15;hoz_bump_vec_start=hoz_bump_cur;uint64_t bump_base=(uint64_t)(uintptr_t)&hoz_bump[hoz_bump_vec_start];hoz_interpose_active=1;alarm(1);uint64_t raw_ret=0;
+if(sigsetjmp(hoz_jmp,1)!=0){hoz_jmp_armed=0;hoz_interpose_active=0;alarm(0);for(int gi=0;gi<nghash;gi++)memcpy(ghash[gi].ptr,ghash[gi].saved,ghash[gi].len);printf("TRAP %d\n",k);fflush(stdout);continue;}
+hoz_bump_cur=(hoz_bump_cur+15)&~(size_t)15;hoz_bump_vec_start=hoz_bump_cur;uint64_t bump_base=(uint64_t)(uintptr_t)&hoz_bump[hoz_bump_vec_start];hoz_interpose_active=1;hoz_jmp_armed=1;alarm(1);uint64_t raw_ret=0;
 if(ret_is_ptr&&sizeof(void*)==4)ret_bits=32;
 #ifdef __x86_64__
 raw_ret=hoz_x64_invoke(fn_addr,args);
@@ -1022,7 +1031,7 @@ else if(ret_bits<=16)raw_ret=(uint64_t)((fn16_t)fn_addr)(a0,a1,a2,a3,a4,a5,a6,a7
 else if(ret_bits<=32)raw_ret=(uint64_t)((fn32_t)fn_addr)(a0,a1,a2,a3,a4,a5,a6,a7);
 else raw_ret=((fn64_t)fn_addr)(a0,a1,a2,a3,a4,a5,a6,a7);
 #endif
-alarm(0);hoz_interpose_active=0;
+alarm(0);hoz_jmp_armed=0;hoz_interpose_active=0;
 if(ret_is_ptr&&raw_ret!=0)raw_ret=hoz_norm_ptr_ex(raw_ret,arena_base,bump_base,ctx.map_start,ctx.end);
 uint64_t buf_hash=hoz_hash_arena_ex(arena,active_slots,arena_base,bump_base,ctx.map_start,ctx.end,0xcbf29ce484222325ULL);
 for(int gi=0;gi<nghash;gi++){for(size_t o=0;o+8<=ghash[gi].len;o+=8){uint64_t w=0;memcpy(&w,ghash[gi].ptr+o,8);w=hoz_norm_ptr_ex(w,arena_base,bump_base,ctx.map_start,ctx.end);buf_hash=hoz_fnv1a_64((const uint8_t *)&w,8,buf_hash);}size_t rem=ghash[gi].len&7u;if(rem)buf_hash=hoz_fnv1a_64(ghash[gi].ptr+(ghash[gi].len-rem),rem,buf_hash);memcpy(ghash[gi].ptr,ghash[gi].saved,ghash[gi].len);}
@@ -4838,9 +4847,10 @@ fn prepare_cand_c(
                 continue;
             }
         }
-        if let Some(ext_rest) = trimmed
+        if let Some((is_u8_array, ext_rest)) = trimmed
             .strip_prefix("extern uintptr_t ")
-            .or_else(|| trimmed.strip_prefix("extern uint8_t "))
+            .map(|r| (false, r))
+            .or_else(|| trimmed.strip_prefix("extern uint8_t ").map(|r| (true, r)))
             && ext_rest.ends_with(';')
             && !ext_rest.contains('(')
         {
@@ -4893,17 +4903,28 @@ fn prepare_cand_c(
                     });
                     if is_got_copy_data {
                         let words = data.len().div_ceil(8).max(1);
-                        let _ = writeln!(
-                            top_defs,
-                            "static uintptr_t __hoz_ext_{ident}[{words}] = {{ (uintptr_t)__hoz_ext_{ident} }};\nstatic uintptr_t __hoz_extptr_{ident} = (uintptr_t)__hoz_ext_{ident};\n#define {ident} __hoz_extptr_{ident}"
-                        );
+                        if is_u8_array {
+                            let _ = writeln!(
+                                top_defs,
+                                "static uintptr_t __hoz_ext_{ident}[{words}] = {{ (uintptr_t)__hoz_ext_{ident} }};\n#define {ident} ((uint8_t *)__hoz_ext_{ident})"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                top_defs,
+                                "static uintptr_t __hoz_ext_{ident}[{words}] = {{ (uintptr_t)__hoz_ext_{ident} }};\nstatic uintptr_t __hoz_extptr_{ident} = (uintptr_t)__hoz_ext_{ident};\n#define {ident} __hoz_extptr_{ident}"
+                            );
+                        }
                     } else {
                         let arr_name = format!("__hoz_ext_{ident}");
                         write_c_mut_byte_array(&mut top_defs, "", &arr_name, data.len(), &data);
-                        let _ = writeln!(
-                            top_defs,
-                            "static uintptr_t __hoz_extptr_{ident} = (uintptr_t){arr_name};\n#define {ident} __hoz_extptr_{ident}"
-                        );
+                        if is_u8_array {
+                            let _ = writeln!(top_defs, "#define {ident} {arr_name}");
+                        } else {
+                            let _ = writeln!(
+                                top_defs,
+                                "static uintptr_t __hoz_extptr_{ident} = (uintptr_t){arr_name};\n#define {ident} __hoz_extptr_{ident}"
+                            );
+                        }
                     }
                 }
             }
@@ -5686,7 +5707,7 @@ fn build_c_driver_src(
         }
     }
 
-    s.push_str("static int hoz_run_child(void) {\n#ifdef __linux__\n    if (hoz_apply_rlimits((rlim_t)(512ULL * 1024ULL * 1024ULL)) != 0) return 4;\n");
+    s.push_str("static int hoz_run_child(void) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n    setvbuf(stderr, NULL, _IONBF, 0);\n#ifdef __linux__\n    if (hoz_apply_rlimits((rlim_t)(512ULL * 1024ULL * 1024ULL)) != 0) return 4;\n");
     if has_dl {
         let _ = writeln!(
             s,
@@ -5805,12 +5826,12 @@ fn build_c_driver_src(
         };
         let _ = writeln!(
             s,
-            "        if (sigsetjmp(hoz_jmp, 1) != 0) {{ hoz_interpose_active = 0; alarm(0);{restore_on_trap} printf(\"TRAP %d\\n\", k); fflush(stdout); continue; }}\n        hoz_interpose_active = 1;\n        alarm(1);\n        uint64_t raw_ret = 0;\n        {call_stmt}\n        alarm(0);\n        hoz_interpose_active = 0;\n        uint64_t bump_base = (uint64_t)(uintptr_t)&hoz_bump[hoz_bump_vec_start];"
+            "        if (sigsetjmp(hoz_jmp, 1) != 0) {{ hoz_jmp_armed = 0; hoz_interpose_active = 0; alarm(0);{restore_on_trap} printf(\"TRAP %d\\n\", k); fflush(stdout); continue; }}\n        hoz_interpose_active = 1;\n        hoz_jmp_armed = 1;\n        alarm(1);\n        uint64_t raw_ret = 0;\n        {call_stmt}\n        alarm(0);\n        hoz_jmp_armed = 0;\n        hoz_interpose_active = 0;\n        uint64_t bump_base = (uint64_t)(uintptr_t)&hoz_bump[hoz_bump_vec_start];"
         );
     } else {
         let _ = writeln!(
             s,
-            "        if (sigsetjmp(hoz_jmp, 1) != 0) {{ alarm(0); printf(\"TRAP %d\\n\", k); fflush(stdout); continue; }}\n        alarm(1);\n        uint64_t raw_ret = 0;\n        {call_stmt}\n        alarm(0);\n        uint64_t bump_base = {};",
+            "        if (sigsetjmp(hoz_jmp, 1) != 0) {{ hoz_jmp_armed = 0; alarm(0); printf(\"TRAP %d\\n\", k); fflush(stdout); continue; }}\n        hoz_jmp_armed = 1;\n        alarm(1);\n        uint64_t raw_ret = 0;\n        {call_stmt}\n        alarm(0);\n        hoz_jmp_armed = 0;\n        uint64_t bump_base = {};",
             if is_zir_mode {
                 "(uint64_t)(uintptr_t)hoz_bump"
             } else {
@@ -8702,7 +8723,7 @@ fn compile_and_run_wasm_c(
     drv.push_str("};\n");
     let _ = writeln!(
         drv,
-        "static int hoz_run_child(void) {{\n#ifdef __linux__\n    if (hoz_apply_rlimits((rlim_t)(512ULL * 1024ULL * 1024ULL)) != 0) return 4;\n#endif\n    hoz_install_trap_signals();\n#ifdef __linux__\n    if (hoz_install_compute_seccomp(0) != 0) return 4;\n#endif\n    memset(__hoz_wasm_bb, 0, {0}u);\n    for (int k = 0; k < {1}; k++) {{\n        __hoz_wasm_reset_state();\n        int _jv = sigsetjmp(hoz_jmp, 1);\n        if (_jv != 0) {{ alarm(0); printf(\"%s %d\\n\", (_jv == 2) ? \"UNLINKED\" : \"TRAP\", k); fflush(stdout); continue; }}\n        alarm(1);\n        uint64_t raw_ret = 0, raw_ret_hi = 0;\n        {call_stmt}\n        (void)raw_ret_hi;\n        alarm(0);\n        uint64_t h = 0xcbf29ce484222325ULL;\n        if ({mem_hash_len}u > 0u) {{ size_t n = (__hoz_wasm_mem_size < {mem_hash_len}u) ? __hoz_wasm_mem_size : {mem_hash_len}u; h = hoz_fnv1a_64(__hoz_wasm_mem, n, h); }}\n        {print_stmt}\n        fflush(stdout);\n    }}\n    printf(\"COV\");\n    for (size_t b = 0; b < {0}u; b++) {{ if (__hoz_wasm_bb[b]) printf(\" %zu\", b); }}\n    printf(\"\\n\");\n    fflush(stdout);\n    return 0;\n}}\nint main(void) {{ HOZ_FORK_RUN(hoz_run_child()); }}\n",
+        "static int hoz_run_child(void) {{\n    setvbuf(stdout, NULL, _IONBF, 0);\n    setvbuf(stderr, NULL, _IONBF, 0);\n#ifdef __linux__\n    if (hoz_apply_rlimits((rlim_t)(512ULL * 1024ULL * 1024ULL)) != 0) return 4;\n#endif\n    hoz_install_trap_signals();\n#ifdef __linux__\n    if (hoz_install_compute_seccomp(0) != 0) return 4;\n#endif\n    memset(__hoz_wasm_bb, 0, {0}u);\n    for (int k = 0; k < {1}; k++) {{\n        __hoz_wasm_reset_state();\n        int _jv = sigsetjmp(hoz_jmp, 1);\n        if (_jv != 0) {{ hoz_jmp_armed = 0; alarm(0); printf(\"%s %d\\n\", (_jv == 2) ? \"UNLINKED\" : \"TRAP\", k); fflush(stdout); continue; }}\n        hoz_jmp_armed = 1;\n        alarm(1);\n        uint64_t raw_ret = 0, raw_ret_hi = 0;\n        {call_stmt}\n        (void)raw_ret_hi;\n        alarm(0);\n        hoz_jmp_armed = 0;\n        uint64_t h = 0xcbf29ce484222325ULL;\n        if ({mem_hash_len}u > 0u) {{ size_t n = (__hoz_wasm_mem_size < {mem_hash_len}u) ? __hoz_wasm_mem_size : {mem_hash_len}u; h = hoz_fnv1a_64(__hoz_wasm_mem, n, h); }}\n        {print_stmt}\n        fflush(stdout);\n    }}\n    printf(\"COV\");\n    for (size_t b = 0; b < {0}u; b++) {{ if (__hoz_wasm_bb[b]) printf(\" %zu\", b); }}\n    printf(\"\\n\");\n    fflush(stdout);\n    return 0;\n}}\nint main(void) {{ HOZ_FORK_RUN(hoz_run_child()); }}\n",
         bb_count.max(1),
         vectors.len()
     );
@@ -12387,6 +12408,226 @@ uint32_t sub_3000(void) {
             gs_zir.cand_src.contains("__hoz_gs_20000"),
             "zir wrapper missing static struct global backing array:\n{}",
             gs_zir.cand_src
+        );
+    }
+
+    #[test]
+    fn low_va_zir_oracle_executes_loop_without_null_page_trap() {
+        // x86-64 multi-block loop at VA 0x940 (< 0x1000):
+        //   0x940: xor eax, eax      (31 c0)
+        //   0x942: test rdi, rdi     (48 85 ff)
+        //   0x945: jz 0x94f          (74 08)
+        //   0x947: add eax, 3        (83 c0 03)
+        //   0x94a: dec rdi           (48 ff cf)
+        //   0x94d: jnz 0x947         (75 f8)
+        //   0x94f: ret               (c3)
+        let code: &[u8] = &[
+            0x31, 0xc0, 0x48, 0x85, 0xff, 0x74, 0x08, 0x83, 0xc0, 0x03, 0x48, 0xff, 0xcf, 0x75,
+            0xf8, 0xc3,
+        ];
+        let mut layout = zeus_core::arch::Layout::new(
+            "ELF",
+            zeus_core::arch::Architecture::X86_64,
+            zeus_core::arch::Endian::Little,
+            64,
+        );
+        layout.sections.push(zeus_core::arch::Section {
+            group: "ELF".into(),
+            name: ".text".into(),
+            address: 0x7c0,
+            size: 0x300,
+            offset: 0x7c0,
+            file_size: 0x300,
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        let mut bytes = vec![0u8; 0x1000];
+        bytes[0x940..0x940 + code.len()].copy_from_slice(code);
+        layout.slice = 0..bytes.len();
+        let mut analysis = Analysis::with_layout(Arc::from(bytes.as_slice()), layout, &mut |_| {});
+        assert!(
+            analysis.define_code(0x940, code.len(), Some("low_va_loop".into()))
+                || analysis.function(0x940).is_some()
+        );
+        let sig = parse_c_signature("uint32_t low_va_loop(uint64_t arg0) { return 0; }")
+            .expect("parse sig");
+        let graph = PointerGraph::default();
+        let (outcomes, covered, _block_vas) =
+            run_zir_oracle(&analysis, 0x940, &sig, &graph, &[], false, 10, 10_000)
+                .expect("run_zir_oracle");
+        assert_eq!(outcomes.len(), 10);
+        for (k, out) in outcomes.iter().enumerate() {
+            let expected = (rust_seed_scalar(k, 0, false).wrapping_mul(3)) & 0xFFFF_FFFF;
+            match out {
+                Some(VecRun::Ok { ret, .. }) => assert_eq!(*ret, expected, "vector {k}"),
+                other => panic!("vector {k} unexpectedly trapped or missing: {other:?}"),
+            }
+        }
+        assert!(
+            covered.len() > 1,
+            "expected loop blocks to be covered at low VA, got {covered:?}"
+        );
+    }
+
+    #[test]
+    fn sandbox_seccomp_and_signal_hygiene_present_and_survives_hugetlb() {
+        assert!(SANDBOX_HELPERS_C.contains("HOZ_MADVISE_RULES"));
+        assert!(SANDBOX_HELPERS_C.contains("__NR_madvise"));
+        assert!(SANDBOX_HELPERS_C.contains("SECCOMP_RET_ERRNO"));
+        assert!(SANDBOX_HELPERS_C.contains("hoz_jmp_armed"));
+        assert!(NATIVE_ORACLE_MAIN_C.contains("setvbuf(stdout,NULL,_IONBF,0)"));
+        assert!(NATIVE_ORACLE_MAIN_C.contains("setvbuf(stderr,NULL,_IONBF,0)"));
+        assert!(NATIVE_ORACLE_MAIN_C.contains("hoz_jmp_armed=1"));
+        assert!(NATIVE_ORACLE_MAIN_C.contains("hoz_jmp_armed=0"));
+
+        let sig = parse_c_signature("uint32_t f(uint32_t x) { return x; }").expect("sig");
+        let graph = PointerGraph::default();
+        let drv_src = build_c_driver_src(
+            &sig,
+            &graph,
+            4,
+            false,
+            false,
+            false,
+            None,
+            "f",
+            None,
+            &[],
+            None,
+            None,
+        );
+        assert!(drv_src.contains("setvbuf(stdout, NULL, _IONBF, 0)"));
+        assert!(drv_src.contains("hoz_jmp_armed = 1"));
+        assert!(drv_src.contains("hoz_jmp_armed = 0"));
+
+        #[cfg(target_os = "linux")]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let so_src = dir.path().join("t.c");
+            let so_path = dir.path().join("t.so");
+            std::fs::write(
+                &so_src,
+                "#include <stdint.h>\nuint32_t hoz_test_add(uint32_t x){return x+7u;}\n",
+            )
+            .expect("write t.c");
+            let cc_so = Command::new("cc")
+                .args(["-shared", "-fPIC", "-O2"])
+                .arg(&so_src)
+                .args(["-o"])
+                .arg(&so_path)
+                .status()
+                .expect("cc -shared");
+            assert!(cc_so.success(), "failed to build test shared library");
+
+            let oracle_src = format!(
+                "{NATIVE_ORACLE_C}\n{SANDBOX_HELPERS_C}\n#define HOZ_BUMP_SIZE 1048576ULL\n{C_VECTOR_SEED_HELPERS}\n{C_DL_PHDR_HELPER}\n{C_NATIVE_LIBC_INTERPOSE}\n{NATIVE_ORACLE_MAIN_C}"
+            );
+            let o_c = dir.path().join("oracle.c");
+            let o_bin = dir.path().join("oracle");
+            std::fs::write(&o_c, oracle_src).expect("write oracle.c");
+            let cc_o = Command::new("cc")
+                .args(["-fPIE", "-pie", "-O1", "-fno-builtin", "-rdynamic"])
+                .arg(&o_c)
+                .args(["-ldl", "-o"])
+                .arg(&o_bin)
+                .status()
+                .expect("cc oracle");
+            assert!(cc_o.success(), "failed to build oracle binary");
+
+            for run in 0..10 {
+                let probe = Command::new(&o_bin)
+                    .env("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1")
+                    .arg(&so_path)
+                    .args(["--probe", "0"])
+                    .output()
+                    .expect("run probe");
+                assert!(
+                    probe.status.success(),
+                    "run {run}: probe failed with {:?}, stderr={}",
+                    probe.status,
+                    String::from_utf8_lossy(&probe.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_cand_c_binds_extern_u8_array_low_va_rodata_for_zir_and_native() {
+        let mut layout = zeus_core::arch::Layout::new(
+            "ELF",
+            Architecture::Arm64,
+            zeus_core::arch::Endian::Little,
+            64,
+        );
+        layout.sections.push(zeus_core::arch::Section {
+            group: "ELF".into(),
+            name: ".rodata".into(),
+            address: 0x830,
+            size: 0x20,
+            offset: 0,
+            file_size: 0x20,
+            executable: false,
+            writable: false,
+            data: None,
+        });
+        layout.symbols.push(zeus_core::arch::Symbol {
+            name: "sbox16".into(),
+            address: Some(0x840),
+            kind: zeus_core::arch::SymbolKind::Data,
+            size: 16,
+        });
+        layout.slice = 0..0x20;
+        let mut bytes = vec![0u8; 0x20];
+        let sbox: [u8; 16] = [
+            0x6, 0x4, 0xc, 0x5, 0x0, 0x7, 0x2, 0xe, 0x1, 0xf, 0x3, 0xd, 0x8, 0xa, 0x9, 0xb,
+        ];
+        bytes[0x10..0x20].copy_from_slice(&sbox);
+        let analysis = Analysis::with_layout(Arc::from(bytes.as_slice()), layout, &mut |_| {});
+        let c_body = r#"#include <stdint.h>
+uint64_t lookup_mix(uint32_t arg0) {
+    extern uint8_t sbox16[];
+    return *(sbox16 + (arg0 & 0xF));
+}
+"#;
+        let sig = parse_c_signature(c_body).expect("parse sig");
+
+        let zir_prep = prepare_cand_c(&analysis, c_body, &sig, false);
+        assert!(
+            zir_prep
+                .cand_src
+                .contains("static uint8_t __hoz_ext_sbox16[16] = { 0x06, 0x04, 0x0C, 0x05"),
+            "expected mapped byte array for sbox16 in ZIR mode:\n{}",
+            zir_prep.cand_src
+        );
+        assert!(
+            zir_prep
+                .cand_src
+                .contains("#define sbox16 __hoz_ext_sbox16"),
+            "expected array macro alias for sbox16 in ZIR mode:\n{}",
+            zir_prep.cand_src
+        );
+        assert!(
+            !zir_prep.cand_src.contains("uintptr_t __hoz_extptr_sbox16"),
+            "extern uint8_t[] must not degrade to uintptr_t in ZIR mode:\n{}",
+            zir_prep.cand_src
+        );
+
+        let nat_prep = prepare_cand_c(&analysis, c_body, &sig, true);
+        assert!(
+            nat_prep
+                .cand_src
+                .contains("uint8_t *__hoz_g_sbox16 = NULL;\n#define sbox16 __hoz_g_sbox16"),
+            "expected native pointer binding for sbox16:\n{}",
+            nat_prep.cand_src
+        );
+        assert!(
+            nat_prep
+                .native_global_binds
+                .iter()
+                .any(|g| g.sym == "sbox16" && g.va == 0x840 && !g.is_writable),
+            "expected NativeGlobalBind for sbox16 at 0x840, got {:?}",
+            nat_prep.native_global_binds
         );
     }
 }

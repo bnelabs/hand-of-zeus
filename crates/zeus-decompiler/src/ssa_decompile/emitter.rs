@@ -220,7 +220,8 @@ impl<'a> Emitter<'a> {
     ) -> ExprId {
         let bits = var.size.saturating_mul(8);
         let (kind, format_override) = if var.space == Space::Constant {
-            let ov = allow_global
+            let ptr_bytes = (self.analysis.layout.bits / 8).max(4) as u16;
+            let ov = (allow_global && (var.offset >= 0x1000 || var.size >= ptr_bytes))
                 .then(|| self.resolve_global_at(var.offset))
                 .flatten()
                 .map(|(_, gname, off)| {

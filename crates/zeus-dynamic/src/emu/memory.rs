@@ -683,9 +683,36 @@ impl ZirEmulator {
         }
     }
 
+    fn low_va_backing_allows(
+        &self,
+        address: u64,
+        len: usize,
+        access: windows_seh::WinAccess,
+    ) -> bool {
+        let Some(end) = address.checked_add(len.max(1) as u64) else {
+            return false;
+        };
+        let Some(seg) = self.backing.as_ref().and_then(|s| s.segment_at(address)) else {
+            return false;
+        };
+        if seg.size == 0
+            || seg.name == "__PAGEZERO"
+            || seg.group == "__PAGEZERO"
+            || address < seg.base
+            || end > seg.end()
+        {
+            return false;
+        }
+        match access {
+            windows_seh::WinAccess::Execute => seg.permissions.execute,
+            windows_seh::WinAccess::Read => address != 0 && seg.base > 0,
+            windows_seh::WinAccess::Write => address != 0 && seg.base > 0 && seg.permissions.write,
+        }
+    }
+
     pub(super) fn is_strict_address_mapped(&self, address: u64, len: usize) -> bool {
         if address < 0x1000 {
-            return false;
+            return self.low_va_backing_allows(address, len, windows_seh::WinAccess::Read);
         }
         let end = address.saturating_add(len.max(1) as u64);
         if self
@@ -715,7 +742,10 @@ impl ZirEmulator {
         len: usize,
         access: windows_seh::WinAccess,
     ) -> Result<(), EmuStopReason> {
-        if self.strict_memory_bounds && address < 0x1000 {
+        if self.strict_memory_bounds
+            && address < 0x1000
+            && !self.low_va_backing_allows(address, len, access)
+        {
             return Err(EmuStopReason::Halted(format!(
                 "Null-page memory access at 0x{address:X}"
             )));
@@ -771,7 +801,10 @@ impl ZirEmulator {
             {
                 memory.mark_code_written(address, len);
             }
-        } else if self.strict_memory_bounds && !self.is_strict_address_mapped(address, len) {
+        } else if self.strict_memory_bounds
+            && address >= 0x1000
+            && !self.is_strict_address_mapped(address, len)
+        {
             return Err(EmuStopReason::Halted(format!(
                 "Unmapped memory access at 0x{address:X}"
             )));

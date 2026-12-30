@@ -979,8 +979,22 @@ impl<'a> Emitter<'a> {
             .unwrap_or(raw_slot)
     }
 
+    pub(super) fn is_mapped_low_data_addr(&self, addr: u64) -> bool {
+        self.zir.architecture != zeus_core::arch::Architecture::Wasm
+            && addr > 0
+            && addr < 0x1000
+            && self.analysis.layout.section(addr).is_some_and(|sec| {
+                sec.address > 0
+                    && !sec.executable
+                    && !sec.writable
+                    && sec.name != "__PAGEZERO"
+                    && sec.group != "__PAGEZERO"
+                    && !is_metadata_section_name(&sec.name)
+            })
+    }
+
     pub(super) fn resolve_global_at(&self, addr: u64) -> Option<(u64, String, i64)> {
-        if addr < 0x1000 {
+        if addr == 0 || (addr < 0x1000 && !self.is_mapped_low_data_addr(addr)) {
             return None;
         }
         let non_internal_display = |target: u64| -> Option<String> {
@@ -1063,8 +1077,10 @@ impl<'a> Emitter<'a> {
             let is_array = self.stack_buffer_names.contains(&name);
             return FoldExpr::StackSlot { name, is_array };
         }
+        let ptr_bytes = (self.analysis.layout.bits / 8).max(4) as u16;
         if allow_global
             && var.space == Space::Constant
+            && (var.offset >= 0x1000 || var.size >= ptr_bytes)
             && let Some((base, gname, off)) = self.resolve_global_at(var.offset)
         {
             let is_struct_or_typed = self.global_structs.contains_key(&base)
@@ -4615,7 +4631,7 @@ impl<'a> Emitter<'a> {
                             inp_node.and_then(|v| self.resolve_const_expr_addr(v, ssa_defs, 4));
                         let formatted = match (hint, const_va) {
                             (zeus_types::uefi::UefiParamHint::GuidPtr, Some(va))
-                                if va >= 0x1000 =>
+                                if va >= 0x1000 || self.is_mapped_low_data_addr(va) =>
                             {
                                 if let Some((gname, gbytes)) = self.uefi_ctx.known_guid_at(va) {
                                     self.used_uefi.borrow_mut().record_guid(
@@ -4642,7 +4658,7 @@ impl<'a> Emitter<'a> {
                                 }
                             }
                             (zeus_types::uefi::UefiParamHint::WideStr, Some(va))
-                                if va >= 0x1000 =>
+                                if va >= 0x1000 || self.is_mapped_low_data_addr(va) =>
                             {
                                 if let Some((text, true)) =
                                     self.analysis.string_or_rodata_with_encoding_at(va)
@@ -5641,7 +5657,7 @@ impl<'a> Emitter<'a> {
                     };
                     return res;
                 }
-                if var.offset >= 0x1000 {
+                if var.offset >= 0x1000 || self.is_mapped_low_data_addr(var.offset) {
                     if let Some((gname, gbytes)) = self.uefi_ctx.known_guid_at(var.offset) {
                         self.used_uefi.borrow_mut().record_guid(
                             var.offset,
@@ -5660,6 +5676,8 @@ impl<'a> Emitter<'a> {
                             format_c_string_literal(&text)
                         };
                     }
+                }
+                if var.offset >= 0x1000 {
                     if let Some(sym) = self.analysis.display_name(var.offset) {
                         let ident = identifier(sym);
                         if self

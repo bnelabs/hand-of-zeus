@@ -2105,3 +2105,213 @@ fn tail_jump_libc_stub_propagates_null_check_failure() {
         res.stop_reason
     );
 }
+
+#[test]
+fn strict_low_va_text_executes_and_rodata_reads_while_null_and_pagezero_trap() {
+    // x86-64: mov eax, edi; ret (at 0x940 inside .text starting at 0x7c0)
+    let code = [0x89u8, 0xf8, 0xc3];
+    let mut layout = zeus_core::arch::Layout::new("ELF", Architecture::X86_64, Endian::Little, 64);
+    layout.sections.push(zeus_core::arch::Section {
+        group: "ELF".into(),
+        name: ".text".into(),
+        address: 0x7c0,
+        size: 0x200,
+        offset: 0x7c0,
+        file_size: 0x200,
+        executable: true,
+        writable: false,
+        data: None,
+    });
+    layout.sections.push(zeus_core::arch::Section {
+        group: "ELF".into(),
+        name: ".rodata".into(),
+        address: 0xa00,
+        size: 0x100,
+        offset: 0xa00,
+        file_size: 0x100,
+        executable: false,
+        writable: false,
+        data: None,
+    });
+    let mut bytes = vec![0u8; 0x1000];
+    bytes[0x940..0x940 + code.len()].copy_from_slice(&code);
+    bytes[0xa00..0xa04].copy_from_slice(&[0x42, 0x43, 0x44, 0x45]);
+    layout.slice = 0..bytes.len();
+    let mut analysis = Analysis::with_layout(Arc::from(bytes.as_slice()), layout, &mut |_| {});
+    assert!(
+        analysis.define_code(0x940, code.len(), Some("low_va_fn".into()))
+            || analysis.function(0x940).is_some()
+    );
+    let space =
+        zeus_core::memory::AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
+    let mut emu = ZirEmulator::new(Architecture::X86_64, Endian::Little)
+        .with_address_space(space)
+        .with_max_steps(64);
+    emu.set_strict_memory_bounds(true);
+    emu.set_track_edge_coverage(true);
+    emu.set_reg("rdi", 0x1234);
+    emu.stack_base = 0x5000_0008;
+    emu.set_reg("rsp", 0x5000_0008);
+    emu.add_rw_region(0x5000_0000..0x5000_1000);
+    emu.write_memory(0x5000_0008, &0xDEAD_BEEF_0000_0000u64.to_le_bytes());
+
+    let res = emu.run_with_analysis(&analysis, 0x940, 2).expect("run");
+    assert_eq!(res.stop_reason, EmuStopReason::Returned(0x1234));
+    assert!(emu.covered_blocks().contains(&0x940));
+
+    // Mapped low-VA .rodata (seg.base > 0) is readable, not writable.
+    assert!(emu.is_strict_address_mapped(0xa00, 4));
+    assert!(
+        emu.check_win_access(0xa00, 4, windows_seh::WinAccess::Read)
+            .is_ok()
+    );
+    assert!(
+        emu.check_win_access(0xa00, 4, windows_seh::WinAccess::Write)
+            .is_err()
+    );
+
+    // NULL and small offsets remain trapped.
+    assert!(!emu.is_strict_address_mapped(0x0, 1));
+    assert!(!emu.is_strict_address_mapped(0x18, 1));
+    assert!(
+        emu.check_win_access(0x0, 1, windows_seh::WinAccess::Read)
+            .is_err()
+    );
+    assert!(
+        emu.check_win_access(0x18, 1, windows_seh::WinAccess::Read)
+            .is_err()
+    );
+
+    // __PAGEZERO must never allow Read, Write, or Execute even if flagged.
+    let mut pz_layout =
+        zeus_core::arch::Layout::new("Mach-O", Architecture::Arm64, Endian::Little, 64);
+    pz_layout.sections.push(zeus_core::arch::Section {
+        group: "__PAGEZERO".into(),
+        name: "__PAGEZERO".into(),
+        address: 0,
+        size: 0x1000,
+        offset: 0,
+        file_size: 0,
+        executable: true,
+        writable: true,
+        data: None,
+    });
+    pz_layout.slice = 0..0;
+    let pz_space = zeus_core::memory::AddressSpace::from_layout(Arc::from(&[][..]), &pz_layout);
+    let mut pz_emu =
+        ZirEmulator::new(Architecture::Arm64, Endian::Little).with_address_space(pz_space);
+    pz_emu.set_strict_memory_bounds(true);
+    assert!(!pz_emu.is_strict_address_mapped(0x18, 1));
+    assert!(
+        pz_emu
+            .check_win_access(0x18, 1, windows_seh::WinAccess::Read)
+            .is_err()
+    );
+    assert!(
+        pz_emu
+            .check_win_access(0x18, 1, windows_seh::WinAccess::Write)
+            .is_err()
+    );
+    assert!(
+        pz_emu
+            .check_win_access(0x18, 1, windows_seh::WinAccess::Execute)
+            .is_err()
+    );
+
+    // Non-__PAGEZERO segment at base 0 (e.g. low-flash firmware): Read/Write trap, Execute allowed.
+    let mut zbase_layout =
+        zeus_core::arch::Layout::new("ELF", Architecture::Arm64, Endian::Little, 64);
+    zbase_layout.sections.push(zeus_core::arch::Section {
+        group: "ELF".into(),
+        name: ".text".into(),
+        address: 0,
+        size: 0x1000,
+        offset: 0,
+        file_size: 0x1000,
+        executable: true,
+        writable: true,
+        data: None,
+    });
+    zbase_layout.slice = 0..0x1000;
+    let zbase_space =
+        zeus_core::memory::AddressSpace::from_layout(Arc::from(vec![0u8; 0x1000]), &zbase_layout);
+    let mut zbase_emu =
+        ZirEmulator::new(Architecture::Arm64, Endian::Little).with_address_space(zbase_space);
+    zbase_emu.set_strict_memory_bounds(true);
+    assert!(!zbase_emu.is_strict_address_mapped(0x0, 1));
+    assert!(!zbase_emu.is_strict_address_mapped(0x18, 1));
+    assert!(
+        zbase_emu
+            .check_win_access(0x0, 1, windows_seh::WinAccess::Read)
+            .is_err()
+    );
+    assert!(
+        zbase_emu
+            .check_win_access(0x18, 1, windows_seh::WinAccess::Read)
+            .is_err()
+    );
+    assert!(
+        zbase_emu
+            .check_win_access(0x18, 1, windows_seh::WinAccess::Write)
+            .is_err()
+    );
+    assert!(
+        zbase_emu
+            .check_win_access(0x40, 4, windows_seh::WinAccess::Execute)
+            .is_ok()
+    );
+}
+
+#[test]
+fn entry_block_faulting_before_first_insn_is_not_covered() {
+    // Non-executable ELF section at 0x1000 containing `ret` (0xc3).
+    let code = [0xc3u8];
+    let mut layout = zeus_core::arch::Layout::new("ELF", Architecture::X86_64, Endian::Little, 64);
+    layout.sections.push(zeus_core::arch::Section {
+        group: "ELF".into(),
+        name: ".rodata".into(),
+        address: 0x1000,
+        size: 0x100,
+        offset: 0,
+        file_size: 0x100,
+        executable: false,
+        writable: false,
+        data: None,
+    });
+    let mut bytes = vec![0u8; 0x100];
+    bytes[0] = code[0];
+    layout.slice = 0..bytes.len();
+    let mut analysis = Analysis::with_layout(Arc::from(bytes.as_slice()), layout, &mut |_| {});
+    assert!(
+        analysis.define_code(0x1000, code.len(), Some("non_exec_fn".into()))
+            || analysis.function(0x1000).is_some()
+    );
+    let space =
+        zeus_core::memory::AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
+    let mut emu = ZirEmulator::new(Architecture::X86_64, Endian::Little)
+        .with_address_space(space)
+        .with_max_steps(64);
+    emu.set_strict_memory_bounds(true);
+    emu.set_track_edge_coverage(true);
+    emu.stack_base = 0x5000_0008;
+    emu.set_reg("rsp", 0x5000_0008);
+    emu.add_rw_region(0x5000_0000..0x5000_1000);
+    emu.write_memory(0x5000_0008, &0xDEAD_BEEF_0000_0000u64.to_le_bytes());
+
+    let res = emu.run_with_analysis(&analysis, 0x1000, 2).expect("run");
+    assert!(
+        matches!(res.stop_reason, EmuStopReason::UnhandledPosixSignal { .. }),
+        "expected UnhandledPosixSignal on non-exec entry, got {:?}",
+        res.stop_reason
+    );
+    assert!(
+        emu.covered_blocks().is_empty(),
+        "faulted entry block must not be recorded in covered_blocks, got {:?}",
+        emu.covered_blocks()
+    );
+    assert!(
+        emu.edge_coverage_hashes().is_empty(),
+        "faulted entry block must not be recorded in edge_coverage_hashes, got {:?}",
+        emu.edge_coverage_hashes()
+    );
+}

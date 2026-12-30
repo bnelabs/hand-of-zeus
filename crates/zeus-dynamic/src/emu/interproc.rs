@@ -781,14 +781,14 @@ impl ZirEmulator {
                 let Some(block) = cur_func.code.blocks.get(block_id) else {
                     break EmuStopReason::Halted(format!("Invalid block id {block_id}"));
                 };
-                if self.track_edge_coverage && insn_idx == 0 {
-                    let bpc = block.start_address;
-                    self.covered_blocks.insert(bpc);
-                    let edge = (last_cov_block_pc >> 1) ^ bpc;
-                    self.edge_coverage_hashes.insert(edge);
-                    last_cov_block_pc = bpc;
-                }
                 if insn_idx >= block.insns.len() {
+                    if self.track_edge_coverage && block.insns.is_empty() {
+                        let bpc = block.start_address;
+                        self.covered_blocks.insert(bpc);
+                        let edge = (last_cov_block_pc >> 1) ^ bpc;
+                        self.edge_coverage_hashes.insert(edge);
+                        last_cov_block_pc = bpc;
+                    }
                     if let Some(&next) = block.successors.first() {
                         block_id = next;
                         insn_idx = 0;
@@ -808,6 +808,7 @@ impl ZirEmulator {
                     break EmuStopReason::Returned(ret);
                 }
 
+                let block_start_address = block.start_address;
                 let insn = block.insns[insn_idx].clone();
                 if self.step_count > 0 && self.breakpoints.contains(&insn.address) {
                     self.cpu.pc = insn.address;
@@ -1050,6 +1051,13 @@ impl ZirEmulator {
                         }
                     }
                     last_insn_addr = Some(insn.address);
+                }
+
+                if self.track_edge_coverage && insn_idx == 0 {
+                    self.covered_blocks.insert(block_start_address);
+                    let edge = (last_cov_block_pc >> 1) ^ block_start_address;
+                    self.edge_coverage_hashes.insert(edge);
+                    last_cov_block_pc = block_start_address;
                 }
 
                 if matches!(insn.op, Op::Call | Op::CallInd) {

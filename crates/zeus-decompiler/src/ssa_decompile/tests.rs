@@ -6351,3 +6351,200 @@ fn rewrite_struct_field_addr_casts_handles_void_and_const_void_dest() {
         Some("v3 = &arg1->field_0[4];")
     );
 }
+
+#[test]
+fn low_va_rodata_symbolizes_tables_and_strings_but_rejects_null_and_zero_base() {
+    let mut layout = zeus_core::arch::Layout::new(
+        "ELF",
+        Architecture::Arm64,
+        zeus_core::arch::Endian::Little,
+        64,
+    );
+    layout.sections.push(zeus_core::arch::Section {
+        group: "ELF".into(),
+        name: ".rodata".into(),
+        address: 0x830,
+        size: 0x30,
+        offset: 0,
+        file_size: 0x30,
+        executable: false,
+        writable: false,
+        data: None,
+    });
+    layout.sections.push(zeus_core::arch::Section {
+        group: "ELF".into(),
+        name: ".text".into(),
+        address: 0x700,
+        size: 0x100,
+        offset: 0x30,
+        file_size: 0x100,
+        executable: true,
+        writable: false,
+        data: None,
+    });
+    let mut bytes = vec![0u8; 0x130];
+    let msg = b"hello_low\0";
+    bytes[..msg.len()].copy_from_slice(msg);
+    let sbox: [u8; 16] = [
+        0x6, 0x4, 0xc, 0x5, 0x0, 0x7, 0x2, 0xe, 0x1, 0xf, 0x3, 0xd, 0x8, 0xa, 0x9, 0xb,
+    ];
+    bytes[0x10..0x20].copy_from_slice(&sbox);
+    layout.slice = 0..bytes.len();
+    layout.elf_e_type = Some(3);
+
+    // Stripped low-VA .rodata table & C string.
+    let analysis_stripped =
+        Analysis::with_layout(Arc::from(bytes.as_slice()), layout.clone(), &mut |_| {});
+    let zir_stripped = ZirFunction {
+        name: "low_va_rodata_fn".into(),
+        entry: 0,
+        architecture: Architecture::Arm64,
+        is_ssa: false,
+        blocks: vec![ZirBlock {
+            id: 0,
+            start_address: 0x740,
+            insns: vec![
+                ZirInsn {
+                    address: 0x740,
+                    op: Op::And,
+                    output: Some(VarNode::temp(2, 8)),
+                    inputs: vec![VarNode::reg("x0", 8), VarNode::constant(0xF, 8)],
+                    note: None,
+                },
+                ZirInsn {
+                    address: 0x744,
+                    op: Op::Add,
+                    output: Some(VarNode::temp(0, 8)),
+                    inputs: vec![VarNode::constant(0x840, 8), VarNode::temp(2, 8)],
+                    note: None,
+                },
+                ZirInsn {
+                    address: 0x748,
+                    op: Op::Load,
+                    output: Some(VarNode::temp(1, 1)),
+                    inputs: vec![VarNode::temp(0, 8)],
+                    note: None,
+                },
+                ZirInsn {
+                    address: 0x74c,
+                    op: Op::Call,
+                    output: None,
+                    inputs: vec![
+                        VarNode::constant(0x780, 8),
+                        VarNode::constant(0x830, 8),
+                        VarNode::temp(1, 1),
+                    ],
+                    note: None,
+                },
+                ZirInsn {
+                    address: 0x750,
+                    op: Op::Return,
+                    output: None,
+                    inputs: vec![VarNode::temp(1, 1)],
+                    note: None,
+                },
+            ],
+            successors: Vec::new(),
+            predecessors: Vec::new(),
+        }],
+    };
+    let text_stripped = decompile_zir_function(&analysis_stripped, &zir_stripped, None)
+        .unwrap()
+        .pseudocode
+        .text("low_va_rodata_fn");
+    assert!(
+        text_stripped.contains("g_840"),
+        "expected symbolized g_840 table:\n{text_stripped}"
+    );
+    assert!(
+        text_stripped.contains("\"hello_low\""),
+        "expected low-VA C string literal:\n{text_stripped}"
+    );
+
+    // Named data symbol at 0x840 emits `extern uint8_t sbox16[];`.
+    let mut named_layout = layout.clone();
+    named_layout.symbols.push(zeus_core::arch::Symbol {
+        name: "sbox16".into(),
+        address: Some(0x840),
+        kind: zeus_core::arch::SymbolKind::Data,
+        size: 16,
+    });
+    let analysis_named =
+        Analysis::with_layout(Arc::from(bytes.as_slice()), named_layout, &mut |_| {});
+    let text_named = decompile_zir_function(&analysis_named, &zir_stripped, None)
+        .unwrap()
+        .pseudocode
+        .text("low_va_rodata_fn");
+    assert!(
+        text_named.contains("sbox16") && !text_named.contains("0x840"),
+        "expected symbolized sbox16 reference without raw 0x840:\n{text_named}"
+    );
+
+    // 0x0 and small offsets in a base==0 section must NOT resolve as globals.
+    let mut zero_layout = zeus_core::arch::Layout::new(
+        "ELF",
+        Architecture::Arm64,
+        zeus_core::arch::Endian::Little,
+        64,
+    );
+    zero_layout.sections.push(zeus_core::arch::Section {
+        group: "ELF".into(),
+        name: ".rodata".into(),
+        address: 0,
+        size: 0x100,
+        offset: 0,
+        file_size: 0x100,
+        executable: false,
+        writable: false,
+        data: None,
+    });
+    zero_layout.slice = 0..0x100;
+    let analysis_zero = Analysis::with_layout(
+        Arc::from(vec![0u8; 0x100].as_slice()),
+        zero_layout,
+        &mut |_| {},
+    );
+    let zir_zero = ZirFunction {
+        name: "zero_base_fn".into(),
+        entry: 0,
+        architecture: Architecture::Arm64,
+        is_ssa: false,
+        blocks: vec![ZirBlock {
+            id: 0,
+            start_address: 0x40,
+            insns: vec![
+                ZirInsn {
+                    address: 0x40,
+                    op: Op::Load,
+                    output: Some(VarNode::temp(0, 1)),
+                    inputs: vec![VarNode::constant(0x0, 8)],
+                    note: None,
+                },
+                ZirInsn {
+                    address: 0x44,
+                    op: Op::Load,
+                    output: Some(VarNode::temp(1, 1)),
+                    inputs: vec![VarNode::constant(0x18, 8)],
+                    note: None,
+                },
+                ZirInsn {
+                    address: 0x48,
+                    op: Op::Return,
+                    output: None,
+                    inputs: vec![VarNode::temp(1, 1)],
+                    note: None,
+                },
+            ],
+            successors: Vec::new(),
+            predecessors: Vec::new(),
+        }],
+    };
+    let text_zero = decompile_zir_function(&analysis_zero, &zir_zero, None)
+        .unwrap()
+        .pseudocode
+        .text("zero_base_fn");
+    assert!(
+        !text_zero.contains("g_0") && !text_zero.contains("g_18"),
+        "base==0 section and NULL must not resolve as globals:\n{text_zero}"
+    );
+}

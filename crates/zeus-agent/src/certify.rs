@@ -71,6 +71,35 @@ static uint8_t __hoz_tls_blk[256] __attribute__((aligned(16))) = {
     [0x14] = 0x00, 0x96, 0x3C, 0x5A,
     [0x28] = 0x00, 0x12, 0x5A, 0xC3, 0xA5, 0x96, 0x3C, 0x5A,
 };
+static inline uint32_t lzcount(uint32_t x) {
+    if (x == 0u) return 32u;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_clz(x);
+#else
+    uint32_t n = 0u;
+    while ((x & 0x80000000u) == 0u) { n++; x <<= 1; }
+    return n;
+#endif
+}
+static inline uint32_t tzcount(uint32_t x) {
+    if (x == 0u) return 32u;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctz(x);
+#else
+    uint32_t n = 0u;
+    while ((x & 1u) == 0u) { n++; x >>= 1; }
+    return n;
+#endif
+}
+static inline uint32_t popcount(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_popcountll(x);
+#else
+    uint32_t n = 0u;
+    while (x != 0u) { n += (uint32_t)(x & 1u); x >>= 1; }
+    return n;
+#endif
+}
 "#;
 
 /// Seed logic shared verbatim between compiled-C drivers and the native/QEMU ELF oracle.
@@ -6920,6 +6949,24 @@ fn unchecked_early(
     res
 }
 
+fn is_cpp_void_destructor_name(name: &str) -> bool {
+    let bare = name.split('@').next().unwrap_or(name);
+    (bare.starts_with("_Z")
+        && (bare.ends_with("D0Ev") || bare.ends_with("D1Ev") || bare.ends_with("D2Ev")))
+        || bare.contains("::~")
+}
+
+fn is_aslr_tls_pointer_pair(a: u64, b: u64) -> bool {
+    let is_user_ptr = |v: u64| {
+        (0x1000_0000_0000..0x8000_0000_0000).contains(&v)
+            && !matches!(
+                v >> 48,
+                0xCAFE | 0xBEEF | 0x1DA7 | 0x11BC | 0x11B0 | 0xB8E0 | 0x57AC
+            )
+    };
+    a != b && is_user_ptr(a) && is_user_ptr(b)
+}
+
 fn grade_executions(input: GradeInput<'_>) -> CertifyFunctionResult {
     let GradeInput {
         va_str,
@@ -6955,8 +7002,11 @@ fn grade_executions(input: GradeInput<'_>) -> CertifyFunctionResult {
     let has_unmodeled_ext_state = blind_spots.iter().any(|b| {
         b == "global_fn_ptr_table_unmodeled"
             || b == "returns_relocated_global_address"
+            || b == "aslr_pointer_return"
             || b == "unresolved_return_register"
     });
+    let is_void_dtor = is_cpp_void_destructor_name(&name);
+    let has_aslr_ret_hint = blind_spots.iter().any(|b| b == "aslr_pointer_return");
     if trivially_empty_void {
         blind_spots.push("trivially_empty_void:no_observable_return_or_pointer_output".into());
     }
@@ -7059,7 +7109,18 @@ fn grade_executions(input: GradeInput<'_>) -> CertifyFunctionResult {
                 ret: c_ret,
                 buf_hash: c_hash,
             }) => {
-                if c_ret != o_ret || c_hash != o_hash {
+                let hash_mismatch = c_hash != o_hash;
+                let ret_mismatch = if is_void_dtor { false } else { c_ret != o_ret };
+                if ret_mismatch
+                    && !hash_mismatch
+                    && has_aslr_ret_hint
+                    && is_aslr_tls_pointer_pair(c_ret, o_ret)
+                {
+                    res.reason = summarize_certify_reason(&res);
+                    res.elapsed_ms = started.elapsed().as_millis() as u64;
+                    return res;
+                }
+                if ret_mismatch || hash_mismatch {
                     if !has_decompile_incomplete && !has_unmodeled_ext_state {
                         res.grade = CertifyGrade::Differs;
                         res.mismatch = Some(CertifyMismatch {
@@ -9626,6 +9687,15 @@ fn certify_one_function(
             .any(|pat| c_body.contains(pat)))
     {
         blind_spots.push("returns_relocated_global_address".into());
+    }
+    if c_body.contains("__tls_get_addr(")
+        || c_body.contains("return (uintptr_t)__hoz_tls_blk")
+        || c_body.contains("return tp")
+        || c_body.contains("return tpidr_el0")
+        || c_body.contains("return fs_base")
+        || c_body.contains("return gs_base")
+    {
+        blind_spots.push("aslr_pointer_return".into());
     }
     let is_zero_effect_unresolved_stub = c_body.contains("// return value unresolved")
         && !sig.param_is_ptr.iter().any(|&p| p)
@@ -12684,5 +12754,34 @@ uint64_t lookup_mix(uint32_t arg0) {
             "expected NativeGlobalBind for sbox16 at 0x840, got {:?}",
             nat_prep.native_global_binds
         );
+    }
+
+    #[test]
+    fn certify_preamble_bit_helpers_and_void_dtor_and_aslr_pointer_checks() {
+        assert!(C_CAND_PREAMBLE.contains("static inline uint32_t lzcount(uint32_t x)"));
+        assert!(C_CAND_PREAMBLE.contains("static inline uint32_t tzcount(uint32_t x)"));
+        assert!(C_CAND_PREAMBLE.contains("static inline uint32_t popcount(uint64_t x)"));
+        assert!(!C_CAND_PREAMBLE.contains("#pragma GCC diagnostic"));
+
+        // C++ void destructors omit stale caller-saved rax; regular functions do not.
+        assert!(is_cpp_void_destructor_name("_ZNSt18bad_variant_accessD1Ev"));
+        assert!(is_cpp_void_destructor_name("_ZN7DiamondD0Ev"));
+        assert!(is_cpp_void_destructor_name("_ZN3FooD2Ev@plt"));
+        assert!(is_cpp_void_destructor_name(
+            "std::bad_variant_access::~bad_variant_access()"
+        ));
+        assert!(!is_cpp_void_destructor_name("cpp_diamond_dispatch"));
+        assert!(!is_cpp_void_destructor_name("_ZN3Foo3getEv"));
+
+        // ASLR pointer pairs distinguish relocated user-space pointers from real integer mismatches.
+        assert!(is_aslr_tls_pointer_pair(0x5c53_27b4_1100, 0x5957_9ff6_80f0));
+        assert!(is_aslr_tls_pointer_pair(0x5555_5556_2850, 0x5555_5556_4840));
+        assert!(!is_aslr_tls_pointer_pair(
+            0x5555_5556_2850,
+            0x5555_5556_2850
+        ));
+        assert!(!is_aslr_tls_pointer_pair(0x0, 0x5555_5556_2850));
+        assert!(!is_aslr_tls_pointer_pair(0x10, 0x20));
+        assert!(!is_aslr_tls_pointer_pair(0x0757_e1c5, 0x04db_dcb19));
     }
 }

@@ -10094,10 +10094,54 @@ pub(super) fn rewrite_void_ptr_derefs(
         }
         if !in_q && ch == b'*' {
             let before = stmt[..i].trim_end();
-            let prev_is_val = before
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ')' || c == ']');
+            let prev_is_cast = before.ends_with(')') && {
+                let bytes_b = before.as_bytes();
+                let mut depth = 0i32;
+                let mut open_idx = None;
+                for idx in (0..bytes_b.len()).rev() {
+                    match bytes_b[idx] {
+                        b')' => depth += 1,
+                        b'(' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                open_idx = Some(idx);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                open_idx.is_some_and(|o| {
+                    let inner = before[o + 1..before.len() - 1].trim();
+                    matches!(
+                        inner,
+                        "uint8_t"
+                            | "int8_t"
+                            | "uint16_t"
+                            | "int16_t"
+                            | "uint32_t"
+                            | "int32_t"
+                            | "uint64_t"
+                            | "int64_t"
+                            | "uintptr_t"
+                            | "intptr_t"
+                            | "char"
+                            | "unsigned char"
+                            | "signed char"
+                            | "short"
+                            | "unsigned short"
+                            | "int"
+                            | "unsigned int"
+                            | "long"
+                            | "unsigned long"
+                    )
+                })
+            };
+            let prev_is_val = !prev_is_cast
+                && before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ')' || c == ']');
             if !prev_is_val {
                 let mut j = i + 1;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -10122,6 +10166,15 @@ pub(super) fn rewrite_void_ptr_derefs(
                         out.push_str(ident);
                         i = j;
                         continue;
+                    }
+                    if let Some(t) = var_c_types.get(ident) {
+                        let nt = normalize_c_type(t.trim());
+                        if !is_pointer_c_type(&nt) && !nt.contains('[') {
+                            out.push_str("*(uint8_t *)(uintptr_t)");
+                            out.push_str(ident);
+                            i = j;
+                            continue;
+                        }
                     }
                 }
             }

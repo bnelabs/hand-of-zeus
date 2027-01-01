@@ -933,6 +933,9 @@ fn reconcile_stmt_override_coerces_return_with_trailing_comment_and_rewrites_voi
 
     let sub_int = super::types_structs::rewrite_void_ptr_derefs("i = v5[0];", &vars);
     assert_eq!(sub_int, "i = ((uint8_t *)(uintptr_t)v5)[0];");
+
+    let cast_deref = super::types_structs::rewrite_void_ptr_derefs("x = (uint8_t)*v5;", &vars);
+    assert_eq!(cast_deref, "x = (uint8_t)*(uint8_t *)(uintptr_t)v5;");
 }
 
 #[test]

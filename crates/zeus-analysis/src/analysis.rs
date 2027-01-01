@@ -3244,13 +3244,21 @@ impl Analysis {
             }
             _ => None,
         };
+        let is_elf_lsda =
+            self.layout.format == "ELF" && self.layout.itanium_lsda.contains_key(&function.start);
         sites.into_iter().flatten().filter_map(move |site| {
-            (range.contains(&site.landing_pad)
-                && matches!(
-                    site.mechanism,
-                    ExceptionMechanism::WindowsExcept { .. } | ExceptionMechanism::Itanium
-                ))
-            .then_some(site.landing_pad)
+            let valid_mech = matches!(
+                site.mechanism,
+                ExceptionMechanism::WindowsExcept { .. } | ExceptionMechanism::Itanium
+            );
+            let reachable_pad = range.contains(&site.landing_pad)
+                || (is_elf_lsda
+                    && site.landing_pad != 0
+                    && self
+                        .layout
+                        .section(site.landing_pad)
+                        .is_some_and(|s| s.executable && !s.name.starts_with(".plt")));
+            (valid_mech && reachable_pad).then_some(site.landing_pad)
         })
     }
 
@@ -3298,7 +3306,7 @@ impl Analysis {
                 refs.sort_unstable();
                 Some(refs)
             };
-            let graph = Graph::from_rows_with_entries_at(
+            let graph = Graph::from_rows_with_entries_at_with_noreturn(
                 &rows,
                 references
                     .as_deref()
@@ -3307,6 +3315,7 @@ impl Analysis {
                 3_000,
                 function.start,
                 self.exception_entries(function),
+                Some(&self.noreturn_functions),
             )?;
             let _ = &mut references;
             return Ok(FunctionBody {
@@ -3432,22 +3441,24 @@ impl Analysis {
             Cow::Owned(references)
         };
         let graph = if let Some(entries) = precomputed_exceptions {
-            Graph::from_rows_with_entries_at(
+            Graph::from_rows_with_entries_at_with_noreturn(
                 &instructions,
                 &references,
                 0,
                 3_000,
                 function.start,
                 entries,
+                Some(&self.noreturn_functions),
             )?
         } else {
-            Graph::from_rows_with_entries_at(
+            Graph::from_rows_with_entries_at_with_noreturn(
                 &instructions,
                 &references,
                 0,
                 3_000,
                 function.start,
                 self.exception_entries(function),
+                Some(&self.noreturn_functions),
             )?
         };
         Ok(FunctionBody {
@@ -3600,6 +3611,69 @@ impl Analysis {
                     && seeds.len() < if owned_cold { 32 } else { 8 }
                 {
                     seeds.insert(target);
+                }
+            }
+        }
+        if self.layout.format == "ELF"
+            && self.layout.itanium_lsda.contains_key(&function.start)
+            && let Some(sites) = self.exception_sites(function)
+        {
+            for site in sites {
+                if site.landing_pad != 0
+                    && site.mechanism == ExceptionMechanism::Itanium
+                    && let Some(sec) = self.layout.sections.iter().find(|s| {
+                        s.executable && self.layout.contains_file_address(s, site.landing_pad)
+                    })
+                {
+                    if !(function.start..function.end).contains(&site.landing_pad)
+                        && !sec.name.starts_with(".plt")
+                        && seeds.len() < 32
+                    {
+                        seeds.insert(site.landing_pad);
+                    } else if let Some(lp_row) =
+                        base_rows.iter().find(|r| r.address == site.landing_pad)
+                    {
+                        let mut scan = lp_row.address;
+                        let Ok(mut dec) =
+                            Decoder::for_layout(&self.layout, self.layout.architecture_at(scan))
+                        else {
+                            continue;
+                        };
+                        let sec_bytes = sec.bytes(payload);
+                        for _ in 0..8 {
+                            if !self.layout.contains_file_address(sec, scan) {
+                                break;
+                            }
+                            let off = (scan - sec.address) as usize * unit;
+                            let Some(tail) = sec_bytes.get(off..) else {
+                                break;
+                            };
+                            let Some(row) = dec
+                                .decode_one(tail, scan)
+                                .filter(|r| r.size > 0 && usize::from(r.size) * unit <= tail.len())
+                            else {
+                                break;
+                            };
+                            if matches!(row.flow, Flow::Jump | Flow::Conditional)
+                                && let Some(t) = row.target
+                                && !(function.start..function.end).contains(&t)
+                                && self.is_cold_chunk_target_for(function.start, t)
+                                && seeds.len() < 32
+                            {
+                                seeds.insert(t);
+                                if row.flow == Flow::Jump {
+                                    break;
+                                }
+                            }
+                            if matches!(row.flow, Flow::Jump | Flow::Return) {
+                                break;
+                            }
+                            let Some(next) = scan.checked_add(u64::from(row.size)) else {
+                                break;
+                            };
+                            scan = next;
+                        }
+                    }
                 }
             }
         }
@@ -7937,6 +8011,26 @@ impl Graph {
         entry_address: u64,
         entries: impl IntoIterator<Item = u64>,
     ) -> Result<Self, &'static str> {
+        Self::from_rows_with_entries_at_with_noreturn(
+            instructions,
+            references,
+            base_index,
+            block_limit,
+            entry_address,
+            entries,
+            None,
+        )
+    }
+
+    fn from_rows_with_entries_at_with_noreturn(
+        instructions: &[Instruction],
+        references: &[Reference],
+        base_index: usize,
+        block_limit: usize,
+        entry_address: u64,
+        entries: impl IntoIterator<Item = u64>,
+        noreturn: Option<&BTreeSet<u64>>,
+    ) -> Result<Self, &'static str> {
         if instructions.is_empty() {
             return Err("This function has no decoded instructions.");
         }
@@ -8006,10 +8100,17 @@ impl Graph {
             }
             let in_vliw_packet = instruction.packet_flags != 0
                 && (instruction.packet_flags & zeus_arch::decode::PKT_END) == 0;
+            let is_noreturn_call = |ins: &Instruction| {
+                ins.flow == Flow::Call
+                    && ins
+                        .target
+                        .is_some_and(|t| noreturn.is_some_and(|set| set.contains(&t)))
+            };
             let row_term = matches!(
                 instruction.flow,
                 Flow::Conditional | Flow::Jump | Flow::Return
-            ) || instruction.operands.contains(":endloop0")
+            ) || is_noreturn_call(instruction)
+                || instruction.operands.contains(":endloop0")
                 || instruction.operands.contains(":endloop1")
                 || (instruction.packet_flags
                     & (zeus_arch::decode::PKT_ENDLOOP0 | zeus_arch::decode::PKT_ENDLOOP1))
@@ -8195,7 +8296,12 @@ impl Graph {
                     }
                 }
             }
+            let is_noreturn_branch = branch_row.flow == Flow::Call
+                && branch_row
+                    .target
+                    .is_some_and(|t| noreturn.is_some_and(|set| set.contains(&t)));
             if !matches!(branch_row.flow, Flow::Jump | Flow::Return)
+                && !is_noreturn_branch
                 && let Some(&next_idx) =
                     by_start.get(&last_row.address.saturating_add(u64::from(last_row.size)))
             {

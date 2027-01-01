@@ -435,6 +435,12 @@ void __cxa_throw(void *thrown_exception, void *tinfo, void (*dest)(void *));
 void *__cxa_begin_catch(void *exception_object);
 void __cxa_end_catch(void);
 void __cxa_rethrow(void);
+int __cxa_guard_acquire(uint64_t *guard_object);
+void __cxa_guard_release(uint64_t *guard_object);
+void __cxa_guard_abort(uint64_t *guard_object);
+void __cxa_bad_cast(void);
+void __cxa_bad_typeid(void);
+void *__dynamic_cast(const void *sub, const void *src, const void *dst, ptrdiff_t src2dst_offset);
 int __cxa_atexit(void (*func)(void *), void *arg, void *dso_handle);
 void __cxa_pure_virtual(void);
 void __stack_chk_fail(void);
@@ -1235,5 +1241,23 @@ mod tests {
                 signed: false
             }
         );
+
+        let dcast = empty
+            .get_function_with_builtins("__dynamic_cast")
+            .expect("__dynamic_cast builtin prototype");
+        assert_eq!(dcast.params.len(), 4);
+        assert!(matches!(*dcast.return_type, TypeKind::Pointer(_)));
+        for sym in [
+            "__cxa_guard_acquire",
+            "__cxa_guard_release",
+            "__cxa_guard_abort",
+            "__cxa_bad_cast",
+            "__cxa_bad_typeid",
+        ] {
+            assert!(
+                empty.get_function_with_builtins(sym).is_some(),
+                "expected builtin prototype for {sym}"
+            );
+        }
     }
 }

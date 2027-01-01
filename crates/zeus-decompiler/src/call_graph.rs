@@ -1398,6 +1398,98 @@ impl AbiReads {
             } else {
                 BTreeSet::new()
             };
+        // Pre-scan sibling indirect calls loading from the same vtable slot offset
+        // so an early call forwarding a live-in ABI argument inherits the slot's arity.
+        let mut vtable_slot_max_arity: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut vtable_slots_by_call: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+        let resolve_vtable_slot = |block: &zeus_ir::ZirBlock, call_idx: usize| -> Option<u64> {
+            let mut target = block.insns[call_idx].inputs.first()?.clone();
+            let mut steps = 0usize;
+            for prev in block.insns[..call_idx].iter().rev() {
+                if steps >= 12 {
+                    break;
+                }
+                if let Some(out) = &prev.output
+                    && out.space == target.space
+                    && out.offset == target.offset
+                    && (out.space != Space::Register || out.name == target.name)
+                {
+                    steps += 1;
+                    match prev.op {
+                        Op::Copy | Op::ZExt | Op::SExt => {
+                            target = prev.inputs.first()?.clone();
+                        }
+                        Op::Load => {
+                            let ptr = prev.inputs.first()?;
+                            if ptr.space == Space::Constant {
+                                return None;
+                            }
+                            target = ptr.clone();
+                            for p2 in block.insns[..call_idx].iter().rev() {
+                                if let Some(o2) = &p2.output
+                                    && o2.space == target.space
+                                    && o2.offset == target.offset
+                                    && (o2.space != Space::Register || o2.name == target.name)
+                                {
+                                    return match p2.op {
+                                        Op::Add if p2.inputs.len() >= 2 => {
+                                            if p2.inputs[1].space == Space::Constant {
+                                                Some(p2.inputs[1].offset)
+                                            } else if p2.inputs[0].space == Space::Constant {
+                                                Some(p2.inputs[0].offset)
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        Op::Sub
+                                            if p2.inputs.len() >= 2
+                                                && p2.inputs[1].space == Space::Constant =>
+                                        {
+                                            Some(0u64.wrapping_sub(p2.inputs[1].offset))
+                                        }
+                                        Op::Copy | Op::ZExt | Op::SExt => {
+                                            if p2.inputs.first()?.space == Space::Register {
+                                                Some(0)
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                }
+                            }
+                            return Some(0);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            None
+        };
+        for (bid, block) in function.blocks.iter().enumerate() {
+            let mut written: u16 = 0;
+            for (idx, insn) in block.insns.iter().enumerate() {
+                if insn.op == Op::CallInd {
+                    if let Some(slot_off) = resolve_vtable_slot(block, idx) {
+                        vtable_slots_by_call.insert((bid, idx), slot_off);
+                        let arity_hint = (0..register_count.min(4))
+                            .take_while(|&i| (written & (1u16 << i)) != 0)
+                            .count();
+                        if arity_hint > 0 {
+                            let e = vtable_slot_max_arity.entry(slot_off).or_insert(0);
+                            if arity_hint > *e {
+                                *e = arity_hint;
+                            }
+                        }
+                    }
+                    written = 0;
+                } else if insn.op == Op::Call {
+                    written = 0;
+                } else if let Some(out) = &insn.output {
+                    written |= register_bit(out);
+                }
+            }
+        }
         let mut incoming = vec![None; function.blocks.len()];
         incoming[function.entry] = Some(if register_count >= 16 {
             u16::MAX
@@ -1408,7 +1500,8 @@ impl AbiReads {
         while let Some(id) = pending.pop_front() {
             let block = &function.blocks[id];
             let mut from_entry = incoming[id].expect("reachable block");
-            for insn in &block.insns {
+            let mut local_written: u16 = 0;
+            for (insn_idx, insn) in block.insns.iter().enumerate() {
                 if insn.op != Op::Return && !dead_go_spill_addrs.contains(&insn.address) {
                     for (inp_idx, input) in insn.inputs.iter().enumerate() {
                         let is_partial_overwrite_base = insn.op == Op::InsertBits
@@ -1423,6 +1516,21 @@ impl AbiReads {
                     }
                 }
                 if matches!(insn.op, Op::Call | Op::CallInd) {
+                    if insn.op == Op::CallInd
+                        && from_entry != 0
+                        && local_written != 0
+                        && let Some(&slot_off) = vtable_slots_by_call.get(&(id, insn_idx))
+                        && let Some(&sib_arity) = vtable_slot_max_arity.get(&slot_off)
+                        && sib_arity >= 2
+                    {
+                        let bits = sib_arity.min(register_count);
+                        let sib_mask = if bits >= 16 {
+                            u16::MAX
+                        } else {
+                            (1u16 << bits) - 1
+                        };
+                        facts.local |= sib_mask & from_entry;
+                    }
                     if register_count < 9
                         && let Some(target) = call_target(insn)
                     {
@@ -1441,6 +1549,7 @@ impl AbiReads {
                         _ => {}
                     }
                     from_entry = 0;
+                    local_written = 0;
                 } else if let Some(out) = &insn.output
                     && (out.size >= 4
                         || !matches!(
@@ -1448,7 +1557,9 @@ impl AbiReads {
                             Architecture::X86 | Architecture::X86_64
                         ))
                 {
-                    from_entry &= !register_bit(out);
+                    let bit = register_bit(out);
+                    from_entry &= !bit;
+                    local_written |= bit;
                 }
             }
             for &next in &block.successors {
@@ -1796,5 +1907,94 @@ mod tests {
         };
         let nr = BTreeSet::new();
         assert!(!is_body_noreturn(&body, &nr));
+    }
+
+    #[test]
+    fn abi_reads_inherits_forwarded_rsi_from_sibling_vtable_slot_call() {
+        use zeus_core::arch::Architecture;
+        let regs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        let code = ZirFunction {
+            name: "apply_codecs".into(),
+            architecture: Architecture::X86_64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![zeus_ir::ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Copy,
+                        output: Some(VarNode::reg("rdi", 8)),
+                        inputs: vec![VarNode::reg("r14", 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1004,
+                        op: Op::Add,
+                        output: Some(VarNode::temp(1, 8)),
+                        inputs: vec![VarNode::reg("r12", 8), VarNode::constant(0x20, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1008,
+                        op: Op::Load,
+                        output: Some(VarNode::temp(2, 8)),
+                        inputs: vec![VarNode::temp(1, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x100c,
+                        op: Op::CallInd,
+                        output: None,
+                        inputs: vec![VarNode::temp(2, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1010,
+                        op: Op::Copy,
+                        output: Some(VarNode::reg("rdi", 8)),
+                        inputs: vec![VarNode::reg("r15", 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1014,
+                        op: Op::Copy,
+                        output: Some(VarNode::reg("rsi", 8)),
+                        inputs: vec![VarNode::constant(7, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1018,
+                        op: Op::Add,
+                        output: Some(VarNode::temp(3, 8)),
+                        inputs: vec![VarNode::reg("r12", 8), VarNode::constant(0x20, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x101c,
+                        op: Op::Load,
+                        output: Some(VarNode::temp(4, 8)),
+                        inputs: vec![VarNode::temp(3, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1020,
+                        op: Op::CallInd,
+                        output: None,
+                        inputs: vec![VarNode::temp(4, 8)],
+                        note: None,
+                    },
+                ],
+                predecessors: vec![],
+                successors: vec![],
+            }],
+        };
+        let reads = AbiReads::collect(&code, &regs);
+        assert_ne!(
+            reads.local & (1 << 1),
+            0,
+            "sibling vtable slot 0x20 arity=2 must mark live-in rsi as read"
+        );
     }
 }

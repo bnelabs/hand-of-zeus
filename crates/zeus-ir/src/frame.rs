@@ -793,11 +793,28 @@ pub fn split_stack_slot_webs(zir: &mut ZirFunction) -> usize {
         }
     }
 
+    // Slots inside an escaping stack aggregate (e.g. `&local_30` aliasing `-0x28..-0x08`)
+    // share the same object lifetime and must not be split into disjoint webs.
+    let mut escaping_expanded = escaping.clone();
+    for &base in &escaping {
+        if base < 0 {
+            for &off in slot_ops.keys() {
+                if off > base && off.saturating_sub(base) < 512 {
+                    escaping_expanded.insert(off);
+                }
+            }
+        }
+    }
+
     let mut split_count = 0usize;
     let mut renames: Vec<(usize, usize, String)> = Vec::new();
 
     for (off, ops) in slot_ops {
-        if escaping.contains(&off) {
+        if escaping_expanded.contains(&off) {
+            continue;
+        }
+        // Do not split store-only slots (no loads to observe disjoint webs).
+        if !ops.iter().any(|&(_, _, is_store)| !is_store) {
             continue;
         }
         let store_sites: Vec<(usize, usize)> = ops
@@ -1151,5 +1168,70 @@ mod tests {
         );
         assert_eq!(frames[1].sp_offset(), Some(-0x20));
         assert_eq!(frames[2].sp_offset(), Some(-0x20));
+    }
+
+    #[test]
+    fn does_not_split_slots_inside_escaping_stack_aggregate() {
+        let mut func = ZirFunction {
+            name: "agg".into(),
+            architecture: Architecture::X86_64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x1000,
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1000,
+                            op: Op::Store,
+                            output: None,
+                            inputs: vec![VarNode::stack(-0x30, 8), VarNode::constant(1, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1004,
+                            op: Op::Store,
+                            output: None,
+                            inputs: vec![VarNode::stack(-0x28, 8), VarNode::constant(2, 8)],
+                            note: None,
+                        },
+                    ],
+                    predecessors: vec![],
+                    successors: vec![1],
+                },
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x1010,
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1010,
+                            op: Op::Store,
+                            output: None,
+                            inputs: vec![VarNode::stack(-0x28, 8), VarNode::constant(3, 8)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1014,
+                            op: Op::Copy,
+                            output: Some(VarNode::reg("rdi", 8)),
+                            inputs: vec![VarNode::stack(-0x30, 8)],
+                            note: Some("addr_of".into()),
+                        },
+                    ],
+                    predecessors: vec![0],
+                    successors: vec![],
+                },
+            ],
+        };
+        assert_eq!(split_stack_slot_webs(&mut func), 0);
+        assert_eq!(
+            func.blocks[0].insns[1].inputs[0].name.as_deref(),
+            Some("local_28")
+        );
+        assert_eq!(
+            func.blocks[1].insns[0].inputs[0].name.as_deref(),
+            Some("local_28")
+        );
     }
 }

@@ -4478,31 +4478,43 @@ fn section_is_writable_data(analysis: &Analysis, va: u64) -> bool {
 }
 
 fn parse_static_global_decl(trimmed: &str) -> Option<(&'static str, &'static str, usize, &str)> {
+    let trimmed = trimmed
+        .split_once("/*")
+        .map_or(trimmed, |(head, _)| head)
+        .trim();
     if !trimmed.ends_with(';') || trimmed.contains('=') {
         return None;
     }
-    const PREFIXES: &[(&str, &str, usize)] = &[
-        ("static uint8_t * ", "uint8_t *", 8),
-        ("static int8_t * ", "int8_t *", 8),
-        ("static uint16_t * ", "uint16_t *", 8),
-        ("static int16_t * ", "int16_t *", 8),
-        ("static uint32_t * ", "uint32_t *", 8),
-        ("static int32_t * ", "int32_t *", 8),
-        ("static uint64_t * ", "uint64_t *", 8),
-        ("static int64_t * ", "int64_t *", 8),
-        ("static uint64_t ", "uint64_t", 8),
-        ("static int64_t ", "int64_t", 8),
-        ("static uint32_t ", "uint32_t", 4),
-        ("static int32_t ", "int32_t", 4),
-        ("static uint16_t ", "uint16_t", 2),
-        ("static int16_t ", "int16_t", 2),
-        ("static uint8_t ", "uint8_t", 1),
+    let (storage, rest) = if let Some(r) = trimmed.strip_prefix("static ") {
+        ("static ", r)
+    } else if let Some(r) = trimmed.strip_prefix("extern const ") {
+        ("extern const ", r)
+    } else {
+        ("extern ", trimmed.strip_prefix("extern ")?)
+    };
+    const TYPES: &[(&str, &str, usize)] = &[
+        ("uint8_t * ", "uint8_t *", 8),
+        ("int8_t * ", "int8_t *", 8),
+        ("uint16_t * ", "uint16_t *", 8),
+        ("int16_t * ", "int16_t *", 8),
+        ("uint32_t * ", "uint32_t *", 8),
+        ("int32_t * ", "int32_t *", 8),
+        ("uint64_t * ", "uint64_t *", 8),
+        ("int64_t * ", "int64_t *", 8),
+        ("uintptr_t ", "uintptr_t", 8),
+        ("uint64_t ", "uint64_t", 8),
+        ("int64_t ", "int64_t", 8),
+        ("uint32_t ", "uint32_t", 4),
+        ("int32_t ", "int32_t", 4),
+        ("uint16_t ", "uint16_t", 2),
+        ("int16_t ", "int16_t", 2),
+        ("uint8_t ", "uint8_t", 1),
     ];
-    for &(pfx, elem_ty, elem_sz) in PREFIXES {
-        if let Some(body) = trimmed.strip_prefix(pfx)
+    for &(ty_pfx, elem_ty, elem_sz) in TYPES {
+        if let Some(body) = rest.strip_prefix(ty_pfx)
             && body.trim_start().starts_with("g_")
         {
-            return Some((pfx, elem_ty, elem_sz, body.trim_end_matches(';')));
+            return Some((storage, elem_ty, elem_sz, body.trim_end_matches(';')));
         }
     }
     None
@@ -4985,7 +4997,7 @@ fn prepare_cand_c(
         }
         if let Some((_pfx, elem_ty, elem_sz, body)) = parse_static_global_decl(trimmed) {
             let is_u8_ptr = elem_ty.ends_with('*');
-            let is_u64 = elem_ty == "uint64_t";
+            let is_u64 = elem_ty == "uint64_t" || elem_ty == "uintptr_t";
             for item in body.split(',') {
                 let it = item.trim();
                 if let Some(lb) = it.find('[')

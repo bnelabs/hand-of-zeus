@@ -1321,7 +1321,11 @@ impl Observations {
                 .any(|f| f.accesses.iter().any(|access| access.write));
             let uniform_element = compute_uniform_element(&fields);
             let union_groups = compute_union_groups(&fields);
-            let array_struct = compute_array_struct(&fields);
+            let array_struct = if matches!(root_kind, AggregateRootKind::StackLocal { .. }) {
+                None
+            } else {
+                compute_array_struct(&fields)
+            };
             let mut layout = AggregateLayout {
                 parameter,
                 register,
@@ -2812,5 +2816,72 @@ mod tests {
             true,
         );
         assert_eq!(obs_root.heap_roots.len(), 1);
+    }
+
+    #[test]
+    fn stack_local_six_slot_fat_pointer_array_does_not_collapse() {
+        let mut constraints = TypeConstraints::default();
+        let mut insns = Vec::new();
+        let mut storage = BTreeMap::new();
+        for i in 0..6u64 {
+            let off = -0x30i64 + (i * 8) as i64;
+            let val = VarNode::constant(0x100 + i, 8);
+            storage.insert(key(&val), constraints.variable(TypeFact::Unknown));
+            insns.push(ZirInsn {
+                address: 0x1000 + i * 4,
+                op: Op::Store,
+                output: None,
+                inputs: vec![VarNode::stack(off, 8), val],
+                note: None,
+            });
+        }
+        let ptr = VarNode::temp(1, 8);
+        storage.insert(key(&ptr), constraints.variable(TypeFact::Unknown));
+        insns.push(ZirInsn {
+            address: 0x1020,
+            op: Op::Copy,
+            output: Some(ptr.clone()),
+            inputs: vec![VarNode::stack(-0x30, 8)],
+            note: Some("addr_of".into()),
+        });
+        let func = ZirFunction {
+            name: "trait_dispatch".into(),
+            architecture: zeus_core::arch::Architecture::X86_64,
+            is_ssa: true,
+            entry: 0,
+            blocks: vec![zeus_ir::ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                insns,
+                predecessors: Vec::new(),
+                successors: Vec::new(),
+            }],
+        };
+        let dom = DomTree::compute(&func);
+        let mut obs = Observations::default();
+        obs.record_with_roots(
+            0x1000,
+            &func,
+            &dom,
+            &storage,
+            &mut constraints,
+            |_| false,
+            |_| None,
+        );
+        let layouts = obs.layouts_with_roots(&mut constraints, std::iter::empty());
+        let stack_agg = layouts
+            .iter()
+            .find(|l| {
+                matches!(
+                    l.root_kind,
+                    AggregateRootKind::StackLocal { base_offset: -0x30 }
+                )
+            })
+            .expect("expected StackLocal aggregate at -0x30");
+        assert!(
+            stack_agg.array_struct.is_none(),
+            "StackLocal must not collapse into array_struct"
+        );
+        assert_eq!(stack_agg.fields.len(), 6);
     }
 }

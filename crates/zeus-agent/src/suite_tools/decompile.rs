@@ -1000,8 +1000,10 @@ pub(crate) struct DecompileSummary<'a> {
     deobf_report: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     epistemic: Option<Value>,
-    function: &'a str,
+    function: std::borrow::Cow<'a, str>,
     function_origin: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_function: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lines: Option<DecompileLines<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1442,6 +1444,22 @@ pub(crate) fn decompile_summary_with_mode<'a>(
             None,
         ),
     };
+    let demangle_with_suffix = |s: &str| -> Option<String> {
+        if let Some(base) = s.strip_suffix("@plt") {
+            zeus_formats::demangle::demangle(base).map(|d| format!("{d}@plt"))
+        } else {
+            zeus_formats::demangle::demangle(s)
+        }
+    };
+    let (function_disp, raw_function) = match analysis
+        .display_name(func.start)
+        .filter(|d| *d != func.name)
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| demangle_with_suffix(&func.name).map(std::borrow::Cow::Owned))
+    {
+        Some(d) if d.as_ref() != func.name => (d, Some(func.name.as_str())),
+        _ => (std::borrow::Cow::Borrowed(func.name.as_str()), None),
+    };
     Ok(DecompileSummary {
         address: format!("0x{:X}", func.start),
         budget_reason: res.budget_reason.as_deref(),
@@ -1449,8 +1467,9 @@ pub(crate) fn decompile_summary_with_mode<'a>(
         code,
         deobf_report: res.deobf_report.as_ref().map(|r| json!(r)),
         epistemic,
-        function: &func.name,
+        function: function_disp,
         function_origin,
+        raw_function,
         lines,
         matched_prototype: res.matched_prototype.as_ref().map(|matched| json!(matched)),
         prototype_origin,

@@ -53,12 +53,32 @@ struct SweepConfig {
 struct SweepRow {
     va: u64,
     name: String,
+    raw_name: Option<String>,
     size: u64,
     status: &'static str,
     elapsed_ms: u64,
     lines: usize,
     gotos: usize,
     note: String,
+}
+
+fn resolve_display_name(analysis: &Analysis, va: u64, raw: &str) -> (String, Option<String>) {
+    let demangle_with_suffix = |s: &str| -> Option<String> {
+        if let Some(base) = s.strip_suffix("@plt") {
+            zeus_formats::demangle::demangle(base).map(|d| format!("{d}@plt"))
+        } else {
+            zeus_formats::demangle::demangle(s)
+        }
+    };
+    let disp = analysis
+        .display_name(va)
+        .filter(|d| *d != raw)
+        .map(ToOwned::to_owned)
+        .or_else(|| demangle_with_suffix(raw));
+    match disp {
+        Some(d) if d != raw => (d, Some(raw.to_owned())),
+        _ => (raw.to_owned(), None),
+    }
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -497,9 +517,11 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
             && let Some((ref store, _)) = store_state
             && let Some(rec) = store.read_decompiled(f.start)?
         {
+            let (disp_name, raw_name) = resolve_display_name(analysis, rec.va, &rec.name);
             let row = SweepRow {
                 va: rec.va,
-                name: rec.name,
+                name: disp_name,
+                raw_name,
                 size: rec.size,
                 status: store_code_to_status(rec.status),
                 elapsed_ms: u64::from(rec.elapsed_ms),
@@ -584,9 +606,11 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
                 let summary = store_ref
                     .is_some()
                     .then(|| extract_interproc_summary(analysis, &res, va));
+                let (disp_name, raw_name) = resolve_display_name(analysis, va, name);
                 let row = SweepRow {
                     va,
-                    name: name.clone(),
+                    name: disp_name,
+                    raw_name,
                     size,
                     status: store_code_to_status(status_code),
                     elapsed_ms: fn_start.elapsed().as_millis() as u64,
@@ -596,21 +620,25 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
                 };
                 (row, c_code, sig, summary)
             }
-            Err(err) => (
-                SweepRow {
-                    va,
-                    name: name.clone(),
-                    size,
-                    status: "error",
-                    elapsed_ms: fn_start.elapsed().as_millis() as u64,
-                    lines: 0,
-                    gotos: 0,
-                    note: err,
-                },
-                None,
-                None,
-                None,
-            ),
+            Err(err) => {
+                let (disp_name, raw_name) = resolve_display_name(analysis, va, name);
+                (
+                    SweepRow {
+                        va,
+                        name: disp_name,
+                        raw_name,
+                        size,
+                        status: "error",
+                        elapsed_ms: fn_start.elapsed().as_millis() as u64,
+                        lines: 0,
+                        gotos: 0,
+                        note: err,
+                    },
+                    None,
+                    None,
+                    None,
+                )
+            }
         };
         if let Some(ref writer_mutex) = tsv_writer {
             let mut guard = writer_mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -802,7 +830,7 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
         .into_iter()
         .map(|idx| {
             let row = &rows[idx];
-            json!({
+            let mut obj = json!({
                 "va": format!("0x{:X}", row.va),
                 "name": row.name,
                 "size": row.size,
@@ -811,7 +839,13 @@ pub(crate) fn run_sweep_cli(args: impl Iterator<Item = OsString>) -> Result<CliO
                 "lines": row.lines,
                 "gotos": row.gotos,
                 "note": row.note,
-            })
+            });
+            if let Some(ref raw) = row.raw_name
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("raw_name".to_owned(), json!(raw));
+            }
+            obj
         })
         .collect();
 
@@ -1138,5 +1172,34 @@ mod tests {
         };
         assert_eq!(t1, t2);
         assert!(!t1.is_empty());
+    }
+
+    #[test]
+    fn resolve_display_name_demangles_itanium_and_plt_suffix() {
+        let layout = zeus_core::arch::Layout::file_bytes("test", 16);
+        let analysis = Analysis::with_layout(
+            std::sync::Arc::from(vec![0u8; 16].as_slice()),
+            layout,
+            &mut |_| {},
+        );
+        let (disp, raw) =
+            resolve_display_name(&analysis, 0x1000, "_ZN4pugi8xml_node12remove_childERKS0_");
+        assert_eq!(disp, "pugi::xml_node::remove_child(pugi::xml_node const&)");
+        assert_eq!(
+            raw.as_deref(),
+            Some("_ZN4pugi8xml_node12remove_childERKS0_")
+        );
+
+        let (disp_plt, raw_plt) =
+            resolve_display_name(&analysis, 0x1020, "_ZNK4pugi14xpath_node_set4sizeEv@plt");
+        assert_eq!(disp_plt, "pugi::xpath_node_set::size() const@plt");
+        assert_eq!(
+            raw_plt.as_deref(),
+            Some("_ZNK4pugi14xpath_node_set4sizeEv@plt")
+        );
+
+        let (plain, plain_raw) = resolve_display_name(&analysis, 0x1040, "sub_1040");
+        assert_eq!(plain, "sub_1040");
+        assert!(plain_raw.is_none());
     }
 }

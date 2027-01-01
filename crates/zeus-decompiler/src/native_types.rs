@@ -748,15 +748,148 @@ pub(crate) fn infer_with_analysis(
         let float_params: Vec<(usize, HirParameter)> = if floating.is_empty() {
             Vec::new()
         } else {
+            let infer_live_in_fp_bits = |reg_name: &str| -> Option<u16> {
+                let mut seen_read = false;
+                let mut work: VecDeque<(Space, u64, u32)> = VecDeque::new();
+                let mut visited: BTreeSet<(Space, u64, u32)> = BTreeSet::new();
+                for block in &function.blocks {
+                    for insn in &block.insns {
+                        if insn.op == Op::Xor
+                            && insn.inputs.len() == 2
+                            && insn.inputs[0] == insn.inputs[1]
+                        {
+                            continue;
+                        }
+                        if insn.op == Op::Sub
+                            && insn.inputs.len() == 2
+                            && insn.inputs[0] == insn.inputs[1]
+                        {
+                            continue;
+                        }
+                        for inp in &insn.inputs {
+                            if inp.space == Space::Register
+                                && inp.version == 0
+                                && inp.name.as_deref() == Some(reg_name)
+                            {
+                                seen_read = true;
+                                if insn.op == Op::Store
+                                    && insn.inputs.get(1) == Some(inp)
+                                    && matches!(inp.size, 4 | 8)
+                                {
+                                    return Some(inp.size * 8);
+                                }
+                                if matches!(inp.size, 4 | 8)
+                                    && matches!(
+                                        insn.op,
+                                        Op::FAdd
+                                            | Op::FSub
+                                            | Op::FMul
+                                            | Op::FDiv
+                                            | Op::FCmp
+                                            | Op::FloatToInt
+                                    )
+                                {
+                                    return Some(inp.size * 8);
+                                }
+                                if let Some(out) = &insn.output
+                                    && out.is_ssa_trackable()
+                                    && out.version > 0
+                                    && matches!(
+                                        insn.op,
+                                        Op::Copy | Op::Trunc | Op::ZExt | Op::InsertBits
+                                    )
+                                    && visited.insert((out.space, out.offset, out.version))
+                                {
+                                    work.push_back((out.space, out.offset, out.version));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !seen_read {
+                    return None;
+                }
+                let mut inferred_bits: Option<u16> = None;
+                let mut steps = 0usize;
+                while let Some(cur) = work.pop_front() {
+                    if steps >= 64 {
+                        break;
+                    }
+                    steps += 1;
+                    for block in &function.blocks {
+                        for insn in &block.insns {
+                            let uses_cur = insn
+                                .inputs
+                                .iter()
+                                .any(|v| (v.space, v.offset, v.version) == cur);
+                            if !uses_cur {
+                                continue;
+                            }
+                            if matches!(
+                                insn.op,
+                                Op::FAdd
+                                    | Op::FSub
+                                    | Op::FMul
+                                    | Op::FDiv
+                                    | Op::FCmp
+                                    | Op::FloatToInt
+                            ) {
+                                let w = insn
+                                    .inputs
+                                    .iter()
+                                    .find(|v| (v.space, v.offset, v.version) == cur)
+                                    .map(|v| v.size * 8)
+                                    .unwrap_or(64);
+                                if matches!(w, 32 | 64) {
+                                    return Some(w);
+                                }
+                            }
+                            if insn.op == Op::Store && insn.inputs.len() >= 2 {
+                                let val = &insn.inputs[1];
+                                if (val.space, val.offset, val.version) == cur
+                                    && matches!(val.size, 4 | 8)
+                                {
+                                    inferred_bits = Some(
+                                        inferred_bits.map_or(val.size * 8, |p| p.max(val.size * 8)),
+                                    );
+                                }
+                            }
+                            if let Some(out) = &insn.output
+                                && out.is_ssa_trackable()
+                                && out.version > 0
+                                && matches!(
+                                    insn.op,
+                                    Op::Copy | Op::Trunc | Op::ZExt | Op::InsertBits
+                                )
+                                && visited.insert((out.space, out.offset, out.version))
+                            {
+                                work.push_back((out.space, out.offset, out.version));
+                            }
+                        }
+                    }
+                }
+                Some(inferred_bits.unwrap_or(64))
+            };
             floating
                 .iter()
                 .enumerate()
                 .filter_map(|(slot, name)| {
                     let entry = VarNode::reg(*name, 8);
-                    let id = *values.storage.get(&key(&entry))?;
-                    let ty = solver.constraints.fact(id).clone();
-                    let TypeFact::Concrete(TypeKind::Float { bits: 32 | 64 }) = ty else {
-                        return None;
+                    let solved_ty = values
+                        .storage
+                        .get(&key(&entry))
+                        .map(|&id| solver.constraints.fact(id).clone());
+                    let ty = match solved_ty {
+                        Some(ty @ TypeFact::Concrete(TypeKind::Float { bits: 32 | 64 })) => ty,
+                        _ if matches!(
+                            convention,
+                            CallingConvention::SysVAmd64 | CallingConvention::Win64
+                        ) =>
+                        {
+                            let bits = infer_live_in_fp_bits(name)?;
+                            TypeFact::Concrete(TypeKind::Float { bits })
+                        }
+                        _ => return None,
                     };
                     let pname = if function.architecture == Architecture::Arm64 {
                         let scalar = if ty == TypeFact::Concrete(TypeKind::Float { bits: 64 }) {

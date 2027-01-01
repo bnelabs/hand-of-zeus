@@ -830,6 +830,99 @@ fn attach_call_arguments_impl(
         }
     }
 
+    let mut vtable_slot_max_arity: BTreeMap<u64, usize> = BTreeMap::new();
+    let resolve_vtable_slot = |block: &ZirBlock, call_idx: usize| -> Option<u64> {
+        let mut target = block.insns[call_idx].inputs.first()?.clone();
+        let mut steps = 0usize;
+        for prev in block.insns[..call_idx].iter().rev() {
+            if steps >= 12 {
+                break;
+            }
+            if let Some(out) = &prev.output
+                && out.space == target.space
+                && out.offset == target.offset
+                && (out.space != Space::Register || out.name == target.name)
+            {
+                steps += 1;
+                match prev.op {
+                    Op::Copy | Op::ZExt | Op::SExt => {
+                        target = prev.inputs.first()?.clone();
+                    }
+                    Op::Load => {
+                        let ptr = prev.inputs.first()?;
+                        if ptr.space == Space::Constant {
+                            return None;
+                        }
+                        target = ptr.clone();
+                        for p2 in block.insns[..call_idx].iter().rev() {
+                            if let Some(o2) = &p2.output
+                                && o2.space == target.space
+                                && o2.offset == target.offset
+                                && (o2.space != Space::Register || o2.name == target.name)
+                            {
+                                return match p2.op {
+                                    Op::Add if p2.inputs.len() >= 2 => {
+                                        if p2.inputs[1].space == Space::Constant {
+                                            Some(p2.inputs[1].offset)
+                                        } else if p2.inputs[0].space == Space::Constant {
+                                            Some(p2.inputs[0].offset)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Op::Sub
+                                        if p2.inputs.len() >= 2
+                                            && p2.inputs[1].space == Space::Constant =>
+                                    {
+                                        Some(0u64.wrapping_sub(p2.inputs[1].offset))
+                                    }
+                                    Op::Copy | Op::ZExt | Op::SExt => {
+                                        if p2.inputs.first()?.space == Space::Register {
+                                            Some(0)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                            }
+                        }
+                        return Some(0);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        None
+    };
+    let mut vtable_slots_by_call: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+    for (bid, block) in func.blocks.iter().enumerate() {
+        let mut cur = mask_in[bid].unwrap_or(0);
+        for (idx, insn) in block.insns.iter().enumerate() {
+            if insn.op == Op::CallInd {
+                if let Some(slot_off) = resolve_vtable_slot(block, idx) {
+                    vtable_slots_by_call.insert((bid, idx), slot_off);
+                    let written_count = (0..max_tracked.min(4))
+                        .take_while(|&i| (cur & (1u16 << i)) != 0)
+                        .count();
+                    if written_count > 0 {
+                        let entry = vtable_slot_max_arity.entry(slot_off).or_insert(0);
+                        if written_count > *entry {
+                            *entry = written_count;
+                        }
+                    }
+                }
+                cur = 0;
+            } else if insn.op == Op::Call {
+                cur = 0;
+            } else if let Some(out) = &insn.output
+                && let Some(slot_dst) = reg_slot(out)
+            {
+                cur |= 1u16 << slot_dst;
+            }
+        }
+    }
+
     let mut temporary_ids = if vararg_targets.is_empty() {
         BTreeSet::new()
     } else {
@@ -845,6 +938,7 @@ fn attach_call_arguments_impl(
     for (bid, block) in func.blocks.iter_mut().enumerate() {
         let mut cur = mask_in[bid].unwrap_or(0);
         let mut local_written: u16 = 0;
+        let mut local_read_non_call: u16 = 0;
         let mut prior_call = had_prior_call_in[bid];
         let mut s0_over = slot0_overwritten_in[bid];
         let mut s0_test = slot0_tested_in[bid];
@@ -853,6 +947,15 @@ fn attach_call_arguments_impl(
         let insn_len = block.insns.len();
         for idx in 0..insn_len {
             let op = block.insns[idx].op;
+            if !matches!(op, Op::Call | Op::CallInd) {
+                for inp in &block.insns[idx].inputs {
+                    if let Some(slot) = reg_slot(inp)
+                        && (local_written & (1u16 << slot)) == 0
+                    {
+                        local_read_non_call |= 1u16 << slot;
+                    }
+                }
+            }
             match op {
                 Op::Call => {
                     let target_addr = block.insns[idx]
@@ -987,9 +1090,22 @@ fn attach_call_arguments_impl(
                     s0_over = true;
                 }
                 Op::CallInd => {
-                    let arg_count = (0..max_tracked.min(4))
+                    let mut arg_count = (0..max_tracked.min(4))
                         .take_while(|&i| (cur & (1u16 << i)) != 0)
                         .count();
+                    if !prior_call
+                        && arg_count > 0
+                        && let Some(&voff) = vtable_slots_by_call.get(&(bid, idx))
+                        && let Some(&sib_arity) = vtable_slot_max_arity.get(&voff)
+                    {
+                        let cap = sib_arity.min(max_tracked.min(4));
+                        while arg_count < cap
+                            && (local_written & (1u16 << arg_count)) == 0
+                            && (local_read_non_call & (1u16 << arg_count)) == 0
+                        {
+                            arg_count += 1;
+                        }
+                    }
                     if block.insns[idx].inputs.len() == 1 && arg_count > 0 {
                         for reg in &canon_abi[..arg_count] {
                             block.insns[idx].inputs.push(VarNode::reg(reg.clone(), w));

@@ -84,6 +84,17 @@ mod tests {
     fn demangles_cpp_rust_and_msvc_symbols() {
         assert_eq!(demangle("_ZN3foo3barEi").as_deref(), Some("foo::bar(int)"));
         assert_eq!(demangle("__ZN3foo3barEi").as_deref(), Some("foo::bar(int)"));
+        let abi_tag =
+            demangle("_ZNK4pugi11xpath_query15evaluate_stringB5cxx11ERKNS_10xpath_nodeE").unwrap();
+        assert!(
+            abi_tag.contains("pugi::xpath_query::evaluate_string"),
+            "{abi_tag}"
+        );
+        assert!(abi_tag.contains("cxx11"), "{abi_tag}");
+        let save = demangle("_ZNK4pugi12xml_document4saveERNS_10xml_writerEPKcjNS_12xml_encodingE")
+            .unwrap();
+        assert!(save.contains("pugi::xml_document::save"), "{save}");
+        assert!(save.contains("const"), "{save}");
         assert_eq!(
             demangle("_RNvCs1234_4zeus4main").as_deref(),
             Some("zeus::main")

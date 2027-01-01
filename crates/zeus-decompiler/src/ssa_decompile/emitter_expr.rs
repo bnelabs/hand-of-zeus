@@ -2583,18 +2583,30 @@ impl<'a> Emitter<'a> {
                 }) && self.var_c_types.get(param).is_some_and(|ty| {
                     (ty.contains("struct ") || ty.contains("union ")) && ty.contains('*')
                 }) {
-                    if let Some(layout) = self.array_structs.get(param)
-                        && let Some(index) = index
-                        && index.stride == layout.stride
-                    {
-                        let rel = *offset % layout.stride;
-                        let fname = self
-                            .struct_fields
-                            .get(param)
-                            .and_then(|fields| fields.get(&rel))
-                            .cloned()
-                            .unwrap_or_else(|| format!("field_{rel:x}"));
-                        return format!("{param}[{}].{fname}", fmt_idx(&index.value));
+                    if let Some(layout) = self.array_structs.get(param) {
+                        if let Some(index) = index
+                            && index.stride == layout.stride
+                        {
+                            let rel = *offset % layout.stride;
+                            let fname = self
+                                .struct_fields
+                                .get(param)
+                                .and_then(|fields| fields.get(&rel))
+                                .cloned()
+                                .unwrap_or_else(|| format!("field_{rel:x}"));
+                            return format!("{param}[{}].{fname}", fmt_idx(&index.value));
+                        } else if index.is_none() && layout.stride > 0 {
+                            let elem_idx = *offset / layout.stride;
+                            let rel = *offset % layout.stride;
+                            if elem_idx > 0
+                                && let Some(fname) = self
+                                    .struct_fields
+                                    .get(param)
+                                    .and_then(|fields| fields.get(&rel))
+                            {
+                                return wrap_u128_field(format!("{param}[{elem_idx}].{fname}"));
+                            }
+                        }
                     }
                     if let Some(fixed_list) = self.fixed_struct_arrays.get(param) {
                         if let Some(index) = index {

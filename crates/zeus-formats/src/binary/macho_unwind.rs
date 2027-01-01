@@ -199,14 +199,25 @@ fn recover_sites(
             } else {
                 (|| {
                     let reference = if catch.indirect {
-                        let pointer = layout.section(reference)?;
-                        let offset =
-                            usize::try_from(reference.checked_sub(pointer.address)?).ok()?;
-                        Reader {
-                            data: pointer.bytes(image),
-                            endian: layout.endian,
+                        let ptr_val = layout.section(reference).and_then(|pointer| {
+                            let offset =
+                                usize::try_from(reference.checked_sub(pointer.address)?).ok()?;
+                            Reader {
+                                data: pointer.bytes(image),
+                                endian: layout.endian,
+                            }
+                            .word(offset, layout.bits == 64)
+                        });
+                        match ptr_val {
+                            Some(v) if v != 0 => v,
+                            _ if layout.format == "ELF" => {
+                                if let Some(got_name) = layout.elf_got_imports.get(&reference) {
+                                    return Some(got_name.clone());
+                                }
+                                reference
+                            }
+                            _ => return None,
                         }
-                        .word(offset, layout.bits == 64)?
                     } else {
                         reference
                     };

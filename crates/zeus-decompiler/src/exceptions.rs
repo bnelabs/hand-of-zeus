@@ -74,14 +74,49 @@ impl CatchScope<'_> {
 }
 
 pub(crate) fn catch_scopes(sites: &[ExceptionSite]) -> Vec<CatchScope<'_>> {
-    if let [site] = sites
-        && site.mechanism == ExceptionMechanism::Itanium
+    let itanium_sites: Vec<&ExceptionSite> = sites
+        .iter()
+        .filter(|s| s.mechanism == ExceptionMechanism::Itanium && s.landing_pad != 0)
+        .collect();
+    if !itanium_sites.is_empty()
+        && sites
+            .iter()
+            .all(|s| s.mechanism == ExceptionMechanism::Itanium)
     {
-        return vec![CatchScope {
-            handlers: vec![site],
-            span: site.range.clone(),
-            fragments: vec![site.range.clone()],
-        }];
+        if let [site] = itanium_sites.as_slice() {
+            return vec![CatchScope {
+                handlers: vec![site],
+                span: site.range.clone(),
+                fragments: vec![site.range.clone()],
+            }];
+        }
+        // Group disjoint Itanium call sites that share a landing pad into scopes.
+        let mut by_pad: BTreeMap<u64, Vec<&ExceptionSite>> = BTreeMap::new();
+        for site in itanium_sites {
+            by_pad.entry(site.landing_pad).or_default().push(site);
+        }
+        let mut scopes = Vec::new();
+        for (_, mut group) in by_pad {
+            group.sort_by_key(|s| (s.range.start, s.range.end));
+            let mut fragments: Vec<Range<u64>> = Vec::new();
+            for s in &group {
+                if let Some(prev) = fragments.last_mut()
+                    && prev.end >= s.range.start
+                {
+                    prev.end = prev.end.max(s.range.end);
+                } else {
+                    fragments.push(s.range.clone());
+                }
+            }
+            let span = fragments[0].start..fragments.iter().map(|r| r.end).max().unwrap();
+            scopes.push(CatchScope {
+                handlers: vec![group[0]],
+                span,
+                fragments,
+            });
+        }
+        scopes.sort_by_key(|s| s.span.start);
+        return scopes;
     }
 
     // Clang emits the same parent catch again at a state change, for example
@@ -184,19 +219,36 @@ pub(crate) fn regions(site: &ExceptionSite, exclusive_end: u64) -> Option<(Regio
                     Region::ItaniumCleanup { landing_pad },
                 ));
             }
-            let ([filter], [catch]) = (site.filters.as_slice(), site.catches.as_slice()) else {
-                return None;
-            };
-            if *filter != catch.filter || (catch.reference.is_some() && catch.type_name.is_none()) {
-                return None;
+            if let ([filter], [catch]) = (site.filters.as_slice(), site.catches.as_slice()) {
+                if *filter != catch.filter
+                    || (catch.reference.is_some() && catch.type_name.is_none())
+                {
+                    return None;
+                }
+                return Some((
+                    Region::Try { exclusive_end },
+                    Region::Catch {
+                        type_name: catch.type_name.clone(),
+                        landing_pad,
+                    },
+                ));
             }
-            Some((
-                Region::Try { exclusive_end },
-                Region::Catch {
-                    type_name: catch.type_name.clone(),
-                    landing_pad,
-                },
-            ))
+            // Multi-catch or mixed catch/cleanup landing pad dispatched by exception_selector.
+            if !site.catches.is_empty() {
+                let type_name = if site.catches.len() == 1 {
+                    site.catches[0].type_name.clone()
+                } else {
+                    None
+                };
+                return Some((
+                    Region::Try { exclusive_end },
+                    Region::Catch {
+                        type_name,
+                        landing_pad,
+                    },
+                ));
+            }
+            None
         }
         ExceptionMechanism::WindowsExcept { filter, .. } => Some((
             Region::WindowsTry { exclusive_end },
@@ -244,7 +296,7 @@ fn attach_scope(
     regions(site, scope.span.end)?;
     let windows = match (code.architecture, site.mechanism) {
         (Architecture::Arm64, ExceptionMechanism::Itanium) => false,
-        (Architecture::X86_64, ExceptionMechanism::Itanium) if cleanup_only(site) => false,
+        (Architecture::X86_64, ExceptionMechanism::Itanium) => false,
         (Architecture::X86_64, ExceptionMechanism::WindowsExcept { .. }) => true,
         _ => return None,
     };
@@ -271,10 +323,7 @@ fn attach_scope(
             })
         })
         .collect();
-    if calls.is_empty()
-        || calls.len() > 128
-        || ((!windows || landings.len() > 1) && calls.len() != 1)
-    {
+    if calls.is_empty() || calls.len() > 128 || (landings.len() > 1 && calls.len() != 1) {
         return None;
     }
     if windows
@@ -378,4 +427,51 @@ fn split_after(code: &mut ZirFunction, block: usize, index: usize) {
         predecessors: vec![block],
         successors,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeus_formats::binary::ExceptionCatch;
+
+    #[test]
+    fn itanium_multi_catch_scopes_and_regions_supported() {
+        let sites = vec![ExceptionSite {
+            range: 0x246f..0x2474,
+            landing_pad: 0x249a,
+            table: 0x33dc,
+            filters: vec![1, 2, 3],
+            catches: vec![
+                ExceptionCatch {
+                    filter: 1,
+                    reference: Some(0x5060),
+                    indirect: true,
+                    type_name: Some("CustomErrA".into()),
+                },
+                ExceptionCatch {
+                    filter: 2,
+                    reference: Some(0x5068),
+                    indirect: true,
+                    type_name: Some("CustomErrB".into()),
+                },
+            ],
+            mechanism: ExceptionMechanism::Itanium,
+        }];
+        let scopes = catch_scopes(&sites);
+        assert_eq!(scopes.len(), 1);
+        let regs = regions(scopes[0].handlers[0], scopes[0].span.end).expect("regions");
+        assert!(matches!(
+            regs.0,
+            Region::Try {
+                exclusive_end: 0x2474
+            }
+        ));
+        assert!(matches!(
+            regs.1,
+            Region::Catch {
+                type_name: None,
+                landing_pad: 0x249a,
+            }
+        ));
+    }
 }

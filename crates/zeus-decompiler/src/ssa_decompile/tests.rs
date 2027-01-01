@@ -6593,3 +6593,61 @@ fn low_va_rodata_symbolizes_tables_and_strings_but_rejects_null_and_zero_base() 
         "base==0 section and NULL must not resolve as globals:\n{text_zero}"
     );
 }
+
+#[test]
+fn sysv_xmm0_movapd_and_store_infers_double_parameter() {
+    let mut layout = zeus_core::arch::Layout::file_bytes("test", 0x100);
+    layout.architecture = Architecture::X86_64;
+    layout.bits = 64;
+    layout.format = "ELF";
+    layout.slice = 0..0x100;
+    let analysis =
+        Analysis::with_layout(Arc::from(vec![0u8; 0x100].as_slice()), layout, &mut |_| {});
+    let zir = ZirFunction {
+        name: "fp_param_fn".into(),
+        entry: 0,
+        architecture: Architecture::X86_64,
+        is_ssa: false,
+        blocks: vec![ZirBlock {
+            id: 0,
+            start_address: 0x1000,
+            insns: vec![
+                ZirInsn {
+                    address: 0x1000,
+                    op: Op::Copy,
+                    output: Some(VarNode::reg("xmm1", 16)),
+                    inputs: vec![VarNode::reg("xmm0", 16)],
+                    note: None,
+                },
+                ZirInsn {
+                    address: 0x1004,
+                    op: Op::Store,
+                    output: None,
+                    inputs: vec![VarNode::reg("rdi", 8), VarNode::reg("xmm1", 8)],
+                    note: None,
+                },
+                ZirInsn {
+                    address: 0x1008,
+                    op: Op::Return,
+                    output: None,
+                    inputs: vec![VarNode::constant(0, 8)],
+                    note: None,
+                },
+            ],
+            successors: Vec::new(),
+            predecessors: Vec::new(),
+        }],
+    };
+    let text = decompile_zir_function(&analysis, &zir, None)
+        .unwrap()
+        .pseudocode
+        .text("fp_param_fn");
+    assert!(
+        !text.contains("unresolved live-in register"),
+        "xmm0 should be inferred as FP parameter:\n{text}"
+    );
+    assert!(
+        text.contains("double xmm0") || text.contains("float xmm0"),
+        "expected FP parameter declaration for xmm0:\n{text}"
+    );
+}

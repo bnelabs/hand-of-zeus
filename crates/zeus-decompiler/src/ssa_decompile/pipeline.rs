@@ -4462,6 +4462,7 @@ pub fn decompile_ssa_with_options(
                 }
                 let final_ty = match rendered_ty.as_deref() {
                     Some("void") | None => match param.ty {
+                        TypeFact::Bits(128) => "unsigned __int128".into(),
                         TypeFact::Bits(b) if matches!(b, 8 | 16 | 32 | 64) => format!("uint{b}_t"),
                         _ => "uint64_t".into(),
                     },
@@ -6324,6 +6325,20 @@ pub fn decompile_ssa_with_options(
         }
         exceptions::cpp::structure(&mut ctx.events, analysis, &raw_blocks, sites);
         show_chained_seh_transfers(&mut ctx.events, function.start..function.end, sites);
+        let unmodeled_itanium = sites.iter().any(|site| {
+            site.mechanism == zeus_analysis::analysis::ExceptionMechanism::Itanium
+                && site.landing_pad != 0
+                && !ctx.events.iter().any(|ev| match &ev.kind {
+                    EventKind::Open(crate::hir::Region::Catch { landing_pad, .. })
+                    | EventKind::Open(crate::hir::Region::ItaniumCleanup { landing_pad }) => {
+                        *landing_pad == site.landing_pad
+                    }
+                    _ => false,
+                })
+        });
+        if unmodeled_itanium {
+            partial_reason.get_or_insert_with(|| "unmodeled_itanium_exception_handlers".into());
+        }
     }
     if let Some(before) = pre_cleanup_addrs {
         let after = collect_event_live_addrs(&ctx.events, &ctx.expressions.borrow());
@@ -9435,7 +9450,58 @@ pub fn decompile_ssa_with_options(
     {
         let mut byte_writable_globals: Vec<String> = Vec::new();
         for (addr, g) in writable_globals {
-            if let Some((elem_ty, count)) = typed_writable_globals.get(&addr) {
+            if let Some(got_sym) = analysis.layout.elf_got_imports.get(&addr) {
+                let demangled = zeus_formats::demangle::demangle(got_sym);
+                let note = match demangled {
+                    Some(ref d) if d != got_sym => format!("/* GOT -> {d} ({got_sym}) */"),
+                    _ => format!("/* GOT -> {got_sym} */"),
+                };
+                let elem_ty = typed_writable_globals
+                    .get(&addr)
+                    .map_or("uintptr_t", |(t, _)| t.as_str());
+                let decl_line = format!("extern {elem_ty} {g}[1]; {note}");
+                rodata_decls.push(hir.statements.len());
+                hir.statements.push(crate::hir::HirStatement {
+                    address: func_start_addr,
+                    indent: 1,
+                    kind: StatementKind::Instruction {
+                        instruction: HirInstruction {
+                            op: Op::Nop,
+                            note: None,
+                            result: None,
+                            operands: Vec::new(),
+                            format_override: Some(decl_line),
+                            needs_review: false,
+                            line_kind: LineKind::Statement,
+                        },
+                    },
+                });
+            } else if let Some(&rel_tgt) = analysis.layout.elf_relative_targets.get(&addr) {
+                let sym = analysis
+                    .display_name(rel_tgt)
+                    .map(|n| format!("/* reloc -> {n} (0x{rel_tgt:X}) */"))
+                    .unwrap_or_else(|| format!("/* reloc -> 0x{rel_tgt:X} */"));
+                let elem_ty = typed_writable_globals
+                    .get(&addr)
+                    .map_or("uintptr_t", |(t, _)| t.as_str());
+                let decl_line = format!("extern {elem_ty} {g}[1]; {sym}");
+                rodata_decls.push(hir.statements.len());
+                hir.statements.push(crate::hir::HirStatement {
+                    address: func_start_addr,
+                    indent: 1,
+                    kind: StatementKind::Instruction {
+                        instruction: HirInstruction {
+                            op: Op::Nop,
+                            note: None,
+                            result: None,
+                            operands: Vec::new(),
+                            format_override: Some(decl_line),
+                            needs_review: false,
+                            line_kind: LineKind::Statement,
+                        },
+                    },
+                });
+            } else if let Some((elem_ty, count)) = typed_writable_globals.get(&addr) {
                 let decl_line = format!("static {elem_ty} {g}[{count}];");
                 rodata_decls.push(hir.statements.len());
                 hir.statements.push(crate::hir::HirStatement {

@@ -1884,3 +1884,43 @@ fn thumb_sbfx_sign_extends_both_text_and_structured_paths() {
         zir_l.blocks[0].insns
     );
 }
+
+#[test]
+fn riscv_zcb_extensions_not_mul_and_byte_mem_lift() {
+    let insns = [
+        mk_insn(0x1000, "zext.b", "a0, a0", Flow::Linear),
+        mk_insn(0x1002, "zext.w", "a1, a1", Flow::Linear),
+        mk_insn(0x1004, "sext.b", "a2, a2", Flow::Linear),
+        mk_insn(0x1006, "sext.h", "a3, a3", Flow::Linear),
+        mk_insn(0x1008, "not", "a4, a4", Flow::Linear),
+        mk_insn(0x100a, "mul", "a5, a5, a0", Flow::Linear),
+        mk_insn(0x100c, "lbu", "a0, 1(a1)", Flow::Linear),
+        mk_insn(0x100e, "sb", "a0, 2(a1)", Flow::Linear),
+    ];
+    let zir = lift_blocks("zcb", Architecture::RiscV64, &[(0x1000, &insns, vec![])]);
+    let ops = &zir.blocks[0].insns;
+    assert!(
+        !ops.iter().any(|i| i.op == Op::Unimplemented),
+        "unexpected unimplemented ops: {ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|i| i.address == 0x1000 && i.op == Op::ZExt && i.inputs[0].size == 1)
+    );
+    assert!(
+        ops.iter()
+            .any(|i| i.address == 0x1002 && i.op == Op::ZExt && i.inputs[0].size == 4)
+    );
+    assert!(
+        ops.iter()
+            .any(|i| i.address == 0x1004 && i.op == Op::SExt && i.inputs[0].size == 1)
+    );
+    assert!(
+        ops.iter()
+            .any(|i| i.address == 0x1006 && i.op == Op::SExt && i.inputs[0].size == 2)
+    );
+    assert!(ops.iter().any(|i| i.address == 0x1008 && i.op == Op::Not));
+    assert!(ops.iter().any(|i| i.address == 0x100a && i.op == Op::Mul));
+    assert!(ops.iter().any(|i| i.address == 0x100c && i.op == Op::Load));
+    assert!(ops.iter().any(|i| i.address == 0x100e && i.op == Op::Store));
+}

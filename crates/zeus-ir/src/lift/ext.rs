@@ -1503,12 +1503,14 @@ fn try_lift_riscv_ext(
             });
             return true;
         }
-        "sext.b" | "sext.h" | "zext.h" if ops.len() >= 2 => {
+        "zext.b" | "sext.b" | "sext.h" | "zext.h" | "zext.w" if ops.len() >= 2 => {
             let dst = parse_atom(arch, ops[0]);
             let mut src = parse_atom(arch, ops[1]);
             let (sz, op) = match mnem {
+                "zext.b" => (1, Op::ZExt),
                 "sext.b" => (1, Op::SExt),
                 "sext.h" => (2, Op::SExt),
+                "zext.w" => (4, Op::ZExt),
                 _ => (2, Op::ZExt),
             };
             src.size = sz;

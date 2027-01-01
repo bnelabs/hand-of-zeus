@@ -39,8 +39,70 @@ pub fn decode_one(arch: Architecture, bytes: &[u8], address: u64) -> Option<Inst
         let decoded = word.decode(isa).ok()?;
         return Some(build_raki_insn(decoded, 4, address));
     }
+    if let Some(extra) = decode_riscv_c_extra(low, isa, address) {
+        return Some(extra);
+    }
     let decoded = low.decode(isa).ok()?;
     Some(build_raki_insn(decoded, 2, address))
+}
+
+/// Decode ratified 16-bit compressed instructions not covered by `raki` (Zcb).
+fn decode_riscv_c_extra(low: u16, isa: Isa, address: u64) -> Option<Instruction> {
+    let mk = |mnemonic: &str, operands: String| Instruction {
+        address,
+        size: 2,
+        mnemonic: mnemonic.to_owned(),
+        operands,
+        flow: Flow::Linear,
+        target: None,
+        data_target: None,
+        delay_slots: 0,
+        packet_flags: 0,
+        sleigh: None,
+        structured: None,
+    };
+    let quad = low & 0b11;
+    let funct6 = low >> 10;
+    let r1 = reg(Some(8 + usize::from((low >> 7) & 7)));
+    let r2 = reg(Some(8 + usize::from((low >> 2) & 7)));
+    match quad {
+        0b00 => {
+            let uimm_b = ((low >> 6) & 1) | (((low >> 5) & 1) << 1);
+            let uimm_h = ((low >> 5) & 1) << 1;
+            match funct6 {
+                0b100_000 => Some(mk("lbu", format!("{r2}, {uimm_b}({r1})"))),
+                0b100_001 => {
+                    let mnem = if ((low >> 6) & 1) == 0 { "lhu" } else { "lh" };
+                    Some(mk(mnem, format!("{r2}, {uimm_h}({r1})")))
+                }
+                0b100_010 => Some(mk("sb", format!("{r2}, {uimm_b}({r1})"))),
+                0b100_011 if ((low >> 6) & 1) == 0 => {
+                    Some(mk("sh", format!("{r2}, {uimm_h}({r1})")))
+                }
+                _ => None,
+            }
+        }
+        0b01 if funct6 == 0b100_111 => {
+            let funct2 = (low >> 5) & 3;
+            match funct2 {
+                0b10 => Some(mk("mul", format!("{r1}, {r1}, {r2}"))),
+                0b11 => {
+                    let mnem = match (low >> 2) & 7 {
+                        0 => "zext.b",
+                        1 => "sext.b",
+                        2 => "zext.h",
+                        3 => "sext.h",
+                        4 if matches!(isa, Isa::Rv64) => "zext.w",
+                        5 => "not",
+                        _ => return None,
+                    };
+                    Some(mk(mnem, format!("{r1}, {r1}")))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn build_raki_insn(decoded: raki::Instruction, size: u8, address: u64) -> Instruction {
@@ -1692,5 +1754,44 @@ mod tests {
             decode_one(Architecture::RiscV64, &0x0035_179b_u32.to_le_bytes(), 0x656).unwrap();
         assert_eq!(slliw.mnemonic, "slliw");
         assert_eq!(slliw.operands, "a5, a0, 3");
+    }
+
+    #[test]
+    fn riscv_zcb_compressed_encodings_match_binutils() {
+        let cases: [(u16, &str, &str); 22] = [
+            (0x8188, "lbu", "a0, 0(a1)"),
+            (0x81c8, "lbu", "a0, 1(a1)"),
+            (0x81a8, "lbu", "a0, 2(a1)"),
+            (0x81e8, "lbu", "a0, 3(a1)"),
+            (0x8588, "lhu", "a0, 0(a1)"),
+            (0x85a8, "lhu", "a0, 2(a1)"),
+            (0x85c8, "lh", "a0, 0(a1)"),
+            (0x85e8, "lh", "a0, 2(a1)"),
+            (0x8988, "sb", "a0, 0(a1)"),
+            (0x89c8, "sb", "a0, 1(a1)"),
+            (0x89a8, "sb", "a0, 2(a1)"),
+            (0x89e8, "sb", "a0, 3(a1)"),
+            (0x8d88, "sh", "a0, 0(a1)"),
+            (0x8da8, "sh", "a0, 2(a1)"),
+            (0x9d4d, "mul", "a0, a0, a1"),
+            (0x9c45, "mul", "s0, s0, s1"),
+            (0x9d61, "zext.b", "a0, a0"),
+            (0x9de5, "sext.b", "a1, a1"),
+            (0x9e69, "zext.h", "a2, a2"),
+            (0x9eed, "sext.h", "a3, a3"),
+            (0x9f71, "zext.w", "a4, a4"),
+            (0x9ff5, "not", "a5, a5"),
+        ];
+        for (enc, mnem, ops) in cases {
+            let insn = decode_one(Architecture::RiscV64, &enc.to_le_bytes(), 0x1000)
+                .unwrap_or_else(|| panic!("failed to decode 0x{enc:04x}"));
+            assert_eq!(insn.size, 2);
+            assert_eq!(insn.mnemonic, mnem, "enc=0x{enc:04x}");
+            assert_eq!(insn.operands, ops, "enc=0x{enc:04x}");
+        }
+        // c.zext.w is RV64-only and must not decode on RV32.
+        assert!(decode_one(Architecture::RiscV32, &0x9f71_u16.to_le_bytes(), 0x1000).is_none());
+        // c.sh with bit6 == 1 is reserved.
+        assert!(decode_one(Architecture::RiscV64, &0x8dc8_u16.to_le_bytes(), 0x1000).is_none());
     }
 }

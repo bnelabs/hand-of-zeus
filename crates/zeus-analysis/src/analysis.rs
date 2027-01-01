@@ -4133,7 +4133,13 @@ impl Analysis {
                 .query_references(false, function.start..=function.end - 1)
                 .ok()?;
             for &call in references.iter() {
-                if call.kind != ReferenceKind::Call || call.to == from.start {
+                let is_direct_call = call.kind == ReferenceKind::Call;
+                let is_tail_call = call.kind == ReferenceKind::Branch
+                    && (call.to < function.start || call.to >= function.end);
+                if (!is_direct_call && !is_tail_call)
+                    || call.to == from.start
+                    || call.to == function.start
+                {
                     continue;
                 }
                 let Some(&callee) = self.function_index.get(&call.to) else {
@@ -8609,6 +8615,86 @@ mod tests {
             .map(|reference| (reference.from, reference.to))
             .collect();
         assert_eq!(calls, [(0x4002, 0x4008), (0x400A, 0x4014)]);
+    }
+
+    #[test]
+    fn shortest_call_path_follows_tail_calls_and_ignores_intra_function_jumps() {
+        // x86_64:
+        //   0x1000 entry: call 0x1010; ret
+        //   0x1010 mid:   test edi, edi; je 0x1019 (intra-func); jmp 0x1020 (tail call); ret
+        //   0x1020 leaf:  push rbp; mov rbp, rsp; call 0x1030; pop rbp; ret
+        //   0x1030 tgt:   ret
+        //   0x1040 aux:   call 0x1020; ret (distinct caller so leaf is its own function)
+        let bytes: Arc<[u8]> = Arc::from([
+            // 0x1000: call 0x1010; ret; pad
+            0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, // 0x1010: test edi, edi; je 0x1019; jmp 0x1020; ret; pad
+            0x85, 0xff, 0x74, 0x05, 0xe9, 0x07, 0x00, 0x00, 0x00, 0xc3, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, // 0x1020: push rbp; mov rbp, rsp; call 0x1030; pop rbp; ret; pad
+            0x55, 0x48, 0x89, 0xe5, 0xe8, 0x07, 0x00, 0x00, 0x00, 0x5d, 0xc3, 0x90, 0x90, 0x90,
+            0x90, 0x90, // 0x1030: ret; pad
+            0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, // 0x1040: call 0x1020; ret
+            0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3,
+        ]);
+        let mut analysis = Analysis::analyze(
+            bytes,
+            None,
+            Some(RawOptions {
+                architecture: Architecture::X86_64,
+                base: 0x1000,
+                endian: None,
+            }),
+        )
+        .unwrap();
+        let entry_idx = analysis.function_index[&0x1000];
+        let mid_idx = analysis.function_index[&0x1010];
+        let leaf_idx = if let Some(&idx) = analysis.function_index.get(&0x1020) {
+            idx
+        } else {
+            let mut f = analysis.functions[entry_idx].clone();
+            f.start = 0x1020;
+            f.end = 0x102b;
+            f.name = "leaf".into();
+            let idx = analysis.functions.len();
+            analysis.functions.push(f);
+            analysis.function_index.insert(0x1020, idx);
+            idx
+        };
+        if analysis.functions[mid_idx].end > 0x101a {
+            analysis.functions[mid_idx].end = 0x101a;
+        }
+        let tgt_idx = analysis.function_index[&0x1030];
+        let entry = &analysis.functions[entry_idx];
+        let mid = &analysis.functions[mid_idx];
+        let leaf = &analysis.functions[leaf_idx];
+        let tgt = &analysis.functions[tgt_idx];
+        assert!(mid.end <= leaf.start);
+
+        // Single tail-call hop
+        let tail_only = analysis
+            .shortest_call_path(mid, leaf)
+            .expect("expected single tail-call hop");
+        assert_eq!(tail_only.len(), 1);
+        assert_eq!(tail_only[0].kind, ReferenceKind::Branch);
+        assert_eq!((tail_only[0].from, tail_only[0].to), (0x1014, 0x1020));
+
+        // Multi-hop: call -> tail-call jmp -> call
+        let multi = analysis
+            .shortest_call_path(entry, tgt)
+            .expect("expected multi-hop call->jmp->call path");
+        let edges: Vec<_> = multi.iter().map(|r| (r.from, r.to, r.kind)).collect();
+        assert_eq!(
+            edges,
+            [
+                (0x1000, 0x1010, ReferenceKind::Call),
+                (0x1014, 0x1020, ReferenceKind::Branch),
+                (0x1024, 0x1030, ReferenceKind::Call),
+            ]
+        );
+
+        // No reverse edge
+        assert!(analysis.shortest_call_path(tgt, entry).is_none());
     }
 
     #[test]

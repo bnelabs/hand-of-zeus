@@ -3516,11 +3516,11 @@ impl Case {
                 result["found"] = json!(path.is_some());
                 result["hops"] = json!(path.as_ref().map(Vec::len));
                 result["scope"] = json!(if analysis.project_index().is_some() {
-                    "Direct calls from the project index"
+                    "Direct and tail calls from the project index"
                 } else if analysis.is_on_demand() {
-                    "Direct calls from decoded code in this mapping"
+                    "Direct and tail calls from decoded code in this mapping"
                 } else {
-                    "Recognized direct calls in this mapping"
+                    "Recognized direct and tail calls in this mapping"
                 });
                 return Ok(result);
             }

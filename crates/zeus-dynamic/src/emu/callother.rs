@@ -1085,6 +1085,238 @@ impl ZirEmulator {
                 ));
                 return write_out(self, d.to_bits());
             }
+            "wasm_f32_min" | "wasm_f32_max" | "wasm_f32_copysign" => {
+                let a = f32::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                );
+                let b = f32::from_bits(
+                    insn.inputs
+                        .get(1)
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                );
+                let r = match op_name {
+                    "wasm_f32_min" => {
+                        if a.is_nan() || b.is_nan() {
+                            f32::NAN
+                        } else if a == 0.0 && b == 0.0 {
+                            f32::from_bits(a.to_bits() | b.to_bits())
+                        } else if a < b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    "wasm_f32_max" => {
+                        if a.is_nan() || b.is_nan() {
+                            f32::NAN
+                        } else if a == 0.0 && b == 0.0 {
+                            f32::from_bits(a.to_bits() & b.to_bits())
+                        } else if a > b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    _ => a.copysign(b),
+                };
+                return write_out(self, u64::from(r.to_bits()));
+            }
+            "wasm_f64_min" | "wasm_f64_max" | "wasm_f64_copysign" => {
+                let a = f64::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                );
+                let b = f64::from_bits(
+                    insn.inputs
+                        .get(1)
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                );
+                let r = match op_name {
+                    "wasm_f64_min" => {
+                        if a.is_nan() || b.is_nan() {
+                            f64::NAN
+                        } else if a == 0.0 && b == 0.0 {
+                            f64::from_bits(a.to_bits() | b.to_bits())
+                        } else if a < b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    "wasm_f64_max" => {
+                        if a.is_nan() || b.is_nan() {
+                            f64::NAN
+                        } else if a == 0.0 && b == 0.0 {
+                            f64::from_bits(a.to_bits() & b.to_bits())
+                        } else if a > b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    _ => a.copysign(b),
+                };
+                return write_out(self, r.to_bits());
+            }
+            "wasm_i32_trunc_sat_f32_s" => {
+                let f = f32::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                );
+                let v = if f.is_nan() {
+                    0i32
+                } else if f >= 2_147_483_648.0f32 {
+                    i32::MAX
+                } else if f < -2_147_483_648.0f32 {
+                    i32::MIN
+                } else {
+                    f as i32
+                };
+                return write_out(self, u64::from(v as u32));
+            }
+            "wasm_i32_trunc_sat_f32_u" => {
+                let f = f32::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                );
+                let v = if f.is_nan() || f <= -1.0f32 {
+                    0u32
+                } else if f >= 4_294_967_296.0f32 {
+                    u32::MAX
+                } else {
+                    f as u32
+                };
+                return write_out(self, u64::from(v));
+            }
+            "wasm_i32_trunc_sat_f64_s" => {
+                let d = f64::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                );
+                let v = if d.is_nan() {
+                    0i32
+                } else if d >= 2_147_483_648.0 {
+                    i32::MAX
+                } else if d <= -2_147_483_649.0 {
+                    i32::MIN
+                } else {
+                    d.trunc() as i32
+                };
+                return write_out(self, u64::from(v as u32));
+            }
+            "wasm_i32_trunc_sat_f64_u" => {
+                let d = f64::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                );
+                let v = if d.is_nan() || d <= -1.0 {
+                    0u32
+                } else if d >= 4_294_967_296.0 {
+                    u32::MAX
+                } else {
+                    d.trunc() as u32
+                };
+                return write_out(self, u64::from(v));
+            }
+            "wasm_i64_trunc_sat_f32_s" => {
+                let f = f32::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                );
+                let v = if f.is_nan() {
+                    0i64
+                } else if f >= 9_223_372_036_854_775_808.0f32 {
+                    i64::MAX
+                } else if f < -9_223_372_036_854_775_808.0f32 {
+                    i64::MIN
+                } else {
+                    f as i64
+                };
+                return write_out(self, v as u64);
+            }
+            "wasm_i64_trunc_sat_f32_u" => {
+                let f = f32::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0) as u32,
+                );
+                let v = if f.is_nan() || f <= -1.0f32 {
+                    0u64
+                } else if f >= 18_446_744_073_709_551_616.0f32 {
+                    u64::MAX
+                } else {
+                    f as u64
+                };
+                return write_out(self, v);
+            }
+            "wasm_i64_trunc_sat_f64_s" => {
+                let d = f64::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                );
+                let v = if d.is_nan() {
+                    0i64
+                } else if d >= 9_223_372_036_854_775_808.0 {
+                    i64::MAX
+                } else if d < -9_223_372_036_854_775_808.0 {
+                    i64::MIN
+                } else {
+                    d as i64
+                };
+                return write_out(self, v as u64);
+            }
+            "wasm_i64_trunc_sat_f64_u" => {
+                let d = f64::from_bits(
+                    insn.inputs
+                        .first()
+                        .and_then(|n| self.try_read_var(n).ok())
+                        .unwrap_or(0),
+                );
+                let v = if d.is_nan() || d <= -1.0 {
+                    0u64
+                } else if d >= 18_446_744_073_709_551_616.0 {
+                    u64::MAX
+                } else {
+                    d as u64
+                };
+                return write_out(self, v);
+            }
+            "double_to_bits" | "double_from_bits" => {
+                let bits = insn
+                    .inputs
+                    .first()
+                    .and_then(|n| self.try_read_var(n).ok())
+                    .unwrap_or(0);
+                return write_out(self, bits);
+            }
+            "float_to_bits" | "float_from_bits" => {
+                let bits = insn
+                    .inputs
+                    .first()
+                    .and_then(|n| self.try_read_var(n).ok())
+                    .unwrap_or(0) as u32;
+                return write_out(self, u64::from(bits));
+            }
             "wasm_f32_eq" | "wasm_f32_ne" | "wasm_f32_lt" | "wasm_f32_gt" | "wasm_f32_le"
             | "wasm_f32_ge" => {
                 let a = f32::from_bits(
@@ -1360,6 +1592,13 @@ impl ZirEmulator {
             _ => {}
         }
 
+        if op_name.starts_with("wasm_") {
+            self.unlifted_steps += 1;
+            return StepControl::Stop(EmuStopReason::Halted(format!(
+                "Unsupported WebAssembly p-code operation {op_name} at 0x{:x}",
+                insn.address,
+            )));
+        }
         if matches!(
             self.architecture,
             Architecture::TriCore

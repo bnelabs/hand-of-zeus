@@ -5300,12 +5300,14 @@ impl<'a> Emitter<'a> {
                 let wasm_fp_input_ty = if (mapped_name.starts_with("wasm_f32_")
                     && mapped_name != "wasm_f32_demote_f64")
                     || mapped_name == "wasm_f64_promote_f32"
+                    || mapped_name == "float_to_bits"
                     || mapped_name.contains("_trunc_sat_f32_")
                 {
                     Some("float")
                 } else if (mapped_name.starts_with("wasm_f64_")
                     && mapped_name != "wasm_f64_promote_f32")
                     || mapped_name == "wasm_f32_demote_f64"
+                    || mapped_name == "double_to_bits"
                     || mapped_name.contains("_trunc_sat_f64_")
                 {
                     Some("double")

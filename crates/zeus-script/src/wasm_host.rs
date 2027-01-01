@@ -1261,6 +1261,34 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn wasm_certify_oracle_supports_simd128() {
+        let wat_src = r#"
+          (module
+            (func (export "simd_add_lane0") (param i32 i32) (result i32)
+              (i32x4.extract_lane 0
+                (i32x4.add
+                  (i32x4.splat (local.get 0))
+                  (i32x4.splat (local.get 1))))))
+        "#;
+        let oracle = WasmCertifyOracle::from_bytes(wat_src.as_bytes()).expect("simd128 oracle");
+        let outcomes = oracle
+            .run_export_vectors(
+                "simd_add_lane0",
+                &[WasmOracleValKind::I32, WasmOracleValKind::I32],
+                &[WasmOracleValKind::I32],
+                &[vec![19, 23]],
+                100_000,
+                0,
+            )
+            .expect("run simd128 export");
+        assert_eq!(outcomes.len(), 1);
+        match outcomes[0] {
+            WasmOracleOutcome::Ok { ret_bits, .. } => assert_eq!(ret_bits, 42),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
 }
 
 /// Scalar value kinds supported by [`WasmCertifyOracle`].
@@ -1370,6 +1398,7 @@ impl WasmCertifyOracle {
     pub fn from_bytes(wasm_bytes: &[u8]) -> Result<Self, String> {
         let mut config = Config::default();
         config.consume_fuel(true);
+        config.wasm_simd(true);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, wasm_bytes)
             .map_err(|e| format!("wasmi module compile failed: {e}"))?;
@@ -1547,9 +1576,11 @@ impl WasmCertifyOracle {
                         mem_hash,
                     });
                 }
-                Err(_) => {
+                Err(err) => {
                     let host_import_called = store.data().host_import_called;
-                    let fuel_exhausted = store.get_fuel().ok() == Some(0);
+                    let fuel_exhausted =
+                        matches!(err.as_trap_code(), Some(wasmi::TrapCode::OutOfFuel))
+                            || store.get_fuel().ok() == Some(0);
                     outcomes.push(WasmOracleOutcome::Trap {
                         host_import_called,
                         fuel_exhausted,

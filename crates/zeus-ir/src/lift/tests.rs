@@ -1924,3 +1924,58 @@ fn riscv_zcb_extensions_not_mul_and_byte_mem_lift() {
     assert!(ops.iter().any(|i| i.address == 0x100c && i.op == Op::Load));
     assert!(ops.iter().any(|i| i.address == 0x100e && i.op == Op::Store));
 }
+
+#[test]
+fn riscv_clui_and_rv64_lui_sign_extension_avoid_double_shift() {
+    // 0x6695 = c.lui a3, 5 (raki decodes imm as 0x5000, already shifted left by 12)
+    // 0x77fd = c.lui a5, -1 (raki decodes imm as -4096 = 0xfffff000)
+    let bytes: [u8; 4] = [0x95, 0x66, 0xfd, 0x77];
+    let dec = [
+        zeus_arch::riscv::decode_one(Architecture::RiscV64, &bytes[0..2], 0x2000).expect("c.lui 1"),
+        zeus_arch::riscv::decode_one(Architecture::RiscV64, &bytes[2..4], 0x2002).expect("c.lui 2"),
+    ];
+    assert_eq!(dec[0].mnemonic, "c.lui");
+    assert_eq!(dec[1].mnemonic, "c.lui");
+
+    // Also verify unshifted asm-style c.lui and RV64 lui with bit 31 set
+    let insns = [
+        dec[0].clone(),
+        dec[1].clone(),
+        mk_insn(0x2004, "addi", "a3, a3, 1365", Flow::Linear),
+        mk_insn(0x2008, "c.lui", "a4, 5", Flow::Linear),
+        mk_insn(0x200a, "lui", "a2, 0x80000", Flow::Linear),
+        mk_insn(0x200e, "c.lui", "a1, 0", Flow::Linear),
+    ];
+    let zir = lift_blocks(
+        "clui_fix",
+        Architecture::RiscV64,
+        &[(0x2000, &insns, vec![])],
+    );
+    let ops = &zir.blocks[0].insns;
+    let c_at = |addr: u64| {
+        ops.iter()
+            .find(|i| i.address == addr && i.op == Op::Copy)
+            .map(|i| i.inputs[0].offset)
+    };
+    assert_eq!(c_at(0x2000), Some(0x5000));
+    assert_eq!(c_at(0x2002), Some(0xFFFF_FFFF_FFFF_F000));
+    assert_eq!(c_at(0x2008), Some(0x5000));
+    assert_eq!(c_at(0x200a), Some(0xFFFF_FFFF_8000_0000));
+    assert_eq!(c_at(0x200e), Some(0));
+
+    // RV32 c.lui masks to 32 bits
+    let zir32 = lift_blocks(
+        "clui_rv32",
+        Architecture::RiscV32,
+        &[(0x2000, &insns[..2], vec![])],
+    );
+    let c32_at = |addr: u64| {
+        zir32.blocks[0]
+            .insns
+            .iter()
+            .find(|i| i.address == addr && i.op == Op::Copy)
+            .map(|i| i.inputs[0].offset)
+    };
+    assert_eq!(c32_at(0x2000), Some(0x5000));
+    assert_eq!(c32_at(0x2002), Some(0xFFFF_F000));
+}

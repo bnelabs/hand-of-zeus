@@ -1260,6 +1260,14 @@ impl<'a> FuncEmitCtx<'a> {
             format!("{lhs} = {};", mask_expr(dst.size, expr))
         }
     }
+
+    pub(super) fn write_vec128(&self, dst: &VarNode, expr: &str) -> String {
+        if dst.space == Space::Constant {
+            return format!("(void)({expr});");
+        }
+        let lhs = self.var_name(dst);
+        format!("{lhs} = {expr};")
+    }
 }
 
 pub(super) fn mask_to_size(val: u64, size: u16) -> u64 {
@@ -2447,6 +2455,11 @@ pub(super) fn emit_call_other_c(
             Some(ctx.write_scalar(dst, &format!("{h}({})", rs(0))))
         }
         other => {
+            if let Some(emitted) =
+                super::wasm_simd::emit_wasm_call_other(ctx, insn, other, helpers_used)
+            {
+                return Some(emitted);
+            }
             unsupported.insert(other.to_owned());
             if let Some(dst) = out {
                 Some(ctx.write_scalar(dst, &format!("0ULL /* {other} */")))

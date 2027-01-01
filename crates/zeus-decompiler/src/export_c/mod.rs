@@ -6,6 +6,7 @@ mod emit;
 mod globals;
 mod project;
 pub mod runtime_helpers;
+mod wasm_simd;
 
 use emit::*;
 use globals::*;
@@ -1131,8 +1132,9 @@ pub fn export_compilable_c_project(
     let runtime_h = {
         let base = generate_runtime_h(little_endian);
         format!(
-            "{base}{}",
-            runtime_helpers::defs_for_missing_helpers(&base, &all_helpers_used)
+            "{base}{}{}",
+            runtime_helpers::defs_for_missing_helpers(&base, &all_helpers_used),
+            wasm_simd::defs_for_helpers(&all_helpers_used)
         )
     };
     let imports_h = generate_imports_h(&used_imports, &used_got_data, &mut unresolved_imports);

@@ -7112,7 +7112,7 @@ fn grade_executions(input: GradeInput<'_>) -> CertifyFunctionResult {
     res
 }
 
-const WASM_ORACLE_FUEL_PER_VECTOR: u64 = 1_000_000;
+const WASM_ORACLE_FUEL_PER_VECTOR: u64 = 4_000_000;
 const WASM_ORACLE_MAX_MEM_SNAPSHOT: usize = 4 * 1024 * 1024;
 const WASM_ORACLE_MEM_HASH_CAP: usize = 4 * 1024 * 1024;
 
@@ -8917,6 +8917,22 @@ fn certify_wasm_c_body(
             started,
         );
     }
+    if [
+        "v128_", "i8x16_", "i16x8_", "i32x4_", "i64x2_", "f32x4_", "f64x2_",
+    ]
+    .iter()
+    .any(|prefix| c_body.contains(prefix))
+    {
+        blind_spots.push("wasm_simd_unsupported_in_certify_c_harness".into());
+        return unchecked_early(
+            va_str,
+            fn_name,
+            total_blocks,
+            all_block_vas,
+            blind_spots,
+            started,
+        );
+    }
     if uses_mem && init_mem.is_none() && is_void {
         blind_spots.push("wasm_memory_not_exported".into());
         return unchecked_early(
@@ -9146,6 +9162,19 @@ fn certify_wasm_c_body(
                 }
                 res.agreed_vectors += 1;
                 ok_agreed += 1;
+            }
+            (
+                WasmOracleOutcome::Trap {
+                    fuel_exhausted: true,
+                    ..
+                },
+                _,
+            ) => {
+                // Do not treat an oracle fuel timeout as a real WebAssembly trap or agreement.
+                res.blind_spots.push("wasmi_fuel_exhausted".into());
+                res.reason = summarize_certify_reason(&res);
+                res.elapsed_ms = started.elapsed().as_millis() as u64;
+                return res;
             }
             (WasmOracleOutcome::Trap { .. }, Some(WasmVecRun::Trap) | None) => {
                 res.tested_vectors += 1;

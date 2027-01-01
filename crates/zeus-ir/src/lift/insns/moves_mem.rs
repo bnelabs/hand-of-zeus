@@ -72,7 +72,9 @@ pub(super) fn try_lift(
                         1 => raw & 0xff,
                         2 => raw & 0xffff,
                         4 => raw & 0xffff_ffff,
-                        8 if mnem == "lui" && arch == Architecture::Mips64 => {
+                        8 if mnem == "lui"
+                            && matches!(arch, Architecture::Mips64 | Architecture::RiscV64) =>
+                        {
                             i64::from(raw as i32) as u64
                         }
                         _ => raw,

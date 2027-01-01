@@ -9818,8 +9818,20 @@ pub fn decompile_ssa_with_options(
                 )
             {
                 "double"
+            } else if matches!(
+                ident.as_str(),
+                "wasm_i64_trunc_sat_f32_s" | "wasm_i64_trunc_sat_f64_s"
+            ) {
+                "int64_t"
             } else if ident.starts_with("wasm_i64_") {
                 "uint64_t"
+            } else if matches!(
+                ident.as_str(),
+                "wasm_i32_trunc_sat_f32_s" | "wasm_i32_trunc_sat_f64_s"
+            ) {
+                "int32_t"
+            } else if ident.starts_with("wasm_i32_") {
+                "uint32_t"
             } else {
                 "uintptr_t"
             };
@@ -12733,7 +12745,7 @@ pub(super) fn inline_simd_helper_macro(name: &str) -> Option<String> {
         "wasm_f64_gt" => Some("#define wasm_f64_gt(a, b) ((uint32_t)((double)(a) > (double)(b)))".to_owned()),
         "wasm_f64_le" => Some("#define wasm_f64_le(a, b) ((uint32_t)((double)(a) <= (double)(b)))".to_owned()),
         "wasm_f64_ge" => Some("#define wasm_f64_ge(a, b) ((uint32_t)((double)(a) >= (double)(b)))".to_owned()),
-        "wasm_f32_abs" => Some("#define wasm_f32_abs(x) ((float)(x) < 0.0f ? -(float)(x) : ((float)(x) == 0.0f ? 0.0f : (float)(x)))".to_owned()),
+        "wasm_f32_abs" => Some("#define wasm_f32_abs(x) ((float)__builtin_fabsf((float)(x)))".to_owned()),
         "wasm_f32_neg" => Some("#define wasm_f32_neg(x) (-(float)(x))".to_owned()),
         "wasm_f32_ceil" => Some("#define wasm_f32_ceil(x) ((float)__builtin_ceilf((float)(x)))".to_owned()),
         "wasm_f32_floor" => Some("#define wasm_f32_floor(x) ((float)__builtin_floorf((float)(x)))".to_owned()),
@@ -12744,7 +12756,7 @@ pub(super) fn inline_simd_helper_macro(name: &str) -> Option<String> {
         "wasm_f32_max" => Some("#define wasm_f32_max(a, b) ((float)__builtin_fmaxf((float)(a), (float)(b)))".to_owned()),
         "wasm_f32_copysign" => Some("#define wasm_f32_copysign(a, b) ((float)__builtin_copysignf((float)(a), (float)(b)))".to_owned()),
         "wasm_f32_demote_f64" => Some("#define wasm_f32_demote_f64(x) ((float)(double)(x))".to_owned()),
-        "wasm_f64_abs" => Some("#define wasm_f64_abs(x) ((double)(x) < 0.0 ? -(double)(x) : ((double)(x) == 0.0 ? 0.0 : (double)(x)))".to_owned()),
+        "wasm_f64_abs" => Some("#define wasm_f64_abs(x) ((double)__builtin_fabs((double)(x)))".to_owned()),
         "wasm_f64_neg" => Some("#define wasm_f64_neg(x) (-(double)(x))".to_owned()),
         "wasm_f64_ceil" => Some("#define wasm_f64_ceil(x) ((double)__builtin_ceil((double)(x)))".to_owned()),
         "wasm_f64_floor" => Some("#define wasm_f64_floor(x) ((double)__builtin_floor((double)(x)))".to_owned()),

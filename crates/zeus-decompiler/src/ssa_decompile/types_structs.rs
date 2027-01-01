@@ -4063,6 +4063,57 @@ pub(super) fn expr_c_type_with_fields_inner(
         if matches!(cname, "float_from_bits" | "sqrtf" | "fmaf") {
             return Some("float".into());
         }
+        if let Some(rest) = cname.strip_prefix("wasm_") {
+            if matches!(
+                rest,
+                "f64_eq"
+                    | "f64_ne"
+                    | "f64_lt"
+                    | "f64_gt"
+                    | "f64_le"
+                    | "f64_ge"
+                    | "f32_eq"
+                    | "f32_ne"
+                    | "f32_lt"
+                    | "f32_gt"
+                    | "f32_le"
+                    | "f32_ge"
+                    | "i32_clz"
+                    | "i32_ctz"
+                    | "i32_popcnt"
+                    | "i32_rotl"
+                    | "i32_rotr"
+                    | "i32_trunc_sat_f32_u"
+                    | "i32_trunc_sat_f64_u"
+                    | "ref_is_null"
+            ) {
+                return Some("uint32_t".into());
+            }
+            if matches!(rest, "i32_trunc_sat_f32_s" | "i32_trunc_sat_f64_s") {
+                return Some("int32_t".into());
+            }
+            if matches!(rest, "i64_trunc_sat_f32_s" | "i64_trunc_sat_f64_s") {
+                return Some("int64_t".into());
+            }
+            if matches!(
+                rest,
+                "i64_clz"
+                    | "i64_ctz"
+                    | "i64_popcnt"
+                    | "i64_rotl"
+                    | "i64_rotr"
+                    | "i64_trunc_sat_f32_u"
+                    | "i64_trunc_sat_f64_u"
+            ) {
+                return Some("uint64_t".into());
+            }
+            if rest.starts_with("f64_") {
+                return Some("double".into());
+            }
+            if rest.starts_with("f32_") {
+                return Some("float".into());
+            }
+        }
     }
     if let Some(bracket) = t.find('[')
         && t.ends_with(']')

@@ -1351,12 +1351,20 @@ fn try_lift_riscv_ext(
         "c.lui" if ops.len() >= 2 => {
             let dst = parse_atom(arch, ops[0]);
             let imm = parse_atom(arch, ops[1]);
-            let shifted = imm.offset.wrapping_shl(12);
+            // raki decodes C.LUI immediates already shifted into bits [17:12] and sign-extended,
+            // whereas unshifted assembly syntax passes a non-zero 6-bit signed immediate (-32..=31).
+            let raw = imm.offset as i64;
+            let val = if (raw & 0xFFF) == 0 && raw != 0 {
+                i64::from(raw as i32) as u64
+            } else {
+                i64::from(((raw as u32) << 12) as i32) as u64
+            };
+            let masked = if w == 4 { val & 0xFFFF_FFFF } else { val };
             out.push(ZirInsn {
                 address: addr,
                 op: Op::Copy,
                 output: Some(dst),
-                inputs: vec![VarNode::constant(shifted, w)],
+                inputs: vec![VarNode::constant(masked, w)],
                 note: None,
             });
             return true;

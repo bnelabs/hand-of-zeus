@@ -213,7 +213,31 @@ pub(crate) fn build_var_coalesce_map(
             let is_fp = matches!(
                 insn.op,
                 Op::FAdd | Op::FSub | Op::FMul | Op::FDiv | Op::IntToFloat
-            ) || native_abi::scalar_vfp_width(insn).is_some();
+            ) || native_abi::scalar_vfp_width(insn).is_some()
+                || (insn.op == Op::CallOther
+                    && insn
+                        .note
+                        .as_deref()
+                        .and_then(|n| n.strip_prefix("pcodeop:"))
+                        .is_some_and(|op| {
+                            matches!(op, "double_from_bits" | "float_from_bits")
+                                || ((op.starts_with("wasm_f64_") || op.starts_with("wasm_f32_"))
+                                    && !matches!(
+                                        op,
+                                        "wasm_f64_eq"
+                                            | "wasm_f64_ne"
+                                            | "wasm_f64_lt"
+                                            | "wasm_f64_gt"
+                                            | "wasm_f64_le"
+                                            | "wasm_f64_ge"
+                                            | "wasm_f32_eq"
+                                            | "wasm_f32_ne"
+                                            | "wasm_f32_lt"
+                                            | "wasm_f32_gt"
+                                            | "wasm_f32_le"
+                                            | "wasm_f32_ge"
+                                    ))
+                        }));
             for inp in &insn.inputs {
                 if inp.is_ssa_trackable() && inp.version > 0 {
                     mark_block((inp.space, inp.offset, inp.version), bid);

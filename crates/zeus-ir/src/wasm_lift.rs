@@ -1365,8 +1365,22 @@ pub fn lift_wasm_function(
             | "i64.reinterpret_f64"
             | "f64.reinterpret_i64" => {
                 let sz = if m.contains("64") { 8 } else { 4 };
-                let v = ctx.pop(sz);
-                ctx.stack.push(v);
+                let note = match m {
+                    "i32.reinterpret_f32" => "pcodeop:float_to_bits",
+                    "f32.reinterpret_i32" => "pcodeop:float_from_bits",
+                    "i64.reinterpret_f64" => "pcodeop:double_to_bits",
+                    _ => "pcodeop:double_from_bits",
+                };
+                let src = ctx.pop(sz);
+                let out = ctx.alloc_temp(sz);
+                ctx.emit(ZirInsn {
+                    address: addr,
+                    op: Op::CallOther,
+                    output: Some(out.clone()),
+                    inputs: vec![src],
+                    note: Some(note.into()),
+                });
+                ctx.stack.push(out);
             }
             "f32.convert_i32_s" | "f32.convert_i32_u" | "f32.convert_i64_s"
             | "f32.convert_i64_u" | "f64.convert_i32_s" | "f64.convert_i32_u"

@@ -827,30 +827,19 @@ fn unwrap_decision_var<'a>(
     defs: &HashMap<Key, &'a ZirInsn>,
     mut v: &'a VarNode,
 ) -> (&'a VarNode, i128) {
-    let mut bias = 0i128;
+    // Only unwrap lossless copies. Unwrapping Add/Sub biases or width casts
+    // can desynchronize case constants from a 32-bit wrapped or coalesced selector.
     for _ in 0..6 {
-        if let Some(insn) = defs.get(&key(v)) {
-            match insn.op {
-                Op::Copy | Op::ZExt | Op::SExt | Op::Trunc if insn.inputs.len() == 1 => {
-                    v = &insn.inputs[0];
-                    continue;
-                }
-                Op::Sub if insn.inputs.len() == 2 && insn.inputs[1].space == Space::Constant => {
-                    bias += i128::from(signed(insn.inputs[1].offset, insn.inputs[1].size));
-                    v = &insn.inputs[0];
-                    continue;
-                }
-                Op::Add if insn.inputs.len() == 2 && insn.inputs[1].space == Space::Constant => {
-                    bias -= i128::from(signed(insn.inputs[1].offset, insn.inputs[1].size));
-                    v = &insn.inputs[0];
-                    continue;
-                }
-                _ => {}
-            }
+        if let Some(insn) = defs.get(&key(v))
+            && insn.op == Op::Copy
+            && insn.inputs.len() == 1
+        {
+            v = &insn.inputs[0];
+            continue;
         }
         break;
     }
-    (v, bias)
+    (v, 0)
 }
 
 #[derive(Clone, Copy)]
@@ -1263,5 +1252,154 @@ mod tests {
         assert!(text.contains("case 0:"), "{text}");
         assert!(text.contains("case 1:"), "{text}");
         assert!(text.contains("case 2:"), "{text}");
+    }
+
+    #[test]
+    fn decision_tree_preserves_wrapped_add_selector_and_case_labels() {
+        let raw = VarNode::temp(0x10, 4).with_version(1);
+        let biased = VarNode::temp(0x11, 4).with_version(1);
+        let c0 = VarNode::temp(0x20, 1).with_version(1);
+        let c1 = VarNode::temp(0x21, 1).with_version(1);
+        let c2 = VarNode::temp(0x22, 1).with_version(1);
+        let func = ZirFunction {
+            name: "wrapped_br_table".into(),
+            architecture: Architecture::Wasm,
+            entry: 0,
+            is_ssa: true,
+            blocks: vec![
+                ZirBlock {
+                    id: 0,
+                    start_address: 0x10,
+                    predecessors: vec![],
+                    successors: vec![1, 2],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x10,
+                            op: Op::Add,
+                            output: Some(biased.clone()),
+                            inputs: vec![raw, VarNode::constant(0xFFFF_FF40, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x14,
+                            op: Op::Eq,
+                            output: Some(c0.clone()),
+                            inputs: vec![biased.clone(), VarNode::constant(0, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x14,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![c0, VarNode::constant(0x30, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 1,
+                    start_address: 0x18,
+                    predecessors: vec![0],
+                    successors: vec![3, 4],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x18,
+                            op: Op::Eq,
+                            output: Some(c1.clone()),
+                            inputs: vec![biased.clone(), VarNode::constant(2, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x18,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![c1, VarNode::constant(0x40, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 2,
+                    start_address: 0x30,
+                    predecessors: vec![0],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x30,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![VarNode::constant(10, 4)],
+                        note: None,
+                    }],
+                },
+                ZirBlock {
+                    id: 3,
+                    start_address: 0x1C,
+                    predecessors: vec![1],
+                    successors: vec![5, 6],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1C,
+                            op: Op::Eq,
+                            output: Some(c2.clone()),
+                            inputs: vec![biased.clone(), VarNode::constant(3, 4)],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1C,
+                            op: Op::CBranch,
+                            output: None,
+                            inputs: vec![c2, VarNode::constant(0x50, 8)],
+                            note: None,
+                        },
+                    ],
+                },
+                ZirBlock {
+                    id: 4,
+                    start_address: 0x40,
+                    predecessors: vec![1],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x40,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![VarNode::constant(20, 4)],
+                        note: None,
+                    }],
+                },
+                ZirBlock {
+                    id: 5,
+                    start_address: 0x60,
+                    predecessors: vec![3],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x60,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![VarNode::constant(99, 4)],
+                        note: None,
+                    }],
+                },
+                ZirBlock {
+                    id: 6,
+                    start_address: 0x50,
+                    predecessors: vec![3],
+                    successors: vec![],
+                    insns: vec![ZirInsn {
+                        address: 0x50,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![VarNode::constant(30, 4)],
+                        note: None,
+                    }],
+                },
+            ],
+        };
+        let dom = DomTree::compute(&func);
+        let recovered = recover_decision_trees(&func, &dom, &BTreeMap::new());
+        let dt = recovered.get(&0).expect("recovered decision tree");
+        assert_eq!(dt.selector, biased);
+        let mut vals: Vec<i64> = dt.cases.values().flatten().copied().collect();
+        vals.sort_unstable();
+        assert_eq!(vals, vec![0, 2, 3]);
     }
 }

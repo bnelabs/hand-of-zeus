@@ -156,6 +156,1005 @@ pub fn validate_live_attach_consent(pid: u32, explicit_user_consent: bool) -> Re
     Ok(())
 }
 
+/// Result of waiting for a live debuggee stop/exit event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StopStatus {
+    Stopped { signal: u8 },
+    Exited { code: u8 },
+    Signaled { signal: u8 },
+}
+
+impl StopStatus {
+    /// Format this stop status as a GDB RSP stop-reply packet payload (`Sxx`, `Wxx`, or `Xxx`).
+    pub fn to_rsp_packet(self) -> String {
+        match self {
+            Self::Stopped { signal } => format!("S{signal:02X}"),
+            Self::Exited { code } => format!("W{code:02X}"),
+            Self::Signaled { signal } => format!("X{signal:02X}"),
+        }
+    }
+
+    /// Whether the target process has terminated.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Exited { .. } | Self::Signaled { .. })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_tracer {
+    use super::{BreakpointKind, CpuState, HardwareBreakpointSlot, StopStatus};
+    use std::collections::BTreeMap;
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::thread::JoinHandle;
+
+    type Reply<T> = SyncSender<Result<T, String>>;
+
+    enum Req {
+        ReadMemory {
+            address: u64,
+            len: usize,
+            reply: Reply<Vec<u8>>,
+        },
+        WriteMemory {
+            address: u64,
+            bytes: Vec<u8>,
+            reply: Reply<()>,
+        },
+        ReadRegisters {
+            thread_id: Option<u32>,
+            reply: Reply<CpuState>,
+        },
+        WriteRegisters {
+            thread_id: Option<u32>,
+            state: CpuState,
+            reply: Reply<()>,
+        },
+        SetSwBreakpoint {
+            addr: u64,
+            reply: Reply<()>,
+        },
+        RemoveSwBreakpoint {
+            addr: u64,
+            reply: Reply<()>,
+        },
+        SetHwBreakpoint {
+            slot: u8,
+            addr: u64,
+            kind: BreakpointKind,
+            size: u8,
+            reply: Reply<()>,
+        },
+        RemoveHwBreakpoint {
+            slot: u8,
+            reply: Reply<()>,
+        },
+        Suspend {
+            reply: Reply<()>,
+        },
+        Resume {
+            reply: Reply<()>,
+        },
+        SingleStep {
+            reply: Reply<(Option<CpuState>, StopStatus)>,
+        },
+        ContinueWait {
+            reply: Reply<(Option<CpuState>, StopStatus)>,
+        },
+        Kill {
+            reply: Reply<StopStatus>,
+        },
+        Detach {
+            reply: Reply<()>,
+        },
+        Shutdown,
+    }
+
+    fn wait_status_to_stop(status: nix::sys::wait::WaitStatus) -> StopStatus {
+        use nix::sys::wait::WaitStatus;
+        match status {
+            WaitStatus::Stopped(_, sig) => StopStatus::Stopped { signal: sig as u8 },
+            WaitStatus::Exited(_, code) => StopStatus::Exited { code: code as u8 },
+            WaitStatus::Signaled(_, sig, _) => StopStatus::Signaled { signal: sig as u8 },
+            WaitStatus::PtraceEvent(_, sig, _) => StopStatus::Stopped { signal: sig as u8 },
+            WaitStatus::PtraceSyscall(_) => StopStatus::Stopped { signal: 5 },
+            WaitStatus::Continued(_) | WaitStatus::StillAlive => StopStatus::Stopped { signal: 5 },
+        }
+    }
+
+    struct Inner {
+        pid: u32,
+        nix_pid: nix::unistd::Pid,
+        breakpoints: BTreeMap<u64, Vec<u8>>,
+        hw_breakpoints: BTreeMap<u8, HardwareBreakpointSlot>,
+        spawned_by_us: bool,
+        detached: bool,
+        exited: bool,
+        last_stop: StopStatus,
+    }
+
+    impl Inner {
+        fn spawn_traced(path: &str, args: &[String]) -> Result<Self, String> {
+            use nix::sys::ptrace;
+            use nix::sys::wait::waitpid;
+            use nix::unistd::Pid;
+            use std::os::unix::process::CommandExt;
+
+            let mut cmd = std::process::Command::new(path);
+            cmd.args(args);
+            unsafe {
+                cmd.pre_exec(|| {
+                    ptrace::traceme()
+                        .map_err(|e| std::io::Error::other(format!("PTRACE_TRACEME failed: {e}")))
+                });
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to spawn `{path}`: {e}"))?;
+            let pid = child.id();
+            let nix_pid = Pid::from_raw(pid as i32);
+            let status = waitpid(nix_pid, None)
+                .map_err(|e| format!("waitpid after spawn({pid}) failed: {e}"))?;
+            let stop = wait_status_to_stop(status);
+            Ok(Self {
+                pid,
+                nix_pid,
+                breakpoints: BTreeMap::new(),
+                hw_breakpoints: BTreeMap::new(),
+                spawned_by_us: true,
+                detached: false,
+                exited: stop.is_terminal(),
+                last_stop: stop,
+            })
+        }
+
+        fn attach(pid: u32) -> Result<Self, String> {
+            use nix::sys::ptrace;
+            use nix::sys::wait::waitpid;
+            use nix::unistd::Pid;
+
+            let raw_pid = i32::try_from(pid).map_err(|_| format!("PID {pid} out of range"))?;
+            let nix_pid = Pid::from_raw(raw_pid);
+            ptrace::attach(nix_pid)
+                .map_err(|e| format!("ptrace(PTRACE_ATTACH, {pid}) failed: {e}"))?;
+            let status = waitpid(nix_pid, None)
+                .map_err(|e| format!("waitpid after attach({pid}) failed: {e}"))?;
+            let stop = wait_status_to_stop(status);
+            Ok(Self {
+                pid,
+                nix_pid,
+                breakpoints: BTreeMap::new(),
+                hw_breakpoints: BTreeMap::new(),
+                spawned_by_us: false,
+                detached: false,
+                exited: stop.is_terminal(),
+                last_stop: stop,
+            })
+        }
+
+        fn ensure_active(&self) -> Result<(), String> {
+            if self.exited {
+                return Err(format!("Tracee PID {} has already exited", self.pid));
+            }
+            if self.detached {
+                return Err(format!("Tracee PID {} is detached", self.pid));
+            }
+            Ok(())
+        }
+
+        fn read_memory(&self, address: u64, len: usize) -> Result<Vec<u8>, String> {
+            self.ensure_active()?;
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            use nix::sys::ptrace;
+            let word_size = std::mem::size_of::<usize>();
+            let mut out = Vec::with_capacity(len);
+            let mut cursor = address;
+            while out.len() < len {
+                let aligned = cursor & !(word_size as u64 - 1);
+                let skip = (cursor - aligned) as usize;
+                let word = ptrace::read(self.nix_pid, aligned as ptrace::AddressType)
+                    .map_err(|e| format!("ptrace read at 0x{aligned:x} failed: {e}"))?;
+                let bytes = word.to_ne_bytes();
+                let take = (bytes.len() - skip).min(len - out.len());
+                out.extend_from_slice(&bytes[skip..skip + take]);
+                cursor = cursor.saturating_add(take as u64);
+            }
+            Ok(out)
+        }
+
+        fn write_memory(&self, address: u64, bytes: &[u8]) -> Result<(), String> {
+            self.ensure_active()?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            use core::ffi::c_long;
+            use nix::sys::ptrace;
+            let word_size = std::mem::size_of::<c_long>();
+            let mut cursor = 0usize;
+            while cursor < bytes.len() {
+                let target_addr = address.wrapping_add(cursor as u64);
+                let aligned = target_addr & !(word_size as u64 - 1);
+                let skip = (target_addr - aligned) as usize;
+                let existing =
+                    ptrace::read(self.nix_pid, aligned as ptrace::AddressType).map_err(|e| {
+                        format!("ptrace read before write at 0x{aligned:x} failed: {e}")
+                    })?;
+                let mut word_bytes = existing.to_ne_bytes();
+                let take = (word_size - skip).min(bytes.len() - cursor);
+                word_bytes[skip..skip + take].copy_from_slice(&bytes[cursor..cursor + take]);
+                let new_word = c_long::from_ne_bytes(word_bytes);
+                ptrace::write(self.nix_pid, aligned as ptrace::AddressType, new_word)
+                    .map_err(|e| format!("ptrace write at 0x{aligned:x} failed: {e}"))?;
+                cursor += take;
+            }
+            Ok(())
+        }
+
+        fn read_registers(&self, thread_id: Option<u32>) -> Result<CpuState, String> {
+            self.ensure_active()?;
+            #[cfg(all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")))]
+            {
+                let _ = thread_id;
+                use nix::sys::ptrace;
+                let ur = ptrace::getregs(self.nix_pid)
+                    .map_err(|e| format!("ptrace(PTRACE_GETREGS) failed: {e}"))?;
+                let mut regs = BTreeMap::new();
+                for (k, v) in [
+                    ("rax", ur.rax),
+                    ("rbx", ur.rbx),
+                    ("rcx", ur.rcx),
+                    ("rdx", ur.rdx),
+                    ("rdi", ur.rdi),
+                    ("rsi", ur.rsi),
+                    ("rbp", ur.rbp),
+                    ("rsp", ur.rsp),
+                    ("r8", ur.r8),
+                    ("r9", ur.r9),
+                    ("r10", ur.r10),
+                    ("r11", ur.r11),
+                    ("r12", ur.r12),
+                    ("r13", ur.r13),
+                    ("r14", ur.r14),
+                    ("r15", ur.r15),
+                    ("rip", ur.rip),
+                    ("eflags", ur.eflags),
+                ] {
+                    regs.insert(k.into(), v);
+                }
+                Ok(CpuState {
+                    pc: ur.rip,
+                    registers: regs,
+                })
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let tid = thread_id.unwrap_or(self.pid) as libc::pid_t;
+                #[repr(C)]
+                struct UserPtRegs {
+                    regs: [u64; 31],
+                    sp: u64,
+                    pc: u64,
+                    pstate: u64,
+                }
+                let mut ur = UserPtRegs {
+                    regs: [0; 31],
+                    sp: 0,
+                    pc: 0,
+                    pstate: 0,
+                };
+                let mut iov = libc::iovec {
+                    iov_base: (&mut ur as *mut UserPtRegs).cast::<libc::c_void>(),
+                    iov_len: core::mem::size_of::<UserPtRegs>(),
+                };
+                let rc = unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_GETREGSET,
+                        tid,
+                        1usize as *mut libc::c_void,
+                        (&mut iov as *mut libc::iovec).cast::<libc::c_void>(),
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!(
+                        "Linux ARM64 PTRACE_GETREGSET failed for TID {tid}: {err}"
+                    ));
+                }
+                let mut regs = BTreeMap::new();
+                for (i, val) in ur.regs.iter().enumerate() {
+                    regs.insert(format!("x{i}"), *val);
+                }
+                regs.insert("fp".into(), ur.regs[29]);
+                regs.insert("lr".into(), ur.regs[30]);
+                regs.insert("sp".into(), ur.sp);
+                regs.insert("pc".into(), ur.pc);
+                regs.insert("cpsr".into(), ur.pstate);
+                return Ok(CpuState {
+                    pc: ur.pc,
+                    registers: regs,
+                });
+            }
+            #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+            {
+                let tid = thread_id.unwrap_or(self.pid) as libc::pid_t;
+                #[repr(C)]
+                struct RiscvUserRegs {
+                    pc: u64,
+                    ra: u64,
+                    sp: u64,
+                    gp: u64,
+                    tp: u64,
+                    t0: u64,
+                    t1: u64,
+                    t2: u64,
+                    s0: u64,
+                    s1: u64,
+                    a0: u64,
+                    a1: u64,
+                    a2: u64,
+                    a3: u64,
+                    a4: u64,
+                    a5: u64,
+                    a6: u64,
+                    a7: u64,
+                    s2: u64,
+                    s3: u64,
+                    s4: u64,
+                    s5: u64,
+                    s6: u64,
+                    s7: u64,
+                    s8: u64,
+                    s9: u64,
+                    s10: u64,
+                    s11: u64,
+                    t3: u64,
+                    t4: u64,
+                    t5: u64,
+                    t6: u64,
+                }
+                let mut ur: RiscvUserRegs = unsafe { core::mem::zeroed() };
+                let mut iov = libc::iovec {
+                    iov_base: (&mut ur as *mut RiscvUserRegs).cast::<libc::c_void>(),
+                    iov_len: core::mem::size_of::<RiscvUserRegs>(),
+                };
+                let rc = unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_GETREGSET,
+                        tid,
+                        1usize as *mut libc::c_void,
+                        (&mut iov as *mut libc::iovec).cast::<libc::c_void>(),
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!(
+                        "Linux RISC-V PTRACE_GETREGSET failed for TID {tid}: {err}"
+                    ));
+                }
+                let mut regs = BTreeMap::new();
+                for (k, v) in [
+                    ("pc", ur.pc),
+                    ("ra", ur.ra),
+                    ("sp", ur.sp),
+                    ("gp", ur.gp),
+                    ("tp", ur.tp),
+                    ("s0", ur.s0),
+                    ("fp", ur.s0),
+                    ("a0", ur.a0),
+                    ("a1", ur.a1),
+                    ("a2", ur.a2),
+                    ("a3", ur.a3),
+                    ("a4", ur.a4),
+                    ("a5", ur.a5),
+                    ("a6", ur.a6),
+                    ("a7", ur.a7),
+                ] {
+                    regs.insert(k.into(), v);
+                }
+                return Ok(CpuState {
+                    pc: ur.pc,
+                    registers: regs,
+                });
+            }
+            #[cfg(not(any(
+                all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")),
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "riscv32"
+            )))]
+            {
+                let _ = thread_id;
+                Err("Native ptrace register reading requires Linux x86_64/arm64/riscv; use GdbRspClient on this architecture.".into())
+            }
+        }
+
+        fn write_registers(&self, thread_id: Option<u32>, state: &CpuState) -> Result<(), String> {
+            self.ensure_active()?;
+            #[cfg(all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")))]
+            {
+                let _ = thread_id;
+                use nix::sys::ptrace;
+                let mut ur = ptrace::getregs(self.nix_pid)
+                    .map_err(|e| format!("ptrace(PTRACE_GETREGS) failed: {e}"))?;
+                for (name, slot) in [
+                    ("rax", &mut ur.rax),
+                    ("rbx", &mut ur.rbx),
+                    ("rcx", &mut ur.rcx),
+                    ("rdx", &mut ur.rdx),
+                    ("rdi", &mut ur.rdi),
+                    ("rsi", &mut ur.rsi),
+                    ("rbp", &mut ur.rbp),
+                    ("rsp", &mut ur.rsp),
+                    ("r8", &mut ur.r8),
+                    ("r9", &mut ur.r9),
+                    ("r10", &mut ur.r10),
+                    ("r11", &mut ur.r11),
+                    ("r12", &mut ur.r12),
+                    ("r13", &mut ur.r13),
+                    ("r14", &mut ur.r14),
+                    ("r15", &mut ur.r15),
+                    ("eflags", &mut ur.eflags),
+                ] {
+                    if let Some(&v) = state.registers.get(name) {
+                        *slot = v;
+                    }
+                }
+                if let Some(&v) = state.registers.get("rip") {
+                    ur.rip = v;
+                } else if state.pc != 0 {
+                    ur.rip = state.pc;
+                }
+                ptrace::setregs(self.nix_pid, ur)
+                    .map_err(|e| format!("ptrace(PTRACE_SETREGS) failed: {e}"))?;
+                Ok(())
+            }
+            #[cfg(not(all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl"))))]
+            {
+                let _ = (thread_id, state);
+                Err(
+                    "write_registers on this host uses GdbRspClient or target-specific ptrace."
+                        .into(),
+                )
+            }
+        }
+
+        fn set_sw_breakpoint(&mut self, addr: u64) -> Result<(), String> {
+            self.ensure_active()?;
+            if self.breakpoints.contains_key(&addr) {
+                return Ok(());
+            }
+            let trap: &[u8] = if cfg!(target_arch = "aarch64") {
+                &[0x00, 0x00, 0x20, 0xD4]
+            } else {
+                &[0xCC]
+            };
+            let orig = self.read_memory(addr, trap.len())?;
+            self.write_memory(addr, trap)?;
+            self.breakpoints.insert(addr, orig);
+            Ok(())
+        }
+
+        fn remove_sw_breakpoint(&mut self, addr: u64) -> Result<(), String> {
+            self.ensure_active()?;
+            let Some(orig) = self.breakpoints.remove(&addr) else {
+                return Err(format!("No active native breakpoint at 0x{addr:X}."));
+            };
+            if let Err(e) = self.write_memory(addr, &orig) {
+                self.breakpoints.insert(addr, orig);
+                return Err(e);
+            }
+            Ok(())
+        }
+
+        fn set_hw_breakpoint(
+            &mut self,
+            slot: u8,
+            addr: u64,
+            kind: BreakpointKind,
+            watch_size: u8,
+        ) -> Result<(), String> {
+            self.ensure_active()?;
+            #[cfg(target_arch = "x86_64")]
+            {
+                let dr_off = (106 + usize::from(slot)) * 8;
+                let dr7_off = (106 + 7) * 8;
+                let rw = match kind {
+                    BreakpointKind::HardwareExec => 0u64,
+                    BreakpointKind::WatchWrite => 1u64,
+                    BreakpointKind::WatchRead => 3u64,
+                    BreakpointKind::Software => 0,
+                };
+                let len_enc = match watch_size {
+                    0 | 1 => 0u64,
+                    2 => 1u64,
+                    4 => 3u64,
+                    _ => 2u64,
+                };
+                unsafe {
+                    if libc::ptrace(
+                        libc::PTRACE_POKEUSER,
+                        self.pid as libc::pid_t,
+                        dr_off as *mut libc::c_void,
+                        addr as *mut libc::c_void,
+                    ) != 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        return Err(format!("ptrace(PTRACE_POKEUSER, DR{slot}) failed: {err}"));
+                    }
+                    let prev_dr7 = libc::ptrace(
+                        libc::PTRACE_PEEKUSER,
+                        self.pid as libc::pid_t,
+                        dr7_off as *mut libc::c_void,
+                        core::ptr::null_mut::<libc::c_void>(),
+                    ) as u64;
+                    let shift = 16 + u64::from(slot) * 4;
+                    let mut next_dr7 = prev_dr7 & !(0xFu64 << shift);
+                    next_dr7 |= (rw | (len_enc << 2)) << shift;
+                    next_dr7 |= 1u64 << (u64::from(slot) * 2);
+                    if libc::ptrace(
+                        libc::PTRACE_POKEUSER,
+                        self.pid as libc::pid_t,
+                        dr7_off as *mut libc::c_void,
+                        next_dr7 as *mut libc::c_void,
+                    ) != 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        return Err(format!("ptrace(PTRACE_POKEUSER, DR7) failed: {err}"));
+                    }
+                }
+            }
+            self.hw_breakpoints.insert(
+                slot,
+                HardwareBreakpointSlot {
+                    slot,
+                    address: addr,
+                    kind,
+                    size: watch_size,
+                },
+            );
+            Ok(())
+        }
+
+        fn remove_hw_breakpoint(&mut self, slot: u8) -> Result<(), String> {
+            self.ensure_active()?;
+            let Some(_prev) = self.hw_breakpoints.remove(&slot) else {
+                return Err(format!("No hardware breakpoint configured in slot {slot}."));
+            };
+            #[cfg(target_arch = "x86_64")]
+            {
+                let dr_off = (106 + usize::from(slot)) * 8;
+                let dr7_off = (106 + 7) * 8;
+                unsafe {
+                    if libc::ptrace(
+                        libc::PTRACE_POKEUSER,
+                        self.pid as libc::pid_t,
+                        dr_off as *mut libc::c_void,
+                        core::ptr::null_mut::<libc::c_void>(),
+                    ) != 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        return Err(format!(
+                            "ptrace(PTRACE_POKEUSER, clear DR{slot}) failed: {err}"
+                        ));
+                    }
+                    let prev_dr7 = libc::ptrace(
+                        libc::PTRACE_PEEKUSER,
+                        self.pid as libc::pid_t,
+                        dr7_off as *mut libc::c_void,
+                        core::ptr::null_mut::<libc::c_void>(),
+                    ) as u64;
+                    let next_dr7 = prev_dr7
+                        & !(3u64 << (u64::from(slot) * 2))
+                        & !(0xFu64 << (16 + u64::from(slot) * 4));
+                    if libc::ptrace(
+                        libc::PTRACE_POKEUSER,
+                        self.pid as libc::pid_t,
+                        dr7_off as *mut libc::c_void,
+                        next_dr7 as *mut libc::c_void,
+                    ) != 0
+                    {
+                        let err = std::io::Error::last_os_error();
+                        return Err(format!("ptrace(PTRACE_POKEUSER, clear DR7) failed: {err}"));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn suspend(&self) -> Result<(), String> {
+            self.ensure_active()?;
+            use nix::sys::signal::{Signal, kill};
+            kill(self.nix_pid, Signal::SIGSTOP).map_err(|e| format!("SIGSTOP failed: {e}"))
+        }
+
+        fn resume(&self) -> Result<(), String> {
+            self.ensure_active()?;
+            use nix::sys::ptrace;
+            use nix::sys::signal::Signal;
+            ptrace::cont(self.nix_pid, Option::<Signal>::None)
+                .map_err(|e| format!("ptrace(PTRACE_CONT) failed: {e}"))
+        }
+
+        fn single_step_raw(&mut self) -> Result<(Option<CpuState>, StopStatus), String> {
+            self.ensure_active()?;
+            use nix::sys::ptrace;
+            use nix::sys::signal::Signal;
+            use nix::sys::wait::waitpid;
+
+            let cur_pc = self.read_registers(None).ok().map(|r| r.pc);
+            let restore_bp =
+                cur_pc.and_then(|pc| self.breakpoints.get(&pc).cloned().map(|orig| (pc, orig)));
+            if let Some((bp_addr, ref orig)) = restore_bp {
+                self.write_memory(bp_addr, orig)?;
+            }
+
+            let step_res = ptrace::step(self.nix_pid, Option::<Signal>::None)
+                .map_err(|e| format!("ptrace(PTRACE_SINGLESTEP) failed: {e}"));
+            let wait_res = step_res.and_then(|()| {
+                waitpid(self.nix_pid, None)
+                    .map_err(|e| format!("waitpid after single_step failed: {e}"))
+            });
+
+            if let Some((bp_addr, _)) = restore_bp {
+                let trap: &[u8] = if cfg!(target_arch = "aarch64") {
+                    &[0x00, 0x00, 0x20, 0xD4]
+                } else {
+                    &[0xCC]
+                };
+                if wait_res
+                    .as_ref()
+                    .is_ok_and(|st| !wait_status_to_stop(*st).is_terminal())
+                {
+                    let _ = self.write_memory(bp_addr, trap);
+                }
+            }
+
+            let status = wait_res?;
+            let stop = wait_status_to_stop(status);
+            self.last_stop = stop;
+            if stop.is_terminal() {
+                self.exited = true;
+                return Ok((None, stop));
+            }
+            let regs = self.read_registers(None)?;
+            Ok((Some(regs), stop))
+        }
+
+        fn continue_and_wait(&mut self) -> Result<(Option<CpuState>, StopStatus), String> {
+            self.ensure_active()?;
+            use nix::sys::ptrace;
+            use nix::sys::signal::Signal;
+            use nix::sys::wait::waitpid;
+
+            // Step over an active software breakpoint at the current PC before continuing.
+            if let Ok(cur_regs) = self.read_registers(None)
+                && self.breakpoints.contains_key(&cur_regs.pc)
+            {
+                let (step_regs, step_stop) = self.single_step_raw()?;
+                if step_stop != (StopStatus::Stopped { signal: 5 }) {
+                    return Ok((step_regs, step_stop));
+                }
+            }
+
+            ptrace::cont(self.nix_pid, Option::<Signal>::None)
+                .map_err(|e| format!("ptrace(PTRACE_CONT) failed: {e}"))?;
+            let status = waitpid(self.nix_pid, None)
+                .map_err(|e| format!("waitpid after continue failed: {e}"))?;
+            let stop = wait_status_to_stop(status);
+            self.last_stop = stop;
+            if stop.is_terminal() {
+                self.exited = true;
+                return Ok((None, stop));
+            }
+            let mut regs = self.read_registers(None)?;
+            #[cfg(target_arch = "x86_64")]
+            if stop == (StopStatus::Stopped { signal: 5 })
+                && regs.pc > 0
+                && self.breakpoints.contains_key(&(regs.pc - 1))
+            {
+                let bp_addr = regs.pc - 1;
+                regs.pc = bp_addr;
+                regs.registers.insert("rip".into(), bp_addr);
+                let _ = self.write_registers(None, &regs);
+            }
+            Ok((Some(regs), stop))
+        }
+
+        fn kill_and_reap(&mut self) -> Result<StopStatus, String> {
+            if self.exited {
+                self.detached = true;
+                return Ok(self.last_stop);
+            }
+            use nix::sys::signal::{Signal, kill};
+            use nix::sys::wait::{WaitPidFlag, waitpid};
+
+            let bp_addrs: Vec<u64> = self.breakpoints.keys().copied().collect();
+            for addr in bp_addrs {
+                let _ = self.remove_sw_breakpoint(addr);
+            }
+            let hw_slots: Vec<u8> = self.hw_breakpoints.keys().copied().collect();
+            for slot in hw_slots {
+                let _ = self.remove_hw_breakpoint(slot);
+            }
+            let _ = kill(self.nix_pid, Signal::SIGKILL);
+            let stop = if self.spawned_by_us {
+                match waitpid(self.nix_pid, None) {
+                    Ok(st) => wait_status_to_stop(st),
+                    Err(_) => StopStatus::Signaled { signal: 9 },
+                }
+            } else {
+                let _ = waitpid(self.nix_pid, Some(WaitPidFlag::WNOHANG));
+                StopStatus::Signaled { signal: 9 }
+            };
+            self.last_stop = stop;
+            self.exited = true;
+            self.detached = true;
+            Ok(stop)
+        }
+
+        fn detach(&mut self) -> Result<(), String> {
+            if self.detached || self.exited {
+                self.detached = true;
+                return Ok(());
+            }
+            let bp_addrs: Vec<u64> = self.breakpoints.keys().copied().collect();
+            for addr in bp_addrs {
+                let _ = self.remove_sw_breakpoint(addr);
+            }
+            let hw_slots: Vec<u8> = self.hw_breakpoints.keys().copied().collect();
+            for slot in hw_slots {
+                let _ = self.remove_hw_breakpoint(slot);
+            }
+            self.detached = true;
+            use nix::sys::ptrace;
+            use nix::sys::signal::Signal;
+            ptrace::detach(self.nix_pid, Option::<Signal>::None)
+                .map_err(|e| format!("ptrace(PTRACE_DETACH) failed: {e}"))
+        }
+
+        fn shutdown(&mut self) {
+            if self.detached || self.exited {
+                return;
+            }
+            if self.spawned_by_us {
+                let _ = self.kill_and_reap();
+            } else {
+                let _ = self.detach();
+            }
+        }
+    }
+
+    fn run_loop(mut inner: Inner, rx: Receiver<Req>) {
+        while let Ok(req) = rx.recv() {
+            match req {
+                Req::ReadMemory {
+                    address,
+                    len,
+                    reply,
+                } => {
+                    let _ = reply.send(inner.read_memory(address, len));
+                }
+                Req::WriteMemory {
+                    address,
+                    bytes,
+                    reply,
+                } => {
+                    let _ = reply.send(inner.write_memory(address, &bytes));
+                }
+                Req::ReadRegisters { thread_id, reply } => {
+                    let _ = reply.send(inner.read_registers(thread_id));
+                }
+                Req::WriteRegisters {
+                    thread_id,
+                    state,
+                    reply,
+                } => {
+                    let _ = reply.send(inner.write_registers(thread_id, &state));
+                }
+                Req::SetSwBreakpoint { addr, reply } => {
+                    let _ = reply.send(inner.set_sw_breakpoint(addr));
+                }
+                Req::RemoveSwBreakpoint { addr, reply } => {
+                    let _ = reply.send(inner.remove_sw_breakpoint(addr));
+                }
+                Req::SetHwBreakpoint {
+                    slot,
+                    addr,
+                    kind,
+                    size,
+                    reply,
+                } => {
+                    let _ = reply.send(inner.set_hw_breakpoint(slot, addr, kind, size));
+                }
+                Req::RemoveHwBreakpoint { slot, reply } => {
+                    let _ = reply.send(inner.remove_hw_breakpoint(slot));
+                }
+                Req::Suspend { reply } => {
+                    let _ = reply.send(inner.suspend());
+                }
+                Req::Resume { reply } => {
+                    let _ = reply.send(inner.resume());
+                }
+                Req::SingleStep { reply } => {
+                    let _ = reply.send(inner.single_step_raw());
+                }
+                Req::ContinueWait { reply } => {
+                    let _ = reply.send(inner.continue_and_wait());
+                }
+                Req::Kill { reply } => {
+                    let _ = reply.send(inner.kill_and_reap());
+                }
+                Req::Detach { reply } => {
+                    let _ = reply.send(inner.detach());
+                }
+                Req::Shutdown => {
+                    inner.shutdown();
+                    break;
+                }
+            }
+        }
+        inner.shutdown();
+    }
+
+    pub struct LinuxTracerClient {
+        pub pid: u32,
+        tx: mpsc::Sender<Req>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl LinuxTracerClient {
+        fn start<F>(init: F) -> Result<(Self, StopStatus), String>
+        where
+            F: FnOnce() -> Result<Inner, String> + Send + 'static,
+        {
+            let (init_tx, init_rx) = mpsc::sync_channel::<Result<(u32, StopStatus), String>>(1);
+            let (tx, rx) = mpsc::channel::<Req>();
+            let thread = std::thread::Builder::new()
+                .name("zeus-linux-ptrace".into())
+                .spawn(move || match init() {
+                    Ok(inner) => {
+                        let pid = inner.pid;
+                        let stop = inner.last_stop;
+                        if init_tx.send(Ok((pid, stop))).is_ok() {
+                            run_loop(inner, rx);
+                        } else {
+                            let mut inner = inner;
+                            inner.shutdown();
+                        }
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn Linux tracer thread: {e}"))?;
+            let (pid, stop) = init_rx
+                .recv()
+                .map_err(|_| "Linux tracer thread exited before reporting status".to_owned())??;
+            Ok((
+                Self {
+                    pid,
+                    tx,
+                    thread: Some(thread),
+                },
+                stop,
+            ))
+        }
+
+        pub fn spawn_traced(path: String, args: Vec<String>) -> Result<(Self, StopStatus), String> {
+            Self::start(move || Inner::spawn_traced(&path, &args))
+        }
+
+        pub fn attach(pid: u32) -> Result<(Self, StopStatus), String> {
+            Self::start(move || Inner::attach(pid))
+        }
+
+        fn call<T>(&self, make_req: impl FnOnce(Reply<T>) -> Req) -> Result<T, String> {
+            let (rtx, rrx) = mpsc::sync_channel(1);
+            self.tx
+                .send(make_req(rtx))
+                .map_err(|_| "Linux tracer thread is not running".to_owned())?;
+            rrx.recv()
+                .map_err(|_| "Linux tracer thread closed reply channel".to_owned())?
+        }
+
+        pub fn read_memory(&self, address: u64, len: usize) -> Result<Vec<u8>, String> {
+            self.call(|reply| Req::ReadMemory {
+                address,
+                len,
+                reply,
+            })
+        }
+
+        pub fn write_memory(&self, address: u64, bytes: &[u8]) -> Result<(), String> {
+            let bytes = bytes.to_vec();
+            self.call(|reply| Req::WriteMemory {
+                address,
+                bytes,
+                reply,
+            })
+        }
+
+        pub fn read_registers(&self, thread_id: Option<u32>) -> Result<CpuState, String> {
+            self.call(|reply| Req::ReadRegisters { thread_id, reply })
+        }
+
+        pub fn write_registers(
+            &self,
+            thread_id: Option<u32>,
+            state: &CpuState,
+        ) -> Result<(), String> {
+            let state = state.clone();
+            self.call(|reply| Req::WriteRegisters {
+                thread_id,
+                state,
+                reply,
+            })
+        }
+
+        pub fn set_sw_breakpoint(&self, addr: u64) -> Result<(), String> {
+            self.call(|reply| Req::SetSwBreakpoint { addr, reply })
+        }
+
+        pub fn remove_sw_breakpoint(&self, addr: u64) -> Result<(), String> {
+            self.call(|reply| Req::RemoveSwBreakpoint { addr, reply })
+        }
+
+        pub fn set_hw_breakpoint(
+            &self,
+            slot: u8,
+            addr: u64,
+            kind: BreakpointKind,
+            size: u8,
+        ) -> Result<(), String> {
+            self.call(|reply| Req::SetHwBreakpoint {
+                slot,
+                addr,
+                kind,
+                size,
+                reply,
+            })
+        }
+
+        pub fn remove_hw_breakpoint(&self, slot: u8) -> Result<(), String> {
+            self.call(|reply| Req::RemoveHwBreakpoint { slot, reply })
+        }
+
+        pub fn suspend(&self) -> Result<(), String> {
+            self.call(|reply| Req::Suspend { reply })
+        }
+
+        pub fn resume(&self) -> Result<(), String> {
+            self.call(|reply| Req::Resume { reply })
+        }
+
+        pub fn single_step(&self) -> Result<(Option<CpuState>, StopStatus), String> {
+            self.call(|reply| Req::SingleStep { reply })
+        }
+
+        pub fn continue_and_wait(&self) -> Result<(Option<CpuState>, StopStatus), String> {
+            self.call(|reply| Req::ContinueWait { reply })
+        }
+
+        pub fn kill(&self) -> Result<StopStatus, String> {
+            self.call(|reply| Req::Kill { reply })
+        }
+
+        pub fn detach(&self) -> Result<(), String> {
+            self.call(|reply| Req::Detach { reply })
+        }
+    }
+
+    impl Drop for LinuxTracerClient {
+        fn drop(&mut self) {
+            let _ = self.tx.send(Req::Shutdown);
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 /// Consent-gated live OS process debugging handle (`mach2` on macOS, `ptrace` on Linux/BSD, `windows-sys` on Windows).
 pub struct NativeProcessHandle {
     pid: u32,
@@ -164,7 +1163,7 @@ pub struct NativeProcessHandle {
     #[cfg(target_os = "macos")]
     exception_port: Option<mach2::port::mach_port_t>,
     #[cfg(target_os = "linux")]
-    nix_pid: nix::unistd::Pid,
+    tracer: linux_tracer::LinuxTracerClient,
     #[cfg(target_os = "windows")]
     process_handle: isize,
     #[cfg(target_os = "windows")]
@@ -173,6 +1172,7 @@ pub struct NativeProcessHandle {
     breakpoints: BTreeMap<u64, Vec<u8>>,
     hw_breakpoints: BTreeMap<u8, HardwareBreakpointSlot>,
     detached: bool,
+    last_stop: StopStatus,
 }
 
 impl NativeProcessHandle {
@@ -202,26 +1202,20 @@ impl NativeProcessHandle {
                 breakpoints: BTreeMap::new(),
                 hw_breakpoints: BTreeMap::new(),
                 detached: false,
+                last_stop: StopStatus::Stopped { signal: 5 },
             })
         }
 
         #[cfg(target_os = "linux")]
         {
-            use nix::sys::ptrace;
-            use nix::sys::wait::waitpid;
-            use nix::unistd::Pid;
-
-            let raw_pid = i32::try_from(pid).map_err(|_| format!("PID {pid} out of range"))?;
-            let nix_pid = Pid::from_raw(raw_pid);
-            ptrace::attach(nix_pid)
-                .map_err(|e| format!("ptrace(PTRACE_ATTACH, {pid}) failed: {e}"))?;
-            let _ = waitpid(nix_pid, None);
+            let (tracer, stop) = linux_tracer::LinuxTracerClient::attach(pid)?;
             Ok(Self {
-                pid,
-                nix_pid,
+                pid: tracer.pid,
+                tracer,
                 breakpoints: BTreeMap::new(),
                 hw_breakpoints: BTreeMap::new(),
                 detached: false,
+                last_stop: stop,
             })
         }
 
@@ -242,6 +1236,7 @@ impl NativeProcessHandle {
                 breakpoints: BTreeMap::new(),
                 hw_breakpoints: BTreeMap::new(),
                 detached: false,
+                last_stop: StopStatus::Stopped { signal: 5 },
             })
         }
 
@@ -272,6 +1267,7 @@ impl NativeProcessHandle {
                 breakpoints: BTreeMap::new(),
                 hw_breakpoints: BTreeMap::new(),
                 detached: false,
+                last_stop: StopStatus::Stopped { signal: 5 },
             })
         }
 
@@ -306,31 +1302,17 @@ impl NativeProcessHandle {
 
         #[cfg(target_os = "linux")]
         {
-            use nix::sys::ptrace;
-            use nix::sys::wait::waitpid;
-            use nix::unistd::Pid;
-            use std::os::unix::process::CommandExt;
-
-            let mut cmd = std::process::Command::new(clean_path);
-            cmd.args(args);
-            unsafe {
-                cmd.pre_exec(|| {
-                    ptrace::traceme()
-                        .map_err(|e| std::io::Error::other(format!("PTRACE_TRACEME failed: {e}")))
-                });
-            }
-            let child = cmd
-                .spawn()
-                .map_err(|e| format!("Failed to spawn `{clean_path}`: {e}"))?;
-            let pid = child.id();
-            let nix_pid = Pid::from_raw(pid as i32);
-            let _ = waitpid(nix_pid, None);
+            let (tracer, stop) = linux_tracer::LinuxTracerClient::spawn_traced(
+                clean_path.to_owned(),
+                args.to_vec(),
+            )?;
             Ok(Self {
-                pid,
-                nix_pid,
+                pid: tracer.pid,
+                tracer,
                 breakpoints: BTreeMap::new(),
                 hw_breakpoints: BTreeMap::new(),
                 detached: false,
+                last_stop: stop,
             })
         }
 
@@ -372,6 +1354,7 @@ impl NativeProcessHandle {
                 breakpoints: BTreeMap::new(),
                 hw_breakpoints: BTreeMap::new(),
                 detached: false,
+                last_stop: StopStatus::Stopped { signal: 5 },
             })
         }
 
@@ -422,6 +1405,7 @@ impl NativeProcessHandle {
                 breakpoints: BTreeMap::new(),
                 hw_breakpoints: BTreeMap::new(),
                 detached: false,
+                last_stop: StopStatus::Stopped { signal: 5 },
             })
         }
 
@@ -440,6 +1424,11 @@ impl NativeProcessHandle {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Most recent stop/exit status observed for this target.
+    pub fn last_stop_status(&self) -> StopStatus {
+        self.last_stop
     }
 
     /// Read live memory from the attached process (bounded to 16 MiB).
@@ -480,22 +1469,7 @@ impl NativeProcessHandle {
 
         #[cfg(target_os = "linux")]
         {
-            use nix::sys::ptrace;
-
-            let word_size = std::mem::size_of::<usize>();
-            let mut out = Vec::with_capacity(len);
-            let mut cursor = address;
-            while out.len() < len {
-                let aligned = cursor & !(word_size as u64 - 1);
-                let skip = (cursor - aligned) as usize;
-                let word = ptrace::read(self.nix_pid, aligned as ptrace::AddressType)
-                    .map_err(|e| format!("ptrace read at 0x{aligned:x} failed: {e}"))?;
-                let bytes = word.to_ne_bytes();
-                let take = (bytes.len() - skip).min(len - out.len());
-                out.extend_from_slice(&bytes[skip..skip + take]);
-                cursor = cursor.saturating_add(take as u64);
-            }
-            Ok(out)
+            self.tracer.read_memory(address, len)
         }
 
         #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
@@ -572,8 +1546,7 @@ impl NativeProcessHandle {
         }
         #[cfg(target_os = "linux")]
         {
-            use nix::sys::signal::{Signal, kill};
-            kill(self.nix_pid, Signal::SIGSTOP).map_err(|e| format!("SIGSTOP failed: {e}"))
+            self.tracer.suspend()
         }
         #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
         {
@@ -626,10 +1599,7 @@ impl NativeProcessHandle {
         }
         #[cfg(target_os = "linux")]
         {
-            use nix::sys::ptrace;
-            use nix::sys::signal::Signal;
-            ptrace::cont(self.nix_pid, Option::<Signal>::None)
-                .map_err(|e| format!("ptrace(PTRACE_CONT) failed: {e}"))
+            self.tracer.resume()
         }
         #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
         {
@@ -678,6 +1648,51 @@ impl NativeProcessHandle {
 
     pub fn detach(mut self) -> Result<(), String> {
         self.detach_inner()
+    }
+
+    /// Detach in place (used by remote RSP `D` packets while keeping the server handle alive).
+    pub fn detach_in_place(&mut self) -> Result<(), String> {
+        self.detach_inner()
+    }
+
+    /// Continue execution and wait for the next stop or exit event, returning updated registers when stopped.
+    pub fn continue_and_wait(&mut self) -> Result<(Option<CpuState>, StopStatus), String> {
+        #[cfg(target_os = "linux")]
+        {
+            let (regs, stop) = self.tracer.continue_and_wait()?;
+            self.last_stop = stop;
+            if stop.is_terminal() {
+                self.detached = true;
+            }
+            Ok((regs, stop))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.resume()?;
+            let stop = StopStatus::Stopped { signal: 5 };
+            self.last_stop = stop;
+            Ok((self.read_registers().ok(), stop))
+        }
+    }
+
+    /// Terminate the debuggee process and reap it on Linux so no zombie remains.
+    pub fn kill(&mut self) -> Result<StopStatus, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let stop = self.tracer.kill()?;
+            self.last_stop = stop;
+            self.detached = true;
+            self.breakpoints.clear();
+            self.hw_breakpoints.clear();
+            Ok(stop)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.detach_inner()?;
+            let stop = StopStatus::Signaled { signal: 9 };
+            self.last_stop = stop;
+            Ok(stop)
+        }
     }
 
     /// List live OS thread IDs / Mach thread port names for the attached process.
@@ -916,186 +1931,9 @@ impl NativeProcessHandle {
                 registers: regs,
             })
         }
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            any(target_env = "gnu", target_env = "musl")
-        ))]
+        #[cfg(target_os = "linux")]
         {
-            let _ = thread_id;
-            use nix::sys::ptrace;
-            let ur = ptrace::getregs(self.nix_pid)
-                .map_err(|e| format!("ptrace(PTRACE_GETREGS) failed: {e}"))?;
-            let mut regs = BTreeMap::new();
-            for (k, v) in [
-                ("rax", ur.rax),
-                ("rbx", ur.rbx),
-                ("rcx", ur.rcx),
-                ("rdx", ur.rdx),
-                ("rdi", ur.rdi),
-                ("rsi", ur.rsi),
-                ("rbp", ur.rbp),
-                ("rsp", ur.rsp),
-                ("r8", ur.r8),
-                ("r9", ur.r9),
-                ("r10", ur.r10),
-                ("r11", ur.r11),
-                ("r12", ur.r12),
-                ("r13", ur.r13),
-                ("r14", ur.r14),
-                ("r15", ur.r15),
-                ("rip", ur.rip),
-                ("eflags", ur.eflags),
-            ] {
-                regs.insert(k.into(), v);
-            }
-            Ok(CpuState {
-                pc: ur.rip,
-                registers: regs,
-            })
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            let tid = thread_id.unwrap_or(self.pid) as libc::pid_t;
-            #[repr(C)]
-            struct UserPtRegs {
-                regs: [u64; 31],
-                sp: u64,
-                pc: u64,
-                pstate: u64,
-            }
-            let mut ur = UserPtRegs {
-                regs: [0; 31],
-                sp: 0,
-                pc: 0,
-                pstate: 0,
-            };
-            let mut iov = libc::iovec {
-                iov_base: (&mut ur as *mut UserPtRegs).cast::<libc::c_void>(),
-                iov_len: core::mem::size_of::<UserPtRegs>(),
-            };
-            // SAFETY: `NT_PRSTATUS` (1) read into properly sized `UserPtRegs` via `PTRACE_GETREGSET`.
-            let rc = unsafe {
-                libc::ptrace(
-                    libc::PTRACE_GETREGSET,
-                    tid,
-                    1usize as *mut libc::c_void,
-                    (&mut iov as *mut libc::iovec).cast::<libc::c_void>(),
-                )
-            };
-            if rc != 0 {
-                return Err(format!("Linux ARM64 PTRACE_GETREGSET failed for TID {tid}"));
-            }
-            let mut regs = BTreeMap::new();
-            for (i, val) in ur.regs.iter().enumerate() {
-                regs.insert(format!("x{i}"), *val);
-            }
-            regs.insert("fp".into(), ur.regs[29]);
-            regs.insert("lr".into(), ur.regs[30]);
-            regs.insert("sp".into(), ur.sp);
-            regs.insert("pc".into(), ur.pc);
-            regs.insert("cpsr".into(), ur.pstate);
-            Ok(CpuState {
-                pc: ur.pc,
-                registers: regs,
-            })
-        }
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "riscv64", target_arch = "riscv32")
-        ))]
-        {
-            let tid = thread_id.unwrap_or(self.pid) as libc::pid_t;
-            #[repr(C)]
-            struct RiscvUserRegs {
-                pc: u64,
-                ra: u64,
-                sp: u64,
-                gp: u64,
-                tp: u64,
-                t0: u64,
-                t1: u64,
-                t2: u64,
-                s0: u64,
-                s1: u64,
-                a0: u64,
-                a1: u64,
-                a2: u64,
-                a3: u64,
-                a4: u64,
-                a5: u64,
-                a6: u64,
-                a7: u64,
-                s2: u64,
-                s3: u64,
-                s4: u64,
-                s5: u64,
-                s6: u64,
-                s7: u64,
-                s8: u64,
-                s9: u64,
-                s10: u64,
-                s11: u64,
-                t3: u64,
-                t4: u64,
-                t5: u64,
-                t6: u64,
-            }
-            let mut ur: RiscvUserRegs = unsafe { core::mem::zeroed() };
-            let mut iov = libc::iovec {
-                iov_base: (&mut ur as *mut RiscvUserRegs).cast::<libc::c_void>(),
-                iov_len: core::mem::size_of::<RiscvUserRegs>(),
-            };
-            let rc = unsafe {
-                libc::ptrace(
-                    libc::PTRACE_GETREGSET,
-                    tid,
-                    1usize as *mut libc::c_void,
-                    (&mut iov as *mut libc::iovec).cast::<libc::c_void>(),
-                )
-            };
-            if rc != 0 {
-                return Err(format!(
-                    "Linux RISC-V PTRACE_GETREGSET failed for TID {tid}"
-                ));
-            }
-            let mut regs = BTreeMap::new();
-            for (k, v) in [
-                ("pc", ur.pc),
-                ("ra", ur.ra),
-                ("sp", ur.sp),
-                ("gp", ur.gp),
-                ("tp", ur.tp),
-                ("s0", ur.s0),
-                ("fp", ur.s0),
-                ("a0", ur.a0),
-                ("a1", ur.a1),
-                ("a2", ur.a2),
-                ("a3", ur.a3),
-                ("a4", ur.a4),
-                ("a5", ur.a5),
-                ("a6", ur.a6),
-                ("a7", ur.a7),
-            ] {
-                regs.insert(k.into(), v);
-            }
-            Ok(CpuState {
-                pc: ur.pc,
-                registers: regs,
-            })
-        }
-        #[cfg(all(
-            target_os = "linux",
-            not(any(
-                all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")),
-                target_arch = "aarch64",
-                target_arch = "riscv64",
-                target_arch = "riscv32"
-            ))
-        ))]
-        {
-            let _ = thread_id;
-            Err("Native ptrace register reading requires Linux x86_64/arm64/riscv; use GdbRspClient on this architecture.".into())
+            self.tracer.read_registers(thread_id)
         }
         #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
         {
@@ -1370,56 +2208,11 @@ impl NativeProcessHandle {
                 }
                 Ok(())
             }
-            #[cfg(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                any(target_env = "gnu", target_env = "musl")
-            ))]
+            #[cfg(target_os = "linux")]
             {
-                use nix::sys::ptrace;
-                let _ = thread_id;
-                let mut ur = ptrace::getregs(self.nix_pid)
-                    .map_err(|e| format!("ptrace(PTRACE_GETREGS) failed: {e}"))?;
-                for (name, slot) in [
-                    ("rax", &mut ur.rax),
-                    ("rbx", &mut ur.rbx),
-                    ("rcx", &mut ur.rcx),
-                    ("rdx", &mut ur.rdx),
-                    ("rdi", &mut ur.rdi),
-                    ("rsi", &mut ur.rsi),
-                    ("rbp", &mut ur.rbp),
-                    ("rsp", &mut ur.rsp),
-                    ("r8", &mut ur.r8),
-                    ("r9", &mut ur.r9),
-                    ("r10", &mut ur.r10),
-                    ("r11", &mut ur.r11),
-                    ("r12", &mut ur.r12),
-                    ("r13", &mut ur.r13),
-                    ("r14", &mut ur.r14),
-                    ("r15", &mut ur.r15),
-                    ("eflags", &mut ur.eflags),
-                ] {
-                    if let Some(&v) = state.registers.get(name) {
-                        *slot = v;
-                    }
-                }
-                if let Some(&v) = state.registers.get("rip") {
-                    ur.rip = v;
-                } else if state.pc != 0 {
-                    ur.rip = state.pc;
-                }
-                ptrace::setregs(self.nix_pid, ur)
-                    .map_err(|e| format!("ptrace(PTRACE_SETREGS) failed: {e}"))?;
-                Ok(())
+                self.tracer.write_registers(thread_id, state)
             }
-            #[cfg(not(any(
-                target_os = "windows",
-                all(
-                    target_os = "linux",
-                    target_arch = "x86_64",
-                    any(target_env = "gnu", target_env = "musl")
-                )
-            )))]
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             Err("write_registers on this host uses GdbRspClient or target-specific ptrace.".into())
         }
     }
@@ -1458,28 +2251,7 @@ impl NativeProcessHandle {
         }
         #[cfg(target_os = "linux")]
         {
-            use core::ffi::c_long;
-            use nix::sys::ptrace;
-
-            let word_size = std::mem::size_of::<c_long>();
-            let mut cursor = 0usize;
-            while cursor < bytes.len() {
-                let target_addr = address.wrapping_add(cursor as u64);
-                let aligned = target_addr & !(word_size as u64 - 1);
-                let skip = (target_addr - aligned) as usize;
-                let existing =
-                    ptrace::read(self.nix_pid, aligned as ptrace::AddressType).map_err(|e| {
-                        format!("ptrace read before write at 0x{aligned:x} failed: {e}")
-                    })?;
-                let mut word_bytes = existing.to_ne_bytes();
-                let take = (word_size - skip).min(bytes.len() - cursor);
-                word_bytes[skip..skip + take].copy_from_slice(&bytes[cursor..cursor + take]);
-                let new_word = c_long::from_ne_bytes(word_bytes);
-                ptrace::write(self.nix_pid, aligned as ptrace::AddressType, new_word)
-                    .map_err(|e| format!("ptrace write at 0x{aligned:x} failed: {e}"))?;
-                cursor += take;
-            }
-            Ok(())
+            self.tracer.write_memory(address, bytes)
         }
         #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
         {
@@ -1594,97 +2366,115 @@ impl NativeProcessHandle {
         if self.breakpoints.contains_key(&addr) {
             return Ok(());
         }
-        let trap: &[u8] = if cfg!(target_arch = "aarch64") {
-            &[0x00, 0x00, 0x20, 0xD4]
-        } else {
-            &[0xCC]
-        };
-        let orig = self.read_memory(addr, trap.len())?;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "linux")]
         {
-            use mach2::kern_return::KERN_SUCCESS;
-            use mach2::vm::mach_vm_protect;
-            use mach2::vm_prot::{VM_PROT_COPY, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
-            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+            self.tracer.set_sw_breakpoint(addr)?;
+            self.breakpoints.insert(addr, Vec::new());
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let trap: &[u8] = if cfg!(target_arch = "aarch64") {
+                &[0x00, 0x00, 0x20, 0xD4]
+            } else {
+                &[0xCC]
+            };
+            let orig = self.read_memory(addr, trap.len())?;
+            #[cfg(target_os = "macos")]
+            {
+                use mach2::kern_return::KERN_SUCCESS;
+                use mach2::vm::mach_vm_protect;
+                use mach2::vm_prot::{VM_PROT_COPY, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
+                use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
 
-            let kr_w = unsafe {
-                mach_vm_protect(
-                    self.task_port,
-                    addr as mach_vm_address_t,
-                    trap.len() as mach_vm_size_t,
-                    0,
-                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
-                )
-            };
-            if kr_w != KERN_SUCCESS {
-                return Err(format!(
-                    "mach_vm_protect(RW) at 0x{addr:x} failed (kern_return={kr_w})"
-                ));
+                let kr_w = unsafe {
+                    mach_vm_protect(
+                        self.task_port,
+                        addr as mach_vm_address_t,
+                        trap.len() as mach_vm_size_t,
+                        0,
+                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+                    )
+                };
+                if kr_w != KERN_SUCCESS {
+                    return Err(format!(
+                        "mach_vm_protect(RW) at 0x{addr:x} failed (kern_return={kr_w})"
+                    ));
+                }
+                self.write_memory(addr, trap)?;
+                let _ = unsafe {
+                    mach_vm_protect(
+                        self.task_port,
+                        addr as mach_vm_address_t,
+                        trap.len() as mach_vm_size_t,
+                        0,
+                        VM_PROT_READ | VM_PROT_EXECUTE,
+                    )
+                };
             }
-            self.write_memory(addr, trap)?;
-            let _ = unsafe {
-                mach_vm_protect(
-                    self.task_port,
-                    addr as mach_vm_address_t,
-                    trap.len() as mach_vm_size_t,
-                    0,
-                    VM_PROT_READ | VM_PROT_EXECUTE,
-                )
-            };
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.write_memory(addr, trap)?;
+            }
+            self.breakpoints.insert(addr, orig);
+            Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.write_memory(addr, trap)?;
-        }
-        self.breakpoints.insert(addr, orig);
-        Ok(())
     }
 
     /// Restore original instruction bytes for a native software breakpoint at `addr`.
     pub fn remove_software_breakpoint(&mut self, addr: u64) -> Result<(), String> {
-        let Some(orig) = self.breakpoints.remove(&addr) else {
-            return Err(format!("No active native breakpoint at 0x{addr:X}."));
-        };
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "linux")]
         {
-            use mach2::kern_return::KERN_SUCCESS;
-            use mach2::vm::mach_vm_protect;
-            use mach2::vm_prot::{VM_PROT_COPY, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
-            use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
-
-            let kr_w = unsafe {
-                mach_vm_protect(
-                    self.task_port,
-                    addr as mach_vm_address_t,
-                    orig.len() as mach_vm_size_t,
-                    0,
-                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
-                )
-            };
-            if kr_w != KERN_SUCCESS {
-                self.breakpoints.insert(addr, orig);
-                return Err(format!(
-                    "mach_vm_protect(RW) at 0x{addr:x} failed (kern_return={kr_w})"
-                ));
-            }
-            if let Err(err) = self.write_memory(addr, &orig) {
-                self.breakpoints.insert(addr, orig);
-                return Err(err);
-            }
-            let _ = unsafe {
-                mach_vm_protect(
-                    self.task_port,
-                    addr as mach_vm_address_t,
-                    orig.len() as mach_vm_size_t,
-                    0,
-                    VM_PROT_READ | VM_PROT_EXECUTE,
-                )
-            };
+            self.tracer.remove_sw_breakpoint(addr)?;
+            self.breakpoints.remove(&addr);
             Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_os = "linux"))]
         {
-            self.write_memory(addr, &orig)
+            let Some(orig) = self.breakpoints.remove(&addr) else {
+                return Err(format!("No active native breakpoint at 0x{addr:X}."));
+            };
+            #[cfg(target_os = "macos")]
+            {
+                use mach2::kern_return::KERN_SUCCESS;
+                use mach2::vm::mach_vm_protect;
+                use mach2::vm_prot::{VM_PROT_COPY, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
+                use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
+
+                let kr_w = unsafe {
+                    mach_vm_protect(
+                        self.task_port,
+                        addr as mach_vm_address_t,
+                        orig.len() as mach_vm_size_t,
+                        0,
+                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY,
+                    )
+                };
+                if kr_w != KERN_SUCCESS {
+                    self.breakpoints.insert(addr, orig);
+                    return Err(format!(
+                        "mach_vm_protect(RW) at 0x{addr:x} failed (kern_return={kr_w})"
+                    ));
+                }
+                if let Err(err) = self.write_memory(addr, &orig) {
+                    self.breakpoints.insert(addr, orig);
+                    return Err(err);
+                }
+                let _ = unsafe {
+                    mach_vm_protect(
+                        self.task_port,
+                        addr as mach_vm_address_t,
+                        orig.len() as mach_vm_size_t,
+                        0,
+                        VM_PROT_READ | VM_PROT_EXECUTE,
+                    )
+                };
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.write_memory(addr, &orig)
+            }
         }
     }
 
@@ -1893,46 +2683,10 @@ impl NativeProcessHandle {
                 ));
             }
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(target_os = "linux")]
         {
-            let dr_off = (106 + usize::from(slot)) * 8; // offsetof(user, u_debugreg[slot])
-            let dr7_off = (106 + 7) * 8;
-            let rw = match kind {
-                BreakpointKind::HardwareExec => 0u64,
-                BreakpointKind::WatchWrite => 1u64,
-                BreakpointKind::WatchRead => 3u64,
-                BreakpointKind::Software => 0,
-            };
-            let len_enc = match watch_size {
-                0 | 1 => 0u64,
-                2 => 1u64,
-                4 => 3u64,
-                _ => 2u64,
-            };
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_POKEUSER,
-                    self.pid as libc::pid_t,
-                    dr_off as *mut libc::c_void,
-                    addr as *mut libc::c_void,
-                );
-                let prev_dr7 = libc::ptrace(
-                    libc::PTRACE_PEEKUSER,
-                    self.pid as libc::pid_t,
-                    dr7_off as *mut libc::c_void,
-                    core::ptr::null_mut::<libc::c_void>(),
-                ) as u64;
-                let shift = 16 + u64::from(slot) * 4;
-                let mut next_dr7 = prev_dr7 & !(0xFu64 << shift);
-                next_dr7 |= (rw | (len_enc << 2)) << shift;
-                next_dr7 |= 1u64 << (u64::from(slot) * 2);
-                libc::ptrace(
-                    libc::PTRACE_POKEUSER,
-                    self.pid as libc::pid_t,
-                    dr7_off as *mut libc::c_void,
-                    next_dr7 as *mut libc::c_void,
-                );
-            }
+            self.tracer
+                .set_hw_breakpoint(slot, addr, kind, watch_size)?;
         }
         #[cfg(target_os = "windows")]
         {
@@ -2063,33 +2817,9 @@ impl NativeProcessHandle {
                 }
             }
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(target_os = "linux")]
         {
-            let dr_off = (106 + usize::from(slot)) * 8;
-            let dr7_off = (106 + 7) * 8;
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_POKEUSER,
-                    self.pid as libc::pid_t,
-                    dr_off as *mut libc::c_void,
-                    core::ptr::null_mut::<libc::c_void>(),
-                );
-                let prev_dr7 = libc::ptrace(
-                    libc::PTRACE_PEEKUSER,
-                    self.pid as libc::pid_t,
-                    dr7_off as *mut libc::c_void,
-                    core::ptr::null_mut::<libc::c_void>(),
-                ) as u64;
-                let next_dr7 = prev_dr7
-                    & !(3u64 << (u64::from(slot) * 2))
-                    & !(0xFu64 << (16 + u64::from(slot) * 4));
-                libc::ptrace(
-                    libc::PTRACE_POKEUSER,
-                    self.pid as libc::pid_t,
-                    dr7_off as *mut libc::c_void,
-                    next_dr7 as *mut libc::c_void,
-                );
-            }
+            self.tracer.remove_hw_breakpoint(slot)?;
         }
         #[cfg(target_os = "windows")]
         {
@@ -2132,19 +2862,41 @@ impl NativeProcessHandle {
         self.hw_breakpoints.values().cloned().collect()
     }
 
+    /// Execute one hardware single-step and return updated registers (if still alive) alongside the real stop status.
+    pub fn single_step_with_status(&mut self) -> Result<(Option<CpuState>, StopStatus), String> {
+        #[cfg(target_os = "linux")]
+        {
+            let (regs, stop) = self.tracer.single_step()?;
+            self.last_stop = stop;
+            if stop.is_terminal() {
+                self.detached = true;
+            }
+            Ok((regs, stop))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let regs = self.single_step()?;
+            let stop = StopStatus::Stopped { signal: 5 };
+            self.last_stop = stop;
+            Ok((Some(regs), stop))
+        }
+    }
+
     /// Execute one hardware single-step on the attached OS process (`ptrace` on Linux/BSD, Mach debug state + exception port on macOS, TF on Windows).
     pub fn single_step(&mut self) -> Result<CpuState, String> {
         #[cfg(target_os = "linux")]
         {
-            use nix::sys::ptrace;
-            use nix::sys::signal::Signal;
-            use nix::sys::wait::waitpid;
-
-            ptrace::step(self.nix_pid, Option::<Signal>::None)
-                .map_err(|e| format!("ptrace(PTRACE_SINGLESTEP) failed: {e}"))?;
-            waitpid(self.nix_pid, None)
-                .map_err(|e| format!("waitpid after single_step failed: {e}"))?;
-            self.read_registers()
+            let (regs, stop) = self.tracer.single_step()?;
+            self.last_stop = stop;
+            if stop.is_terminal() {
+                self.detached = true;
+            }
+            regs.ok_or_else(|| {
+                format!(
+                    "Tracee terminated during single_step: {}",
+                    stop.to_rsp_packet()
+                )
+            })
         }
         #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
         {
@@ -2863,10 +3615,7 @@ impl NativeProcessHandle {
 
         #[cfg(target_os = "linux")]
         {
-            use nix::sys::ptrace;
-            use nix::sys::signal::Signal;
-            ptrace::detach(self.nix_pid, Option::<Signal>::None)
-                .map_err(|e| format!("ptrace(PTRACE_DETACH) failed: {e}"))
+            self.tracer.detach()
         }
 
         #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
@@ -2912,7 +3661,12 @@ impl NativeProcessHandle {
 
 impl Drop for NativeProcessHandle {
     fn drop(&mut self) {
-        let _ = self.detach_inner();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.detach_inner();
+        }
+        // On Linux, `LinuxTracerClient::drop` sends `Req::Shutdown` to the dedicated
+        // tracer thread, which kills+reaps spawned children and detaches attached targets.
     }
 }
 

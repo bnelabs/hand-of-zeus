@@ -12,7 +12,7 @@ pub use gdb_rsp::{
     encode_packet, hex_decode, hex_encode, parse_stop_reply, parse_target_xml_registers,
 };
 pub use native::{
-    HardwareBreakpointSlot, NativeModuleInfo, NativePlatformInfo, NativeProcessHandle,
+    HardwareBreakpointSlot, NativeModuleInfo, NativePlatformInfo, NativeProcessHandle, StopStatus,
     native_platform_info, validate_live_attach_consent,
 };
 pub use probe_ring::{

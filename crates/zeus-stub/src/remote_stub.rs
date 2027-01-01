@@ -229,6 +229,7 @@ pub struct StubTargetState {
     pub modules: Vec<NativeModuleInfo>,
     pub step_stride: u64,
     pub pc_offset: usize,
+    pub last_stop_reply: String,
 }
 
 impl StubTargetState {
@@ -264,6 +265,7 @@ impl StubTargetState {
             modules: Vec::new(),
             step_stride: 4,
             pc_offset,
+            last_stop_reply: "S05".to_owned(),
         }
     }
 
@@ -616,6 +618,7 @@ impl ZeusStubServer {
             "x86_64"
         };
         let mut state = StubTargetState::demo(arch, 0, Vec::new());
+        state.last_stop_reply = handle.last_stop_status().to_rsp_packet();
         let (full_xml, pc_off) = live_target_xml(arch);
         state.target_xml = full_xml;
         state.pc_offset = pc_off;
@@ -813,6 +816,31 @@ fn handle_live_stub_packet(
     state: &mut StubTargetState,
     payload: &str,
 ) -> (String, bool) {
+    let log_err = |op: &str, e: &str| {
+        eprintln!("zeus-stub live RSP error ({op}): {e}");
+    };
+    if payload == "?" {
+        return (state.last_stop_reply.clone(), false);
+    }
+    if payload == "k" {
+        return match proc_handle.kill() {
+            Ok(stop) => {
+                state.last_stop_reply = stop.to_rsp_packet();
+                ("OK".into(), true)
+            }
+            Err(e) => {
+                log_err("k", &e);
+                ("E05".into(), true)
+            }
+        };
+    }
+    if payload == "D" {
+        if let Err(e) = proc_handle.detach_in_place() {
+            log_err("D", &e);
+            return ("E05".into(), true);
+        }
+        return ("OK".into(), true);
+    }
     if let Some(tid_hex) = payload
         .strip_prefix("Hg")
         .or_else(|| payload.strip_prefix("Hc"))
@@ -852,7 +880,10 @@ fn handle_live_stub_packet(
     {
         return match proc_handle.read_memory(addr, len.min(65536)) {
             Ok(bytes) => (hex_encode(&bytes), false),
-            Err(_) => ("E05".into(), false),
+            Err(e) => {
+                log_err(payload, &e);
+                ("E05".into(), false)
+            }
         };
     }
     if let Some(rest) = payload.strip_prefix('M')
@@ -862,7 +893,10 @@ fn handle_live_stub_packet(
     {
         return match proc_handle.write_memory(addr, &bytes) {
             Ok(()) => ("OK".into(), false),
-            Err(_) => ("E05".into(), false),
+            Err(e) => {
+                log_err(payload, &e);
+                ("E05".into(), false)
+            }
         };
     }
     if let Some(rest) = payload.strip_prefix('Z') {
@@ -873,7 +907,10 @@ fn handle_live_stub_packet(
             if tp == 0 {
                 return match proc_handle.set_software_breakpoint(addr) {
                     Ok(()) => ("OK".into(), false),
-                    Err(_) => ("E05".into(), false),
+                    Err(e) => {
+                        log_err(payload, &e);
+                        ("E05".into(), false)
+                    }
                 };
             }
             if (1..=4).contains(&tp) {
@@ -901,7 +938,10 @@ fn handle_live_stub_packet(
                         state.breakpoints.push((tp, addr, slot));
                         ("OK".into(), false)
                     }
-                    Err(_) => ("E05".into(), false),
+                    Err(e) => {
+                        log_err(payload, &e);
+                        ("E05".into(), false)
+                    }
                 };
             }
         }
@@ -915,7 +955,10 @@ fn handle_live_stub_packet(
             if tp == 0 {
                 return match proc_handle.remove_software_breakpoint(addr) {
                     Ok(()) => ("OK".into(), false),
-                    Err(_) => ("E05".into(), false),
+                    Err(e) => {
+                        log_err(payload, &e);
+                        ("E05".into(), false)
+                    }
                 };
             }
             if (1..=4).contains(&tp) {
@@ -930,7 +973,10 @@ fn handle_live_stub_packet(
                             state.breakpoints.remove(pos);
                             ("OK".into(), false)
                         }
-                        Err(_) => ("E05".into(), false),
+                        Err(e) => {
+                            log_err(payload, &e);
+                            ("E05".into(), false)
+                        }
                     };
                 }
                 return ("OK".into(), false);
@@ -942,18 +988,37 @@ fn handle_live_stub_packet(
         return ("vCont;c;C;s;S".into(), false);
     }
     if payload == "s" || payload.starts_with("vCont;s") {
-        return match proc_handle.single_step() {
-            Ok(regs) => {
-                state.registers = pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
-                ("S05".into(), false)
+        return match proc_handle.single_step_with_status() {
+            Ok((regs_opt, stop)) => {
+                if let Some(regs) = regs_opt {
+                    state.registers =
+                        pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
+                }
+                let pkt = stop.to_rsp_packet();
+                state.last_stop_reply = pkt.clone();
+                (pkt, false)
             }
-            Err(_) => ("E05".into(), false),
+            Err(e) => {
+                log_err(payload, &e);
+                ("E05".into(), false)
+            }
         };
     }
     if payload == "c" || payload.starts_with("vCont;c") {
-        return match proc_handle.resume() {
-            Ok(()) => ("S05".into(), false),
-            Err(_) => ("E05".into(), false),
+        return match proc_handle.continue_and_wait() {
+            Ok((regs_opt, stop)) => {
+                if let Some(regs) = regs_opt {
+                    state.registers =
+                        pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
+                }
+                let pkt = stop.to_rsp_packet();
+                state.last_stop_reply = pkt.clone();
+                (pkt, false)
+            }
+            Err(e) => {
+                log_err(payload, &e);
+                ("E05".into(), false)
+            }
         };
     }
     if payload == "qZeus.RecordTtd" || payload.starts_with("qZeus.RecordTtd:") {
@@ -978,7 +1043,10 @@ fn handle_live_stub_packet(
                     Err(_) => ("E05".into(), false),
                 }
             }
-            Err(_) => ("E05".into(), false),
+            Err(e) => {
+                log_err(payload, &e);
+                ("E05".into(), false)
+            }
         };
     }
     if payload == "qZeus.Info" {
@@ -1143,6 +1211,57 @@ mod tests {
             assert!(qinfo.contains("\"zeus-stub\""));
             client.detach().unwrap();
             srv.stop();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn linux_live_rsp_ptrace_runs_on_dedicated_tracer_thread() {
+        let handle = match NativeProcessHandle::spawn_traced("/bin/true", &[], true) {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        let pid = handle.pid();
+        let Ok(srv) = ZeusStubServer::spawn_live("127.0.0.1:0", handle) else {
+            return;
+        };
+        let mut client = GdbRspClient::connect(srv.addr, Duration::from_secs(3)).unwrap();
+        let stop0 = client.command("?").unwrap();
+        assert_eq!(stop0, "S05", "expected initial SIGTRAP stop, got {stop0}");
+
+        let reg_bytes = client.read_registers().unwrap();
+        assert!(reg_bytes.len() >= 17 * 8);
+        let rip0 = u64::from_le_bytes(reg_bytes[16 * 8..17 * 8].try_into().unwrap());
+        assert_ne!(rip0, 0);
+
+        let mem = client.read_memory(rip0, 16).unwrap();
+        assert_eq!(mem.len(), 16);
+
+        let step_stop = client.command("s").unwrap();
+        assert_eq!(
+            step_stop, "S05",
+            "expected SIGTRAP after step, got {step_stop}"
+        );
+        let reg_bytes2 = client.read_registers().unwrap();
+        let rip1 = u64::from_le_bytes(reg_bytes2[16 * 8..17 * 8].try_into().unwrap());
+        assert_ne!(rip1, rip0, "single_step should advance rip");
+
+        // Set and remove software breakpoint at rip1 on a second connection.
+        drop(client);
+        let mut client2 = GdbRspClient::connect(srv.addr, Duration::from_secs(3)).unwrap();
+        assert_eq!(client2.command(&format!("Z0,{rip1:x},1")).unwrap(), "OK");
+        assert_eq!(client2.command(&format!("z0,{rip1:x},1")).unwrap(), "OK");
+        assert_eq!(client2.command("k").unwrap(), "OK");
+        drop(client2);
+        srv.stop();
+
+        // Confirm child is reaped (no zombie in /proc/<pid>/stat).
+        let stat_path = format!("/proc/{pid}/stat");
+        if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+            assert!(
+                !stat.contains(") Z "),
+                "tracee PID {pid} left as zombie: {stat}"
+            );
         }
     }
 }

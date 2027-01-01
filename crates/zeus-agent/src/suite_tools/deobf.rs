@@ -82,6 +82,10 @@ pub(crate) struct DeobfArgs {
     #[serde(default)]
     pub max_paths: Option<usize>,
     #[serde(default)]
+    pub max_candidates: Option<usize>,
+    #[serde(default)]
+    pub max_callsites: Option<usize>,
+    #[serde(default)]
     pub verify_inputs: Vec<BTreeMap<String, Value>>,
     #[serde(default)]
     pub max_layers: Option<usize>,
@@ -299,6 +303,7 @@ pub(crate) fn run_deobf(
             .map_err(|e| e.to_string())?;
 
             let mut recovered_strings: Vec<Value> = Vec::new();
+            let mut runtime_crypto_tables: Vec<Value> = Vec::new();
             let mut indirect_targets: Vec<Value> = Vec::new();
             let mut unlifted_steps = 0u64;
             if args.emulate_strings.unwrap_or(true) {
@@ -328,6 +333,13 @@ pub(crate) fn run_deobf(
                         recovered_strings.push(json!({
                             "address": format!("0x{sa:X}"),
                             "text": st,
+                        }));
+                    }
+                    for tbl in emu_res.runtime_crypto_tables {
+                        runtime_crypto_tables.push(json!({
+                            "kind": tbl.kind,
+                            "address": format!("0x{:X}", tbl.address),
+                            "size": tbl.size,
                         }));
                     }
                     for (site, tgt) in ind_obs {
@@ -406,6 +418,7 @@ pub(crate) fn run_deobf(
                 "zir_instructions_before": res.zir_instructions_before,
                 "zir_instructions_after": res.zir_instructions_after,
                 "recovered_strings": recovered_strings,
+                "runtime_crypto_tables": runtime_crypto_tables,
                 "indirect_targets": indirect_targets,
                 "equivalence_checks": equivalence_checks,
                 "all_equivalent": all_equivalent,
@@ -1011,8 +1024,51 @@ pub(crate) fn run_deobf(
             }
             Ok(response)
         }
+        "decrypt_strings" => {
+            let analysis = &document.analysis;
+            let cfg = zeus_dynamic::DecryptStringsConfig {
+                max_candidates: args.max_candidates.unwrap_or(8).clamp(1, 32),
+                max_callsites: args.max_callsites.unwrap_or(32).clamp(1, 128),
+                max_steps: args.max_steps.unwrap_or(50_000).clamp(256, 200_000),
+            };
+            let res = zeus_dynamic::decrypt_strings_auto(analysis, &cfg);
+            let strings_json: Vec<Value> = res
+                .recovered_strings
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "text": s.text,
+                        "call_site": s.call_site.map(|a| format!("0x{a:X}")),
+                        "decryptor": format!("0x{:X}", s.decryptor),
+                        "buffer_va": format!("0x{:X}", s.buffer_va),
+                        "method": s.method,
+                        "steps": s.steps,
+                        "truncated": s.truncated,
+                    })
+                })
+                .collect();
+            let tables_json: Vec<Value> = res
+                .runtime_crypto_tables
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "kind": t.kind,
+                        "address": format!("0x{:X}", t.address),
+                        "size": t.size,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "action": "decrypt_strings",
+                "candidates_scanned": res.candidates_scanned,
+                "candidates_tried": res.candidates_tried,
+                "callsites_emulated": res.callsites_emulated,
+                "recovered_strings": strings_json,
+                "runtime_crypto_tables": tables_json,
+            }))
+        }
         other => Err(format!(
-            "Unknown zeus_deobf action '{other}'. Use 'mba_simplify', 'prove', 'deobfuscate', 'trace_record', 'trace_import', 'trace_list', 'devirt', 'lift_exceptions', or 'unpack'."
+            "Unknown zeus_deobf action '{other}'. Use 'mba_simplify', 'prove', 'deobfuscate', 'trace_record', 'trace_import', 'trace_list', 'devirt', 'lift_exceptions', 'unpack', or 'decrypt_strings'."
         )),
     }
 }

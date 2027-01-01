@@ -1497,6 +1497,7 @@ impl ZirEmulator {
                 stack_ranges.push((addr, vec![byte]));
             }
         }
+        let runtime_crypto_tables = detect_runtime_crypto_tables(&written_ranges, &stack_ranges);
         EmuResult {
             stop_reason,
             final_state,
@@ -1516,6 +1517,7 @@ impl ZirEmulator {
                 .unwrap_or_default(),
             recovered_strings,
             filtered_noise_count,
+            runtime_crypto_tables,
             wasi_stdout: if self.wasi_stdout.is_empty() {
                 None
             } else {

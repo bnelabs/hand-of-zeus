@@ -141,6 +141,13 @@ pub struct EmuSnapshot {
     pub temp_upper_lanes: BTreeMap<u64, [u64; 6]>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeCryptoTable {
+    pub kind: String,
+    pub address: u64,
+    pub size: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EmuResult {
     pub stop_reason: EmuStopReason,
@@ -165,6 +172,8 @@ pub struct EmuResult {
     pub recovered_strings: Vec<(u64, String)>,
     #[serde(default)]
     pub filtered_noise_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_crypto_tables: Vec<RuntimeCryptoTable>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasi_stdout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1600,6 +1609,86 @@ pub(super) fn recover_strings_from_ranges_filtered(
         }
     }
     (out, filtered)
+}
+
+/// Detect runtime-constructed crypto tables (AES forward/inverse S-boxes and RC4 256-byte
+/// permutation boxes) inside emulator-written RAM and stack buffers.
+pub fn detect_runtime_crypto_tables(
+    written_ranges: &[(u64, Vec<u8>)],
+    stack_written_ranges: &[(u64, Vec<u8>)],
+) -> Vec<RuntimeCryptoTable> {
+    const AES_SBOX_PREFIX: [u8; 16] = [
+        0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB,
+        0x76,
+    ];
+    const AES_INV_SBOX_PREFIX: [u8; 16] = [
+        0x52, 0x09, 0x6A, 0xD5, 0x30, 0x36, 0xA5, 0x38, 0xBF, 0x40, 0xA3, 0x9E, 0x81, 0xF3, 0xD7,
+        0xFB,
+    ];
+
+    let mut hits = Vec::new();
+    let mut seen = BTreeSet::<(String, u64)>::new();
+    for (base, bytes) in written_ranges.iter().chain(stack_written_ranges.iter()) {
+        if bytes.len() < 256 {
+            continue;
+        }
+        let max_off = bytes.len() - 256;
+        // Scan byte-by-byte for AES S-boxes, and align-step for RC4 permutation checks.
+        let mut found_aes = false;
+        for off in 0..=max_off {
+            let win = &bytes[off..off + 256];
+            if win[..16] == AES_SBOX_PREFIX {
+                let addr = base.wrapping_add(off as u64);
+                if seen.insert(("aes_forward_sbox".into(), addr)) {
+                    hits.push(RuntimeCryptoTable {
+                        kind: "aes_forward_sbox".into(),
+                        address: addr,
+                        size: 256,
+                    });
+                    found_aes = true;
+                }
+            } else if win[..16] == AES_INV_SBOX_PREFIX {
+                let addr = base.wrapping_add(off as u64);
+                if seen.insert(("aes_inverse_sbox".into(), addr)) {
+                    hits.push(RuntimeCryptoTable {
+                        kind: "aes_inverse_sbox".into(),
+                        address: addr,
+                        size: 256,
+                    });
+                    found_aes = true;
+                }
+            }
+        }
+        if !found_aes {
+            for off in (0..=max_off).step_by(16) {
+                let win = &bytes[off..off + 256];
+                let mut present = [false; 256];
+                let mut unique = 0usize;
+                let mut shuffled = 0usize;
+                for (i, &b) in win.iter().enumerate() {
+                    if !present[b as usize] {
+                        present[b as usize] = true;
+                        unique += 1;
+                    }
+                    if b != i as u8 {
+                        shuffled += 1;
+                    }
+                }
+                if unique == 256 && shuffled >= 16 {
+                    let addr = base.wrapping_add(off as u64);
+                    if seen.insert(("rc4_sbox_permutation".into(), addr)) {
+                        hits.push(RuntimeCryptoTable {
+                            kind: "rc4_sbox_permutation".into(),
+                            address: addr,
+                            size: 256,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    hits
 }
 
 #[allow(dead_code)]

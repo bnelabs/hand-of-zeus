@@ -180,6 +180,14 @@ pub fn builtin_signatures() -> Vec<SignatureRule> {
         ),
         ("crypto.tea_delta_le", "crypto", "B9 79 37 9E"),
         ("crypto.tea_delta_be", "crypto", "9E 37 79 B9"),
+        // Hardware crypto instructions (x86 AES-NI / SHA-NI)
+        ("crypto.aesni_aesenc", "crypto", "66 0F 38 DC"),
+        ("crypto.aesni_aesenclast", "crypto", "66 0F 38 DD"),
+        ("crypto.aesni_aesdec", "crypto", "66 0F 38 DE"),
+        ("crypto.aesni_aesdeclast", "crypto", "66 0F 38 DF"),
+        ("crypto.aesni_aesimc", "crypto", "66 0F 38 DB"),
+        ("crypto.aesni_aeskeygenassist", "crypto", "66 0F 3A DF"),
+        ("crypto.shani_sha256rnds2", "crypto", "0F 38 CB"),
         (
             "crypto.blowfish_pi_be",
             "crypto",
@@ -778,6 +786,54 @@ pub fn identify_functions_by_anchors_and_crypto(
         }
     }
     out
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HardwareCryptoHit {
+    pub algorithm: String,
+    pub instruction: String,
+    pub address: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+}
+
+/// Scan decoded instructions across analyzed functions for hardware crypto ISA extensions
+/// (x86 AES-NI/VAES, x86 SHA-NI, and ARMv8 Cryptography Extensions).
+pub fn detect_hardware_crypto(analysis: &crate::analysis::Analysis) -> Vec<HardwareCryptoHit> {
+    let mut hits = Vec::new();
+    let max_funcs = analysis.functions.len().min(4096);
+    for func in analysis.functions.iter().take(max_funcs) {
+        if func.end <= func.start {
+            continue;
+        }
+        let rows = analysis.decode_range(func.start, func.end);
+        for row in rows.iter() {
+            let mnem = row.mnemonic.trim().to_ascii_lowercase();
+            let algo = match mnem.as_str() {
+                "aesenc" | "aesenclast" | "aesdec" | "aesdeclast" | "aesimc"
+                | "aeskeygenassist" | "vaesenc" | "vaesenclast" | "vaesdec" | "vaesdeclast"
+                | "vaesimc" => Some("AES-NI"),
+                "sha256rnds2" | "sha256msg1" | "sha256msg2" | "sha1rnds4" | "sha1nexte"
+                | "sha1msg1" | "sha1msg2" => Some("SHA-NI"),
+                "aese" | "aesd" | "aesmc" => Some("ARMv8-AES"),
+                "sha256h" | "sha256h2" | "sha256su0" | "sha256su1" | "sha1c" | "sha1p"
+                | "sha1m" | "sha1h" => Some("ARMv8-SHA"),
+                _ => None,
+            };
+            if let Some(algorithm) = algo {
+                hits.push(HardwareCryptoHit {
+                    algorithm: algorithm.to_owned(),
+                    instruction: mnem,
+                    address: row.address,
+                    function: Some(func.name.clone()),
+                });
+                if hits.len() >= 256 {
+                    return hits;
+                }
+            }
+        }
+    }
+    hits
 }
 
 #[cfg(test)]

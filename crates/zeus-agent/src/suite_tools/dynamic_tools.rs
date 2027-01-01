@@ -149,6 +149,18 @@ pub(crate) fn run_emulate(document: &Document, address: u64, args: EmulateArgs) 
     if !res.multi_value_returns.is_empty() {
         result["multi_value_returns"] = json!(res.multi_value_returns);
     }
+    if !res.runtime_crypto_tables.is_empty() {
+        result["runtime_crypto_tables"] = json!(
+            res.runtime_crypto_tables
+                .iter()
+                .map(|t| json!({
+                    "kind": t.kind,
+                    "address": format!("0x{:X}", t.address),
+                    "size": t.size,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
     if !modules.is_empty() {
         result["modules"] = json!(
             modules

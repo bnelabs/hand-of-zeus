@@ -74,6 +74,34 @@ def main(client: ZeusPluginClient, _params: dict) -> int:
                 break
             off += chunk - 64
 
+    for fn in client.list_functions(256):
+        start = fn.get("start")
+        if start is None:
+            continue
+        for ins in client.read_disasm(start, 256):
+            mnem = str(ins.get("mnemonic", "")).lower()
+            algo = None
+            if mnem in ("aesenc", "aesenclast", "aesdec", "aesdeclast", "aesimc", "aeskeygenassist", "vaesenc", "vaesenclast", "vaesdec", "vaesdeclast", "vaesimc"):
+                algo = "AES-NI"
+            elif mnem in ("sha256rnds2", "sha256msg1", "sha256msg2", "sha1rnds4", "sha1nexte", "sha1msg1", "sha1msg2"):
+                algo = "SHA-NI"
+            elif mnem in ("aese", "aesd", "aesmc"):
+                algo = "ARMv8-AES"
+            elif mnem in ("sha256h", "sha256h2", "sha256su0", "sha256su1", "sha1c", "sha1p", "sha1m", "sha1h"):
+                algo = "ARMv8-SHA"
+            if algo is not None:
+                addr = int(ins["address"], 16) if isinstance(ins["address"], str) else int(ins["address"])
+                key = (f"{algo}:{mnem}", addr)
+                if key not in seen:
+                    seen.add(key)
+                    client.emit_evidence(
+                        title=f"Hardware crypto insn: {algo} ({mnem})",
+                        category="crypto",
+                        address=addr,
+                        details=f"fn={fn.get('name', '')}",
+                    )
+                    hits.append({"name": f"{algo} ({mnem})", "address": hex(addr), "segment": str(fn.get("name", ""))})
+
     widgets = [
         widget_metric("Segments Scanned", str(len(segs))),
         widget_metric("Crypto Constants", str(len(hits))),

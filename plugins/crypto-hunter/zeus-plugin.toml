@@ -4,8 +4,8 @@ version = "1.0.0"
 kind = "ipc"
 entry = "plugin.py"
 role = "composite"
-capabilities = ["read_memory", "write_annotations", "render_ui_panel"]
-description = "Detects AES S-box, ChaCha20/Salsa20, SHA-256, MD5, and CRC32 cryptographic constants across segments"
+capabilities = ["read_memory", "read_disasm", "write_annotations", "render_ui_panel"]
+description = "Detects AES S-box, ChaCha20/Salsa20, SHA-256, MD5, CRC32 constants and AES-NI/SHA-NI/ARMv8 hardware crypto instructions"
 author = "Hand of Zeus"
 tags = ["crypto", "sbox", "constants"]
 
@@ -19,8 +19,8 @@ timeout_ms = 5000
 max_ipc_requests = 512
 
 [signature]
-sha256 = "799ca46143f7f5ed80ea3cfb00eea4e11cd5d286380a0bc83a23152fe1c8b84c"
-package_sha256 = "3a49b82300d1ba3d2c9dc41d97bd27e3eee469226091807a049ffc0f4ca7594f"
+sha256 = "0ec3e120c23692ad32084fdfbbd41e3a148f4ef547dd6ae4cff26dde105c5bb4"
+package_sha256 = "fdd0f5a7290a429ebca92453f3d7e6efcd81bb6f2b8c11c7da8752a6f0699da0"
 signer_id = "hoz-official-v1"
 pubkey_hex = "034cfece5afb4185f642088d7398cc7b7dc3e20d2efecaf18a25812e8fa2bb330b"
-signature_hex = "80311ad2401f73a849495d8f6dcef8f6b53278fbf52d23140d31b1094b3c6ff2b2519b3e775370ffafde8424827b16beb57f8d8c86ddd9ee6d02db23a41b1832"
+signature_hex = "bd879c14870e4a7ee90e3fa3d2ad411dbe714e8786ebe68d640324fcedcc082e4d5bfd0d39017feb2a0e50cbf6fae20a7b2473dbe925ef28fefb8ccdca1f9dd8"

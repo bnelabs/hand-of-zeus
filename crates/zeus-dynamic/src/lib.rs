@@ -18,6 +18,7 @@ pub mod native;
 pub mod paged_mem;
 pub mod probe;
 pub mod remote_stub;
+pub mod string_decrypt;
 pub mod taint;
 pub mod telecom_fuzz;
 pub mod telecom_twin;
@@ -40,7 +41,8 @@ pub use ecu_fuzz::{
 };
 pub use emu::{
     CowEmuSnapshot, EmuResult, EmuSnapshot, EmuStopReason, FastEmuSnapshot, MAX_WINDOWS_MODULES,
-    WindowsModule, ZirEmulator, emulate_analysis_function, emulate_analysis_function_with_loader,
+    RuntimeCryptoTable, WindowsModule, ZirEmulator, detect_runtime_crypto_tables,
+    emulate_analysis_function, emulate_analysis_function_with_loader,
     emulate_analysis_function_with_modules, emulate_analysis_with_hooks,
     emulate_workspace_function, emulate_workspace_function_with_setup, lift_analysis_function,
     load_windows_dependencies, load_windows_dependencies_with_search, load_windows_modules,
@@ -95,6 +97,9 @@ pub use remote_stub::{
     StubProbeEvent, StubProbeInstall, StubTargetState, UsbmuxHeader, ZeusStubServer,
     adb_forward_command, adb_send_command, decode_usbmuxd_packet, encode_adb_packet,
     encode_usbmuxd_plist_packet, handle_stub_packet, parse_usbmuxd_result_code, read_adb_response,
+};
+pub use string_decrypt::{
+    DecryptStringsConfig, DecryptStringsResult, DecryptedString, decrypt_strings_auto,
 };
 pub use taint::{
     Interval, IntervalReport, OpaquePredicate, TaintReport, TaintSinkHit, TaintSinkKind,

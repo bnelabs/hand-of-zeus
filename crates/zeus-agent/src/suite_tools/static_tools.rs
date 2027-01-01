@@ -218,11 +218,14 @@ pub(crate) fn run_signatures(
     let run_flirt = args.pat_source.is_some()
         || args.flirt.unwrap_or(false)
         || args.apply_flirt.unwrap_or(false);
+    let hardware_crypto = zeus_analysis::signatures::detect_hardware_crypto(&document.analysis);
     if !run_flirt {
         return Ok(json!({
             "fingerprint": document.analysis.fingerprint,
             "hit_count": hits.len(),
             "hits": hits,
+            "hardware_crypto_count": hardware_crypto.len(),
+            "hardware_crypto": hardware_crypto,
             "identified_count": identified.len(),
             "identified_applied": identified_applied,
             "identified_functions": identified

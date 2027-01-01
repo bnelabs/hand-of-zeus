@@ -4161,6 +4161,7 @@ fn is_unmodeled_intrinsic_name(sym: &str) -> bool {
         || sym.starts_with("arm_")
         || sym.starts_with("mips_")
         || sym.starts_with("riscv_")
+        || sym.starts_with("rvv_")
         || sym.starts_with("ppc_")
         || sym.starts_with("carry")
         || sym.starts_with("borrow")
@@ -5204,6 +5205,9 @@ fn prepare_cand_c(
     let mut callee_macros = String::new();
     let mut has_unmodeled_intrinsic = false;
     for (sym, ret_ty) in &weak_decls {
+        if zeus_decompiler::export_c::runtime_helpers::is_supported_rvv_helper(sym) {
+            continue;
+        }
         if is_std_libc_decl_name(sym) {
             if matches!(
                 sym.as_str(),
@@ -5418,6 +5422,16 @@ fn prepare_cand_c(
                 let _ = writeln!(callee_macros, "#define {sym} {macro_rhs}");
             }
         }
+    }
+
+    let (rvv_defs, unsupported_rvv) =
+        zeus_decompiler::export_c::runtime_helpers::rvv_helpers_for_c_source(&body_buf);
+    if !rvv_defs.is_empty() {
+        top_defs.push_str(&rvv_defs);
+    }
+    for name in unsupported_rvv {
+        has_unmodeled_intrinsic = true;
+        let _ = writeln!(callee_macros, "#define {name}(...) ((int64_t)0)");
     }
 
     let entry_sym = if native_mode || is_c_header_fn_name(&sig.fn_sym) {

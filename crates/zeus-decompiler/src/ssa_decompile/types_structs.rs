@@ -2573,6 +2573,28 @@ pub(crate) fn is_pointer_c_type(ty: &str) -> bool {
     t.contains('*') || t.ends_with("[]") || t == "fn_ptr_t"
 }
 
+pub(crate) fn is_array_c_type(ty: &str) -> bool {
+    let t = ty.trim();
+    t.ends_with(']') && t.contains('[')
+}
+
+pub(crate) fn is_pointer_or_array_c_type(ty: &str) -> bool {
+    is_pointer_c_type(ty) || is_array_c_type(ty)
+}
+
+fn array_decayed_ptr_type(ty: &str) -> Option<String> {
+    let t = ty.trim();
+    let idx = t.find('[')?;
+    if !t.ends_with(']') {
+        return None;
+    }
+    let elem = t[..idx].trim();
+    if elem.is_empty() {
+        return None;
+    }
+    Some(format!("{elem} *"))
+}
+
 pub(super) fn pointer_elem_size(ty: &str) -> Option<u64> {
     if !is_pointer_c_type(ty) {
         return None;
@@ -4427,12 +4449,18 @@ pub(super) fn expr_c_type_with_fields_inner(
             let eval_operand = |slice: &str, saw_known: &mut bool| -> Option<String> {
                 if let Some(ty) =
                     expr_c_type_with_fields_inner(slice, var_c_types, field_types, call_depth + 1)
-                    && (c11_promoted_scalar(&ty).is_some()
-                        || c11_fp_type(&ty).is_some()
-                        || is_pointer_c_type(&ty))
                 {
-                    *saw_known = true;
-                    return Some(ty);
+                    if let Some(decayed) = array_decayed_ptr_type(&ty) {
+                        *saw_known = true;
+                        return Some(decayed);
+                    }
+                    if c11_promoted_scalar(&ty).is_some()
+                        || c11_fp_type(&ty).is_some()
+                        || is_pointer_c_type(&ty)
+                    {
+                        *saw_known = true;
+                        return Some(ty);
+                    }
                 }
                 c11_lit_type(slice)
             };
@@ -5926,14 +5954,15 @@ pub(super) fn coerce_for_target_with_fields(
             return trimmed.to_owned();
         }
         if let Some(ref sty) = src_ty
-            && is_pointer_c_type(sty)
+            && is_pointer_or_array_c_type(sty)
         {
             let target_is_fn = is_fn_ptr_c_type(&norm_target);
             let src_is_fn = is_fn_ptr_c_type(sty);
-            let sty_decayed = sty
-                .trim()
-                .strip_suffix("[]")
-                .map(|elem| format!("{elem} *"));
+            let sty_decayed = array_decayed_ptr_type(sty).or_else(|| {
+                sty.trim()
+                    .strip_suffix("[]")
+                    .map(|elem| format!("{elem} *"))
+            });
             let sty_cmp = sty_decayed.as_deref().unwrap_or(sty.as_str());
             if sty_cmp == norm_target || (target_is_fn && src_is_fn) {
                 return trimmed.to_owned();
@@ -5975,7 +6004,7 @@ pub(super) fn coerce_for_target_with_fields(
         }
         return format!("({norm_target}){atom}");
     }
-    if norm_target != "void" && src_ty.as_deref().is_some_and(is_pointer_c_type) {
+    if norm_target != "void" && src_ty.as_deref().is_some_and(is_pointer_or_array_c_type) {
         let inner = strip_outer_parens(trimmed);
         if matches!(split_whole_scalar_cast(inner), Some(("uintptr_t", _))) {
             return inner.to_owned();
@@ -11584,7 +11613,7 @@ pub(super) fn coerce_self_recursive_call_args(
                         Some(coerced)
                     }
                 }
-            } else if arg_ty.as_deref().is_some_and(is_pointer_c_type) {
+            } else if arg_ty.as_deref().is_some_and(is_pointer_or_array_c_type) {
                 Some(coerce_for_target_with_fields(
                     trimmed,
                     &norm_param,

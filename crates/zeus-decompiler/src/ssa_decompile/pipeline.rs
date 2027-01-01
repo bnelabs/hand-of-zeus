@@ -11553,14 +11553,50 @@ pub fn decompile_ssa_with_options(
         top.append(&mut hir.body);
         hir.body = top;
     }
-    for expr in &mut hir.expressions {
-        if let Some(ov) = &expr.format_override
-            && ov.contains('?')
+    for idx in 0..hir.expressions.len() {
+        if let Some(ov) = hir.expressions[idx].format_override.clone() {
+            let mut updated = ov.clone();
+            if updated.contains('?') {
+                updated = reconcile_nested_ternaries_in_stmt(
+                    &updated,
+                    &cast_var_types,
+                    &struct_field_types,
+                );
+            }
+            if !self_fn_ident.is_empty()
+                && !header_param_decls.is_empty()
+                && updated.contains(self_fn_ident.as_str())
+            {
+                updated = coerce_self_recursive_call_args(
+                    &updated,
+                    &self_fn_ident,
+                    &header_param_decls,
+                    &cast_var_types,
+                    &struct_field_types,
+                );
+            }
+            if updated != ov {
+                hir.expressions[idx].format_override = Some(updated);
+            }
+        } else if !self_fn_ident.is_empty()
+            && !header_param_decls.is_empty()
+            && matches!(
+                hir.expressions[idx].kind,
+                crate::hir::ExpressionKind::Call { .. }
+            )
         {
-            let fixed =
-                reconcile_nested_ternaries_in_stmt(ov, &cast_var_types, &struct_field_types);
-            if fixed != *ov {
-                expr.format_override = Some(fixed);
+            let rendered = crate::hir::printer::render_expr(&hir.expressions, idx);
+            if rendered.contains(self_fn_ident.as_str()) {
+                let updated = coerce_self_recursive_call_args(
+                    &rendered,
+                    &self_fn_ident,
+                    &header_param_decls,
+                    &cast_var_types,
+                    &struct_field_types,
+                );
+                if updated != rendered {
+                    hir.expressions[idx].format_override = Some(updated);
+                }
             }
         }
     }

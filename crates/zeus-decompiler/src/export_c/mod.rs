@@ -5,7 +5,7 @@ mod bare_metal;
 mod emit;
 mod globals;
 mod project;
-mod runtime_helpers;
+pub mod runtime_helpers;
 
 use emit::*;
 use globals::*;

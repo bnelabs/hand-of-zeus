@@ -23,21 +23,266 @@
 
 use std::collections::BTreeSet;
 
-/// Append generated definitions for every `hoz_vector_*` helper in `helpers_used`
-/// that is not already defined in `runtime_h`. Returns the text to append
-/// (empty when nothing is missing, or when every missing name is outside the
-/// known namespace — unknown names keep their previous compile-error behaviour
-/// rather than being silently stubbed).
+const RVV_RUNTIME_STATE_HEADER: &str = r#"#ifndef HOZ_RVV_RUNTIME_HELPERS_H
+#define HOZ_RVV_RUNTIME_HELPERS_H
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+static uint64_t hoz_rvv_vl = 16;
+static uint64_t hoz_rvv_sew = 1;
+static uint64_t hoz_rvv_lmul_x8 = 8;
+static uint8_t hoz_rvv_slots[16][64];
+static uint64_t hoz_rvv_slot_lo[16];
+static unsigned hoz_rvv_slot_next = 0;
+
+static inline int64_t hoz_rvv_vsetvli_impl(uint64_t avl, uint64_t sew, uint64_t lmul_x8) {
+    if (sew == 0) sew = 1;
+    if (lmul_x8 == 0) lmul_x8 = 8;
+    uint64_t vlmax = (16ULL * lmul_x8) / (sew * 8ULL);
+    if (vlmax == 0) vlmax = 1;
+    uint64_t vl = (avl == UINT64_MAX) ? vlmax : ((avl < vlmax) ? avl : vlmax);
+    hoz_rvv_sew = sew;
+    hoz_rvv_lmul_x8 = lmul_x8;
+    hoz_rvv_vl = vl;
+    return (int64_t)vl;
+}
+
+static inline int64_t hoz_rvv_vsetvl_impl(uint64_t avl, uint64_t vtype) {
+    uint64_t vlmul = vtype & 7ULL;
+    uint64_t lmul_x8 = (vlmul <= 3ULL) ? (8ULL << vlmul) : ((vlmul >= 5ULL) ? (8ULL >> (8ULL - vlmul)) : 8ULL);
+    uint64_t sew = 1ULL << ((vtype >> 3) & 7ULL);
+    return hoz_rvv_vsetvli_impl(avl, sew, lmul_x8);
+}
+
+static inline int64_t hoz_rvv_vle_impl(uintptr_t ptr, size_t eb) {
+    size_t n = (size_t)(hoz_rvv_vl * (uint64_t)eb);
+    if (n > 64) n = 64;
+    unsigned s = hoz_rvv_slot_next & 15u;
+    hoz_rvv_slot_next++;
+    memset(hoz_rvv_slots[s], 0, sizeof(hoz_rvv_slots[s]));
+    if (n > 0 && ptr != 0) memcpy(hoz_rvv_slots[s], (const void *)ptr, n);
+    uint64_t lo = 0;
+    memcpy(&lo, hoz_rvv_slots[s], 8);
+    hoz_rvv_slot_lo[s] = lo;
+    return (int64_t)lo;
+}
+
+static inline void hoz_rvv_vse_impl(uint64_t v, uintptr_t ptr, size_t eb) {
+    size_t n = (size_t)(hoz_rvv_vl * (uint64_t)eb);
+    if (n > 64) n = 64;
+    if (n == 0 || ptr == 0) return;
+    for (unsigned k = 1; k <= 16; k++) {
+        unsigned s = (hoz_rvv_slot_next - k) & 15u;
+        if (hoz_rvv_slot_lo[s] == v) {
+            memcpy((void *)ptr, hoz_rvv_slots[s], n);
+            return;
+        }
+    }
+    uint8_t tmp[64];
+    memset(tmp, 0, sizeof(tmp));
+    memcpy(tmp, &v, sizeof(v));
+    memcpy((void *)ptr, tmp, n);
+}
+
+static inline int64_t hoz_rvv_vlre_impl(uintptr_t ptr, size_t nregs) {
+    size_t n = nregs * 16;
+    if (n > 64) n = 64;
+    unsigned s = hoz_rvv_slot_next & 15u;
+    hoz_rvv_slot_next++;
+    memset(hoz_rvv_slots[s], 0, sizeof(hoz_rvv_slots[s]));
+    if (ptr != 0) memcpy(hoz_rvv_slots[s], (const void *)ptr, n);
+    uint64_t lo = 0;
+    memcpy(&lo, hoz_rvv_slots[s], 8);
+    hoz_rvv_slot_lo[s] = lo;
+    return (int64_t)lo;
+}
+
+static inline void hoz_rvv_vsr_impl(uint64_t v, uintptr_t ptr, size_t nregs) {
+    size_t n = nregs * 16;
+    if (n > 64) n = 64;
+    if (ptr == 0) return;
+    for (unsigned k = 1; k <= 16; k++) {
+        unsigned s = (hoz_rvv_slot_next - k) & 15u;
+        if (hoz_rvv_slot_lo[s] == v) {
+            memcpy((void *)ptr, hoz_rvv_slots[s], n);
+            return;
+        }
+    }
+    uint8_t tmp[64];
+    memset(tmp, 0, sizeof(tmp));
+    memcpy(tmp, &v, sizeof(v));
+    memcpy((void *)ptr, tmp, n);
+}
+#endif /* HOZ_RVV_RUNTIME_HELPERS_H */
+"#;
+
+/// Return the macro wrapper definition for a supported `rvv_*` helper name.
+pub fn rvv_helper_macro(name: &str) -> Option<String> {
+    match name {
+        "rvv_vsetvli" | "rvv_vsetivli" => Some(format!(
+            "#define {name}(a, s, l) hoz_rvv_vsetvli_impl((uint64_t)(a), (uint64_t)(s), (uint64_t)(l))"
+        )),
+        "rvv_vsetvl" => Some(format!(
+            "#define {name}(a, vt) hoz_rvv_vsetvl_impl((uint64_t)(a), (uint64_t)(vt))"
+        )),
+        "rvv_vle8" => Some(format!(
+            "#define {name}(p) hoz_rvv_vle_impl((uintptr_t)(p), 1)"
+        )),
+        "rvv_vle16" => Some(format!(
+            "#define {name}(p) hoz_rvv_vle_impl((uintptr_t)(p), 2)"
+        )),
+        "rvv_vle32" => Some(format!(
+            "#define {name}(p) hoz_rvv_vle_impl((uintptr_t)(p), 4)"
+        )),
+        "rvv_vle64" => Some(format!(
+            "#define {name}(p) hoz_rvv_vle_impl((uintptr_t)(p), 8)"
+        )),
+        "rvv_vse8" => Some(format!(
+            "#define {name}(v, p) hoz_rvv_vse_impl((uint64_t)(v), (uintptr_t)(p), 1)"
+        )),
+        "rvv_vse16" => Some(format!(
+            "#define {name}(v, p) hoz_rvv_vse_impl((uint64_t)(v), (uintptr_t)(p), 2)"
+        )),
+        "rvv_vse32" => Some(format!(
+            "#define {name}(v, p) hoz_rvv_vse_impl((uint64_t)(v), (uintptr_t)(p), 4)"
+        )),
+        "rvv_vse64" => Some(format!(
+            "#define {name}(v, p) hoz_rvv_vse_impl((uint64_t)(v), (uintptr_t)(p), 8)"
+        )),
+        _ => {
+            if let Some(rest) = name.strip_prefix("rvv_vl")
+                && let Some((nr_s, bits_s)) = rest.split_once("re")
+                && matches!(nr_s, "1" | "2" | "4" | "8")
+                && matches!(bits_s, "8" | "16" | "32" | "64")
+            {
+                return Some(format!(
+                    "#define {name}(p) hoz_rvv_vlre_impl((uintptr_t)(p), {nr_s})"
+                ));
+            }
+            if let Some(rest) = name.strip_prefix("rvv_vs")
+                && let Some(nr_s) = rest.strip_suffix('r')
+                && matches!(nr_s, "1" | "2" | "4" | "8")
+            {
+                return Some(format!(
+                    "#define {name}(v, p) hoz_rvv_vsr_impl((uint64_t)(v), (uintptr_t)(p), {nr_s})"
+                ));
+            }
+            None
+        }
+    }
+}
+
+/// Whether `name` is a supported `rvv_*` runtime helper.
+pub fn is_supported_rvv_helper(name: &str) -> bool {
+    rvv_helper_macro(name).is_some()
+}
+
+/// Scan C source text (outside string literals) for `rvv_*(` calls, returning
+/// `(c_defs, unsupported_rvv_names)`.
+pub fn rvv_helpers_for_c_source(source: &str) -> (String, Vec<String>) {
+    let bytes = source.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut found = BTreeSet::new();
+    let mut i = 0usize;
+    let mut in_q: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_q {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_q = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_q = Some(b);
+            i += 1;
+            continue;
+        }
+        if i + 4 <= bytes.len()
+            && &bytes[i..i + 4] == b"rvv_"
+            && (i == 0 || !is_ident(bytes[i - 1]))
+        {
+            let mut end = i + 4;
+            while end < bytes.len() && is_ident(bytes[end]) {
+                end += 1;
+            }
+            let mut ws = end;
+            while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            if ws < bytes.len() && bytes[ws] == b'(' {
+                found.insert(source[i..end].to_owned());
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    let mut defs = String::new();
+    let mut unsupported = Vec::new();
+    let mut emitted_state = false;
+    for name in found {
+        if let Some(mac) = rvv_helper_macro(&name) {
+            if !emitted_state {
+                defs.push_str(RVV_RUNTIME_STATE_HEADER);
+                emitted_state = true;
+            }
+            defs.push_str(&mac);
+            defs.push('\n');
+        } else {
+            unsupported.push(name);
+        }
+    }
+    (defs, unsupported)
+}
+
+/// Append generated definitions for every `hoz_vector_*`, `hoz_mask_*`, or `rvv_*`
+/// helper in `helpers_used` that is not already defined in `runtime_h`. Returns
+/// the text to append (empty when nothing is missing, or when every missing name
+/// is outside the known namespace — unknown names keep their previous compile-error
+/// behaviour rather than being silently stubbed).
 pub fn defs_for_missing_helpers(runtime_h: &str, helpers_used: &BTreeSet<String>) -> String {
     let mut missing: Vec<&String> = helpers_used
         .iter()
-        .filter(|h| h.starts_with("hoz_vector_") || h.starts_with("hoz_mask_"))
+        .filter(|h| {
+            h.starts_with("hoz_vector_") || h.starts_with("hoz_mask_") || h.starts_with("rvv_")
+        })
         .filter(|h| !is_defined_in_template(runtime_h, h))
         .collect();
     missing.sort();
     let mut out = String::new();
     let mut emitted_header = false;
+    let mut emitted_rvv = false;
     for name in missing {
+        if let Some(mac) = rvv_helper_macro(name) {
+            if !emitted_rvv {
+                out.push('\n');
+                out.push_str(RVV_RUNTIME_STATE_HEADER);
+                emitted_rvv = true;
+            }
+            out.push_str(&mac);
+            out.push('\n');
+            continue;
+        }
         if let Some(def) = vector_helper_definition(name) {
             if !emitted_header {
                 out.push_str(
@@ -685,6 +930,46 @@ HOZ_DEF_BYTESHIFT(4)\n";
         let path =
             std::env::temp_dir().join(format!("hoz_runtime_helpers_test_{}.c", std::process::id()));
         std::fs::write(&path, &src).unwrap();
+        let out = std::process::Command::new("cc")
+            .args(["-std=c11", "-fsyntax-only", "-Wall", "-Werror"])
+            .arg(&path)
+            .output();
+        let _ = std::fs::remove_file(&path);
+        if let Ok(o) = out {
+            assert!(
+                o.status.success(),
+                "cc failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn rvv_helpers_compile_and_flag_unsupported() {
+        let sample = r#"
+void f(uint8_t *dst, const uint8_t *src, uintptr_t p) {
+    int64_t v = 0;
+    rvv_vsetivli(8, 1, 4);
+    rvv_vsetvli(16, 1, 8);
+    rvv_vsetvl(4, 0);
+    v = rvv_vle8(src);
+    rvv_vse8(v, dst);
+    v = rvv_vle8(p);
+    rvv_vse8(v, p);
+    (void)rvv_exotic_unknown(p);
+    /* rvv_in_comment(p) should be ignored */
+    (void)"rvv_in_string(p)";
+}
+"#;
+        let (defs, unsupported) = rvv_helpers_for_c_source(sample);
+        assert_eq!(unsupported, vec!["rvv_exotic_unknown".to_string()]);
+        assert!(defs.contains("#define rvv_vsetivli("));
+        assert!(defs.contains("#define rvv_vle8("));
+        assert!(defs.contains("#define rvv_vse8("));
+        let full = format!("{defs}\n#define rvv_exotic_unknown(...) ((int64_t)0)\n{sample}\n");
+        let path =
+            std::env::temp_dir().join(format!("hoz_rvv_helpers_test_{}.c", std::process::id()));
+        std::fs::write(&path, &full).unwrap();
         let out = std::process::Command::new("cc")
             .args(["-std=c11", "-fsyntax-only", "-Wall", "-Werror"])
             .arg(&path)

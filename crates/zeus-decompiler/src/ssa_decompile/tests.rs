@@ -6187,6 +6187,51 @@ fn nested_ternary_and_self_recursive_call_coercion_produce_valid_c11() {
 }
 
 #[test]
+fn coerce_array_decay_and_recursive_if_condition_calls() {
+    let field_types = BTreeMap::new();
+    let arr_var_types = BTreeMap::from([
+        ("local_68_w1".to_owned(), "uint8_t[8]".to_owned()),
+        ("local_58".to_owned(), "unsigned __int128".to_owned()),
+    ]);
+    assert_eq!(
+        super::types_structs::coerce_for_target_with_fields(
+            "local_68_w1",
+            "uintptr_t",
+            &arr_var_types,
+            &field_types,
+        ),
+        "(uintptr_t)local_68_w1"
+    );
+    assert_eq!(
+        super::types_structs::coerce_for_target_with_fields(
+            "local_58 + local_68_w1",
+            "uint64_t",
+            &arr_var_types,
+            &field_types,
+        ),
+        "(uintptr_t)(local_58 + local_68_w1)"
+    );
+    let rec_var_types = BTreeMap::from([
+        ("ptr".to_owned(), "uint8_t *".to_owned()),
+        ("arg1".to_owned(), "struct auto_s_sub_3970_1 *".to_owned()),
+    ]);
+    let params = vec![
+        ("arg0".to_owned(), "struct auto_s_sub_3970_0 *".to_owned()),
+        ("arg1".to_owned(), "struct auto_s_sub_3970_1 *".to_owned()),
+    ];
+    assert_eq!(
+        super::types_structs::coerce_self_recursive_call_args(
+            "sub_3970(ptr, arg1) != 0",
+            "sub_3970",
+            &params,
+            &rec_var_types,
+            &field_types,
+        ),
+        "sub_3970((struct auto_s_sub_3970_0 *)ptr, arg1) != 0"
+    );
+}
+
+#[test]
 fn format_arg_index_covers_openssl_and_bsd_variadics() {
     assert_eq!(format_arg_index_for_import("BIO_printf"), Some((1, false)));
     assert_eq!(

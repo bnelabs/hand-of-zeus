@@ -582,6 +582,17 @@ pub(super) enum PosixImport {
     UnwindDeleteException,
     SetJmp,
     LongJmp,
+    Ptrace,
+    Open,
+    OpenAt,
+    Read,
+    Close,
+    ClockGetTime,
+    GetTimeOfDay,
+    Fopen,
+    Fgets,
+    Fread,
+    Fclose,
     Exit,
     Abort,
 }
@@ -925,6 +936,34 @@ impl<'a> PosixRuntime<'a> {
                     env: args[0],
                     value,
                 }
+            }
+            PosixImport::Ptrace => ImportOutcome::Return(emu.eval_posix_ptrace(args[0])),
+            PosixImport::Open => {
+                ImportOutcome::Return(emu.eval_posix_open(args[0]).unwrap_or(u64::MAX))
+            }
+            PosixImport::OpenAt => {
+                ImportOutcome::Return(emu.eval_posix_open(args[1]).unwrap_or(u64::MAX))
+            }
+            PosixImport::Read => {
+                ImportOutcome::Return(emu.eval_posix_read(args[0], args[1], args[2]).unwrap_or(0))
+            }
+            PosixImport::Close => ImportOutcome::Return(emu.eval_posix_close(args[0]).unwrap_or(0)),
+            PosixImport::ClockGetTime => {
+                ImportOutcome::Return(emu.eval_posix_clock_gettime(args[1]))
+            }
+            PosixImport::GetTimeOfDay => {
+                ImportOutcome::Return(emu.eval_posix_gettimeofday(args[0]))
+            }
+            PosixImport::Fopen => ImportOutcome::Return(emu.eval_posix_fopen(args[0]).unwrap_or(0)),
+            PosixImport::Fgets => {
+                ImportOutcome::Return(emu.eval_posix_fgets(args[0], args[1], args[2]).unwrap_or(0))
+            }
+            PosixImport::Fread => ImportOutcome::Return(
+                emu.eval_posix_fread(args[0], args[1], args[2], args[3])
+                    .unwrap_or(0),
+            ),
+            PosixImport::Fclose => {
+                ImportOutcome::Return(emu.eval_posix_fclose(args[0]).unwrap_or(0))
             }
         })
     }
@@ -1865,6 +1904,17 @@ fn classify_posix_import(name: &str, is_darwin: bool) -> Option<PosixImport> {
         "_Unwind_DeleteException" => PosixImport::UnwindDeleteException,
         "setjmp" | "_setjmp" | "sigsetjmp" | "__sigsetjmp" => PosixImport::SetJmp,
         "longjmp" | "_longjmp" | "siglongjmp" => PosixImport::LongJmp,
+        "ptrace" => PosixImport::Ptrace,
+        "open" | "open64" => PosixImport::Open,
+        "openat" | "openat64" => PosixImport::OpenAt,
+        "read" => PosixImport::Read,
+        "close" => PosixImport::Close,
+        "clock_gettime" => PosixImport::ClockGetTime,
+        "gettimeofday" => PosixImport::GetTimeOfDay,
+        "fopen" | "fopen64" => PosixImport::Fopen,
+        "fgets" => PosixImport::Fgets,
+        "fread" => PosixImport::Fread,
+        "fclose" => PosixImport::Fclose,
         "exit" | "_exit" | "_Exit" => PosixImport::Exit,
         "abort" => PosixImport::Abort,
         _ => return None,

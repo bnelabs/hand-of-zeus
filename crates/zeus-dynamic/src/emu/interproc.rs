@@ -168,7 +168,11 @@ impl ZirEmulator {
                 .is_some_and(|space| space.active_code_bank_at(address).is_some());
             let raw_smc =
                 (windows.is_none() && posix.is_none() && emu.ram_overlay.is_written(address))
-                    || (emu.track_wx_unpack && emu.ram_overlay.is_written(address));
+                    || (emu.track_wx_unpack && emu.ram_overlay.is_written(address))
+                    || analysis_at(address)
+                        .and_then(|img| img.function(address))
+                        .is_some_and(|f| emu.has_code_patch_in_range(f.start, f.end))
+                    || emu.has_code_patch_in_range(address, address.saturating_add(1));
             let overridden = windows.is_some_and(|r| r.memory.is_overridden(address))
                 || posix.is_some_and(|r| r.memory.is_overridden(address));
             let stale = funcs.get(&address).is_some_and(|loaded| {
@@ -182,6 +186,7 @@ impl ZirEmulator {
                 if bank_switched || raw_smc {
                     let is_exec = |addr| {
                         emu.ram_overlay.is_written(addr)
+                            || emu.has_code_patch_in_range(addr, addr.saturating_add(1))
                             || emu.backing.as_ref().is_some_and(|space| {
                                 space
                                     .active_code_bank_at(addr)
@@ -1316,9 +1321,19 @@ impl ZirEmulator {
                             | windows_seh::Import::GetModuleHandleA
                             | windows_seh::Import::GetModuleHandleW
                             | windows_seh::Import::GetProcAddress
-                            | windows_seh::Import::IsDebuggerPresent => {
+                            | windows_seh::Import::IsDebuggerPresent
+                            | windows_seh::Import::CheckRemoteDebuggerPresent
+                            | windows_seh::Import::NtQueryInformationProcess
+                            | windows_seh::Import::NtSetInformationThread
+                            | windows_seh::Import::OutputDebugString => {
+                                let val = self
+                                    .eval_synthetic_loader_api(
+                                        import,
+                                        runtime.root.layout.image_base.unwrap_or(0x1_4000_0000),
+                                    )
+                                    .unwrap_or(0);
                                 self.invalidate_flags();
-                                write_ret(self, 0);
+                                write_ret(self, val);
                                 last_insn_addr = None;
                                 insn_idx += 1;
                                 continue;
@@ -2540,6 +2555,41 @@ impl ZirEmulator {
                         Some("pcodeop:x86_syscall") => {
                             let sysno = self.get_reg("rax");
                             match sysno {
+                                0 => {
+                                    // Linux x86_64 read(fd=rdi, buf=rsi, count=rdx)
+                                    if let Some(rv) = self.eval_posix_read(
+                                        self.get_reg("rdi"),
+                                        self.get_reg("rsi"),
+                                        self.get_reg("rdx"),
+                                    ) {
+                                        self.set_reg("rax", rv);
+                                        self.cpu.pc = insn.address;
+                                        self.step_count += 1;
+                                        insn_idx += 1;
+                                        continue;
+                                    }
+                                }
+                                2 => {
+                                    // Linux x86_64 open(path=rdi, flags=rsi, mode=rdx)
+                                    let rv = self
+                                        .eval_posix_open(self.get_reg("rdi"))
+                                        .unwrap_or(u64::MAX);
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
+                                3 => {
+                                    // Linux x86_64 close(fd=rdi)
+                                    let rv =
+                                        self.eval_posix_close(self.get_reg("rdi")).unwrap_or(0);
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
                                 9 => {
                                     // Linux x86_64 mmap(addr=rdi, len=rsi, prot=rdx, flags=r10, fd=r8, off=r9)
                                     let rv = runtime.memory.mmap(
@@ -2595,6 +2645,44 @@ impl ZirEmulator {
                                     insn_idx += 1;
                                     continue;
                                 }
+                                96 => {
+                                    // Linux x86_64 gettimeofday(tv=rdi, tz=rsi)
+                                    let rv = self.eval_posix_gettimeofday(self.get_reg("rdi"));
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
+                                101 => {
+                                    // Linux x86_64 ptrace(request=rdi, pid=rsi, addr=rdx, data=r10)
+                                    let rv = self.eval_posix_ptrace(self.get_reg("rdi"));
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
+                                228 => {
+                                    // Linux x86_64 clock_gettime(clk_id=rdi, tp=rsi)
+                                    let rv = self.eval_posix_clock_gettime(self.get_reg("rsi"));
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
+                                257 => {
+                                    // Linux x86_64 openat(dirfd=rdi, path=rsi, flags=rdx, mode=r10)
+                                    let rv = self
+                                        .eval_posix_open(self.get_reg("rsi"))
+                                        .unwrap_or(u64::MAX);
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
                                 60 | 231 => {
                                     break EmuStopReason::Exited(self.get_reg("rdi") as u32);
                                 }
@@ -2626,6 +2714,32 @@ impl ZirEmulator {
                                 continue;
                             } else if is_exit {
                                 break EmuStopReason::Exited(self.get_reg("x0") as u32);
+                            } else if !is_darwin {
+                                let handled = match sysno {
+                                    56 => Some(
+                                        self.eval_posix_open(self.get_reg("x1"))
+                                            .unwrap_or(u64::MAX),
+                                    ),
+                                    57 => {
+                                        Some(self.eval_posix_close(self.get_reg("x0")).unwrap_or(0))
+                                    }
+                                    63 => self.eval_posix_read(
+                                        self.get_reg("x0"),
+                                        self.get_reg("x1"),
+                                        self.get_reg("x2"),
+                                    ),
+                                    113 => Some(self.eval_posix_clock_gettime(self.get_reg("x1"))),
+                                    117 => Some(self.eval_posix_ptrace(self.get_reg("x0"))),
+                                    169 => Some(self.eval_posix_gettimeofday(self.get_reg("x0"))),
+                                    _ => None,
+                                };
+                                if let Some(rv) = handled {
+                                    self.set_reg("x0", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
                             }
                         }
                         _ => {}

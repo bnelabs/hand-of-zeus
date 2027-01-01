@@ -30,9 +30,14 @@ ANTI_DEBUG_SYMS = (
     "CheckRemoteDebuggerPresent",
     "NtQueryInformationProcess",
     "NtSetInformationThread",
+    "ProcessDebugPort",
+    "ProcessDebugObjectHandle",
+    "ProcessDebugFlags",
+    "OutputDebugString",
     "sysctl",
     "PT_DENY_ATTACH",
     "TracerPid",
+    "/proc/self/status",
 )
 
 
@@ -63,7 +68,12 @@ def main(client: ZeusPluginClient, _params: dict) -> int:
         for ins in client.read_disasm(start, 256):
             mnem = str(ins.get("mnemonic", "")).lower()
             ops = str(ins.get("operands", "")).lower()
-            if mnem in ("rdtsc", "rdtscp", "brk") or (mnem == "mrs" and ("cntvct" in ops or "cntpct" in ops)) or ("ptrace" in ops):
+            if (
+                mnem in ("rdtsc", "rdtscp", "cpuid", "brk")
+                or (mnem == "mrs" and ("cntvct" in ops or "cntpct" in ops))
+                or ("ptrace" in ops)
+                or ("gs:[0x60]" in ops or "gs:0x60" in ops or "fs:[0x30]" in ops or "fs:0x30" in ops)
+            ):
                 addr = int(ins["address"], 16) if isinstance(ins["address"], str) else int(ins["address"])
                 client.emit_evidence(title=f"Anti-debug insn: {mnem} {ops}".strip(), category="anti-debug", address=addr)
                 hits.append({"kind": "insn", "detail": f"{mnem} {ops}".strip(), "address": hex(addr)})

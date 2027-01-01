@@ -533,6 +533,10 @@ pub(super) enum Import {
     GetModuleHandleW,
     GetProcAddress,
     IsDebuggerPresent,
+    CheckRemoteDebuggerPresent,
+    NtQueryInformationProcess,
+    NtSetInformationThread,
+    OutputDebugString,
     TlsAlloc,
     TlsGetValue,
     TlsSetValue,
@@ -654,6 +658,16 @@ fn bind_import<'a>(
                     "GetModuleHandleW" if kernel => Import::GetModuleHandleW,
                     "GetProcAddress" if kernel => Import::GetProcAddress,
                     "IsDebuggerPresent" if kernel => Import::IsDebuggerPresent,
+                    "CheckRemoteDebuggerPresent" if kernel => Import::CheckRemoteDebuggerPresent,
+                    "NtQueryInformationProcess" | "ZwQueryInformationProcess" if ntdll => {
+                        Import::NtQueryInformationProcess
+                    }
+                    "NtSetInformationThread" | "ZwSetInformationThread" if ntdll => {
+                        Import::NtSetInformationThread
+                    }
+                    "OutputDebugStringA" | "OutputDebugStringW" if kernel => {
+                        Import::OutputDebugString
+                    }
                     "TlsAlloc" | "FlsAlloc" if kernel => Import::TlsAlloc,
                     "TlsGetValue" | "FlsGetValue" if kernel => Import::TlsGetValue,
                     "TlsSetValue" | "FlsSetValue" if kernel => Import::TlsSetValue,

@@ -225,6 +225,11 @@ impl ZirEmulator {
         self.exec_code_ranges = ranges;
     }
 
+    pub fn has_code_patch_in_range(&self, start: u64, end: u64) -> bool {
+        !self.shadow_clean_addrs.is_empty()
+            && self.shadow_clean_addrs.range(start..end).next().is_some()
+    }
+
     /// Patch executable code in `ram_overlay` for instruction fetch while recording the original
     /// addresses in `shadow_clean_addrs` so `.text` anti-tamper reads can be served pristine bytes.
     pub fn apply_code_patch(&mut self, address: u64, bytes: &[u8]) {
@@ -1575,6 +1580,18 @@ impl ZirEmulator {
                 "GetModuleHandleW" => Some(windows_seh::Import::GetModuleHandleW),
                 "GetProcAddress" => Some(windows_seh::Import::GetProcAddress),
                 "IsDebuggerPresent" => Some(windows_seh::Import::IsDebuggerPresent),
+                "CheckRemoteDebuggerPresent" => {
+                    Some(windows_seh::Import::CheckRemoteDebuggerPresent)
+                }
+                "NtQueryInformationProcess" | "ZwQueryInformationProcess" => {
+                    Some(windows_seh::Import::NtQueryInformationProcess)
+                }
+                "NtSetInformationThread" | "ZwSetInformationThread" => {
+                    Some(windows_seh::Import::NtSetInformationThread)
+                }
+                "OutputDebugStringA" | "OutputDebugStringW" => {
+                    Some(windows_seh::Import::OutputDebugString)
+                }
                 "TlsAlloc" | "FlsAlloc" => Some(windows_seh::Import::TlsAlloc),
                 "TlsGetValue" | "FlsGetValue" => Some(windows_seh::Import::TlsGetValue),
                 "TlsSetValue" | "FlsSetValue" => Some(windows_seh::Import::TlsSetValue),
@@ -1630,7 +1647,92 @@ impl ZirEmulator {
         root_base: u64,
     ) -> Option<u64> {
         match import {
-            windows_seh::Import::IsDebuggerPresent => Some(0),
+            windows_seh::Import::IsDebuggerPresent => {
+                self.anti_debug_virtualized_reads =
+                    self.anti_debug_virtualized_reads.saturating_add(1);
+                Some(0)
+            }
+            windows_seh::Import::CheckRemoteDebuggerPresent => {
+                let pb = self.get_reg("rdx");
+                if pb != 0 {
+                    self.ram_overlay.write_slice(pb, &0u32.to_le_bytes(), true);
+                }
+                self.anti_debug_virtualized_reads =
+                    self.anti_debug_virtualized_reads.saturating_add(1);
+                Some(1)
+            }
+            windows_seh::Import::NtQueryInformationProcess => {
+                let info_class = self.get_reg("rdx") as u32;
+                let info_ptr = self.get_reg("r8");
+                let info_len = self.get_reg("r9") as u32;
+                let sp = self.get_reg("rsp");
+                let ret_len_ptr = self.read_int(sp.wrapping_add(0x28), 8);
+                match info_class {
+                    7 => {
+                        // ProcessDebugPort -> 0 (not debugged), STATUS_SUCCESS
+                        if info_ptr != 0 {
+                            let sz = (info_len as usize).min(8);
+                            self.ram_overlay.write_slice(info_ptr, &vec![0u8; sz], true);
+                        }
+                        if ret_len_ptr != 0 {
+                            let written = info_len.min(8);
+                            self.ram_overlay
+                                .write_slice(ret_len_ptr, &written.to_le_bytes(), true);
+                        }
+                        self.anti_debug_virtualized_reads =
+                            self.anti_debug_virtualized_reads.saturating_add(1);
+                        Some(0)
+                    }
+                    0x1E => {
+                        // ProcessDebugObjectHandle -> 0, STATUS_PORT_NOT_SET
+                        if info_ptr != 0 {
+                            let sz = (info_len as usize).min(8);
+                            self.ram_overlay.write_slice(info_ptr, &vec![0u8; sz], true);
+                        }
+                        if ret_len_ptr != 0 {
+                            self.ram_overlay
+                                .write_slice(ret_len_ptr, &0u32.to_le_bytes(), true);
+                        }
+                        self.anti_debug_virtualized_reads =
+                            self.anti_debug_virtualized_reads.saturating_add(1);
+                        Some(0xC000_0353)
+                    }
+                    0x1F => {
+                        // ProcessDebugFlags -> 1 (NoDebugInherit = not debugged), STATUS_SUCCESS
+                        if info_ptr != 0 && info_len >= 4 {
+                            self.ram_overlay
+                                .write_slice(info_ptr, &1u32.to_le_bytes(), true);
+                        }
+                        if ret_len_ptr != 0 {
+                            self.ram_overlay
+                                .write_slice(ret_len_ptr, &4u32.to_le_bytes(), true);
+                        }
+                        self.anti_debug_virtualized_reads =
+                            self.anti_debug_virtualized_reads.saturating_add(1);
+                        Some(0)
+                    }
+                    _ => {
+                        if info_ptr != 0 && info_len > 0 {
+                            let sz = (info_len as usize).min(256);
+                            self.ram_overlay.write_slice(info_ptr, &vec![0u8; sz], true);
+                        }
+                        Some(0)
+                    }
+                }
+            }
+            windows_seh::Import::NtSetInformationThread => {
+                if self.get_reg("rdx") == 0x11 {
+                    // ThreadHideFromDebugger
+                    self.anti_debug_virtualized_reads =
+                        self.anti_debug_virtualized_reads.saturating_add(1);
+                }
+                Some(0)
+            }
+            windows_seh::Import::OutputDebugString => {
+                self.anti_debug_virtualized_reads =
+                    self.anti_debug_virtualized_reads.saturating_add(1);
+                Some(0)
+            }
             windows_seh::Import::LoadLibraryA | windows_seh::Import::GetModuleHandleA => {
                 let ptr = self.get_reg("rcx");
                 if ptr == 0 {
@@ -1783,13 +1885,19 @@ impl ZirEmulator {
             windows_seh::Import::GetCurrentProcessId => Some(0x1000),
             windows_seh::Import::GetCurrentThreadId => Some(0x1004),
             windows_seh::Import::GetTickCount | windows_seh::Import::GetTickCount64 => {
-                Some(0x0010_0000)
+                self.virtual_tick_ms = self.virtual_tick_ms.wrapping_add(1);
+                self.anti_debug_virtualized_reads =
+                    self.anti_debug_virtualized_reads.saturating_add(1);
+                Some(self.virtual_tick_ms)
             }
             windows_seh::Import::QueryPerformanceCounter => {
+                self.virtual_qpc = self.virtual_qpc.wrapping_add(100);
+                self.anti_debug_virtualized_reads =
+                    self.anti_debug_virtualized_reads.saturating_add(1);
                 let out_ptr = self.get_reg("rcx");
                 if out_ptr != 0 {
                     self.ram_overlay
-                        .write_slice(out_ptr, &0x0010_0000u64.to_le_bytes(), true);
+                        .write_slice(out_ptr, &self.virtual_qpc.to_le_bytes(), true);
                 }
                 Some(1)
             }
@@ -2045,7 +2153,8 @@ impl ZirEmulator {
         k32[opt + 112..opt + 116].copy_from_slice(&0x200u32.to_le_bytes());
         k32[opt + 116..opt + 120].copy_from_slice(&0x600u32.to_le_bytes());
 
-        let exports_list: [(&str, windows_seh::Import); 10] = [
+        // Preserve indices 0..10 (referenced directly by PEB-walk tests); append new anti-debug stubs after index 9.
+        let exports_list: [(&str, windows_seh::Import); 13] = [
             ("ExitProcess", windows_seh::Import::ExitProcess),
             ("GetModuleHandleA", windows_seh::Import::GetModuleHandleA),
             ("GetModuleHandleW", windows_seh::Import::GetModuleHandleW),
@@ -2056,6 +2165,12 @@ impl ZirEmulator {
             ("VirtualAlloc", windows_seh::Import::VirtualAlloc),
             ("VirtualFree", windows_seh::Import::VirtualFree),
             ("VirtualProtect", windows_seh::Import::VirtualProtect),
+            (
+                "CheckRemoteDebuggerPresent",
+                windows_seh::Import::CheckRemoteDebuggerPresent,
+            ),
+            ("OutputDebugStringA", windows_seh::Import::OutputDebugString),
+            ("OutputDebugStringW", windows_seh::Import::OutputDebugString),
         ];
         let count = exports_list.len() as u32;
         k32[0x210..0x214].copy_from_slice(&1u32.to_le_bytes()); // Base
@@ -2083,6 +2198,136 @@ impl ZirEmulator {
             self.synthetic_win_models.insert(stub_va, model);
         }
         self.seed_synthetic_ro(k32_base, &k32);
+    }
+
+    pub(super) fn eval_posix_ptrace(&mut self, request: u64) -> u64 {
+        if request == 0 {
+            // PTRACE_TRACEME: first call returns 0, subsequent calls return -1 (EPERM)
+            self.anti_debug_virtualized_reads = self.anti_debug_virtualized_reads.saturating_add(1);
+            if !self.posix_ptrace_traceme_called {
+                self.posix_ptrace_traceme_called = true;
+                0
+            } else {
+                u64::MAX
+            }
+        } else {
+            u64::MAX
+        }
+    }
+
+    pub(super) fn eval_posix_open(&mut self, path_ptr: u64) -> Option<u64> {
+        if path_ptr == 0 {
+            return None;
+        }
+        let path = self.read_cstring(path_ptr, 256);
+        if path == "/proc/self/status" || path == "/proc/thread-self/status" {
+            const STATUS_BUF: &[u8] =
+                b"Name:\ttarget\nState:\tR (running)\nTgid:\t4096\nPid:\t4096\nPPid:\t1\nTracerPid:\t0\nUid:\t1000\t1000\t1000\t1000\n";
+            let fd = self.next_virtual_fd;
+            self.next_virtual_fd = self.next_virtual_fd.saturating_add(1);
+            self.virtual_fds.insert(fd, (STATUS_BUF.to_vec(), 0));
+            self.anti_debug_virtualized_reads = self.anti_debug_virtualized_reads.saturating_add(1);
+            Some(fd)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn eval_posix_read(&mut self, fd: u64, buf_ptr: u64, count: u64) -> Option<u64> {
+        let (data, pos) = self.virtual_fds.get_mut(&fd)?;
+        if *pos >= data.len() || count == 0 {
+            return Some(0);
+        }
+        let avail = data.len() - *pos;
+        let take = avail.min(count as usize).min(0x10000);
+        let chunk = data[*pos..*pos + take].to_vec();
+        *pos += take;
+        if buf_ptr != 0 && take > 0 {
+            self.ram_overlay.write_slice(buf_ptr, &chunk, true);
+        }
+        Some(take as u64)
+    }
+
+    pub(super) fn eval_posix_close(&mut self, fd: u64) -> Option<u64> {
+        self.virtual_fds.remove(&fd).map(|_| 0)
+    }
+
+    pub(super) fn eval_posix_fopen(&mut self, path_ptr: u64) -> Option<u64> {
+        let fd = self.eval_posix_open(path_ptr)?;
+        let fp = self.alloc_heap(16);
+        self.virtual_file_ptrs.insert(fp, fd);
+        Some(fp)
+    }
+
+    pub(super) fn eval_posix_fgets(&mut self, buf_ptr: u64, size: u64, fp: u64) -> Option<u64> {
+        let fd = *self.virtual_file_ptrs.get(&fp)?;
+        let (data, pos) = self.virtual_fds.get_mut(&fd)?;
+        if *pos >= data.len() || size <= 1 {
+            return Some(0);
+        }
+        let max_copy = (size as usize - 1).min(data.len() - *pos).min(0x10000);
+        let mut take = max_copy;
+        for (i, &b) in data[*pos..*pos + max_copy].iter().enumerate() {
+            if b == b'\n' {
+                take = i + 1;
+                break;
+            }
+        }
+        let mut line = data[*pos..*pos + take].to_vec();
+        *pos += take;
+        line.push(0);
+        if buf_ptr != 0 {
+            self.ram_overlay.write_slice(buf_ptr, &line, true);
+        }
+        Some(buf_ptr)
+    }
+
+    pub(super) fn eval_posix_fread(
+        &mut self,
+        buf_ptr: u64,
+        elem_size: u64,
+        nmemb: u64,
+        fp: u64,
+    ) -> Option<u64> {
+        let fd = *self.virtual_file_ptrs.get(&fp)?;
+        let esz = elem_size.max(1);
+        let total = esz.saturating_mul(nmemb).min(0x10000);
+        let n = self.eval_posix_read(fd, buf_ptr, total)?;
+        Some(n / esz)
+    }
+
+    pub(super) fn eval_posix_fclose(&mut self, fp: u64) -> Option<u64> {
+        let fd = self.virtual_file_ptrs.remove(&fp)?;
+        self.virtual_fds.remove(&fd);
+        Some(0)
+    }
+
+    pub(super) fn eval_posix_clock_gettime(&mut self, tp_ptr: u64) -> u64 {
+        self.virtual_clock_ns = self.virtual_clock_ns.saturating_add(1_000);
+        self.anti_debug_virtualized_reads = self.anti_debug_virtualized_reads.saturating_add(1);
+        if tp_ptr != 0 {
+            let sec = self.virtual_clock_ns / 1_000_000_000;
+            let nsec = self.virtual_clock_ns % 1_000_000_000;
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&sec.to_le_bytes());
+            raw[8..16].copy_from_slice(&nsec.to_le_bytes());
+            self.ram_overlay.write_slice(tp_ptr, &raw, true);
+        }
+        0
+    }
+
+    pub(super) fn eval_posix_gettimeofday(&mut self, tv_ptr: u64) -> u64 {
+        self.virtual_clock_ns = self.virtual_clock_ns.saturating_add(1_000);
+        self.anti_debug_virtualized_reads = self.anti_debug_virtualized_reads.saturating_add(1);
+        if tv_ptr != 0 {
+            let sec = self.virtual_clock_ns / 1_000_000_000;
+            let usec = (self.virtual_clock_ns % 1_000_000_000) / 1_000;
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&sec.to_le_bytes());
+            raw[8..16].copy_from_slice(&usec.to_le_bytes());
+            self.ram_overlay.write_slice(tv_ptr, &raw, true);
+        }
+        0
     }
 
     pub(crate) fn read_int_for_shadow(&self, address: u64, size: u16) -> u64 {

@@ -64,6 +64,54 @@ pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
+/// Validate that a symlink target stays within the extraction root when resolved relative to `link_rel_path`.
+pub fn sanitize_symlink_target(link_rel_path: &Path, link_target: &str) -> Result<String, String> {
+    if link_target.is_empty() {
+        return Err("empty symlink target".into());
+    }
+    if link_target.contains('\0') {
+        return Err("symlink target contains NUL byte".into());
+    }
+    if link_target.starts_with('/')
+        || link_target.starts_with('\\')
+        || Path::new(link_target).is_absolute()
+    {
+        return Err("absolute symlink target".into());
+    }
+    if link_target.len() >= 2
+        && link_target.as_bytes()[0].is_ascii_alphabetic()
+        && link_target.as_bytes()[1] == b':'
+    {
+        return Err("drive-prefixed symlink target".into());
+    }
+    for comp in Path::new(link_target).components() {
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            return Err("rooted symlink target".into());
+        }
+    }
+    let mut depth = link_rel_path
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+    for seg in link_target.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return Err("escapes extraction root".into());
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    Ok(link_target.to_owned())
+}
+
 /// Stream a SquashFS image directly to `out_dir` without buffering all files in RAM.
 pub fn stream_squashfs_to_dir(
     bytes: &[u8],
@@ -71,11 +119,24 @@ pub fn stream_squashfs_to_dir(
     max_files: usize,
     max_bytes: usize,
 ) -> Result<Vec<UnpackedFileMeta>, String> {
+    let mut warnings = Vec::new();
+    stream_squashfs_to_dir_with_warnings(bytes, out_dir, max_files, max_bytes, &mut warnings)
+}
+
+/// Stream a SquashFS image directly to `out_dir`, rejecting escaping/absolute symlinks
+/// and recording sanitization warnings in `warnings`.
+pub fn stream_squashfs_to_dir_with_warnings(
+    bytes: &[u8],
+    out_dir: &Path,
+    max_files: usize,
+    max_bytes: usize,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<UnpackedFileMeta>, String> {
     let kind = fs::pure_rust_squashfs_kind(bytes);
     let reader = FilesystemReader::from_reader_with_offset_and_kind(Cursor::new(bytes), 0, kind);
     let Ok(reader) = reader else {
         let entries = fs::parse_squashfs(bytes, max_files, max_bytes)?;
-        return write_entries_to_dir(&entries, out_dir);
+        return write_entries_to_dir_with_warnings(&entries, out_dir, warnings);
     };
 
     std_fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all: {e}"))?;
@@ -107,25 +168,43 @@ pub fn stream_squashfs_to_dir(
                 });
             }
             InnerNode::Symlink(sym) => {
+                let link_target = sym.link.to_string_lossy().into_owned();
+                let safe_target = match sanitize_symlink_target(&rel, &link_target) {
+                    Ok(t) => t,
+                    Err(reason) => {
+                        warnings.push(format!(
+                            "Rejected unsafe symlink {norm_path} -> {link_target} ({reason})"
+                        ));
+                        continue;
+                    }
+                };
                 if let Some(parent) = target_path.parent() {
                     let _ = std_fs::create_dir_all(parent);
                 }
-                let link_target = sym.link.to_string_lossy().into_owned();
                 #[cfg(unix)]
                 {
-                    if !target_path.exists() {
-                        let _ = std::os::unix::fs::symlink(&link_target, &target_path);
+                    if target_path.symlink_metadata().is_err() {
+                        let _ = std::os::unix::fs::symlink(&safe_target, &target_path);
                     }
                 }
                 metas.push(UnpackedFileMeta {
                     path: norm_path,
                     is_dir: false,
-                    symlink: Some(link_target),
+                    symlink: Some(safe_target),
                     size: 0,
                     mode,
                 });
             }
             InnerNode::File(file_handle) => {
+                if target_path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    warnings.push(format!(
+                        "Refused to overwrite existing symlink at {norm_path}"
+                    ));
+                    continue;
+                }
                 if let Some(parent) = target_path.parent() {
                     let _ = std_fs::create_dir_all(parent);
                 }
@@ -179,6 +258,15 @@ pub fn write_entries_to_dir(
     entries: &[FsEntry],
     out_dir: &Path,
 ) -> Result<Vec<UnpackedFileMeta>, String> {
+    let mut warnings = Vec::new();
+    write_entries_to_dir_with_warnings(entries, out_dir, &mut warnings)
+}
+
+pub fn write_entries_to_dir_with_warnings(
+    entries: &[FsEntry],
+    out_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<UnpackedFileMeta>, String> {
     std_fs::create_dir_all(out_dir).map_err(|e| format!("create_dir_all: {e}"))?;
     let mut metas = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -197,23 +285,41 @@ pub fn write_entries_to_dir(
                 mode: 0o755,
             });
         } else if let Some(link) = &entry.symlink {
+            let safe_target = match sanitize_symlink_target(&rel, link) {
+                Ok(t) => t,
+                Err(reason) => {
+                    warnings.push(format!(
+                        "Rejected unsafe symlink {norm_path} -> {link} ({reason})"
+                    ));
+                    continue;
+                }
+            };
             if let Some(parent) = target.parent() {
                 let _ = std_fs::create_dir_all(parent);
             }
             #[cfg(unix)]
             {
-                if !target.exists() {
-                    let _ = std::os::unix::fs::symlink(link, &target);
+                if target.symlink_metadata().is_err() {
+                    let _ = std::os::unix::fs::symlink(&safe_target, &target);
                 }
             }
             metas.push(UnpackedFileMeta {
                 path: norm_path,
                 is_dir: false,
-                symlink: Some(link.clone()),
+                symlink: Some(safe_target),
                 size: 0,
                 mode: 0o777,
             });
         } else {
+            if target
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                warnings.push(format!(
+                    "Refused to overwrite existing symlink at {norm_path}"
+                ));
+                continue;
+            }
             if let Some(parent) = target.parent() {
                 let _ = std_fs::create_dir_all(parent);
             }
@@ -986,4 +1092,87 @@ pub fn parse_initramfs(
     let codec = Compression::detect(bytes).ok_or("Not a CPIO or compressed initramfs stream.")?;
     let expanded = decompress::decompress(codec, bytes, max_bytes)?;
     fs::parse_cpio_newc(&expanded, max_files, max_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_symlink_target_rejects_escape_and_absolute_targets() {
+        assert!(sanitize_symlink_target(Path::new("escape_link"), "../../etc/passwd").is_err());
+        assert!(sanitize_symlink_target(Path::new("a/b/esc"), "../../../etc/shadow").is_err());
+        assert!(sanitize_symlink_target(Path::new("bin/abs"), "/etc/shadow").is_err());
+        assert!(sanitize_symlink_target(Path::new("bin/win"), "\\etc\\passwd").is_err());
+        assert!(sanitize_symlink_target(Path::new("bin/drv"), "C:\\Windows\\win.ini").is_err());
+        assert!(sanitize_symlink_target(Path::new("bin/empty"), "").is_err());
+        assert!(sanitize_symlink_target(Path::new("bin/nul"), "foo\0bar").is_err());
+
+        assert_eq!(
+            sanitize_symlink_target(Path::new("bin/sh"), "busybox").as_deref(),
+            Ok("busybox")
+        );
+        assert_eq!(
+            sanitize_symlink_target(Path::new("lib/foo.so"), "foo.so.1").as_deref(),
+            Ok("foo.so.1")
+        );
+        assert_eq!(
+            sanitize_symlink_target(Path::new("usr/bin/sh"), "../../bin/busybox").as_deref(),
+            Ok("../../bin/busybox")
+        );
+    }
+
+    #[test]
+    fn write_entries_skips_unsafe_symlinks_and_preserves_safe_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = vec![
+            FsEntry {
+                path: "bin/busybox".into(),
+                is_dir: false,
+                symlink: None,
+                size: 4,
+                data: b"busy".to_vec(),
+            },
+            FsEntry {
+                path: "bin/sh".into(),
+                is_dir: false,
+                symlink: Some("busybox".into()),
+                size: 0,
+                data: Vec::new(),
+            },
+            FsEntry {
+                path: "escape_link".into(),
+                is_dir: false,
+                symlink: Some("../../etc/passwd".into()),
+                size: 0,
+                data: Vec::new(),
+            },
+            FsEntry {
+                path: "pwn".into(),
+                is_dir: false,
+                symlink: Some("/tmp/pwn".into()),
+                size: 0,
+                data: Vec::new(),
+            },
+            FsEntry {
+                path: "a/b/nested".into(),
+                is_dir: false,
+                symlink: Some("../../../etc/shadow".into()),
+                size: 0,
+                data: Vec::new(),
+            },
+        ];
+        let mut warnings = Vec::new();
+        let metas =
+            write_entries_to_dir_with_warnings(&entries, dir.path(), &mut warnings).unwrap();
+        assert_eq!(warnings.len(), 3, "expected 3 warnings, got {warnings:?}");
+        assert!(dir.path().join("escape_link").symlink_metadata().is_err());
+        assert!(dir.path().join("pwn").symlink_metadata().is_err());
+        assert!(dir.path().join("a/b/nested").symlink_metadata().is_err());
+        assert_eq!(
+            std_fs::read_link(dir.path().join("bin/sh")).unwrap(),
+            Path::new("busybox")
+        );
+        assert_eq!(metas.iter().filter(|m| m.symlink.is_some()).count(), 1);
+    }
 }

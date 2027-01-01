@@ -83,6 +83,10 @@ pub struct IotFirmwareReport {
     pub avg_entropy: f32,
 }
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IotUnpackReport {
     pub out_dir: String,
@@ -97,6 +101,10 @@ pub struct IotUnpackReport {
     /// reason (e.g. "budget exhausted", "no entries").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_filesystems: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rejected_symlinks: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub sample_files: Vec<UnpackedFileMeta>,
 }
 
@@ -466,6 +474,7 @@ pub fn unpack_iot_firmware(
     let mut all_metas = Vec::new();
     let mut total_extracted_bytes = 0usize;
     let mut skipped_filesystems: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
 
     // 0. ZIP archives (OTA bundles): write decompressed members to zip/
     if let Some(archive) = parse_zip(bytes)
@@ -490,7 +499,11 @@ pub fn unpack_iot_firmware(
             });
         }
         if !entries.is_empty()
-            && let Ok(metas) = write_entries_to_dir(&entries, &out_dir.join("zip"))
+            && let Ok(metas) = filesystems::write_entries_to_dir_with_warnings(
+                &entries,
+                &out_dir.join("zip"),
+                &mut warnings,
+            )
         {
             all_metas.extend(metas);
             filesystems_unpacked.push(format!("ZIP ({} members)", entries.len()));
@@ -541,7 +554,7 @@ pub fn unpack_iot_firmware(
             continue;
         };
         let sub_dir = out_dir.join(label.split('@').next().unwrap_or("fs").to_lowercase());
-        match write_entries_to_dir(&entries, &sub_dir) {
+        match filesystems::write_entries_to_dir_with_warnings(&entries, &sub_dir, &mut warnings) {
             Ok(metas) => {
                 total_extracted_bytes += metas.iter().map(|m| m.size).sum::<usize>();
                 all_metas.extend(metas);
@@ -564,11 +577,12 @@ pub fn unpack_iot_firmware(
         } else {
             out_dir.join(format!("rootfs_{idx}"))
         };
-        if let Ok(metas) = stream_squashfs_to_dir(
+        if let Ok(metas) = filesystems::stream_squashfs_to_dir_with_warnings(
             &bytes[off..],
             &sub_dir,
             max_files.saturating_sub(all_metas.len()),
             max_bytes.saturating_sub(total_extracted_bytes),
+            &mut warnings,
         ) && !metas.is_empty()
         {
             total_extracted_bytes += metas.iter().map(|m| m.size).sum::<usize>();
@@ -586,7 +600,8 @@ pub fn unpack_iot_firmware(
         };
         if let Ok(entries) = read_littlefs_entries(bytes, &vol, max_files, max_bytes)
             && !entries.is_empty()
-            && let Ok(metas) = write_entries_to_dir(&entries, &sub_dir)
+            && let Ok(metas) =
+                filesystems::write_entries_to_dir_with_warnings(&entries, &sub_dir, &mut warnings)
         {
             total_extracted_bytes += metas.iter().map(|m| m.size).sum::<usize>();
             all_metas.extend(metas);
@@ -712,7 +727,11 @@ pub fn unpack_iot_firmware(
     if filesystems_unpacked.is_empty() {
         let mut try_write = |label: &str, entries: Vec<fs::FsEntry>| {
             if !entries.is_empty()
-                && let Ok(metas) = write_entries_to_dir(&entries, &out_dir.join("rootfs"))
+                && let Ok(metas) = filesystems::write_entries_to_dir_with_warnings(
+                    &entries,
+                    &out_dir.join("rootfs"),
+                    &mut warnings,
+                )
             {
                 total_extracted_bytes += metas.iter().map(|m| m.size).sum::<usize>();
                 all_metas.extend(metas);
@@ -897,6 +916,10 @@ pub fn unpack_iot_firmware(
         .iter()
         .filter(|m| !m.is_dir && m.symlink.is_none())
         .count();
+    let rejected_symlinks = warnings
+        .iter()
+        .filter(|w| w.starts_with("Rejected unsafe symlink "))
+        .count();
     let sample_files = all_metas.into_iter().take(64).collect();
 
     Ok(IotUnpackReport {
@@ -909,6 +932,8 @@ pub fn unpack_iot_firmware(
         extracted_symlinks,
         total_extracted_bytes,
         skipped_filesystems,
+        rejected_symlinks,
+        warnings,
         sample_files,
     })
 }

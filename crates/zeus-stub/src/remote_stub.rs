@@ -414,6 +414,20 @@ pub fn handle_stub_packet(state: &mut StubTargetState, payload: &str) -> (String
     if payload == "qsThreadInfo" {
         return ("l".into(), false);
     }
+    if payload == "qOffsets" {
+        return ("Text=0;Data=0;Bss=0".into(), false);
+    }
+    if payload == "qC" {
+        return (format!("QC{:x}", state.selected_thread), false);
+    }
+    if let Some(tid_hex) = payload.strip_prefix('T') {
+        if let Ok(t) = u64::from_str_radix(tid_hex, 16)
+            && state.threads.contains(&t)
+        {
+            return ("OK".into(), false);
+        }
+        return ("E01".into(), false);
+    }
     if let Some(tid) = payload
         .strip_prefix("Hg")
         .or_else(|| payload.strip_prefix("Hc"))
@@ -871,6 +885,25 @@ fn handle_live_stub_packet(
         let ids: Vec<String> = state.threads.iter().map(|t| format!("{t:x}")).collect();
         return (format!("m{}", ids.join(",")), false);
     }
+    if payload == "qOffsets" {
+        return ("Text=0;Data=0;Bss=0".into(), false);
+    }
+    if payload == "qC" {
+        let tid = proc_handle.stopped_thread_id();
+        state.selected_thread = u64::from(tid);
+        return (format!("QC{:x}", state.selected_thread), false);
+    }
+    if let Some(tid_hex) = payload.strip_prefix('T') {
+        if let Ok(tids) = proc_handle.threads() {
+            state.threads = tids.into_iter().map(u64::from).collect();
+        }
+        if let Ok(t) = u64::from_str_radix(tid_hex, 16)
+            && state.threads.contains(&t)
+        {
+            return ("OK".into(), false);
+        }
+        return ("E01".into(), false);
+    }
     if let Some(rest) = payload.strip_prefix('m')
         && let Some((addr_s, len_s)) = rest.split_once(',')
         && let (Ok(addr), Ok(len)) = (
@@ -990,6 +1023,10 @@ fn handle_live_stub_packet(
     if payload == "s" || payload.starts_with("vCont;s") {
         return match proc_handle.single_step_with_status() {
             Ok((regs_opt, stop)) => {
+                state.selected_thread = u64::from(proc_handle.stopped_thread_id());
+                if let Ok(tids) = proc_handle.threads() {
+                    state.threads = tids.into_iter().map(u64::from).collect();
+                }
                 if let Some(regs) = regs_opt {
                     state.registers =
                         pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
@@ -1007,6 +1044,10 @@ fn handle_live_stub_packet(
     if payload == "c" || payload.starts_with("vCont;c") {
         return match proc_handle.continue_and_wait() {
             Ok((regs_opt, stop)) => {
+                state.selected_thread = u64::from(proc_handle.stopped_thread_id());
+                if let Ok(tids) = proc_handle.threads() {
+                    state.threads = tids.into_iter().map(u64::from).collect();
+                }
                 if let Some(regs) = regs_opt {
                     state.registers =
                         pack_live_stub_registers(&state.arch, &regs.registers, regs.pc);
@@ -1263,5 +1304,24 @@ mod tests {
                 "tracee PID {pid} left as zombie: {stat}"
             );
         }
+    }
+
+    #[test]
+    fn multithread_rsp_queries_report_threads_alive_and_offsets() {
+        let mut state = StubTargetState::demo("x86_64", 0x40_1000, vec![0x90, 0xC3]);
+        state.threads = vec![100, 101, 102];
+        assert_eq!(
+            handle_stub_packet(&mut state, "qfThreadInfo").0,
+            "m64,65,66"
+        );
+        assert_eq!(handle_stub_packet(&mut state, "qsThreadInfo").0, "l");
+        assert_eq!(handle_stub_packet(&mut state, "T65").0, "OK");
+        assert_eq!(handle_stub_packet(&mut state, "T999").0, "E01");
+        assert_eq!(
+            handle_stub_packet(&mut state, "qOffsets").0,
+            "Text=0;Data=0;Bss=0"
+        );
+        assert_eq!(handle_stub_packet(&mut state, "Hg66").0, "OK");
+        assert_eq!(handle_stub_packet(&mut state, "qC").0, "QC66");
     }
 }

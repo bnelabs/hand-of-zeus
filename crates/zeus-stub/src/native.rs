@@ -240,6 +240,12 @@ mod linux_tracer {
         ContinueWait {
             reply: Reply<(Option<CpuState>, StopStatus)>,
         },
+        Threads {
+            reply: Reply<Vec<u32>>,
+        },
+        StoppedTid {
+            reply: Reply<u32>,
+        },
         Kill {
             reply: Reply<StopStatus>,
         },
@@ -247,6 +253,14 @@ mod linux_tracer {
             reply: Reply<()>,
         },
         Shutdown,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct ThreadState {
+        stopped: bool,
+        initial_stop_pending: bool,
+        sigstop_sent: bool,
+        pending_signal: Option<nix::sys::signal::Signal>,
     }
 
     fn wait_status_to_stop(status: nix::sys::wait::WaitStatus) -> StopStatus {
@@ -264,6 +278,8 @@ mod linux_tracer {
     struct Inner {
         pid: u32,
         nix_pid: nix::unistd::Pid,
+        stopped_tid: i32,
+        threads: BTreeMap<i32, ThreadState>,
         breakpoints: BTreeMap<u64, Vec<u8>>,
         hw_breakpoints: BTreeMap<u8, HardwareBreakpointSlot>,
         spawned_by_us: bool,
@@ -291,13 +307,31 @@ mod linux_tracer {
                 .spawn()
                 .map_err(|e| format!("Failed to spawn `{path}`: {e}"))?;
             let pid = child.id();
-            let nix_pid = Pid::from_raw(pid as i32);
+            let raw_pid = pid as i32;
+            let nix_pid = Pid::from_raw(raw_pid);
             let status = waitpid(nix_pid, None)
                 .map_err(|e| format!("waitpid after spawn({pid}) failed: {e}"))?;
             let stop = wait_status_to_stop(status);
+            if !stop.is_terminal() {
+                let _ = ptrace::setoptions(nix_pid, ptrace::Options::PTRACE_O_TRACECLONE);
+            }
+            let mut threads = BTreeMap::new();
+            if !stop.is_terminal() {
+                threads.insert(
+                    raw_pid,
+                    ThreadState {
+                        stopped: true,
+                        initial_stop_pending: false,
+                        sigstop_sent: false,
+                        pending_signal: None,
+                    },
+                );
+            }
             Ok(Self {
                 pid,
                 nix_pid,
+                stopped_tid: raw_pid,
+                threads,
                 breakpoints: BTreeMap::new(),
                 hw_breakpoints: BTreeMap::new(),
                 spawned_by_us: true,
@@ -309,7 +343,7 @@ mod linux_tracer {
 
         fn attach(pid: u32) -> Result<Self, String> {
             use nix::sys::ptrace;
-            use nix::sys::wait::waitpid;
+            use nix::sys::wait::{WaitPidFlag, waitpid};
             use nix::unistd::Pid;
 
             let raw_pid = i32::try_from(pid).map_err(|_| format!("PID {pid} out of range"))?;
@@ -319,9 +353,49 @@ mod linux_tracer {
             let status = waitpid(nix_pid, None)
                 .map_err(|e| format!("waitpid after attach({pid}) failed: {e}"))?;
             let stop = wait_status_to_stop(status);
+            let mut threads = BTreeMap::new();
+            if !stop.is_terminal() {
+                let _ = ptrace::setoptions(nix_pid, ptrace::Options::PTRACE_O_TRACECLONE);
+                threads.insert(
+                    raw_pid,
+                    ThreadState {
+                        stopped: true,
+                        initial_stop_pending: false,
+                        sigstop_sent: false,
+                        pending_signal: None,
+                    },
+                );
+                for tid in super::enumerate_linux_threads(pid) {
+                    let t_raw = tid as i32;
+                    if t_raw == raw_pid {
+                        continue;
+                    }
+                    let t_pid = Pid::from_raw(t_raw);
+                    if ptrace::attach(t_pid).is_ok() {
+                        if let Ok(st) = waitpid(t_pid, Some(WaitPidFlag::__WALL))
+                            && !wait_status_to_stop(st).is_terminal()
+                        {
+                            let _ = ptrace::setoptions(t_pid, ptrace::Options::PTRACE_O_TRACECLONE);
+                            threads.insert(
+                                t_raw,
+                                ThreadState {
+                                    stopped: true,
+                                    initial_stop_pending: false,
+                                    sigstop_sent: false,
+                                    pending_signal: None,
+                                },
+                            );
+                        } else {
+                            let _ = ptrace::detach(t_pid, None);
+                        }
+                    }
+                }
+            }
             Ok(Self {
                 pid,
                 nix_pid,
+                stopped_tid: raw_pid,
+                threads,
                 breakpoints: BTreeMap::new(),
                 hw_breakpoints: BTreeMap::new(),
                 spawned_by_us: false,
@@ -329,6 +403,47 @@ mod linux_tracer {
                 exited: stop.is_terminal(),
                 last_stop: stop,
             })
+        }
+
+        fn active_stopped_pid(&self) -> nix::unistd::Pid {
+            if self
+                .threads
+                .get(&self.stopped_tid)
+                .is_some_and(|st| st.stopped)
+            {
+                return nix::unistd::Pid::from_raw(self.stopped_tid);
+            }
+            if let Some((&tid, _)) = self.threads.iter().find(|(_, st)| st.stopped) {
+                return nix::unistd::Pid::from_raw(tid);
+            }
+            self.nix_pid
+        }
+
+        fn target_pid(&self, thread_id: Option<u32>) -> nix::unistd::Pid {
+            if let Some(tid) = thread_id
+                && let Ok(raw) = i32::try_from(tid)
+                && raw > 0
+            {
+                return nix::unistd::Pid::from_raw(raw);
+            }
+            self.active_stopped_pid()
+        }
+
+        fn live_threads(&self) -> Vec<u32> {
+            let mut out: Vec<u32> = self.threads.keys().map(|&t| t as u32).collect();
+            for tid in super::enumerate_linux_threads(self.pid) {
+                if !out.contains(&tid) {
+                    out.push(tid);
+                }
+            }
+            out.sort_unstable();
+            if let Some(pos) = out.iter().position(|&t| t == self.pid)
+                && pos != 0
+            {
+                let main_tid = out.remove(pos);
+                out.insert(0, main_tid);
+            }
+            out
         }
 
         fn ensure_active(&self) -> Result<(), String> {
@@ -350,10 +465,11 @@ mod linux_tracer {
             let word_size = std::mem::size_of::<usize>();
             let mut out = Vec::with_capacity(len);
             let mut cursor = address;
+            let mem_pid = self.active_stopped_pid();
             while out.len() < len {
                 let aligned = cursor & !(word_size as u64 - 1);
                 let skip = (cursor - aligned) as usize;
-                let word = ptrace::read(self.nix_pid, aligned as ptrace::AddressType)
+                let word = ptrace::read(mem_pid, aligned as ptrace::AddressType)
                     .map_err(|e| format!("ptrace read at 0x{aligned:x} failed: {e}"))?;
                 let bytes = word.to_ne_bytes();
                 let take = (bytes.len() - skip).min(len - out.len());
@@ -372,19 +488,20 @@ mod linux_tracer {
             use nix::sys::ptrace;
             let word_size = std::mem::size_of::<c_long>();
             let mut cursor = 0usize;
+            let mem_pid = self.active_stopped_pid();
             while cursor < bytes.len() {
                 let target_addr = address.wrapping_add(cursor as u64);
                 let aligned = target_addr & !(word_size as u64 - 1);
                 let skip = (target_addr - aligned) as usize;
                 let existing =
-                    ptrace::read(self.nix_pid, aligned as ptrace::AddressType).map_err(|e| {
+                    ptrace::read(mem_pid, aligned as ptrace::AddressType).map_err(|e| {
                         format!("ptrace read before write at 0x{aligned:x} failed: {e}")
                     })?;
                 let mut word_bytes = existing.to_ne_bytes();
                 let take = (word_size - skip).min(bytes.len() - cursor);
                 word_bytes[skip..skip + take].copy_from_slice(&bytes[cursor..cursor + take]);
                 let new_word = c_long::from_ne_bytes(word_bytes);
-                ptrace::write(self.nix_pid, aligned as ptrace::AddressType, new_word)
+                ptrace::write(mem_pid, aligned as ptrace::AddressType, new_word)
                     .map_err(|e| format!("ptrace write at 0x{aligned:x} failed: {e}"))?;
                 cursor += take;
             }
@@ -395,9 +512,9 @@ mod linux_tracer {
             self.ensure_active()?;
             #[cfg(all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")))]
             {
-                let _ = thread_id;
+                let target = self.target_pid(thread_id);
                 use nix::sys::ptrace;
-                let ur = ptrace::getregs(self.nix_pid)
+                let ur = ptrace::getregs(target)
                     .map_err(|e| format!("ptrace(PTRACE_GETREGS) failed: {e}"))?;
                 let mut regs = BTreeMap::new();
                 for (k, v) in [
@@ -573,9 +690,9 @@ mod linux_tracer {
             self.ensure_active()?;
             #[cfg(all(target_arch = "x86_64", any(target_env = "gnu", target_env = "musl")))]
             {
-                let _ = thread_id;
+                let target = self.target_pid(thread_id);
                 use nix::sys::ptrace;
-                let mut ur = ptrace::getregs(self.nix_pid)
+                let mut ur = ptrace::getregs(target)
                     .map_err(|e| format!("ptrace(PTRACE_GETREGS) failed: {e}"))?;
                 for (name, slot) in [
                     ("rax", &mut ur.rax),
@@ -605,7 +722,7 @@ mod linux_tracer {
                 } else if state.pc != 0 {
                     ur.rip = state.pc;
                 }
-                ptrace::setregs(self.nix_pid, ur)
+                ptrace::setregs(target, ur)
                     .map_err(|e| format!("ptrace(PTRACE_SETREGS) failed: {e}"))?;
                 Ok(())
             }
@@ -776,23 +893,157 @@ mod linux_tracer {
                 .map_err(|e| format!("ptrace(PTRACE_CONT) failed: {e}"))
         }
 
+        fn tgkill_stop(&self, tid: i32) {
+            unsafe {
+                let _ = libc::syscall(
+                    libc::SYS_tgkill,
+                    self.pid as libc::pid_t,
+                    tid as libc::pid_t,
+                    libc::SIGSTOP,
+                );
+            }
+        }
+
+        fn stop_other_threads(&mut self, except_tid: i32) {
+            use nix::sys::ptrace;
+            use nix::sys::signal::Signal;
+            use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+            use nix::unistd::Pid;
+
+            let running: Vec<i32> = self
+                .threads
+                .iter()
+                .filter(|&(&tid, st)| tid != except_tid && !st.stopped)
+                .map(|(&tid, _)| tid)
+                .collect();
+            for &tid in &running {
+                let need_tgkill = self
+                    .threads
+                    .get(&tid)
+                    .is_some_and(|st| !st.initial_stop_pending && !st.sigstop_sent);
+                if need_tgkill {
+                    self.tgkill_stop(tid);
+                    if let Some(st) = self.threads.get_mut(&tid) {
+                        st.sigstop_sent = true;
+                    }
+                }
+            }
+            let mut queue = running;
+            let mut idx = 0usize;
+            while idx < queue.len() {
+                let tid = queue[idx];
+                idx += 1;
+                let t_pid = Pid::from_raw(tid);
+                loop {
+                    match waitpid(t_pid, Some(WaitPidFlag::__WALL)) {
+                        Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => {
+                            self.threads.remove(&tid);
+                            break;
+                        }
+                        Ok(WaitStatus::PtraceEvent(parent, _, ev))
+                            if ev == libc::PTRACE_EVENT_CLONE =>
+                        {
+                            if let Ok(new_raw) = ptrace::getevent(parent) {
+                                let new_tid = new_raw as i32;
+                                if new_tid > 0 && !self.threads.contains_key(&new_tid) {
+                                    self.threads.insert(
+                                        new_tid,
+                                        ThreadState {
+                                            stopped: false,
+                                            initial_stop_pending: true,
+                                            sigstop_sent: false,
+                                            pending_signal: None,
+                                        },
+                                    );
+                                    queue.push(new_tid);
+                                }
+                            }
+                            if let Some(st) = self.threads.get_mut(&tid) {
+                                st.stopped = true;
+                            }
+                            break;
+                        }
+                        Ok(WaitStatus::PtraceEvent(_, _, _)) => {
+                            if let Some(st) = self.threads.get_mut(&tid) {
+                                st.stopped = true;
+                            }
+                            break;
+                        }
+                        Ok(WaitStatus::Stopped(_, sig)) => {
+                            let mut pending = None;
+                            let mut at_sw_bp = false;
+                            if sig == Signal::SIGTRAP {
+                                #[cfg(target_arch = "x86_64")]
+                                if let Ok(mut regs) = self.read_registers(Some(tid as u32))
+                                    && regs.pc > 0
+                                    && self.breakpoints.contains_key(&(regs.pc - 1))
+                                {
+                                    let bp_addr = regs.pc - 1;
+                                    regs.pc = bp_addr;
+                                    regs.registers.insert("rip".into(), bp_addr);
+                                    let _ = self.write_registers(Some(tid as u32), &regs);
+                                    at_sw_bp = true;
+                                }
+                            } else if sig != Signal::SIGSTOP {
+                                pending = Some(sig);
+                            }
+                            let st = self.threads.entry(tid).or_insert(ThreadState {
+                                stopped: true,
+                                initial_stop_pending: false,
+                                sigstop_sent: false,
+                                pending_signal: None,
+                            });
+                            st.stopped = true;
+                            if sig == Signal::SIGSTOP {
+                                if st.initial_stop_pending {
+                                    st.initial_stop_pending = false;
+                                } else {
+                                    st.sigstop_sent = false;
+                                }
+                            } else {
+                                // `sig` arrived while waiting for stop; keep sigstop_sent/initial_stop_pending intact.
+                                if let Some(s) = pending {
+                                    st.pending_signal = Some(s);
+                                } else if !at_sw_bp && sig == Signal::SIGTRAP {
+                                    st.pending_signal = Some(sig);
+                                }
+                            }
+                            break;
+                        }
+                        Ok(_) => break,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(_) => {
+                            self.threads.remove(&tid);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         fn single_step_raw(&mut self) -> Result<(Option<CpuState>, StopStatus), String> {
             self.ensure_active()?;
             use nix::sys::ptrace;
             use nix::sys::signal::Signal;
-            use nix::sys::wait::waitpid;
+            use nix::sys::wait::{WaitPidFlag, waitpid};
+            use nix::unistd::Pid;
 
-            let cur_pc = self.read_registers(None).ok().map(|r| r.pc);
+            let target_raw = self.active_stopped_pid().as_raw();
+            let target = Pid::from_raw(target_raw);
+            let cur_pc = self
+                .read_registers(Some(target_raw as u32))
+                .ok()
+                .map(|r| r.pc);
             let restore_bp =
                 cur_pc.and_then(|pc| self.breakpoints.get(&pc).cloned().map(|orig| (pc, orig)));
             if let Some((bp_addr, ref orig)) = restore_bp {
                 self.write_memory(bp_addr, orig)?;
             }
 
-            let step_res = ptrace::step(self.nix_pid, Option::<Signal>::None)
+            let step_res = ptrace::step(target, Option::<Signal>::None)
                 .map_err(|e| format!("ptrace(PTRACE_SINGLESTEP) failed: {e}"));
             let wait_res = step_res.and_then(|()| {
-                waitpid(self.nix_pid, None)
+                waitpid(target, Some(WaitPidFlag::__WALL))
                     .map_err(|e| format!("waitpid after single_step failed: {e}"))
             });
 
@@ -814,10 +1065,22 @@ mod linux_tracer {
             let stop = wait_status_to_stop(status);
             self.last_stop = stop;
             if stop.is_terminal() {
-                self.exited = true;
+                self.threads.remove(&target_raw);
+                if target == self.nix_pid || self.threads.is_empty() {
+                    self.exited = true;
+                    return Ok((None, stop));
+                }
+                if let Some((&next_tid, _)) = self.threads.iter().next() {
+                    self.stopped_tid = next_tid;
+                }
                 return Ok((None, stop));
             }
-            let regs = self.read_registers(None)?;
+            self.stopped_tid = target_raw;
+            if let Some(st) = self.threads.get_mut(&target_raw) {
+                st.stopped = true;
+                st.initial_stop_pending = false;
+            }
+            let regs = self.read_registers(Some(target_raw as u32))?;
             Ok((Some(regs), stop))
         }
 
@@ -825,10 +1088,12 @@ mod linux_tracer {
             self.ensure_active()?;
             use nix::sys::ptrace;
             use nix::sys::signal::Signal;
-            use nix::sys::wait::waitpid;
+            use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+            use nix::unistd::Pid;
 
-            // Step over an active software breakpoint at the current PC before continuing.
-            if let Ok(cur_regs) = self.read_registers(None)
+            // Step over an active software breakpoint at the stopped thread's PC before continuing.
+            let active_raw = self.active_stopped_pid().as_raw();
+            if let Ok(cur_regs) = self.read_registers(Some(active_raw as u32))
                 && self.breakpoints.contains_key(&cur_regs.pc)
             {
                 let (step_regs, step_stop) = self.single_step_raw()?;
@@ -837,37 +1102,178 @@ mod linux_tracer {
                 }
             }
 
-            ptrace::cont(self.nix_pid, Option::<Signal>::None)
-                .map_err(|e| format!("ptrace(PTRACE_CONT) failed: {e}"))?;
-            let status = waitpid(self.nix_pid, None)
-                .map_err(|e| format!("waitpid after continue failed: {e}"))?;
-            let stop = wait_status_to_stop(status);
-            self.last_stop = stop;
-            if stop.is_terminal() {
+            // Resume all stopped threads.
+            let mut dead = Vec::new();
+            for (&tid, st) in self.threads.iter_mut() {
+                if st.stopped {
+                    let sig = st.pending_signal.take();
+                    match ptrace::cont(Pid::from_raw(tid), sig) {
+                        Ok(()) => st.stopped = false,
+                        Err(nix::errno::Errno::ESRCH) => dead.push(tid),
+                        Err(e) => {
+                            return Err(format!("ptrace(PTRACE_CONT, {tid}) failed: {e}"));
+                        }
+                    }
+                }
+            }
+            for tid in dead {
+                self.threads.remove(&tid);
+            }
+            if self.threads.is_empty() {
                 self.exited = true;
-                return Ok((None, stop));
+                self.last_stop = StopStatus::Exited { code: 0 };
+                return Ok((None, self.last_stop));
             }
-            let mut regs = self.read_registers(None)?;
-            #[cfg(target_arch = "x86_64")]
-            if stop == (StopStatus::Stopped { signal: 5 })
-                && regs.pc > 0
-                && self.breakpoints.contains_key(&(regs.pc - 1))
-            {
-                let bp_addr = regs.pc - 1;
-                regs.pc = bp_addr;
-                regs.registers.insert("rip".into(), bp_addr);
-                let _ = self.write_registers(None, &regs);
+
+            loop {
+                match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::__WALL)) {
+                    Ok(WaitStatus::PtraceEvent(parent, _, ev))
+                        if ev == libc::PTRACE_EVENT_CLONE =>
+                    {
+                        if let Ok(child_raw) = ptrace::getevent(parent) {
+                            let child_tid = child_raw as i32;
+                            if child_tid > 0 {
+                                self.threads.entry(child_tid).or_insert(ThreadState {
+                                    stopped: false,
+                                    initial_stop_pending: true,
+                                    sigstop_sent: false,
+                                    pending_signal: None,
+                                });
+                            }
+                        }
+                        if let Some(st) = self.threads.get_mut(&parent.as_raw()) {
+                            st.stopped = false;
+                        }
+                        let _ = ptrace::cont(parent, Option::<Signal>::None);
+                    }
+                    Ok(WaitStatus::PtraceEvent(tid, _, _)) => {
+                        let _ = ptrace::cont(tid, Option::<Signal>::None);
+                    }
+                    Ok(WaitStatus::Exited(tid, code)) => {
+                        self.threads.remove(&tid.as_raw());
+                        if tid == self.nix_pid || self.threads.is_empty() {
+                            let stop = StopStatus::Exited { code: code as u8 };
+                            self.last_stop = stop;
+                            self.exited = true;
+                            return Ok((None, stop));
+                        }
+                    }
+                    Ok(WaitStatus::Signaled(tid, sig, _)) => {
+                        self.threads.remove(&tid.as_raw());
+                        if tid == self.nix_pid || self.threads.is_empty() {
+                            let stop = StopStatus::Signaled { signal: sig as u8 };
+                            self.last_stop = stop;
+                            self.exited = true;
+                            return Ok((None, stop));
+                        }
+                    }
+                    Ok(WaitStatus::Stopped(tid, Signal::SIGSTOP)) => {
+                        let raw = tid.as_raw();
+                        let suppress_reason = if raw == self.pid as i32 {
+                            if self.threads.get(&raw).is_some_and(|st| st.sigstop_sent) {
+                                2
+                            } else {
+                                0
+                            }
+                        } else {
+                            match self.threads.get(&raw) {
+                                None => 1,
+                                Some(st) if st.initial_stop_pending => 1,
+                                Some(st) if st.sigstop_sent => 2,
+                                Some(_) => 0,
+                            }
+                        };
+                        if suppress_reason != 0 {
+                            let st = self.threads.entry(raw).or_insert(ThreadState {
+                                stopped: false,
+                                initial_stop_pending: false,
+                                sigstop_sent: false,
+                                pending_signal: None,
+                            });
+                            st.stopped = false;
+                            if suppress_reason == 1 {
+                                st.initial_stop_pending = false;
+                            } else {
+                                st.sigstop_sent = false;
+                            }
+                            let _ = ptrace::cont(tid, Option::<Signal>::None);
+                            continue;
+                        }
+                        self.threads
+                            .entry(raw)
+                            .and_modify(|st| {
+                                st.stopped = true;
+                                st.initial_stop_pending = false;
+                                st.sigstop_sent = false;
+                            })
+                            .or_insert(ThreadState {
+                                stopped: true,
+                                initial_stop_pending: false,
+                                sigstop_sent: false,
+                                pending_signal: None,
+                            });
+                        self.stopped_tid = raw;
+                        self.stop_other_threads(raw);
+                        let regs = self.read_registers(Some(raw as u32))?;
+                        let stop = StopStatus::Stopped {
+                            signal: Signal::SIGSTOP as u8,
+                        };
+                        self.last_stop = stop;
+                        return Ok((Some(regs), stop));
+                    }
+                    Ok(WaitStatus::Stopped(tid, sig)) => {
+                        let raw = tid.as_raw();
+                        self.threads
+                            .entry(raw)
+                            .and_modify(|st| {
+                                st.stopped = true;
+                            })
+                            .or_insert(ThreadState {
+                                stopped: true,
+                                initial_stop_pending: false,
+                                sigstop_sent: false,
+                                pending_signal: None,
+                            });
+                        self.stopped_tid = raw;
+                        self.stop_other_threads(raw);
+                        let mut regs = self.read_registers(Some(raw as u32))?;
+                        #[cfg(target_arch = "x86_64")]
+                        if sig == Signal::SIGTRAP
+                            && regs.pc > 0
+                            && self.breakpoints.contains_key(&(regs.pc - 1))
+                        {
+                            let bp_addr = regs.pc - 1;
+                            regs.pc = bp_addr;
+                            regs.registers.insert("rip".into(), bp_addr);
+                            let _ = self.write_registers(Some(raw as u32), &regs);
+                        }
+                        let stop = StopStatus::Stopped { signal: sig as u8 };
+                        self.last_stop = stop;
+                        return Ok((Some(regs), stop));
+                    }
+                    Ok(_) => {}
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(nix::errno::Errno::ECHILD) => {
+                        let stop = StopStatus::Exited { code: 0 };
+                        self.last_stop = stop;
+                        self.exited = true;
+                        self.threads.clear();
+                        return Ok((None, stop));
+                    }
+                    Err(e) => return Err(format!("waitpid after continue failed: {e}")),
+                }
             }
-            Ok((Some(regs), stop))
         }
 
         fn kill_and_reap(&mut self) -> Result<StopStatus, String> {
             if self.exited {
                 self.detached = true;
+                self.threads.clear();
                 return Ok(self.last_stop);
             }
             use nix::sys::signal::{Signal, kill};
             use nix::sys::wait::{WaitPidFlag, waitpid};
+            use nix::unistd::Pid;
 
             let bp_addrs: Vec<u64> = self.breakpoints.keys().copied().collect();
             for addr in bp_addrs {
@@ -878,15 +1284,29 @@ mod linux_tracer {
                 let _ = self.remove_hw_breakpoint(slot);
             }
             let _ = kill(self.nix_pid, Signal::SIGKILL);
-            let stop = if self.spawned_by_us {
-                match waitpid(self.nix_pid, None) {
-                    Ok(st) => wait_status_to_stop(st),
-                    Err(_) => StopStatus::Signaled { signal: 9 },
+            let mut stop = StopStatus::Signaled { signal: 9 };
+            if self.spawned_by_us {
+                loop {
+                    match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::__WALL)) {
+                        Ok(st) => {
+                            let ws = wait_status_to_stop(st);
+                            if ws.is_terminal() {
+                                stop = ws;
+                            }
+                        }
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(_) => break,
+                    }
                 }
             } else {
-                let _ = waitpid(self.nix_pid, Some(WaitPidFlag::WNOHANG));
-                StopStatus::Signaled { signal: 9 }
-            };
+                while waitpid(
+                    Pid::from_raw(-1),
+                    Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+                )
+                .is_ok_and(|st| st != nix::sys::wait::WaitStatus::StillAlive)
+                {}
+            }
+            self.threads.clear();
             self.last_stop = stop;
             self.exited = true;
             self.detached = true;
@@ -896,6 +1316,7 @@ mod linux_tracer {
         fn detach(&mut self) -> Result<(), String> {
             if self.detached || self.exited {
                 self.detached = true;
+                self.threads.clear();
                 return Ok(());
             }
             let bp_addrs: Vec<u64> = self.breakpoints.keys().copied().collect();
@@ -906,11 +1327,27 @@ mod linux_tracer {
             for slot in hw_slots {
                 let _ = self.remove_hw_breakpoint(slot);
             }
+            self.stop_other_threads(-1);
             self.detached = true;
             use nix::sys::ptrace;
             use nix::sys::signal::Signal;
-            ptrace::detach(self.nix_pid, Option::<Signal>::None)
-                .map_err(|e| format!("ptrace(PTRACE_DETACH) failed: {e}"))
+            use nix::unistd::Pid;
+            let tids: Vec<i32> = self.threads.keys().copied().collect();
+            let mut first_err = None;
+            for tid in tids {
+                if tid == self.nix_pid.as_raw() {
+                    continue;
+                }
+                let _ = ptrace::detach(Pid::from_raw(tid), Option::<Signal>::None);
+            }
+            if let Err(e) = ptrace::detach(self.nix_pid, Option::<Signal>::None) {
+                first_err = Some(format!("ptrace(PTRACE_DETACH) failed: {e}"));
+            }
+            self.threads.clear();
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
 
         fn shutdown(&mut self) {
@@ -981,6 +1418,12 @@ mod linux_tracer {
                 }
                 Req::ContinueWait { reply } => {
                     let _ = reply.send(inner.continue_and_wait());
+                }
+                Req::Threads { reply } => {
+                    let _ = reply.send(Ok(inner.live_threads()));
+                }
+                Req::StoppedTid { reply } => {
+                    let _ = reply.send(Ok(inner.active_stopped_pid().as_raw() as u32));
                 }
                 Req::Kill { reply } => {
                     let _ = reply.send(inner.kill_and_reap());
@@ -1134,6 +1577,14 @@ mod linux_tracer {
 
         pub fn continue_and_wait(&self) -> Result<(Option<CpuState>, StopStatus), String> {
             self.call(|reply| Req::ContinueWait { reply })
+        }
+
+        pub fn threads(&self) -> Result<Vec<u32>, String> {
+            self.call(|reply| Req::Threads { reply })
+        }
+
+        pub fn stopped_tid(&self) -> Result<u32, String> {
+            self.call(|reply| Req::StoppedTid { reply })
         }
 
         pub fn kill(&self) -> Result<StopStatus, String> {
@@ -1738,7 +2189,10 @@ impl NativeProcessHandle {
         }
         #[cfg(target_os = "linux")]
         {
-            Ok(enumerate_linux_threads(self.pid))
+            Ok(self
+                .tracer
+                .threads()
+                .unwrap_or_else(|_| enumerate_linux_threads(self.pid)))
         }
         #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
         {
@@ -2860,6 +3314,18 @@ impl NativeProcessHandle {
 
     pub fn hardware_breakpoints(&self) -> Vec<HardwareBreakpointSlot> {
         self.hw_breakpoints.values().cloned().collect()
+    }
+
+    /// Return the OS thread ID that most recently stopped (falls back to the main PID).
+    pub fn stopped_thread_id(&self) -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            self.tracer.stopped_tid().unwrap_or(self.pid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.pid
+        }
     }
 
     /// Execute one hardware single-step and return updated registers (if still alive) alongside the real stop status.

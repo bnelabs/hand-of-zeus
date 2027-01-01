@@ -221,7 +221,9 @@ impl GdbRspClient {
     }
 
     pub fn query_supported(&mut self) -> Result<String, String> {
-        let reply = self.command("qSupported:swbreak+;hwbreak+")?;
+        let reply = self.command(
+            "qSupported:swbreak+;hwbreak+;xmlRegisters=i386,arm,mips;qXfer:features:read+",
+        )?;
         if reply.contains("QStartNoAckMode+")
             && self.command("QStartNoAckMode").as_deref() == Ok("OK")
         {
@@ -392,17 +394,17 @@ impl GdbRspClient {
         Ok(())
     }
 
-    /// Fetch the GDB target description XML via paginated `qXfer:features:read:target.xml`.
-    pub fn read_target_xml(&mut self) -> Result<String, String> {
+    /// Fetch a named GDB target-description annex via paginated `qXfer:features:read:<annex>`.
+    pub fn read_target_xml_annex(&mut self, annex: &str) -> Result<String, String> {
         let mut xml = String::new();
         let mut offset = 0usize;
         let chunk_size = 0x800usize;
         let max_bytes = 2 * 1024 * 1024usize;
         while offset < max_bytes {
-            let cmd = format!("qXfer:features:read:target.xml:{offset:x},{chunk_size:x}");
+            let cmd = format!("qXfer:features:read:{annex}:{offset:x},{chunk_size:x}");
             let reply = self.command(&cmd)?;
             if reply.is_empty() || reply.starts_with('E') {
-                return Err("Target stub does not expose target.xml".into());
+                return Err(format!("Target stub does not expose `{annex}`"));
             }
             if let Some(rest) = reply.strip_prefix('m') {
                 if rest.is_empty() {
@@ -414,14 +416,123 @@ impl GdbRspClient {
                 xml.push_str(rest);
                 break;
             } else {
-                return Err(format!("Unexpected qXfer target.xml reply `{reply}`"));
+                return Err(format!("Unexpected qXfer `{annex}` reply `{reply}`"));
             }
         }
         if xml.is_empty() {
-            return Err("Empty target.xml response from GDB stub".into());
+            return Err(format!("Empty `{annex}` response from GDB stub"));
         }
         Ok(xml)
     }
+
+    /// Fetch the GDB target description XML via paginated `qXfer:features:read:target.xml`
+    /// and resolve any `<xi:include href="..."/>` annexes in place.
+    pub fn read_target_xml(&mut self) -> Result<String, String> {
+        let mut visited = BTreeSet::new();
+        visited.insert("target.xml".to_owned());
+        let root = self.read_target_xml_annex("target.xml")?;
+        self.expand_xi_includes(&root, &mut visited)
+    }
+
+    fn expand_xi_includes(
+        &mut self,
+        xml: &str,
+        visited: &mut BTreeSet<String>,
+    ) -> Result<String, String> {
+        const MAX_ANNEXES: usize = 32;
+        let mut out = String::with_capacity(xml.len());
+        let mut cursor = 0usize;
+        while cursor < xml.len() {
+            let rest = &xml[cursor..];
+            let next_xi = rest.find("<xi:include");
+            let next_inc = rest.find("<include");
+            let rel = match (next_xi, next_inc) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => {
+                    out.push_str(rest);
+                    break;
+                }
+            };
+            out.push_str(&rest[..rel]);
+            let tag_start = &rest[rel..];
+            let is_xi = tag_start.starts_with("<xi:include");
+            let after_name = if is_xi {
+                tag_start["<xi:include".len()..].chars().next()
+            } else {
+                tag_start["<include".len()..].chars().next()
+            };
+            if !after_name.is_some_and(|c| c.is_ascii_whitespace() || c == '/' || c == '>') {
+                out.push('<');
+                cursor += rel + 1;
+                continue;
+            }
+            let Some(gt_rel) = tag_start.find('>') else {
+                out.push_str(tag_start);
+                break;
+            };
+            let mut end_rel = gt_rel + 1;
+            let tag = &tag_start[..end_rel];
+            if !tag.ends_with("/>") {
+                let close_pat = if is_xi { "</xi:include>" } else { "</include>" };
+                if let Some(close_rel) = tag_start[end_rel..].find(close_pat) {
+                    end_rel += close_rel + close_pat.len();
+                }
+            }
+            if let Some(href) = extract_xml_attr(tag, "href")
+                && visited.len() < MAX_ANNEXES
+                && visited.insert(href.clone())
+                && let Ok(annex_xml) = self.read_target_xml_annex(&href)
+            {
+                let stripped = strip_xml_prolog(&annex_xml);
+                let expanded = self.expand_xi_includes(stripped, visited)?;
+                out.push_str(&expanded);
+            }
+            cursor += rel + end_rel;
+        }
+        Ok(out)
+    }
+}
+
+fn extract_xml_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let pos = tag.find(&needle)?;
+    let val = tag[pos + needle.len()..].trim_start();
+    let quote = val.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &val[1..];
+    let end = rest.find(quote)?;
+    let value = rest[..end].trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn strip_xml_prolog(xml: &str) -> &str {
+    let mut s = xml.trim_start();
+    loop {
+        if s.starts_with("<?")
+            && let Some(end) = s.find("?>")
+        {
+            s = s[end + 2..].trim_start();
+            continue;
+        }
+        if s.starts_with("<!--")
+            && let Some(end) = s.find("-->")
+        {
+            s = s[end + 3..].trim_start();
+            continue;
+        }
+        if s.starts_with("<!DOCTYPE")
+            && let Some(end) = s.find('>')
+        {
+            s = s[end + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    s
 }
 
 /// Register descriptor extracted from GDB RSP `target.xml`.
@@ -435,7 +546,23 @@ pub struct RegisterDesc {
 
 /// Parse `<reg .../>` definitions from a GDB RSP `target.xml` document in target order.
 pub fn parse_target_xml_registers(xml: &str) -> Result<Vec<RegisterDesc>, String> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| format!("Invalid target.xml: {e}"))?;
+    let owned_cleaned;
+    let to_parse = if xml.contains("<xi:include") && !xml.contains("xmlns:xi=") {
+        owned_cleaned = xml
+            .replace("<xi:include", "<xi_include")
+            .replace("</xi:include>", "</xi_include>");
+        owned_cleaned.as_str()
+    } else {
+        xml
+    };
+    let doc = roxmltree::Document::parse_with_options(
+        to_parse,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..roxmltree::ParsingOptions::default()
+        },
+    )
+    .map_err(|e| format!("Invalid target.xml: {e}"))?;
     let mut regs = Vec::new();
     let mut next_regnum = 0u32;
     for node in doc.descendants().filter(|n| n.has_tag_name("reg")) {
@@ -493,20 +620,94 @@ pub fn decode_g_packet_endian(
                 buf[..byte_width].copy_from_slice(slice);
                 u64::from_le_bytes(buf)
             }
+        } else if big_endian {
+            buf.copy_from_slice(&slice[byte_width - 8..]);
+            u64::from_be_bytes(buf)
         } else {
-            if big_endian {
-                buf.copy_from_slice(&slice[byte_width - 8..]);
-                u64::from_be_bytes(buf)
-            } else {
-                buf.copy_from_slice(&slice[..8]);
-                u64::from_le_bytes(buf)
-            }
+            buf.copy_from_slice(&slice[..8]);
+            u64::from_le_bytes(buf)
         };
-        if matches!(reg.name.as_str(), "rip" | "eip" | "pc") {
+        if matches!(
+            reg.name.to_ascii_lowercase().as_str(),
+            "rip" | "eip" | "pc" | "r15"
+        ) {
             pc = val;
         }
         registers.insert(reg.name.clone(), val);
         offset += byte_width;
     }
     CpuState { pc, registers }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn parses_arm_aarch64_and_riscv64_target_xml_with_dtd() {
+        let arm_xml = r#"<?xml version="1.0"?><!DOCTYPE target SYSTEM "gdb-target.dtd"><target><architecture>arm</architecture><feature name="org.gnu.gdb.arm.core"><reg name="r0" bitsize="32"/><reg name="r1" bitsize="32"/><reg name="r2" bitsize="32"/><reg name="r3" bitsize="32"/><reg name="r4" bitsize="32"/><reg name="r5" bitsize="32"/><reg name="r6" bitsize="32"/><reg name="r7" bitsize="32"/><reg name="r8" bitsize="32"/><reg name="r9" bitsize="32"/><reg name="r10" bitsize="32"/><reg name="r11" bitsize="32"/><reg name="r12" bitsize="32"/><reg name="sp" bitsize="32"/><reg name="lr" bitsize="32"/><reg name="pc" bitsize="32"/><reg name="cpsr" bitsize="32" regnum="25"/></feature></target>"#;
+        let arm_regs = parse_target_xml_registers(arm_xml).unwrap();
+        assert_eq!(arm_regs.len(), 17);
+        assert_eq!(arm_regs[15].name, "pc");
+        assert_eq!(arm_regs[15].bitsize, 32);
+        let mut g = vec![0u8; 17 * 4];
+        g[13 * 4..14 * 4].copy_from_slice(&0x407f_e470u32.to_le_bytes());
+        g[15 * 4..16 * 4].copy_from_slice(&0x0001_0254u32.to_le_bytes());
+        g[16 * 4..17 * 4].copy_from_slice(&0x0000_0030u32.to_le_bytes());
+        let st = decode_g_packet_endian(&g, &arm_regs, false);
+        assert_eq!(st.pc, 0x0001_0254);
+        assert_eq!(st.registers.get("sp"), Some(&0x407f_e470));
+        assert_eq!(st.registers.get("cpsr"), Some(&0x30));
+
+        let rv_xml = r#"<?xml version="1.0"?><!DOCTYPE target SYSTEM "gdb-target.dtd"><target><architecture>riscv:rv64</architecture><feature name="org.gnu.gdb.riscv.cpu"><reg name="zero" bitsize="64"/><reg name="ra" bitsize="64"/><reg name="pc" bitsize="64"/></feature></target>"#;
+        let rv_regs = parse_target_xml_registers(rv_xml).unwrap();
+        assert_eq!(rv_regs.len(), 3);
+        let mut g_rv = vec![0u8; 24];
+        g_rv[16..24].copy_from_slice(&0x103d8u64.to_le_bytes());
+        let st_rv = decode_g_packet_endian(&g_rv, &rv_regs, false);
+        assert_eq!(st_rv.pc, 0x103d8);
+    }
+
+    #[test]
+    fn read_target_xml_resolves_xi_include_annexes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let s = String::from_utf8_lossy(&buf[..n]);
+                if !s.contains('$') {
+                    continue;
+                }
+                let start = s.find('$').unwrap();
+                let end = s[start..].find('#').unwrap() + start;
+                let payload = &s[start + 1..end];
+                let _ = sock.write_all(b"+");
+                let reply = if payload.starts_with("qXfer:features:read:target.xml:") {
+                    "l<?xml version=\"1.0\"?><!DOCTYPE target SYSTEM \"gdb-target.dtd\"><target><architecture>aarch64</architecture><xi:include href=\"aarch64-core.xml\"/></target>"
+                } else if payload.starts_with("qXfer:features:read:aarch64-core.xml:") {
+                    "l<?xml version=\"1.0\"?><!DOCTYPE feature SYSTEM \"gdb-target.dtd\"><feature name=\"org.gnu.gdb.aarch64.core\"><reg name=\"x0\" bitsize=\"64\"/><reg name=\"sp\" bitsize=\"64\"/><reg name=\"pc\" bitsize=\"64\"/></feature>"
+                } else {
+                    ""
+                };
+                let pkt = encode_packet(reply);
+                let _ = sock.write_all(&pkt);
+                let _ = sock.flush();
+            }
+        });
+        let mut client = GdbRspClient::connect(addr, Duration::from_secs(2)).unwrap();
+        let xml = client.read_target_xml().unwrap();
+        let regs = parse_target_xml_registers(&xml).unwrap();
+        assert_eq!(regs.len(), 3);
+        assert_eq!(regs[0].name, "x0");
+        assert_eq!(regs[2].name, "pc");
+        drop(client);
+        let _ = srv.join();
+    }
 }

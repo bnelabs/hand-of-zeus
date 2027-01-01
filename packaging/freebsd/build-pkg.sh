@@ -39,10 +39,11 @@ cp "$REPO_ROOT/README.md" "$STAGE/usr/local/share/doc/hand-of-zeus/README.md"
 ABI=$(uname -m)
 OS_VER=$(freebsd-version | cut -d- -f1 | cut -d. -f1)
 FLATSIZE=$(du -sk "$STAGE" | awk '{print $1 * 1024}')
+PKG_VERSION=$(printf '%s' "$VERSION" | sed 's/-/./g')
 
 cat > "$WORK/+MANIFEST" <<EOF
 name: "hand-of-zeus"
-version: "${VERSION}"
+version: "${PKG_VERSION}"
 origin: "devel/hand-of-zeus"
 comment: "Written in shadow; read in the light."
 www: "https://github.com/bnelabs/hand-of-zeus"

@@ -8,6 +8,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.6.0-rc.1] - 2027-01-01
+
+Release candidate fixing Linux live `ptrace` debugging, Thumb-2 signed bitfield extraction and post-indexed load writeback, honest deobfuscation equivalence reporting and bounded deadlines, VM devirtualization lookup-table masking and sub-register width preservation, strict ISO C11 recursion/array-decay casts and RISC-V Vector (`rvv_*`) runtime helpers for `certify`, tail-call traversal in `zeus_call_path`, and ratified RISC-V `Zcb` compressed instruction decoding and lifting.
+
+### Added
+- **RISC-V `Zcb` compressed instruction support (`zeus-arch`, `zeus-ir`, `#50`):** Added `decode_riscv_c_extra` covering all 12 ratified `Zcb` compressed encodings (`c.lbu`, `c.lhu`, `c.lh`, `c.sb`, `c.sh`, `c.mul`, `c.zext.b`, `c.sext.b`, `c.zext.h`, `c.sext.h`, RV64-only `c.zext.w`, and `c.not`) and extended ZIR lifting for `zext.b` and `zext.w`. On stripped `liblz4_rv64.so`, `complete` functions rose from `41/67` to `58/67` and unmodeled instructions dropped from `433` to `68` (`-84.3%`).
+- **ISO C11 RISC-V Vector (`rvv_*`) runtime helpers (`zeus-decompiler`, `zeus-agent`, `#48`):** Added strict ISO C11 (`-std=c11 -Wall -Werror` clean) runtime helpers for `rvv_vsetvli`, `rvv_vsetivli`, `rvv_vsetvl`, `rvv_vle{8,16,32,64}`, `rvv_vse{8,16,32,64}`, and whole-register `rvv_vl*re*`/`rvv_vs*r` operations using UB-free `memcpy` rotating shadow buffers (supporting `vl=16` copies without 64-bit truncation) and explicit pointer/integer macro casts. Unsupported exotic `rvv_*` ops are marked `has_unmodeled_intrinsic = true` and graded honestly as `unchecked`.
+
+### Changed
+- **Honest `zeus_deobf` equivalence gating & bounded budgets (`zeus-ir`, `zeus-decompiler`, `zeus-agent`, `#45`):** Added `equivalence_status` (`"budget_exceeded" | "unlifted_steps" | "unchecked" | "mismatch" | "verified"`) and ensured `all_equivalent` is never `true` when `test_inputs` is empty, a budget expires, or `unlifted_steps > 0`. Propagated explicit `Instant` deadlines through `DeobfConfig`, `MbaConfig`, and the decompiler pipeline so `coalesce` and MBA passes terminate promptly (GCC 15 `x86_64` obfuscated ChaCha20 quarter-round dropped from `307,089.74 ms` to `459.6 ms`).
+- **Tail-call traversal in `zeus_call_path` (`zeus-analysis`, `zeus-agent`, `#49`):** Extended `Analysis::shortest_call_path` to traverse cross-function tail-call `ReferenceKind::Branch` edges targeting recognized function entries outside the caller's range (excluding intra-function jumps and self-loops), and updated scope descriptions to reflect direct and tail calls.
+- **Pre-release packaging & GitHub Release workflow:** Sanitized pre-release hyphens for `.deb` (`~`), `.rpm` (`~`), Arch `.pkg.tar.zst`, `PKGBUILD`, and FreeBSD `.pkg` (`.`) metadata while keeping archive filenames matching the tag, and set `prerelease: ${{ contains(needs.meta.outputs.tag, '-') }}` in `.github/workflows/release.yml` so release candidates publish as pre-releases without replacing the latest stable release.
+- **Release footprint:** `zeus-headless` (`--no-default-features`) is `38,298,576 B` (`36.52 MiB`), `zeus-sync` is `972,648 B`, `zeus-stub` is `855,296 B`, and `zeus` is `51,615,256 B`. Workspace suite: `1246 passed; 0 failed; 1 ignored`.
+
+### Fixed
+- **`zeus-stub` Linux live `ptrace` tracer thread (`zeus-stub`, `#42`):** Moved all Linux `fork`/`PTRACE_TRACEME`, `PTRACE_ATTACH`, register/memory I/O, breakpoints, single-step, continue-and-wait, kill, and detach calls onto a single dedicated `"zeus-linux-ptrace"` OS thread communicating over `mpsc`. Reported real `waitpid` stop signals (`Sxx`, `Wxx`, `Xxx`), logged errors to `stderr` instead of collapsing to `E05`, and ensured `k` and `SIGTERM` cleanly kill and reap spawned children with zero orphans.
+- **Thumb-2 `sbfx` sign extension (`zeus-ir`, `#43`):** Fixed `"sbfx"` in both `bitfield_cond.rs` and `structured.rs` to sign-extend via `Op::Shl` + `Op::AShr` instead of emitting an unsigned mask.
+- **Thumb-2/ARM post-indexed load/store writeback (`zeus-arch`, `#44`):** Set `writeback_disp` unconditionally on `Operand::RegDerefPostindexOffset` (matching architecture semantics where `yaxpeax-arm` passes `wb=false`), preserving loop-carried pointer increments in `ldr.w r3, [r2], #4`.
+- **VM devirtualization lookup-table & sub-register soundness (`zeus-ir`, `zeus-dynamic`, `#46`):** Normalized `MbaExpr::Var` widths, masked `MbaExpr::Lookup` indices to table length, stopped hoisting offsets across narrowing `ZExt`/`SExt`, removed the fallback length `16` in `resolve_ro_sbox_load`, fixed `Op::ZExt`/`Op::LShr` width handling in `extract_with_width`, and preserved 1-byte sub-register truncation via `adapt_width` in `devirt::resolve_sym_var`.
+- **Strict ISO C11 recursion & array-to-integer coercion (`zeus-decompiler`, `#47`):** Coerced self-recursive call arguments inside `hir.expressions` (including `if`/`while` conditions) and decayed fixed-size array locals (such as `uint8_t[8]`) to pointer types for expression typing and `(uintptr_t)` casts under GCC 15 (`compile_failed = 0` with zero `#pragma GCC diagnostic` or `-fpermissive`).
+
+---
+
 ## [0.5.9] - 2027-01-01
 
 Major hardening release for user-mode adversarial reverse engineering: automated string decryptor emulation and hardware/runtime crypto detection, bounded symbolic input solving verified on original IR, Windows and Linux anti-debug API virtualization, generalized looping and nested VM devirtualization with held-out equivalence checks, CFF Phi-copy soundness fixes, accurate unpacking telemetry, and direct patched-binary export (`zeus_patch action="export"`).

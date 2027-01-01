@@ -20,7 +20,7 @@ The codebase does not depend on external disassembly engines. It is designed for
 
 ## Download & Install
 
-Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, **Windows (`x86_64`, `arm64`)**, and **FreeBSD (`amd64`)** are attached to the `v0.5.9` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (mirrored on [GitLab](https://gitlab.com/bnelabs/hand-of-zeus/-/releases/v0.5.9)) along with `SHA256SUMS.txt`.
+Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, **Windows (`x86_64`, `arm64`)**, and **FreeBSD (`amd64`)** are attached to the `v0.5.9` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (mirrored on [GitLab](https://gitlab.com/bnelabs/hand-of-zeus/-/releases/v0.5.9)) along with `SHA256SUMS.txt` (with `v0.6.0-rc.1` available as a pre-release).
 
 | Platform | Architectures | Artifacts |
 |---|---|---|
@@ -35,13 +35,13 @@ Verify downloaded packages with `sha256sum -c SHA256SUMS.txt`. Installed copies 
 
 ---
 
-## Scope & Limits (`v0.5.9`)
+## Scope & Limits (`v0.6.0-rc.1`)
 
 See [docs/LIMITS.md](docs/LIMITS.md) for full architecture tiers and boundaries.
 
 ### Implemented
 - **Low-overhead operation:** Lazy single-function triage and decompilation, bounded whole-binary sweeps, and single-pass streaming C11 export (`export-c`).
-- **Multi-ISA C11 decompilation:** `x86`, `x86_64`, `i386` (PIC GOT jump tables, x87 FP), `ARM64` (`arm64e`), `ARMv7`/`Thumb-2` (`IT` blocks, flag propagation), `RISC-V 32/64` (`Zicond`/`Zbb`/`Zba`), `MIPS32/64` (including MIPS16e and `$gp`-relative GOT resolution), `Xtensa` (ESP32 family mask-ROM tables and flash auto-selection), UEFI/PE32+ (`gST`/`gBS`/`gRT` and GUID lookup), and WebAssembly 1.0/2.0.
+- **Multi-ISA C11 decompilation:** `x86`, `x86_64`, `i386` (PIC GOT jump tables, x87 FP), `ARM64` (`arm64e`), `ARMv7`/`Thumb-2` (`IT` blocks, flag propagation), `RISC-V 32/64` (`Zicond`/`Zbb`/`Zba`/`Zcb`), `MIPS32/64` (including MIPS16e and `$gp`-relative GOT resolution), `Xtensa` (ESP32 family mask-ROM tables and flash auto-selection), UEFI/PE32+ (`gST`/`gBS`/`gRT` and GUID lookup), and WebAssembly 1.0/2.0.
 - **Provenance and differential verification (`zeus certify`):** Incomplete functions are reported as `partial`. Results from the built-in ZIR emulator (`tentative_zir_agrees`) are separated from independent oracles: sandboxed Linux `ET_DYN`/PIE (`--unsafe-host-exec`), QEMU user-mode (`ARM32`/`Thumb-2`, static-PIE, `MIPS`), and sandboxed `wasmi` for WebAssembly.
 - **Debug info, firmware, and managed code:** Lazy PDB TPI and DWARF (up to `64 MiB`), external `.ztil`/`.zsigpack` runtime packs ([`scripts/generate_packs.py`](scripts/generate_packs.py)), Go ABIInternal and Rust idioms, firmware extraction (`SquashFS`, `UBIFS`, `LittleFS v2`, `uImage`, `UF2`, validated stream carving), IoT/ICS/automotive/telecom/TEE dissectors, Android DEX/OAT/Kotlin, and .NET/NativeAOT/IL2CPP.
 - **Deobfuscation, unpacking, symbolic solving, and patching:** User-mode W^X unpacking (including Win32 CRT stubs and Linux `mmap`/`mprotect`/`munmap`) with file-backed entropy metrics and noise-filtered string recovery, Windows/Linux anti-debug API virtualization with patched-code `shadow_clean_read`, automated string decryptor emulation (`zeus_deobf action="decrypt_strings"`), hardware and runtime crypto detection (`AES-NI`/`SHA-NI`/`ARMv8` and AES/RC4 S-boxes), bounded `<= 64`-bit symbolic input solving (`zeus_deobf action="solve"`) with original-ZIR verification, combined CFF/BCF/MBA deobfuscation, generalized looping/nested VM devirtualization with separate `training_checks`/`held_out_checks`, and local patched binary export (`zeus_patch action="export"`).
@@ -50,7 +50,7 @@ See [docs/LIMITS.md](docs/LIMITS.md) for full architecture tiers and boundaries.
 - **Decompiler output:** Complex or large functions may retain extra casts, `goto` statements, conservative struct layouts, or unresolved indirect calls. Functions that hit per-function budgets or unmodeled instructions are marked `partial`.
 - **Embedded and WebAssembly coverage:** Some runtime dispatch tables stay typed function-pointer calls. WebAssembly exports using ambient host imports, `externref`, or `>2`-value multivalue shims remain `unchecked`. Thin built-in `.slaspec` definitions (`8051`, `s390x`, `SPARC`, `SuperH`) require external `.sla` files for full instruction coverage.
 - **Verification scope:** Host execution in `zeus certify` targets Linux `ET_DYN`/PIE ELFs (`--unsafe-host-exec`). Cross-ISA `ARM32`/`Thumb-2`/`MIPS` verification requires QEMU user-mode binaries on the host. Windows PE DLLs use the built-in ZIR emulator only.
-- **Binary size:** `zeus-headless` (`--no-default-features`) is `36.50 MiB` (`38,278,096 B`), with signature and type packs kept external.
+- **Binary size:** `zeus-headless` (`--no-default-features`) is `36.52 MiB` (`38,298,576 B`), with signature and type packs kept external.
 
 ---
 

@@ -1,6 +1,7 @@
 # Maintainer: Hand of Zeus <https://github.com/bnelabs/hand-of-zeus>
 pkgname=hand-of-zeus
-pkgver=0.5.9
+pkgver=0.6.0rc.1
+_tagver=0.6.0-rc.1
 pkgrel=1
 pkgdesc="Open-source reverse-engineering toolkit, SSA decompiler, and MCP server."
 arch=('x86_64' 'aarch64')
@@ -8,11 +9,11 @@ url="https://github.com/bnelabs/hand-of-zeus"
 license=('LicenseRef-MITNC-1.1')
 depends=('gtk3' 'libxkbcommon' 'mesa' 'wayland')
 makedepends=('cargo' 'clang' 'pkgconf')
-source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+source=("${pkgname}-${_tagver}.tar.gz::${url}/archive/refs/tags/v${_tagver}.tar.gz")
 sha256sums=('SKIP')
 
 build() {
-  cd "${srcdir}/${pkgname}-${pkgver}"
+  cd "${srcdir}/${pkgname}-${_tagver}"
   export YRX_REGENERATE_MODULES_RS=false
   cargo build --release --locked -p zeus --bin zeus -j 2
   cargo build --release --locked -p zeus --bin zeus-headless --bin zeus-sync --no-default-features -j 2
@@ -20,7 +21,7 @@ build() {
 }
 
 package() {
-  cd "${srcdir}/${pkgname}-${pkgver}"
+  cd "${srcdir}/${pkgname}-${_tagver}"
   install -Dm755 target/release/zeus "${pkgdir}/usr/bin/zeus"
   install -Dm755 target/release/zeus-headless "${pkgdir}/usr/bin/zeus-headless"
   install -Dm755 target/release/zeus-stub "${pkgdir}/usr/bin/zeus-stub"

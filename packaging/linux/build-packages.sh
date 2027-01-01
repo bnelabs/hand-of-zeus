@@ -69,13 +69,17 @@ done
 INSTALLED_KB="$(du -sk "$STAGE" | awk '{print $1}')"
 INSTALLED_BYTES="$(du -sb "$STAGE" | awk '{print $1}')"
 
+DEB_VERSION="${VERSION//-/\~}"
+RPM_VERSION="${VERSION//-/\~}"
+ARCH_VERSION="${VERSION//-/}"
+
 # 1. Ubuntu / Debian .deb
 DEB_ROOT="$WORK/deb"
 mkdir -p "$DEB_ROOT/DEBIAN"
 cp -a "$STAGE/." "$DEB_ROOT/"
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF
 Package: hand-of-zeus
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: devel
 Priority: optional
 Architecture: ${DEB_ARCH}
@@ -106,7 +110,7 @@ if [ "$RPM_ARCH" != "$HOST_ARCH" ] && [ -f /usr/lib/rpm/rpmrc ]; then
 fi
 rpmbuild "${RPM_RC_FLAG[@]}" \
   --define "_topdir $RPM_TOP" \
-  --define "_version $VERSION" \
+  --define "_version $RPM_VERSION" \
   --define "_arch $RPM_ARCH" \
   --define "_stagedir $STAGE" \
   --target "$RPM_ARCH" \
@@ -122,7 +126,7 @@ install -Dm644 "$REPO_ROOT/LICENSE" "$ARCH_ROOT/usr/share/licenses/hand-of-zeus/
 cat > "$ARCH_ROOT/.PKGINFO" <<EOF
 pkgname = hand-of-zeus
 pkgbase = hand-of-zeus
-pkgver = ${VERSION}-1
+pkgver = ${ARCH_VERSION}-1
 pkgdesc = Reverse-engineering workstation, typed SSA decompiler, and MCP server — Written in shadow; read in the light.
 url = https://github.com/bnelabs/hand-of-zeus
 builddate = $(date +%s)

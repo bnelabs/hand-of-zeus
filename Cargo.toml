@@ -22,7 +22,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.5.9"
+version = "0.6.0-rc.1"
 edition = "2024"
 license-file = "LICENSE"
 repository = "https://github.com/bnelabs/hand-of-zeus"

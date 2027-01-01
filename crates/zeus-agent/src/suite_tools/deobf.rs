@@ -282,6 +282,7 @@ pub(crate) fn run_deobf(
                 .ok_or_else(|| format!("No recognized function at 0x{addr:X}."))?
                 .clone();
 
+            let deobf_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let solver = build_solver_config(args.smt_solver.as_deref(), args.max_steps);
             let cfg = DeobfConfig {
                 enable_mba: args.enable_mba.unwrap_or(true),
@@ -291,9 +292,11 @@ pub(crate) fn run_deobf(
                 enable_indirect: args.enable_indirect.unwrap_or(true),
                 mba: MbaConfig {
                     solver: solver.clone(),
+                    deadline: Some(deobf_deadline),
                     ..MbaConfig::default()
                 },
                 solver,
+                deadline: Some(deobf_deadline),
                 ..DeobfConfig::default()
             };
 
@@ -358,7 +361,7 @@ pub(crate) fn run_deobf(
             }
 
             let mut equivalence_checks = Vec::new();
-            let mut all_equivalent = true;
+            let mut has_mismatch = false;
             if !args.test_inputs.is_empty() {
                 let orig_zir = lift_analysis_function(analysis, func.start)?;
                 let mut deobf_zir = orig_zir.clone();
@@ -401,7 +404,7 @@ pub(crate) fn run_deobf(
                         && ores.unlifted_steps == 0
                         && dres.unlifted_steps == 0;
                     if !matched {
-                        all_equivalent = false;
+                        has_mismatch = true;
                     }
                     equivalence_checks.push(json!({
                         "input_regs": reg_map,
@@ -413,6 +416,20 @@ pub(crate) fn run_deobf(
                     }));
                 }
             }
+
+            let budget_exceeded = res.status == zeus_decompiler::DecompileStatus::BudgetExceeded
+                || res.deobf_report.is_none();
+            let (all_equivalent, equivalence_status) = if budget_exceeded {
+                (false, "budget_exceeded")
+            } else if unlifted_steps > 0 {
+                (false, "unlifted_steps")
+            } else if equivalence_checks.is_empty() {
+                (false, "unchecked")
+            } else if has_mismatch {
+                (false, "mismatch")
+            } else {
+                (true, "verified")
+            };
 
             let response = json!({
                 "action": "deobfuscate",
@@ -428,6 +445,7 @@ pub(crate) fn run_deobf(
                 "indirect_targets": indirect_targets,
                 "equivalence_checks": equivalence_checks,
                 "all_equivalent": all_equivalent,
+                "equivalence_status": equivalence_status,
                 "unlifted_steps": unlifted_steps,
             });
             ws.m14_deobf_overlays.insert(func.start, response.clone());
@@ -557,6 +575,7 @@ pub(crate) fn run_deobf(
                 .iter()
                 .map(parse_reg_map)
                 .collect::<Result<Vec<_>, _>>()?;
+            let deobf_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let solver = build_solver_config(args.smt_solver.as_deref(), args.max_steps);
             let cfg = DeobfConfig {
                 enable_mba: args.enable_mba.unwrap_or(true),
@@ -566,9 +585,11 @@ pub(crate) fn run_deobf(
                 enable_indirect: args.enable_indirect.unwrap_or(true),
                 mba: MbaConfig {
                     solver: solver.clone(),
+                    deadline: Some(deobf_deadline),
                     ..MbaConfig::default()
                 },
                 solver,
+                deadline: Some(deobf_deadline),
                 ..DeobfConfig::default()
             };
             let input_reg_filter =

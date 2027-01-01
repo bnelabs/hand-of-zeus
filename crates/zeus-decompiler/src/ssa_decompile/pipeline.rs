@@ -3745,7 +3745,16 @@ where
             let bytes = analysis.bytes_at(va, len);
             (bytes.len() == len).then(|| bytes.to_vec())
         };
-        let report = zeus_ir::deobf::deobfuscate_function(&mut zir, cfg, Some(&read_ro));
+        let mut deobf_cfg = cfg.clone();
+        if let Some(d) = deadline {
+            let rem = d.saturating_duration_since(Instant::now());
+            let share = rem
+                .mul_f64(0.70)
+                .min(rem.saturating_sub(std::time::Duration::from_millis(750)));
+            let cap = Instant::now() + share;
+            deobf_cfg.deadline = Some(deobf_cfg.deadline.map_or(cap, |prev| prev.min(cap)));
+        }
+        let report = zeus_ir::deobf::deobfuscate_function(&mut zir, &deobf_cfg, Some(&read_ro));
         if report.mba_rewrites > 0
             || report.opaque_branches_pruned > 0
             || report.cff_dispatchers_removed > 0
@@ -3754,6 +3763,12 @@ where
             optimize(&mut zir);
         }
         deobf_report = Some(report);
+        if deadline_exceeded(deadline) {
+            return Ok(PipelineOutcome::BudgetExceeded {
+                function,
+                reason: "deobfuscate".into(),
+            });
+        }
     }
     if let Some(overrides_ir) = verified
         && !overrides_ir.transforms.is_empty()

@@ -2412,7 +2412,34 @@ fn resolve_sym_var(
             if let Some((sv, tainted)) = sym_regs.get(&canon)
                 && *tainted
             {
-                return (sv.clone(), true);
+                let v = if matches!(arch, Architecture::X86 | Architecture::X86_64)
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "ah" | "bh" | "ch" | "dh"
+                    ) {
+                    let wide = adapt_width(
+                        sv.clone(),
+                        sv.size.max(2),
+                        addr,
+                        next_temp_id,
+                        emitted,
+                        true,
+                    );
+                    let wide_sz = wide.size;
+                    *next_temp_id += 1;
+                    let shifted = VarNode::temp(*next_temp_id, wide_sz);
+                    emitted.push(ZirInsn {
+                        address: addr,
+                        op: Op::LShr,
+                        output: Some(shifted.clone()),
+                        inputs: vec![wide, VarNode::constant(8, wide_sz)],
+                        note: None,
+                    });
+                    adapt_width(shifted, 1, addr, next_temp_id, emitted, true)
+                } else {
+                    adapt_width(sv.clone(), node.size, addr, next_temp_id, emitted, true)
+                };
+                return (v, true);
             }
             let mask = if node.size >= 8 {
                 u64::MAX
@@ -2426,7 +2453,12 @@ fn resolve_sym_var(
         }
         Space::Temp => {
             if let Some((sv, tainted)) = sym_temps.get(&node.offset) {
-                return (sv.clone(), *tainted);
+                let v = if *tainted && sv.size != node.size {
+                    adapt_width(sv.clone(), node.size, addr, next_temp_id, emitted, true)
+                } else {
+                    sv.clone()
+                };
+                return (v, *tainted);
             }
             let mask = if node.size >= 8 {
                 u64::MAX

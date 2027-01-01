@@ -52,6 +52,8 @@ pub struct MbaConfig {
     pub enable_cegis: bool,
     #[serde(default = "default_mba_timeout")]
     pub timeout_ms: u64,
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
 }
 
 impl Default for MbaConfig {
@@ -64,6 +66,7 @@ impl Default for MbaConfig {
             sbox_tables: BTreeMap::new(),
             enable_cegis: true,
             timeout_ms: default_mba_timeout(),
+            deadline: None,
         }
     }
 }
@@ -3880,8 +3883,17 @@ impl<'a> ExtractState<'a> {
             };
             let insn = &func.blocks[bid].insns[idx];
             match (insn.op, insn.inputs.as_slice()) {
-                (Op::Copy | Op::ZExt | Op::SExt, [a]) => {
+                (Op::Copy, [a]) => {
                     collect_addr_terms(defs, func, a, depth + 1, const_acc, var_terms)
+                }
+                (Op::ZExt | Op::SExt, [a]) if a.size >= 8 => {
+                    collect_addr_terms(defs, func, a, depth + 1, const_acc, var_terms)
+                }
+                (Op::ZExt | Op::SExt, [_]) => {
+                    // Do not hoist offsets across narrowing/widening extensions,
+                    // because `(a + c) mod 2^k != (a mod 2^k) + c`.
+                    var_terms.push((v.clone(), 1));
+                    true
                 }
                 (Op::Add, [a, b]) => {
                     collect_addr_terms(defs, func, a, depth + 1, const_acc, var_terms)
@@ -3975,9 +3987,8 @@ impl<'a> ExtractState<'a> {
             }
             _ => None,
         };
-        let tbl_len = unwrap_mask_or_width(self.defs, self.func, &idx_var, 0)
-            .or(bounded_from_idx)
-            .unwrap_or(16);
+        let tbl_len =
+            unwrap_mask_or_width(self.defs, self.func, &idx_var, 0).or(bounded_from_idx)?;
         let tbl_len = if let Some(inner_bounded) = bounded_from_idx {
             inner_bounded.min(tbl_len)
         } else {
@@ -4053,7 +4064,7 @@ impl<'a> ExtractState<'a> {
                 active.insert(key);
                 let inner = self.extract_with_width(a, depth + 1, active, a.size);
                 active.remove(&key);
-                if a.size < node.size && a.size < 8 && node.size >= self.target_bytes {
+                if a.size < node.size && a.size < 8 && a.size < self.target_bytes {
                     let mask = (1u64 << (a.size * 8)) - 1;
                     return MbaExpr::And(Box::new(inner), Box::new(MbaExpr::Const(mask)));
                 }
@@ -4168,11 +4179,19 @@ impl<'a> ExtractState<'a> {
                         )
                     }
                     (Op::LShr, [a, b]) if b.space == Space::Constant && b.offset < 64 => {
+                        if node.size > self.target_bytes
+                            || b.offset >= u64::from(self.target_bytes) * 8
+                        {
+                            active.remove(&key);
+                            return self.leaf(node);
+                        }
                         self.ops += 1;
-                        MbaExpr::LShr(
-                            Box::new(self.extract_with_width(a, depth + 1, active, node.size)),
-                            b.offset as u8,
-                        )
+                        let mut lhs = self.extract_with_width(a, depth + 1, active, node.size);
+                        if node.size < self.target_bytes && node.size < 8 {
+                            let mask = (1u64 << (node.size * 8)) - 1;
+                            lhs = MbaExpr::And(Box::new(lhs), Box::new(MbaExpr::Const(mask)));
+                        }
+                        MbaExpr::LShr(Box::new(lhs), b.offset as u8)
                     }
                     _ => {
                         active.remove(&key);
@@ -4211,7 +4230,16 @@ fn materialize_mba_to_zir(
 ) -> Option<VarNode> {
     Some(match expr {
         MbaExpr::Const(v) => VarNode::constant(*v & bv_mask((bytes * 8) as u8), bytes),
-        MbaExpr::Var(id) => leaves[*id].clone(),
+        MbaExpr::Var(id) => {
+            let v = leaves[*id].clone();
+            if v.size == bytes {
+                v
+            } else if v.size < bytes {
+                emit_mba_zir(Op::ZExt, vec![v], bytes, address, next_temp, out)
+            } else {
+                emit_mba_zir(Op::Trunc, vec![v], bytes, address, next_temp, out)
+            }
+        }
         MbaExpr::Neg(a) => {
             let va =
                 materialize_mba_to_zir(a, leaves, bytes, address, next_temp, lookup_meta, out)?;
@@ -4247,20 +4275,41 @@ fn materialize_mba_to_zir(
             )
         }
         MbaExpr::Lookup(name, idx) => {
-            let &(base_addr, elem_bytes, _) = lookup_meta.get(name)?;
+            let &(base_addr, elem_bytes, tbl_len) = lookup_meta.get(name)?;
             let vidx =
-                materialize_mba_to_zir(idx, leaves, 8, address, next_temp, lookup_meta, out)?;
+                materialize_mba_to_zir(idx, leaves, bytes, address, next_temp, lookup_meta, out)?;
             let idx_64 = if vidx.size == 8 {
                 vidx
             } else {
                 emit_mba_zir(Op::ZExt, vec![vidx], 8, address, next_temp, out)
             };
-            let scaled = if elem_bytes == 1 {
+            let bounded_idx = if tbl_len > 0 && tbl_len.is_power_of_two() {
+                emit_mba_zir(
+                    Op::And,
+                    vec![idx_64, VarNode::constant((tbl_len as u64) - 1, 8)],
+                    8,
+                    address,
+                    next_temp,
+                    out,
+                )
+            } else if tbl_len > 0 {
+                emit_mba_zir(
+                    Op::URem,
+                    vec![idx_64, VarNode::constant(tbl_len as u64, 8)],
+                    8,
+                    address,
+                    next_temp,
+                    out,
+                )
+            } else {
                 idx_64
+            };
+            let scaled = if elem_bytes == 1 {
+                bounded_idx
             } else {
                 emit_mba_zir(
                     Op::Mul,
-                    vec![idx_64, VarNode::constant(u64::from(elem_bytes), 8)],
+                    vec![bounded_idx, VarNode::constant(u64::from(elem_bytes), 8)],
                     8,
                     address,
                     next_temp,
@@ -4377,6 +4426,9 @@ pub fn simplify_mba_in_function_with_mem(
     }
 
     for _round in 0..3 {
+        if cfg.deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         let mut defs: BTreeMap<SsaKey, (usize, usize)> = BTreeMap::new();
         let mut use_counts: BTreeMap<SsaKey, usize> = BTreeMap::new();
         for (bid, block) in func.blocks.iter().enumerate() {
@@ -4414,6 +4466,11 @@ pub fn simplify_mba_in_function_with_mem(
         let mut round_changed = 0usize;
         let mut rewritten_blocks: BTreeSet<usize> = BTreeSet::new();
         for (bid, idx) in candidates {
+            if let Some(d) = cfg.deadline
+                && Instant::now() >= d
+            {
+                break;
+            }
             if rewritten_blocks.contains(&bid) {
                 continue;
             }
@@ -4443,10 +4500,21 @@ pub fn simplify_mba_in_function_with_mem(
             }
             stats.expressions_inspected += 1;
             let width = (out.size * 8) as u8;
-            let res = if st.auto_tables.is_empty() {
+            let remaining_ms = cfg.deadline.map(|d| {
+                d.saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64
+            });
+            if remaining_ms == Some(0) {
+                break;
+            }
+            let res = if st.auto_tables.is_empty() && remaining_ms.is_none() {
                 simplify_mba_expr(&expr, width, cfg)
             } else {
                 let mut local_cfg = cfg.clone();
+                if let Some(rem) = remaining_ms {
+                    local_cfg.timeout_ms = local_cfg.timeout_ms.min(rem);
+                }
                 for (k, v) in &st.auto_tables {
                     local_cfg
                         .sbox_tables
@@ -4968,6 +5036,111 @@ mod tests {
         assert!(
             !rejected.changed,
             "corrupt sbox must be rejected: {rejected:?}"
+        );
+    }
+
+    #[test]
+    fn materialize_lookup_masks_index_and_normalizes_var_width() {
+        let idx_expr = MbaExpr::Add(Box::new(MbaExpr::Var(0)), Box::new(MbaExpr::Const(5)));
+        let lookup = MbaExpr::Lookup("sbox".into(), Box::new(idx_expr));
+        let leaves = vec![VarNode::reg("rdi", 4).with_version(1)];
+        let lookup_meta = BTreeMap::from([("sbox".into(), (0x2020u64, 1u16, 256usize))]);
+        let mut next_temp = 100u64;
+        let mut out = Vec::new();
+        let val = materialize_mba_to_zir(
+            &lookup,
+            &leaves,
+            4,
+            0x1000,
+            &mut next_temp,
+            &lookup_meta,
+            &mut out,
+        )
+        .expect("lookup materialization");
+        assert_eq!(val.size, 4);
+        assert!(
+            out.iter()
+                .any(|i| i.op == Op::And && i.inputs.len() == 2 && i.inputs[1].offset == 0xff),
+            "expected & 0xff mask before table base add: {out:?}"
+        );
+        let load = out
+            .iter()
+            .find(|i| i.op == Op::Load)
+            .expect("expected Op::Load");
+        let ptr_def = out
+            .iter()
+            .find(|i| i.output.as_ref() == Some(&load.inputs[0]))
+            .expect("expected ptr add");
+        assert_eq!(ptr_def.op, Op::Add);
+        assert_eq!(ptr_def.inputs[0].offset, 0x2020);
+        // The masked temp must feed the Add with base 0x2020 so constant folding cannot merge arg0 + 0x2025.
+        let idx_def = out
+            .iter()
+            .find(|i| i.output.as_ref() == Some(&ptr_def.inputs[1]))
+            .expect("expected masked idx def");
+        assert_eq!(idx_def.op, Op::And);
+        assert_eq!(idx_def.inputs[1].offset, 0xff);
+    }
+
+    #[test]
+    fn narrow_extraction_does_not_unwrap_wider_lshr() {
+        let mut func = ZirFunction {
+            name: "rot_trunc".into(),
+            architecture: zeus_core::arch::Architecture::X86_64,
+            entry: 0,
+            blocks: vec![crate::ir::ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Shl,
+                        output: Some(VarNode::temp(1, 4).with_version(1)),
+                        inputs: vec![
+                            VarNode::reg("rdi", 4).with_version(1),
+                            VarNode::constant(5, 4),
+                        ],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1002,
+                        op: Op::LShr,
+                        output: Some(VarNode::temp(2, 4).with_version(1)),
+                        inputs: vec![
+                            VarNode::reg("rdi", 4).with_version(1),
+                            VarNode::constant(27, 4),
+                        ],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1004,
+                        op: Op::Or,
+                        output: Some(VarNode::temp(3, 4).with_version(1)),
+                        inputs: vec![
+                            VarNode::temp(1, 4).with_version(1),
+                            VarNode::temp(2, 4).with_version(1),
+                        ],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1006,
+                        op: Op::Trunc,
+                        output: Some(VarNode::temp(4, 1).with_version(1)),
+                        inputs: vec![VarNode::temp(3, 4).with_version(1)],
+                        note: None,
+                    },
+                ],
+            }],
+            is_ssa: true,
+        };
+        let stats = simplify_mba_in_function(&mut func, &MbaConfig::default());
+        assert_eq!(stats.expressions_simplified, 0);
+        assert!(
+            func.blocks[0].insns.iter().any(|i| i.op == Op::LShr),
+            "wider LShr inside narrowed rotate must remain intact: {:?}",
+            func.blocks[0].insns
         );
     }
 }

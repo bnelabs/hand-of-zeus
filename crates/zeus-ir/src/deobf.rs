@@ -19,6 +19,7 @@ use crate::ssa::{DomTree, eliminate_phis, to_ssa};
 use crate::x86::{Condition as X86Cond, FlagOperation as X86FlagOp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Instant;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DeobfConfig {
@@ -29,6 +30,8 @@ pub struct DeobfConfig {
     pub max_rounds: usize,
     pub mba: MbaConfig,
     pub solver: SolverConfig,
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
 }
 
 impl Default for DeobfConfig {
@@ -41,6 +44,7 @@ impl Default for DeobfConfig {
             max_rounds: 6,
             mba: MbaConfig::default(),
             solver: SolverConfig::default(),
+            deadline: None,
         }
     }
 }
@@ -106,13 +110,25 @@ pub fn deobfuscate_function(
     }
     report.unreachable_blocks_removed += init_stats.sccp_pruned_blocks;
 
+    let effective_deadline = match (cfg.deadline, cfg.mba.deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let deadline_hit = || effective_deadline.is_some_and(|d| Instant::now() >= d);
+
     let rounds = cfg.max_rounds.max(1);
     for _ in 0..rounds {
+        if deadline_hit() {
+            report.notes.push("deobf_deadline_reached".into());
+            break;
+        }
         report.passes_run += 1;
         let mut changed = false;
 
         if cfg.enable_mba {
-            let mba_stats = simplify_mba_in_function_with_mem(func, &cfg.mba, read_ro_mem);
+            let mut mba_cfg = cfg.mba.clone();
+            mba_cfg.deadline = effective_deadline;
+            let mba_stats = simplify_mba_in_function_with_mem(func, &mba_cfg, read_ro_mem);
             report.auto_sboxes_extracted += mba_stats.auto_sboxes_extracted;
             if mba_stats.expressions_simplified > 0 {
                 report.mba_rewrites += mba_stats.expressions_simplified;
@@ -120,17 +136,29 @@ pub fn deobfuscate_function(
             }
         }
 
+        if deadline_hit() {
+            report.notes.push("deobf_deadline_reached".into());
+            break;
+        }
         if cfg.enable_indirect && resolve_indirect_branches(func, read_ro_mem, &mut report) {
             changed = true;
         }
 
+        if deadline_hit() {
+            report.notes.push("deobf_deadline_reached".into());
+            break;
+        }
         if cfg.enable_opaque {
             report.proofs_inconclusive_preserved = 0;
-            if prune_opaque_branches(func, &cfg.solver, &mut report) {
+            if prune_opaque_branches(func, &cfg.solver, effective_deadline, &mut report) {
                 changed = true;
             }
         }
 
+        if deadline_hit() {
+            report.notes.push("deobf_deadline_reached".into());
+            break;
+        }
         if cfg.enable_unflatten && unflatten_control_flow(func, read_ro_mem, &mut report) {
             changed = true;
         }
@@ -1278,6 +1306,7 @@ fn align_widths(a: BvExpr, b: BvExpr, target_w: u8) -> (BvExpr, BvExpr) {
 fn prune_opaque_branches(
     func: &mut ZirFunction,
     solver_cfg: &SolverConfig,
+    deadline: Option<Instant>,
     report: &mut DeobfReport,
 ) -> bool {
     if !func.is_ssa || func.blocks.is_empty() {
@@ -1297,6 +1326,9 @@ fn prune_opaque_branches(
     let mut rewrites: Vec<(usize, usize)> = Vec::new(); // (block_id, surviving_succ_id)
     let mut select_rewrites: Vec<(usize, usize, VarNode)> = Vec::new(); // (block_id, insn_idx, surviving_val)
     for bid in 0..func.blocks.len() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         if dom.idom.get(bid).copied().flatten().is_none() {
             continue;
         }

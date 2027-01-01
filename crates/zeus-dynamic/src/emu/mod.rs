@@ -1186,6 +1186,25 @@ pub fn emulate_analysis_with_hooks<T>(
     setup: impl FnOnce(&mut ZirEmulator),
     extract: impl FnOnce(&mut ZirEmulator) -> T,
 ) -> Result<(EmuResult, T), String> {
+    let address = if (address & 1) == 1
+        && analysis.layout.architecture_at(address & !1) == Architecture::Thumb
+    {
+        address & !1
+    } else {
+        address
+    };
+    if let Some(section) = analysis.layout.section(address) {
+        if !section.executable {
+            return Err(format!(
+                "Entry address 0x{address:X} is in non-executable section {}.",
+                section.name
+            ));
+        }
+    } else if !analysis.functions.iter().any(|f| f.start == address) {
+        return Err(format!(
+            "Entry address 0x{address:X} is not mapped in any executable section."
+        ));
+    }
     let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
     let mut emu = ZirEmulator::new(analysis.layout.architecture, analysis.layout.endian)
         .with_code_endian(analysis.layout.code_endian())
@@ -1279,6 +1298,25 @@ pub(super) fn emulate_with_images_vl(
     initialize_executable: bool,
     sve_vl_bytes: Option<u16>,
 ) -> Result<EmuResult, String> {
+    let address = if (address & 1) == 1
+        && analysis.layout.architecture_at(address & !1) == Architecture::Thumb
+    {
+        address & !1
+    } else {
+        address
+    };
+    if let Some(section) = analysis.layout.section(address) {
+        if !section.executable {
+            return Err(format!(
+                "Entry address 0x{address:X} is in non-executable section {}.",
+                section.name
+            ));
+        }
+    } else if !analysis.functions.iter().any(|f| f.start == address) && modules.is_empty() {
+        return Err(format!(
+            "Entry address 0x{address:X} is not mapped in any executable section."
+        ));
+    }
     let space = AddressSpace::from_source(analysis.bytes.clone(), &analysis.layout);
     let mut emu = ZirEmulator::new(analysis.layout.architecture, analysis.layout.endian)
         .with_code_endian(analysis.layout.code_endian())

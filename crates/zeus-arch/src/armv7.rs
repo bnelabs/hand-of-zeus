@@ -961,6 +961,37 @@ fn decode_thumb2_extra(bytes: &[u8], address: u64) -> Option<Instruction> {
         });
     }
 
+    // 32-bit Thumb-2 Advanced SIMD / NEON data-processing and element load/store
+    // (0xEF00..=0xEFFF, 0xFF00..=0xFFFF, 0xF900..=0xF9FF) so decoding continues past NEON.
+    if bytes.len() >= 4 && ((hw0 & 0xEF00) == 0xEF00 || (hw0 & 0xFF00) == 0xF900) {
+        let hw1 = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let mnem = if (hw0 & 0xFF00) == 0xF900 {
+            if (hw0 & 0x0020) != 0 { "vld" } else { "vst" }
+        } else if (hw0 & 0x0F80) == 0x0F80 && (hw1 & 0x0010) != 0 {
+            "vmov"
+        } else {
+            "vsimd"
+        };
+        let raw_ops = format!("0x{hw0:04x}, 0x{hw1:04x}");
+        return Some(Instruction {
+            address,
+            size: 4,
+            mnemonic: mnem.into(),
+            operands: raw_ops.clone(),
+            flow: Flow::Linear,
+            target: None,
+            data_target: None,
+            delay_slots: 0,
+            packet_flags: 0,
+            sleigh: None,
+            structured: Some(StructuredInsn {
+                opcode: mnem.into(),
+                prefixes: PrefixFlags::default(),
+                operands: vec![OpKind::Special(raw_ops)],
+            }),
+        });
+    }
+
     // 16-bit SVC #imm8: 1101 1111 imm8
     if (hw0 & 0xFF00) == 0xDF00 {
         let imm8 = hw0 & 0xFF;
@@ -1944,5 +1975,30 @@ mod thumb_vfp_tests {
             }
             other => panic!("expected Mem operand, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn thumb2_neon_vmov_and_vst1_decode_as_4byte_linear() {
+        // ffc7 0e30: vmov.i64 d16, #0xffffffff00000000
+        let vmov = decode_one(
+            Architecture::Thumb,
+            Endian::Little,
+            &[0xc7, 0xff, 0x30, 0x0e],
+            0x9320,
+        )
+        .expect("decode vmov.i64");
+        assert_eq!(vmov.size, 4);
+        assert_eq!(vmov.flow, Flow::Linear);
+
+        // f902 070f: vst1.32 {d16}, [r2]
+        let vst = decode_one(
+            Architecture::Thumb,
+            Endian::Little,
+            &[0x02, 0xf9, 0x0f, 0x07],
+            0x9334,
+        )
+        .expect("decode vst1.32");
+        assert_eq!(vst.size, 4);
+        assert_eq!(vst.flow, Flow::Linear);
     }
 }

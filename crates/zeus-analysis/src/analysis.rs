@@ -493,6 +493,10 @@ impl Analysis {
         if !embedded_starts.is_empty() {
             layout.function_starts.extend(embedded_starts);
         }
+        let vec_refs = cortex_m::table_references(&layout, &bytes[layout.slice.clone()]);
+        if !vec_refs.is_empty() {
+            layout.function_starts.extend(vec_refs.iter().map(|r| r.to));
+        }
         let mut demand = DemandState::fast_lazy();
         let mut functions = collect_functions(
             &[],

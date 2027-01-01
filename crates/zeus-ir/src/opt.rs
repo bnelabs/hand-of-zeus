@@ -2097,9 +2097,16 @@ fn simplify_arm64_conditions(func: &mut ZirFunction) -> usize {
                 (FlagOperation::FloatCompare, Condition::Lo | Condition::Mi) => {
                     (Op::FCmp, false, Some("<"))
                 }
-                (FlagOperation::FloatCompare, Condition::Ls) => (Op::FCmp, false, Some("<=")),
-                (FlagOperation::FloatCompare, Condition::Ge) => (Op::FCmp, false, Some(">=")),
-                (FlagOperation::FloatCompare, Condition::Gt) => (Op::FCmp, false, Some(">")),
+                (FlagOperation::FloatCompare, Condition::Lt) => (Op::FCmp, false, Some("<")),
+                (FlagOperation::FloatCompare, Condition::Ls | Condition::Le) => {
+                    (Op::FCmp, false, Some("<="))
+                }
+                (FlagOperation::FloatCompare, Condition::Ge | Condition::Pl) => {
+                    (Op::FCmp, false, Some(">="))
+                }
+                (FlagOperation::FloatCompare, Condition::Gt | Condition::Hi) => {
+                    (Op::FCmp, false, Some(">"))
+                }
                 (FlagOperation::FloatCompare, Condition::Vs) => {
                     (Op::FCmp, false, Some("unordered"))
                 }
@@ -4400,6 +4407,65 @@ mod tests {
                 vec![v, neg1]
             };
             assert_eq!(inc_cmp.inputs, expected_inc_inputs, "inc cond={cond:?}");
+        }
+    }
+
+    #[test]
+    fn float_compare_folds_le_lt_pl_hi_conditions() {
+        use crate::arm64::{Condition, FlagOperation};
+        for (cond, expected_note) in [
+            (Condition::Le, "<="),
+            (Condition::Lt, "<"),
+            (Condition::Pl, ">="),
+            (Condition::Hi, ">"),
+        ] {
+            let s0 = VarNode::reg("s0", 4).with_version(0);
+            let s1 = VarNode::reg("s1", 4).with_version(0);
+            let flags = VarNode::reg("nzcv", 1).with_version(1);
+            let out = VarNode::temp(1, 1).with_version(1);
+            let mut func = ZirFunction {
+                name: "fcmp_fold".into(),
+                architecture: Architecture::Thumb,
+                is_ssa: true,
+                entry: 0,
+                blocks: vec![ZirBlock {
+                    id: 0,
+                    start_address: 0x1000,
+                    predecessors: vec![],
+                    successors: vec![],
+                    insns: vec![
+                        ZirInsn {
+                            address: 0x1000,
+                            op: Op::Arm64Flags(FlagOperation::FloatCompare),
+                            output: Some(flags.clone()),
+                            inputs: vec![s0, s1],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1004,
+                            op: Op::Arm64Condition(cond),
+                            output: Some(out.clone()),
+                            inputs: vec![flags],
+                            note: None,
+                        },
+                        ZirInsn {
+                            address: 0x1008,
+                            op: Op::Return,
+                            output: None,
+                            inputs: vec![out.clone()],
+                            note: None,
+                        },
+                    ],
+                }],
+            };
+            optimize(&mut func);
+            let cmp = func.blocks[0]
+                .insns
+                .iter()
+                .find(|i| i.output.as_ref() == Some(&out))
+                .expect("folded fcmp");
+            assert_eq!(cmp.op, Op::FCmp, "cond={cond:?}");
+            assert_eq!(cmp.note.as_deref(), Some(expected_note), "cond={cond:?}");
         }
     }
 }

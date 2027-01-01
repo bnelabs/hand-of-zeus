@@ -6651,3 +6651,35 @@ fn sysv_xmm0_movapd_and_store_infers_double_parameter() {
         "expected FP parameter declaration for xmm0:\n{text}"
     );
 }
+
+#[test]
+fn thumb_intrinsic_formatting_never_leaks_arm64_prefix() {
+    let insn_flag = ZirInsn {
+        address: 0x8000_00d0,
+        op: Op::Arm64Flags(zeus_ir::arm64::FlagOperation::FloatCompare),
+        output: None,
+        inputs: vec![VarNode::reg("s0", 4), VarNode::reg("s1", 4)],
+        note: None,
+    };
+    let insn_cond = ZirInsn {
+        address: 0x8000_00d4,
+        op: Op::Arm64Condition(zeus_ir::arm64::Condition::Le),
+        output: None,
+        inputs: vec![VarNode::reg("nzcv", 1)],
+        note: None,
+    };
+    let f = types_structs::format_ir_intrinsic(
+        Architecture::Thumb,
+        &insn_flag,
+        ["s0".to_owned(), "s1".to_owned()].into_iter(),
+    );
+    let c = types_structs::format_ir_intrinsic(
+        Architecture::Thumb,
+        &insn_cond,
+        ["nzcv".to_owned()].into_iter(),
+    );
+    assert!(!f.contains("arm64_"), "{f}");
+    assert!(!c.contains("arm64_"), "{c}");
+    assert!(f.starts_with("arm_fcmp_flags("), "{f}");
+    assert!(c.starts_with("arm_le("), "{c}");
+}

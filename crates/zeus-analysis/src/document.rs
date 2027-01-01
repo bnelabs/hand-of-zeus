@@ -331,7 +331,16 @@ impl Document {
                 if let Ok(mut layout) = binary::parse(&bytes, selection.slice, None)
                     && matches!(layout.format, "ELF" | "Mach-O" | "PE")
                 {
-                    let sweep_fast_embedded = mode != FastReadMode::ForSweep
+                    let payload = &bytes[layout.slice.clone()];
+                    let total_exec_bytes = layout
+                        .sections
+                        .iter()
+                        .filter(|s| s.executable)
+                        .fold(0usize, |acc, s| acc.saturating_add(s.bytes(payload).len()));
+                    let arm_thumb_small =
+                        matches!(layout.architecture, Architecture::Arm | Architecture::Thumb)
+                            && total_exec_bytes <= 1024 * 1024;
+                    let sweep_fast_embedded = (mode != FastReadMode::ForSweep
                         || matches!(
                             layout.architecture,
                             Architecture::Arm
@@ -341,7 +350,8 @@ impl Document {
                                 | Architecture::RiscV32
                                 | Architecture::RiscV64
                                 | Architecture::Xtensa
-                        );
+                        ))
+                        && !(arm_thumb_small && mode != FastReadMode::Lazy);
                     if sweep_fast_embedded {
                         let companion_pdb = if layout.format == "PE" {
                             zeus_formats::debuginfo::find_companion_pdb(&canon, &layout)
@@ -354,12 +364,6 @@ impl Document {
                                 pdb_path,
                             );
                         }
-                        let payload = &bytes[layout.slice.clone()];
-                        let total_exec_bytes = layout
-                            .sections
-                            .iter()
-                            .filter(|s| s.executable)
-                            .fold(0usize, |acc, s| acc.saturating_add(s.bytes(payload).len()));
                         let export_eligible = !for_export
                             || (total_exec_bytes > 32 * 1024
                                 && matches!(

@@ -6653,6 +6653,7 @@ pub fn decompile_ssa_with_options(
                 || cname.starts_with("vector_")
                 || cname.starts_with("_mm_")
                 || cname.starts_with("arm64_")
+                || cname.starts_with("arm_")
                 || cname.starts_with("x86_")
                 || cname.starts_with("intrinsic_")
                 || matches!(
@@ -9746,6 +9747,7 @@ pub fn decompile_ssa_with_options(
             ) || w.starts_with("vector_")
                 || w.starts_with("_mm_")
                 || w.starts_with("arm64_")
+                || w.starts_with("arm_")
                 || w.starts_with("x86_")
                 || w.starts_with("intrinsic_")
             {

@@ -2315,3 +2315,38 @@ fn entry_block_faulting_before_first_insn_is_not_covered() {
         emu.edge_coverage_hashes()
     );
 }
+
+#[test]
+fn emulate_rejects_unmapped_and_mid_instruction_entries() {
+    // Minimal Thumb-2 function: mov.w r0, #42 (f04f 002a); bx lr (4770)
+    let code = [0x4f, 0xf0, 0x2a, 0x00, 0x70, 0x47];
+    let mut layout = zeus_core::arch::Layout::new("ELF", Architecture::Thumb, Endian::Little, 32);
+    layout.slice = 0..code.len();
+    layout.sections.push(zeus_core::arch::Section {
+        group: "Code".into(),
+        name: ".text".into(),
+        address: 0x0800_0000,
+        size: code.len() as u64,
+        offset: 0,
+        file_size: code.len(),
+        executable: true,
+        writable: false,
+        data: None,
+    });
+    layout.function_starts.push(0x0800_0000);
+    let analysis = Analysis::with_layout(Arc::from(code.as_slice()), layout, &mut |_| {});
+
+    let ok = emulate_analysis_function(&analysis, 0x0800_0001, &BTreeMap::new(), &[], 32)
+        .expect("odd Thumb entry");
+    assert_eq!(ok.return_value, 42);
+    assert_eq!(ok.unlifted_steps, 0);
+
+    let unmapped = emulate_analysis_function(&analysis, 0x0801_fff0, &BTreeMap::new(), &[], 32);
+    assert!(unmapped.is_err(), "unmapped entry must error: {unmapped:?}");
+
+    let mid_insn = emulate_analysis_function(&analysis, 0x0800_0003, &BTreeMap::new(), &[], 32);
+    assert!(
+        mid_insn.is_err(),
+        "mid-instruction entry must error: {mid_insn:?}"
+    );
+}

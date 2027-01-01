@@ -563,7 +563,14 @@ pub(super) fn mem_op_bytes(op: &OpKind, default_bytes: u16) -> u16 {
 pub(super) fn opaque_insn(arch: Architecture, insn: &Instruction, s: &StructuredInsn) -> ZirInsn {
     let mut output: Option<VarNode> = None;
     let mut inputs: Vec<VarNode> = Vec::new();
-    let mnem = s.opcode.as_str();
+    let mnem = if matches!(arch, Architecture::Arm | Architecture::Thumb) {
+        s.opcode
+            .strip_suffix(".w")
+            .or_else(|| s.opcode.strip_suffix(".n"))
+            .unwrap_or(s.opcode.as_str())
+    } else {
+        s.opcode.as_str()
+    };
     let first_is_readonly = mnem.starts_with("st")
         || matches!(
             mnem,
@@ -680,7 +687,14 @@ fn lift_structured_core(
     frame: Frame,
     out: &mut Vec<ZirInsn>,
 ) {
-    let mnem = s.opcode.as_str();
+    let mnem = if matches!(arch, Architecture::Arm | Architecture::Thumb) {
+        s.opcode
+            .strip_suffix(".w")
+            .or_else(|| s.opcode.strip_suffix(".n"))
+            .unwrap_or(s.opcode.as_str())
+    } else {
+        s.opcode.as_str()
+    };
     let addr = insn.address;
     let w = word_bytes(arch);
     let mut seq = 0u64;
@@ -5231,7 +5245,14 @@ fn lift_armv7_structured(
     seq: &mut u64,
     out: &mut Vec<ZirInsn>,
 ) -> bool {
-    let mnem = s.opcode.as_str();
+    let mnem = if matches!(arch, Architecture::Arm | Architecture::Thumb) {
+        s.opcode
+            .strip_suffix(".w")
+            .or_else(|| s.opcode.strip_suffix(".n"))
+            .unwrap_or(s.opcode.as_str())
+    } else {
+        s.opcode.as_str()
+    };
     let addr = insn.address;
     let w = 4u16;
 
@@ -5292,8 +5313,19 @@ fn lift_armv7_structured(
         return true;
     }
     if mnem == "pop"
-        && let Some(OpKind::RegList(regs)) = s.operands.first()
+        && let Some(first_op) = s.operands.first()
+        && matches!(first_op, OpKind::RegList(_) | OpKind::Reg(_))
     {
+        let single_slice;
+        let regs: &[RegOp] = match first_op {
+            OpKind::RegList(list) => list.as_slice(),
+            OpKind::Reg(reg) => {
+                single_slice = std::slice::from_ref(reg);
+                single_slice
+            }
+            _ => unreachable!(),
+        };
+        let pops_pc = regs.iter().any(|r| r.name == "pc");
         let sp = sp_reg(arch);
         let (sp_name, _) = registers(arch);
         for (idx, reg) in regs.iter().enumerate() {
@@ -5313,7 +5345,7 @@ fn lift_armv7_structured(
                 emit_writeback(addr, sp.clone(), 4, w, out);
             }
         }
-        if insn.flow == Flow::Return {
+        if insn.flow == Flow::Return || pops_pc {
             out.push(ZirInsn {
                 address: addr,
                 op: Op::Return,

@@ -13493,8 +13493,27 @@ pub(super) fn format_ir_intrinsic(
         return format!("((int64_t)(((__int128_t)(int64_t){a} * (__int128_t)(int64_t){b}) >> 64))");
     }
     let name = match insn.op {
-        Op::Arm64Flags(kind) => kind.name().to_owned(),
-        Op::Arm64Condition(kind) => format!("arm64_{}", kind.suffix()),
+        Op::Arm64Flags(kind) => {
+            if matches!(
+                arch,
+                zeus_core::arch::Architecture::Arm | zeus_core::arch::Architecture::Thumb
+            ) {
+                kind.name().replace("arm64_", "arm_")
+            } else {
+                kind.name().to_owned()
+            }
+        }
+        Op::Arm64Condition(kind) => {
+            let prefix = if matches!(
+                arch,
+                zeus_core::arch::Architecture::Arm | zeus_core::arch::Architecture::Thumb
+            ) {
+                "arm"
+            } else {
+                "arm64"
+            };
+            format!("{prefix}_{}", kind.suffix())
+        }
         Op::X86Flags(kind) => kind.name().to_owned(),
         Op::X86Condition(kind) => format!("x86_{}", kind.suffix()),
         Op::X86Divide { signed } => format!(
@@ -13534,6 +13553,7 @@ pub(super) fn collect_safe_void_ptr_externs(
             && !cname.starts_with("vector_")
             && !cname.starts_with("_mm_")
             && !cname.starts_with("arm64_")
+            && !cname.starts_with("arm_")
             && !cname.starts_with("x86_")
             && !cname.starts_with("intrinsic_")
             && !param_decls.iter().any(|(p, _)| p == cname)
@@ -13572,6 +13592,7 @@ pub(super) fn collect_safe_void_ptr_externs(
                 && !clean.starts_with("__atomic_")
                 && !clean.starts_with("vector_")
                 && !clean.starts_with("arm64_")
+                && !clean.starts_with("arm_")
                 && !clean.starts_with("x86_")
                 && !clean.starts_with("intrinsic_")
                 && !param_decls.iter().any(|(p, _)| p == &clean)

@@ -1979,3 +1979,29 @@ fn riscv_clui_and_rv64_lui_sign_extension_avoid_double_shift() {
     assert_eq!(c32_at(0x2000), Some(0x5000));
     assert_eq!(c32_at(0x2002), Some(0xFFFF_F000));
 }
+
+#[test]
+fn thumb_structured_pop_w_pc_lifts_as_load_and_return() {
+    use zeus_arch::structured::{OpKind, PrefixFlags, RegOp, StructuredInsn};
+    let mut pop_pc = mk_insn(0x0800_00ba, "pop.w", "{pc}", Flow::Return);
+    pop_pc.size = 4;
+    pop_pc.structured = Some(StructuredInsn {
+        opcode: "pop.w".into(),
+        prefixes: PrefixFlags::default(),
+        operands: vec![OpKind::RegList(vec![RegOp::new("pc", 15, 32)])],
+    });
+    let zir = lift_blocks(
+        "crc_ret",
+        Architecture::Thumb,
+        &[(0x0800_00ba, &[pop_pc], vec![])],
+    );
+    let insns = &zir.blocks[0].insns;
+    assert!(
+        insns.iter().all(|i| i.op != Op::Opaque),
+        "pop.w {{pc}} must not lift to Opaque: {insns:?}"
+    );
+    assert!(
+        insns.iter().any(|i| i.op == Op::Return),
+        "pop.w {{pc}} must emit Return: {insns:?}"
+    );
+}

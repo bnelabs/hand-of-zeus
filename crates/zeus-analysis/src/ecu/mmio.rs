@@ -237,7 +237,11 @@ pub fn recover_mmio_references(
         device: map.device_name.clone(),
         ..EcuMmioReport::default()
     };
-    if map.registers.is_empty() {
+    let is_cortex_m_mmio = matches!(
+        analysis.layout.architecture,
+        Architecture::Arm | Architecture::Thumb
+    );
+    if map.registers.is_empty() && !is_cortex_m_mmio {
         return report;
     }
     let selected = function.map(|start| BTreeSet::from([start]));
@@ -246,25 +250,54 @@ pub fn recover_mmio_references(
         let Some(address) = access.range.singleton() else {
             return;
         };
-        let Some(register) = map.lookup_access(address, access.width) else {
-            return;
-        };
-        if !seen.insert((access.instruction, address, access.width, access.write)) {
+        if let Some(register) = map.lookup_access(address, access.width) {
+            if !seen.insert((access.instruction, address, access.width, access.write)) {
+                return;
+            }
+            report.references.push(EcuMmioReference {
+                instruction: access.instruction,
+                function: access.function.start,
+                address,
+                register_address: register.address,
+                width: access.width,
+                write: access.write,
+                peripheral: register.peripheral.clone(),
+                register: register.name.clone(),
+                symbol: register.qualified_name(),
+                access: register.access,
+                fields: register.fields.clone(),
+            });
             return;
         }
-        report.references.push(EcuMmioReference {
-            instruction: access.instruction,
-            function: access.function.start,
-            address,
-            register_address: register.address,
-            width: access.width,
-            write: access.write,
-            peripheral: register.peripheral.clone(),
-            register: register.name.clone(),
-            symbol: register.qualified_name(),
-            access: register.access,
-            fields: register.fields.clone(),
-        });
+        if is_cortex_m_mmio
+            && ((0x4000_0000..=0x5fff_ffff).contains(&address)
+                || (0xe000_0000..=0xe00f_ffff).contains(&address))
+            && analysis.layout.section(address).is_none()
+        {
+            if !seen.insert((access.instruction, address, access.width, access.write)) {
+                return;
+            }
+            let peripheral = if address >= 0xe000_0000 {
+                "PPB"
+            } else {
+                "PERIPH"
+            };
+            let register = format!("MMIO_{address:08X}");
+            let symbol = format!("{peripheral}::{register}");
+            report.references.push(EcuMmioReference {
+                instruction: access.instruction,
+                function: access.function.start,
+                address,
+                register_address: address,
+                width: access.width,
+                write: access.write,
+                peripheral: peripheral.into(),
+                register,
+                symbol,
+                access: None,
+                fields: Vec::new(),
+            });
+        }
     });
     report
         .references

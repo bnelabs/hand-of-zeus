@@ -1076,31 +1076,48 @@ impl ZirEmulator {
         } else {
             entry_addr
         };
-        let mut entry_is_detached = false;
-        let entry_addr = std::iter::once(analysis)
+        let enclosing_fn = std::iter::once(analysis)
             .chain(extra.iter().copied())
-            .find_map(|img| img.function(norm_entry).filter(|f| f.start == norm_entry))
-            .map(|f| f.start)
-            .or_else(|| {
-                let is_exec = std::iter::once(analysis)
-                    .chain(extra.iter().copied())
-                    .any(|img| {
-                        img.layout.section(norm_entry).is_some_and(|s| {
-                            s.executable && img.layout.contains_file_address(s, norm_entry)
-                        })
-                    });
-                is_exec.then(|| {
-                    entry_is_detached = true;
-                    norm_entry
-                })
-            })
-            .or_else(|| {
-                std::iter::once(analysis)
-                    .chain(extra.iter().copied())
-                    .find_map(|img| img.function(norm_entry))
-                    .map(|f| f.start)
-            })
-            .ok_or_else(|| format!("No recognized function at 0x{entry_addr:X}."))?;
+            .find_map(|img| img.function(norm_entry).map(|f| (img, f)));
+        let mut entry_is_detached = false;
+        let entry_addr = if let Some((_, f)) = enclosing_fn.filter(|(_, f)| f.start == norm_entry) {
+            f.start
+        } else if let Some((img, f)) = enclosing_fn {
+            // Reject mid-instruction or undecoded offsets inside a recognized function.
+            let at_boundary = img.layout.function_starts.contains(&norm_entry)
+                || img
+                    .instruction_index(norm_entry)
+                    .and_then(|i| img.decode_instruction_at_index(i))
+                    .is_some_and(|r| r.address == norm_entry && r.mnemonic != ".byte")
+                || img.function_body(f, 24_000).is_ok_and(|body| {
+                    body.instructions
+                        .binary_search_by_key(&norm_entry, |r| r.address)
+                        .ok()
+                        .and_then(|i| body.instructions.get(i))
+                        .is_some_and(|r| r.mnemonic != ".byte")
+                });
+            if !at_boundary {
+                return Err(format!(
+                    "Entry address 0x{entry_addr:X} is not a decoded instruction boundary in {}.",
+                    f.name
+                ));
+            }
+            entry_is_detached = true;
+            norm_entry
+        } else {
+            let is_exec = std::iter::once(analysis)
+                .chain(extra.iter().copied())
+                .any(|img| {
+                    img.layout.section(norm_entry).is_some_and(|s| {
+                        s.executable && img.layout.contains_file_address(s, norm_entry)
+                    })
+                });
+            if !is_exec {
+                return Err(format!("No recognized function at 0x{entry_addr:X}."));
+            }
+            entry_is_detached = true;
+            norm_entry
+        };
         self.exception_events.clear();
         self.exception_events_truncated = false;
         self.wasi_stdout.clear();

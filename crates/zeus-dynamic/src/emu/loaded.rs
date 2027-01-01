@@ -269,10 +269,20 @@ impl LoadedFunction {
                 analysis.function_body(function, 24_000)?,
             )
         } else if detached_entry {
-            (
-                "metadata_entry",
-                analysis.detached_function_body(address, 8192)?,
-            )
+            let body = analysis.detached_function_body(address, 8192)?;
+            if body.instructions.is_empty()
+                || body
+                    .instructions
+                    .binary_search_by_key(&address, |r| r.address)
+                    .ok()
+                    .and_then(|i| body.instructions.get(i))
+                    .is_none_or(|r| r.mnemonic == ".byte")
+            {
+                return Err(format!(
+                    "The function entry at 0x{address:X} has not been decoded."
+                ));
+            }
+            ("metadata_entry", body)
         } else {
             return Err(format!("No recognized function at 0x{address:X}."));
         };

@@ -91,6 +91,11 @@ pub fn deobfuscate_function(
     if promote_local_stack_slots(func) {
         report.notes.push("promoted_local_stack_slots".into());
     }
+    if forward_intra_block_stack_slots(func) {
+        report
+            .notes
+            .push("forwarded_intra_block_stack_slots".into());
+    }
 
     if !func.is_ssa {
         to_ssa(func);
@@ -702,6 +707,55 @@ fn rebuild_clean_ssa(func: &mut ZirFunction) {
 
 /// Sound intra-function Mem2Reg for non-escaping callee local stack slots (`Space::Stack`, `off < 0` signed).
 /// Promotes stack-spilled `-O0` CFF state variables and opaque-predicate temporaries into SSA registers.
+/// Safely forward same-block stack-spilled values (`Store(Stack(off), v)` -> `Load(Stack(off))`)
+/// when no intervening `Call`/`CallInd` or non-`Stack` `Store` could alias the slot.
+/// Helps expose compiler-spilled MBA expressions even when another slot escapes via `addr_of`.
+fn forward_intra_block_stack_slots(func: &mut ZirFunction) -> bool {
+    let mut changed = false;
+    for block in &mut func.blocks {
+        let mut live: BTreeMap<u64, (VarNode, u16)> = BTreeMap::new();
+        for insn in &mut block.insns {
+            match insn.op {
+                Op::Call | Op::CallInd => {
+                    live.clear();
+                }
+                Op::Store => {
+                    if let (Some(addr), Some(val)) = (insn.inputs.first(), insn.inputs.get(1)) {
+                        if addr.space == Space::Stack {
+                            let off = addr.offset;
+                            let sz = val.size;
+                            // Invalidate any overlapping slot.
+                            live.retain(|&k, &mut (_, ksz)| {
+                                let k_end = k.wrapping_add(u64::from(ksz));
+                                let end = off.wrapping_add(u64::from(sz));
+                                k_end <= off || end <= k
+                            });
+                            live.insert(off, (val.clone(), sz));
+                        } else {
+                            // Unknown pointer store may alias any stack slot.
+                            live.clear();
+                        }
+                    }
+                }
+                Op::Load => {
+                    if let (Some(addr), Some(out)) = (insn.inputs.first(), insn.output.as_ref())
+                        && addr.space == Space::Stack
+                        && let Some((val, sz)) = live.get(&addr.offset)
+                        && *sz == out.size
+                    {
+                        insn.op = Op::Copy;
+                        insn.inputs = vec![val.clone()];
+                        insn.note = Some("stack_slot_fwd".into());
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    changed
+}
+
 fn promote_local_stack_slots(func: &mut ZirFunction) -> bool {
     let mut stack_accesses: BTreeMap<u64, BTreeSet<u16>> = BTreeMap::new();
     let mut escaped_slots: BTreeSet<u64> = BTreeSet::new();
@@ -2210,7 +2264,7 @@ fn resolve_disp_const_ssa(
     if node.space == Space::Constant {
         return Some(node.offset & bv_mask((node.size.clamp(1, 8) as u8) * 8));
     }
-    if depth >= 6 {
+    if depth >= 16 {
         return None;
     }
     let insn = defs.get(&ssa_key(node)).copied()?;
@@ -2248,6 +2302,26 @@ fn resolve_disp_const_ssa(
                 0
             } else {
                 resolve_disp_const_ssa(a, defs, depth + 1)? << sh
+            }
+        }
+        (Op::LShr, [a, b]) => {
+            let sh = resolve_disp_const_ssa(b, defs, depth + 1)?;
+            if sh >= 64 {
+                0
+            } else {
+                resolve_disp_const_ssa(a, defs, depth + 1)? >> sh
+            }
+        }
+        (Op::AShr, [a, b]) => {
+            let sh = resolve_disp_const_ssa(b, defs, depth + 1)?;
+            let src_bits = (a.size.clamp(1, 8) as u8) * 8;
+            let av =
+                crate::smt::sign_extend_u64(resolve_disp_const_ssa(a, defs, depth + 1)?, src_bits)
+                    as i64;
+            if sh >= 64 {
+                (av >> 63) as u64
+            } else {
+                (av >> sh) as u64
             }
         }
         _ => return None,
@@ -2388,10 +2462,90 @@ fn apply_unflatten_plan(func: &mut ZirFunction, plan: UnflattenPlan, report: &mu
         }
     }
 
+    // Capture `backbone_block -> target_id` Phi edge copies BEFORE eliminating Phis,
+    // so feeders rewired directly to `target_id` (bypassing dispatcher cascade blocks such as
+    // `B_cmp -> exit`) still materialize the target block's incoming Phi values (e.g. return reg).
+    let mut target_bb_copies: BTreeMap<usize, Vec<(VarNode, VarNode)>> = BTreeMap::new();
+    let mut all_targets: BTreeSet<usize> = BTreeSet::new();
+    for (_, _, _, map) in &plan.rewires {
+        for &tid in map.values() {
+            if !plan.backbone_blocks.contains(&tid) {
+                all_targets.insert(tid);
+            }
+        }
+    }
+    for tid in all_targets {
+        if let Some(tblock) = func.blocks.get(tid) {
+            let mut copies: Vec<(VarNode, VarNode)> = Vec::new();
+            for (pred_idx, &pred_id) in tblock.predecessors.iter().enumerate() {
+                if !plan.backbone_blocks.contains(&pred_id) {
+                    continue;
+                }
+                for insn in &tblock.insns {
+                    if insn.op == Op::Phi
+                        && let Some(dst) = &insn.output
+                        && let Some(src) = insn.inputs.get(pred_idx)
+                        && src != dst
+                        && !copies.iter().any(|(d, _)| d.base_key() == dst.base_key())
+                    {
+                        copies.push((dst.clone(), src.clone()));
+                    }
+                }
+            }
+            if !copies.is_empty() {
+                target_bb_copies.insert(tid, copies);
+            }
+        }
+    }
+
     if func.is_ssa {
         eliminate_phis(func);
         func.is_ssa = false;
     }
+
+    let emit_parallel_copies = |block: &mut ZirBlock,
+                                copies: &[(VarNode, VarNode)],
+                                base_temp: u64| {
+        if copies.is_empty() {
+            return;
+        }
+        let insert_pos = block
+            .insns
+            .iter()
+            .rposition(|i| matches!(i.op, Op::Branch | Op::CBranch | Op::BranchInd | Op::Return))
+            .unwrap_or(block.insns.len());
+        let copy_addr = block
+            .insns
+            .get(insert_pos)
+            .map_or(block.start_address, |i| i.address);
+        let mut tmp_pairs: Vec<(VarNode, VarNode)> = Vec::with_capacity(copies.len());
+        let mut stage1 = Vec::with_capacity(copies.len());
+        let mut stage2 = Vec::with_capacity(copies.len());
+        for (idx, (dst, src)) in copies.iter().enumerate() {
+            let tmp = VarNode::temp(base_temp + idx as u64, dst.size.max(src.size));
+            stage1.push(ZirInsn {
+                address: copy_addr,
+                op: Op::Copy,
+                output: Some(tmp.clone()),
+                inputs: vec![src.clone()],
+                note: Some("cff_target_phi".into()),
+            });
+            tmp_pairs.push((dst.clone(), tmp));
+        }
+        for (dst, tmp) in tmp_pairs {
+            stage2.push(ZirInsn {
+                address: copy_addr,
+                op: Op::Copy,
+                output: Some(dst),
+                inputs: vec![tmp],
+                note: Some("cff_target_phi".into()),
+            });
+        }
+        let tail = block.insns.split_off(insert_pos);
+        block.insns.extend(stage1);
+        block.insns.extend(stage2);
+        block.insns.extend(tail);
+    };
 
     let mut edges_recovered = 0usize;
     for (fid, via_rejoin, trans, map) in plan.rewires {
@@ -2442,6 +2596,9 @@ fn apply_unflatten_plan(func: &mut ZirFunction, plan: UnflattenPlan, report: &mu
         match trans {
             StateExitTransition::Direct(sv) => {
                 if let Some(&target_id) = map.get(&sv) {
+                    if let Some(copies) = target_bb_copies.get(&target_id) {
+                        emit_parallel_copies(&mut func.blocks[fid], copies, 0x4E00_0000_u64);
+                    }
                     let target_addr = func.blocks[target_id].start_address;
                     let block = &mut func.blocks[fid];
                     let has_branch_term = block
@@ -2483,6 +2640,9 @@ fn apply_unflatten_plan(func: &mut ZirFunction, plan: UnflattenPlan, report: &mu
                         .last()
                         .is_some_and(|i| matches!(i.op, Op::Branch | Op::CBranch | Op::BranchInd));
                     if t_id == f_id {
+                        if let Some(copies) = target_bb_copies.get(&t_id) {
+                            emit_parallel_copies(block, copies, 0x4E00_0000_u64);
+                        }
                         if has_branch_term {
                             let last = block.insns.last_mut().expect("terminator");
                             last.op = Op::Branch;

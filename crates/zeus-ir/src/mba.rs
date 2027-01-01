@@ -4022,9 +4022,14 @@ impl<'a> ExtractState<'a> {
             return MbaExpr::Const(node.offset & bv_mask((self.target_bytes * 8) as u8));
         }
         let key = ssa_key(node);
+        let can_recurse_size = node.size == expected_bytes || node.size <= self.target_bytes;
+        let is_trunc_def = self
+            .defs
+            .get(&key)
+            .is_some_and(|&(bid, idx)| self.func.blocks[bid].insns[idx].op == Op::Trunc);
         if depth < self.max_depth
             && node.version != 0
-            && (node.size == expected_bytes || node.size <= self.target_bytes)
+            && (can_recurse_size || is_trunc_def)
             && !active.contains(&key)
             && let Some(&(bid, idx)) = self.defs.get(&key)
         {
@@ -4048,15 +4053,40 @@ impl<'a> ExtractState<'a> {
                 active.insert(key);
                 let inner = self.extract_with_width(a, depth + 1, active, a.size);
                 active.remove(&key);
+                if a.size < node.size && a.size < 8 && node.size >= self.target_bytes {
+                    let mask = (1u64 << (a.size * 8)) - 1;
+                    return MbaExpr::And(Box::new(inner), Box::new(MbaExpr::Const(mask)));
+                }
                 return inner;
             }
             if insn.op == Op::Trunc
                 && let [a] = insn.inputs.as_slice()
             {
                 active.insert(key);
-                let inner = self.extract_with_width(a, depth + 1, active, a.size);
+                let a_modular = self.defs.get(&ssa_key(a)).is_some_and(|&(ab, ai)| {
+                    matches!(
+                        self.func.blocks[ab].insns[ai].op,
+                        Op::Copy
+                            | Op::ZExt
+                            | Op::Trunc
+                            | Op::Add
+                            | Op::Sub
+                            | Op::Mul
+                            | Op::Neg
+                            | Op::Not
+                            | Op::And
+                            | Op::Or
+                            | Op::Xor
+                            | Op::Shl
+                    )
+                });
+                let inner = if a.size <= self.target_bytes || a_modular {
+                    self.extract_with_width(a, depth + 1, active, a.size)
+                } else {
+                    self.leaf(node)
+                };
                 active.remove(&key);
-                if node.size < 8 {
+                if node.size < 8 && node.size < self.target_bytes {
                     let mask = (1u64 << (node.size * 8)) - 1;
                     return MbaExpr::And(Box::new(inner), Box::new(MbaExpr::Const(mask)));
                 }

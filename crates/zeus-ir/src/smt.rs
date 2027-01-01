@@ -481,6 +481,18 @@ pub fn find_model(
             .then_some(env);
     }
 
+    // 0. Fast algebraic inversion for single-variable bijective equations `expr == const` (mod 2^w)
+    if assumptions.is_empty()
+        && vars.len() == 1
+        && let Some((vid, val)) = try_solve_single_var_pred(&simplified)
+    {
+        let mut model = BTreeMap::new();
+        model.insert(vid, val & bv_mask(vars[&vid]));
+        if eval_pred(&simplified, &model) {
+            return Some(model);
+        }
+    }
+
     // 1. Collect interesting constants from predicates (helps hit equality & boundary conditions fast)
     let mut interesting = vec![0u64, 1, 2, 3, 5, 7, 10, u64::MAX];
     collect_pred_consts(&simplified, &mut interesting);
@@ -571,6 +583,131 @@ pub fn find_model(
     }
 
     None
+}
+
+fn mod_inv_u64(a: u64, width: u8) -> Option<u64> {
+    if a.is_multiple_of(2) {
+        return None;
+    }
+    // Newton-Raphson inverse mod 2^64 (converges in 6 iterations for any odd `a`).
+    let mut x = a;
+    for _ in 0..6 {
+        x = x.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(x)));
+    }
+    Some(x & bv_mask(width))
+}
+
+fn try_eval_const_expr(expr: &BvExpr) -> Option<u64> {
+    let mut vars = BTreeMap::new();
+    collect_vars_expr(expr, &mut vars);
+    if vars.is_empty() {
+        Some(eval_expr(expr, &BTreeMap::new()))
+    } else {
+        None
+    }
+}
+
+fn try_invert_eq_const(expr: &BvExpr, target: u64) -> Option<(usize, u64)> {
+    let w = expr.width();
+    let m = bv_mask(w);
+    let t = target & m;
+    match expr {
+        BvExpr::Var { id, .. } => Some((*id, t)),
+        BvExpr::Neg(a) => try_invert_eq_const(a, t.wrapping_neg() & m),
+        BvExpr::Not(a) => try_invert_eq_const(a, (!t) & m),
+        BvExpr::Add(a, b) => {
+            if let Some(c) = try_eval_const_expr(b) {
+                try_invert_eq_const(a, t.wrapping_sub(c) & m)
+            } else if let Some(c) = try_eval_const_expr(a) {
+                try_invert_eq_const(b, t.wrapping_sub(c) & m)
+            } else {
+                None
+            }
+        }
+        BvExpr::Sub(a, b) => {
+            if let Some(c) = try_eval_const_expr(b) {
+                try_invert_eq_const(a, t.wrapping_add(c) & m)
+            } else if let Some(c) = try_eval_const_expr(a) {
+                try_invert_eq_const(b, c.wrapping_sub(t) & m)
+            } else {
+                None
+            }
+        }
+        BvExpr::Xor(a, b) => {
+            if let Some(c) = try_eval_const_expr(b) {
+                try_invert_eq_const(a, (t ^ c) & m)
+            } else if let Some(c) = try_eval_const_expr(a) {
+                try_invert_eq_const(b, (t ^ c) & m)
+            } else {
+                None
+            }
+        }
+        BvExpr::Mul(a, b) => {
+            if let Some(c) = try_eval_const_expr(b)
+                && let Some(inv) = mod_inv_u64(c, w)
+            {
+                try_invert_eq_const(a, t.wrapping_mul(inv) & m)
+            } else if let Some(c) = try_eval_const_expr(a)
+                && let Some(inv) = mod_inv_u64(c, w)
+            {
+                try_invert_eq_const(b, t.wrapping_mul(inv) & m)
+            } else {
+                None
+            }
+        }
+        // Detect rotate-left/right patterns: (x << k) | (x >> (w - k))
+        BvExpr::Or(l, r) => {
+            let (s1, s2) = (l.as_ref(), r.as_ref());
+            let rot_left = match (s1, s2) {
+                (BvExpr::Shl(x, k1), BvExpr::LShr(y, k2)) if x == y => {
+                    match (try_eval_const_expr(k1), try_eval_const_expr(k2)) {
+                        (Some(a), Some(b)) if a + b == u64::from(w) && a < u64::from(w) => {
+                            Some((x.as_ref(), a as u32))
+                        }
+                        _ => None,
+                    }
+                }
+                (BvExpr::LShr(y, k2), BvExpr::Shl(x, k1)) if x == y => {
+                    match (try_eval_const_expr(k1), try_eval_const_expr(k2)) {
+                        (Some(a), Some(b)) if a + b == u64::from(w) && a < u64::from(w) => {
+                            Some((x.as_ref(), a as u32))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let (x, k) = rot_left?;
+            let rk = u32::from(w) - k;
+            let unrot = ((t << rk) | (t >> k)) & m;
+            try_invert_eq_const(x, unrot)
+        }
+        BvExpr::ZExt { expr: inner, .. } => {
+            let im = bv_mask(inner.width());
+            if t <= im {
+                try_invert_eq_const(inner, t)
+            } else {
+                None
+            }
+        }
+        BvExpr::Trunc { expr: inner, .. } => try_invert_eq_const(inner, t),
+        _ => None,
+    }
+}
+
+fn try_solve_single_var_pred(pred: &BvPred) -> Option<(usize, u64)> {
+    match pred {
+        BvPred::Eq(a, b) => {
+            if let Some(c) = try_eval_const_expr(b) {
+                try_invert_eq_const(a, c)
+            } else if let Some(c) = try_eval_const_expr(a) {
+                try_invert_eq_const(b, c)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn collect_expr_consts(expr: &BvExpr, out: &mut Vec<u64>) {

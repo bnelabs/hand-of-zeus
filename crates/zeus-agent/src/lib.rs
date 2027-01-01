@@ -3024,7 +3024,7 @@ fn tools_list_full(can_save: bool) -> Vec<Value> {
             "Adversarial deobfuscation, MBA simplification, bitvector SMT theorem proving, trace recording/import, VM devirtualization, exception-CFG lifting, and W^X self-modifying binary unpacking/rebuilding (all traces and overlays persist to .zeusdb).",
             {
                 let mut props = json!({
-                    "action": {"enum": ["mba_simplify", "prove", "deobfuscate", "trace_record", "trace_import", "trace_list", "devirt", "lift_exceptions", "unpack", "decrypt_strings"]},
+                    "action": {"enum": ["mba_simplify", "prove", "deobfuscate", "trace_record", "trace_import", "trace_list", "devirt", "lift_exceptions", "unpack", "decrypt_strings", "solve"]},
                     "location": location,
                     "expr": {"type": "string"},
                     "width_bits": {"type": "integer", "minimum": 1, "maximum": 64},
@@ -3090,7 +3090,16 @@ fn tools_list_full(can_save: bool) -> Vec<Value> {
                     );
                     obj.insert(
                         "max_paths".into(),
-                        json!({"type": "integer", "minimum": 1, "maximum": 32}),
+                        json!({"type": "integer", "minimum": 1, "maximum": 256}),
+                    );
+                    obj.insert(
+                        "max_depth".into(),
+                        json!({"type": "integer", "minimum": 1, "maximum": 128}),
+                    );
+                    obj.insert("target_address".into(), json!({"type": "string"}));
+                    obj.insert(
+                        "expected_return".into(),
+                        json!({"type": ["string", "integer"]}),
                     );
                     obj.insert(
                         "max_candidates".into(),

@@ -82,6 +82,12 @@ pub(crate) struct DeobfArgs {
     #[serde(default)]
     pub max_paths: Option<usize>,
     #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub target_address: Option<String>,
+    #[serde(default)]
+    pub expected_return: Option<Value>,
+    #[serde(default)]
     pub max_candidates: Option<usize>,
     #[serde(default)]
     pub max_callsites: Option<usize>,
@@ -1067,8 +1073,55 @@ pub(crate) fn run_deobf(
                 "runtime_crypto_tables": tables_json,
             }))
         }
+        "solve" => {
+            let solver = build_solver_config(args.smt_solver.as_deref(), args.max_steps);
+            let res = if let Some(expr_text) = args.expr.as_deref() {
+                let width = args.width_bits.unwrap_or(64).clamp(1, 64);
+                zeus_dynamic::solve_predicate_expr(expr_text, &args.assumptions, width, &solver)?
+            } else {
+                let addr = resolved_addr.ok_or(
+                    "Supply `expr` or `location` (with `target_address` or `expected_return`) for zeus_deobf action='solve'.",
+                )?;
+                let analysis = analysis_for_addr(ws, document, addr);
+                let target_address = args
+                    .target_address
+                    .as_deref()
+                    .map(evidence::address)
+                    .transpose()?;
+                let expected_return = args
+                    .expected_return
+                    .as_ref()
+                    .map(parse_u64_val)
+                    .transpose()?;
+                let cfg = zeus_dynamic::SymSolveConfig {
+                    max_paths: args.max_paths.unwrap_or(64).clamp(1, 256),
+                    max_depth: args.max_depth.unwrap_or(32).clamp(1, 128),
+                    max_steps: args.max_steps.unwrap_or(50_000).clamp(256, 200_000),
+                    solver,
+                };
+                zeus_dynamic::solve_function_target(
+                    analysis,
+                    addr,
+                    target_address,
+                    expected_return,
+                    &cfg,
+                )?
+            };
+            Ok(json!({
+                "action": "solve",
+                "mode": res.mode,
+                "status": res.status,
+                "engine": res.engine,
+                "verified": res.verified,
+                "model": res.model,
+                "paths_explored": res.paths_explored,
+                "observed_return": res.observed_return,
+                "unlifted_steps": res.unlifted_steps,
+                "detail": res.detail,
+            }))
+        }
         other => Err(format!(
-            "Unknown zeus_deobf action '{other}'. Use 'mba_simplify', 'prove', 'deobfuscate', 'trace_record', 'trace_import', 'trace_list', 'devirt', 'lift_exceptions', 'unpack', or 'decrypt_strings'."
+            "Unknown zeus_deobf action '{other}'. Use 'mba_simplify', 'prove', 'deobfuscate', 'trace_record', 'trace_import', 'trace_list', 'devirt', 'lift_exceptions', 'unpack', 'decrypt_strings', or 'solve'."
         )),
     }
 }

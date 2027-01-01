@@ -19,6 +19,7 @@ pub mod paged_mem;
 pub mod probe;
 pub mod remote_stub;
 pub mod string_decrypt;
+pub mod sym_solve;
 pub mod taint;
 pub mod telecom_fuzz;
 pub mod telecom_twin;
@@ -100,6 +101,9 @@ pub use remote_stub::{
 };
 pub use string_decrypt::{
     DecryptStringsConfig, DecryptStringsResult, DecryptedString, decrypt_strings_auto,
+};
+pub use sym_solve::{
+    SolvedValue, SymSolveConfig, SymSolveResult, solve_function_target, solve_predicate_expr,
 };
 pub use taint::{
     Interval, IntervalReport, OpaquePredicate, TaintReport, TaintSinkHit, TaintSinkKind,

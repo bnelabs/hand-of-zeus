@@ -1346,7 +1346,13 @@ impl ZirEmulator {
                             | windows_seh::Import::LeaveCriticalSection
                             | windows_seh::Import::DeleteCriticalSection
                             | windows_seh::Import::EncodePointer
-                            | windows_seh::Import::DecodePointer) => {
+                            | windows_seh::Import::DecodePointer
+                            | windows_seh::Import::CrtMalloc
+                            | windows_seh::Import::CrtCalloc
+                            | windows_seh::Import::CrtFree
+                            | windows_seh::Import::CrtMemcpy
+                            | windows_seh::Import::CrtMemset
+                            | windows_seh::Import::CrtStrlen) => {
                                 let val = self
                                     .eval_synthetic_loader_api(
                                         other_api,
@@ -2534,6 +2540,47 @@ impl ZirEmulator {
                         Some("pcodeop:x86_syscall") => {
                             let sysno = self.get_reg("rax");
                             match sysno {
+                                9 => {
+                                    // Linux x86_64 mmap(addr=rdi, len=rsi, prot=rdx, flags=r10, fd=r8, off=r9)
+                                    let rv = runtime.memory.mmap(
+                                        self,
+                                        self.get_reg("rdi"),
+                                        self.get_reg("rsi"),
+                                        self.get_reg("rdx") as u32,
+                                        self.get_reg("r10") as u32,
+                                    );
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
+                                10 => {
+                                    // Linux x86_64 mprotect(addr=rdi, len=rsi, prot=rdx)
+                                    let rv = runtime.memory.mprotect(
+                                        self.get_reg("rdi"),
+                                        self.get_reg("rsi"),
+                                        self.get_reg("rdx") as u32,
+                                        self.stack_base,
+                                        self.heap_cursor,
+                                    );
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
+                                11 => {
+                                    // Linux x86_64 munmap(addr=rdi, len=rsi)
+                                    let rv = runtime
+                                        .memory
+                                        .munmap(self.get_reg("rdi"), self.get_reg("rsi"));
+                                    self.set_reg("rax", rv);
+                                    self.cpu.pc = insn.address;
+                                    self.step_count += 1;
+                                    insn_idx += 1;
+                                    continue;
+                                }
                                 13 => {
                                     // Linux x86_64 rt_sigaction(signum=rdi, act=rsi, oldact=rdx, sigsetsize=r10)
                                     let rv = runtime.sigaction(

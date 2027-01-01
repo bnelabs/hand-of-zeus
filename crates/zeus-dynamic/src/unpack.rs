@@ -105,6 +105,8 @@ pub struct UnpackResult {
     pub pre_unpack_entropy: f64,
     pub post_unpack_entropy: f64,
     pub recovered_strings: Vec<(u64, String)>,
+    #[serde(default)]
+    pub filtered_noise_count: usize,
     pub steps_executed: u64,
     pub unlifted_steps: u64,
     pub stop_reason: EmuStopReason,
@@ -649,20 +651,54 @@ pub fn unpack_binary_via_emu(
         .or_else(|| written_ranges.last().map(|&(s, l)| (s, l.min(4096))))
         .unwrap_or((0, 0));
 
-    let (pre_unpack_entropy, post_unpack_entropy) = if sample_len > 0 {
-        let mut pre = Vec::with_capacity(sample_len);
-        let mut post = Vec::with_capacity(sample_len);
+    // Measure pre-unpack entropy over actual file-backed mapped sections (highest-entropy
+    // non-empty mapped section, including entry/payload sections) so virtual zero-raw-size
+    // destination sections never report a bogus 0.0 entropy.
+    let mut pre_unpack_entropy = 0.0f64;
+    let mut saw_file_backed_section = false;
+    for sec in &analysis.layout.sections {
+        if sec.size == 0 {
+            continue;
+        }
+        let sec_len = usize::try_from(sec.size).unwrap_or(65_536).min(65_536);
+        let raw = analysis.bytes_at(sec.address, sec_len);
+        if raw.len() >= 16 {
+            saw_file_backed_section = true;
+            let ent = shannon_entropy(raw);
+            if ent > pre_unpack_entropy {
+                pre_unpack_entropy = ent;
+            }
+        }
+    }
+    if !saw_file_backed_section && sample_len > 0 {
         let orig = analysis.bytes_at(sample_start, sample_len);
-        for off in 0..sample_len {
-            let va = sample_start.wrapping_add(off as u64);
+        pre_unpack_entropy = shannon_entropy(orig);
+    }
+
+    let post_unpack_entropy = if sample_len > 0 {
+        let post_start = oep.unwrap_or(sample_start);
+        let post_len = wx_transitions
+            .last()
+            .filter(|t| t.written_region_size > 0)
+            .map(|t| {
+                let off_in_region = post_start.saturating_sub(t.written_region_start) as usize;
+                t.written_region_size
+                    .saturating_sub(off_in_region)
+                    .max(sample_len)
+            })
+            .unwrap_or(sample_len)
+            .min(16_384);
+        let orig = analysis.bytes_at(post_start, post_len);
+        let mut post = Vec::with_capacity(post_len);
+        for off in 0..post_len {
+            let va = post_start.wrapping_add(off as u64);
             let b_pre = orig.get(off).copied().unwrap_or(0);
             let b_post = overlay.get(&va).copied().unwrap_or(b_pre);
-            pre.push(b_pre);
             post.push(b_post);
         }
-        (shannon_entropy(&pre), shannon_entropy(&post))
+        shannon_entropy(&post)
     } else {
-        (0.0, 0.0)
+        0.0
     };
 
     // Recover unpacked function bounds (for Win64 `.pdata` reconstruction) only when OEP was verified.
@@ -743,6 +779,7 @@ pub fn unpack_binary_via_emu(
         pre_unpack_entropy,
         post_unpack_entropy,
         recovered_strings: emu_res.recovered_strings,
+        filtered_noise_count: emu_res.filtered_noise_count,
         steps_executed: emu_res.steps_executed,
         unlifted_steps: emu_res.unlifted_steps,
         stop_reason: emu_res.stop_reason,
@@ -1165,5 +1202,174 @@ mod tests {
         assert_eq!(unpacked.wx_transitions.len(), 1);
         assert_eq!(unpacked.oep, Some(0x0040_2000));
         assert_eq!(unpacked.return_value, 0x42);
+    }
+
+    #[test]
+    fn string_noise_filter_rejects_opcode_garbage_and_keeps_real_strings() {
+        use crate::emu::is_plausible_recovered_string;
+        for junk in [
+            b"8MZu".as_slice(),
+            b"HcP<H".as_slice(),
+            b"D$ H".as_slice(),
+            b"AUATUWVSH".as_slice(),
+            b"[^_]A\\A]".as_slice(),
+            b"L$0A".as_slice(),
+            b"%CE'".as_slice(),
+            b"P`.data".as_slice(),
+            b"`@.pdata".as_slice(),
+            b"AAAAAAAA".as_slice(),
+        ] {
+            assert!(
+                !is_plausible_recovered_string(junk, true, true),
+                "expected junk rejected in exec code: {:?}",
+                String::from_utf8_lossy(junk)
+            );
+        }
+        for real in [
+            b"KERNEL32.dll".as_slice(),
+            b"GetProcAddress".as_slice(),
+            b"Ultimate Packer for eXecutables".as_slice(),
+            b"already packed by UPX".as_slice(),
+            b"https://example.invalid/api/v1".as_slice(),
+            b"checksum error".as_slice(),
+            b".rdata".as_slice(),
+            b"HandOfZeus!".as_slice(),
+        ] {
+            let in_exec = real.len() >= 6 && real != b"HandOfZeus!";
+            assert!(
+                is_plausible_recovered_string(real, true, in_exec),
+                "expected real string preserved: {:?}",
+                String::from_utf8_lossy(real)
+            );
+        }
+    }
+
+    #[test]
+    fn elf64_two_stage_mmap_self_unpacker_recovers_oep_and_payload() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "hoz_elf_unpack_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir_all(&dir.0).expect("mkdir temp");
+        let src_path = dir.0.join("unpack.c");
+        let bin_path = dir.0.join("unpack_elf");
+
+        // 2-stage XOR + RLE encoded x86_64 payload: `mov eax, 0x51A7; ret` (B8 A7 51 00 00 C3)
+        // Stage 1: RLE (count, byte) -> Stage 2: XOR with rolling key (0x5A + i*7)
+        let c_src = r#"
+#include <stdint.h>
+#include <sys/mman.h>
+
+static const uint8_t enc_payload[] = {
+    // RLE pairs representing: B8 A7 51 00 00 C3 -> (1,0xB8), (1,0xA7), (1,0x51), (2,0x00), (1,0xC3)
+    // XOR-encoded with (uint8_t)(0x5A + idx * 7)
+    0x5B, 0xD9, 0x69, 0xC8, 0x77, 0x2C, 0x86, 0x8B, 0x93, 0x5A
+};
+
+int run_unpacker(void) {
+    uint8_t *buf = (uint8_t *)mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, 0x22, -1, 0);
+    if (buf == MAP_FAILED) return -1;
+    uint8_t tmp[16];
+    for (int i = 0; i < (int)sizeof(enc_payload); i++) {
+        tmp[i] = (uint8_t)(enc_payload[i] ^ (uint8_t)(0x5A + i * 7));
+    }
+    int out = 0;
+    for (int i = 0; i < (int)sizeof(enc_payload); i += 2) {
+        uint8_t cnt = tmp[i];
+        uint8_t val = tmp[i + 1];
+        for (uint8_t j = 0; j < cnt; j++) {
+            buf[out++] = val;
+        }
+    }
+    int (*oep)(void) = (int (*)(void))buf;
+    return oep();
+}
+
+int main(void) {
+    return run_unpacker() == 0x51A7 ? 0 : 1;
+}
+"#;
+        std::fs::write(&src_path, c_src).expect("write C source");
+        let status = Command::new("gcc")
+            .args(["-O2", "-s", "-o"])
+            .arg(&bin_path)
+            .arg(&src_path)
+            .status();
+        let Ok(st) = status else {
+            return; // gcc unavailable
+        };
+        assert!(st.success(), "gcc failed compiling ELF64 unpack holdout");
+
+        // Verify native binary actually works first!
+        let native_rc = Command::new(&bin_path).status().expect("run native");
+        assert!(native_rc.success(), "native ELF64 unpacker failed");
+
+        let bytes = Arc::<[u8]>::from(std::fs::read(&bin_path).expect("read elf").as_slice());
+        let src = zeus_core::ByteSource::from(bytes.clone());
+        let layout = zeus_formats::binary::parse(&src, None, None).expect("parse ELF64");
+        let analysis = Analysis::with_layout(bytes, layout, &mut |_| {});
+
+        // Locate run_unpacker or main by finding the function containing the encoded payload/mmap call.
+        // Because the binary is stripped, main is passed to __libc_start_main or is the largest small user function.
+        let mut target_va = None;
+        for f in &analysis.functions {
+            if f.name == "run_unpacker" || f.name == "main" {
+                target_va = Some(f.start);
+                break;
+            }
+        }
+        if target_va.is_none() {
+            // Find the function referencing mmap@plt (or containing the `syscall`/mmap call).
+            for f in &analysis.functions {
+                if let Some(entry_va) = analysis.layout.entry
+                    && f.start != entry_va
+                    && (f.end.saturating_sub(f.start)) >= 0x40
+                    && (f.end.saturating_sub(f.start)) <= 0x400
+                {
+                    let cfg = UnpackConfig {
+                        start_address: Some(f.start),
+                        max_steps: 20_000,
+                        ..Default::default()
+                    };
+                    if let Ok(r) = unpack_binary_via_emu(&analysis, &cfg)
+                        && !r.wx_transitions.is_empty()
+                    {
+                        target_va = Some(f.start);
+                        break;
+                    }
+                }
+            }
+        }
+        let start = target_va.expect("found stripped ELF64 unpacker function");
+        let cfg = UnpackConfig {
+            start_address: Some(start),
+            max_steps: 20_000,
+            ..Default::default()
+        };
+        let unpacked = unpack_binary_via_emu(&analysis, &cfg).expect("unpack ELF64");
+        assert_eq!(unpacked.status, UnpackStatus::Complete);
+        assert_eq!(unpacked.unlifted_steps, 0);
+        assert!(
+            !unpacked.wx_transitions.is_empty(),
+            "expected W^X transition on mmap RWX buffer"
+        );
+        let oep = unpacked.oep.expect("recovered OEP");
+        let payload: Vec<u8> = (0..6u64)
+            .map(|i| *unpacked.memory_overlay.get(&(oep + i)).unwrap_or(&0))
+            .collect();
+        assert_eq!(payload, vec![0xB8, 0xA7, 0x51, 0x00, 0x00, 0xC3]);
+        assert_eq!(unpacked.return_value, 0x51A7);
+        assert!(unpacked.anti_tamper_detections.is_empty());
     }
 }

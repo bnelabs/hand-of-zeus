@@ -979,6 +979,7 @@ pub(crate) fn run_deobf(
                     "address": format!("0x{a:X}"),
                     "text": s,
                 })).collect::<Vec<_>>(),
+                "filtered_noise_count": unpack_res.filtered_noise_count,
                 "pre_unpack_entropy": unpack_res.pre_unpack_entropy,
                 "post_unpack_entropy": unpack_res.post_unpack_entropy,
                 "written_ranges_count": unpack_res.written_ranges.len(),

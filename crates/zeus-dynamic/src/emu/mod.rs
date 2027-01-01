@@ -163,6 +163,8 @@ pub struct EmuResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mmio_write_log: Vec<MmioWrite>,
     pub recovered_strings: Vec<(u64, String)>,
+    #[serde(default)]
+    pub filtered_noise_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasi_stdout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,7 +518,7 @@ impl ZirEmulator {
             win_tls_slots: BTreeMap::new(),
             next_win_tls_index: 0,
             win_last_error: 0,
-            win_heap_cursor: 0x7FF7_2000_0000,
+            win_heap_cursor: 0x7FF7_2000_1000,
             ssa_mode: false,
             ssa_values: BTreeMap::new(),
             ssa_vec_values: BTreeMap::new(),
@@ -1350,8 +1352,205 @@ pub(super) fn abi_arg_reg(arch: Architecture, format: &str, idx: usize) -> Optio
     regs.get(idx).copied()
 }
 
-pub(super) fn recover_strings_from_ranges(ranges: &[(u64, Vec<u8>)]) -> Vec<(u64, String)> {
+fn is_unusual_opcode_punct(b: u8) -> bool {
+    matches!(
+        b,
+        b';' | b'<'
+            | b'>'
+            | b'\\'
+            | b'^'
+            | b'`'
+            | b'{'
+            | b'}'
+            | b'|'
+            | b'~'
+            | b'$'
+            | b'#'
+            | b'&'
+            | b'*'
+    )
+}
+
+fn is_common_string_punct(b: u8) -> bool {
+    matches!(
+        b,
+        b'.' | b'_'
+            | b'-'
+            | b'/'
+            | b':'
+            | b'@'
+            | b'%'
+            | b'+'
+            | b'='
+            | b','
+            | b'!'
+            | b'?'
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'\''
+            | b'"'
+    )
+}
+
+/// Domain-wide quality check to reject random opcode/ModRM byte runs while preserving
+/// real prose, identifiers, API/DLL names, paths, URLs, and format strings.
+pub fn is_plausible_recovered_string(
+    bytes: &[u8],
+    nul_terminated: bool,
+    in_exec_code: bool,
+) -> bool {
+    let len = bytes.len();
+    if len < 4 {
+        return false;
+    }
+    if in_exec_code && (!nul_terminated || len < 6) {
+        return false;
+    }
+    if !bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        return false;
+    }
+
+    let mut letters = 0usize;
+    let mut digits = 0usize;
+    let mut spaces = 0usize;
+    let mut common_punct = 0usize;
+    let mut unusual = 0usize;
+    let mut max_unusual_run = 0usize;
+    let mut cur_unusual_run = 0usize;
+    let mut max_same_run = 1usize;
+    let mut cur_same_run = 1usize;
+    let mut distinct_bytes = [false; 128];
+    let mut distinct_count = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        let idx = b as usize;
+        if idx < 128 && !distinct_bytes[idx] {
+            distinct_bytes[idx] = true;
+            distinct_count += 1;
+        }
+        if i > 0 && bytes[i - 1] == b {
+            cur_same_run += 1;
+            if cur_same_run > max_same_run {
+                max_same_run = cur_same_run;
+            }
+        } else {
+            cur_same_run = 1;
+        }
+        if b.is_ascii_alphabetic() {
+            letters += 1;
+            cur_unusual_run = 0;
+        } else if b.is_ascii_digit() {
+            digits += 1;
+            cur_unusual_run = 0;
+        } else if b == b' ' {
+            spaces += 1;
+            cur_unusual_run = 0;
+        } else if is_common_string_punct(b) {
+            common_punct += 1;
+            cur_unusual_run = 0;
+        } else if is_unusual_opcode_punct(b) {
+            unusual += 1;
+            cur_unusual_run += 1;
+            if cur_unusual_run > max_unusual_run {
+                max_unusual_run = cur_unusual_run;
+            }
+        }
+    }
+
+    let alnum = letters + digits;
+    // Reject single-char/two-char filler like "AAAAAAAA" when all bytes are identical.
+    if distinct_count <= 1 && len >= 4 {
+        return false;
+    }
+    if max_unusual_run >= 3 {
+        return false;
+    }
+    // Reject leading backtick/dollar/caret/semicolon/pipe/tilde/angle garbage common in x86 opcodes.
+    if is_unusual_opcode_punct(bytes[0]) && bytes[0] != b'*' && bytes[0] != b'#' && bytes[0] != b'&'
+    {
+        return false;
+    }
+
+    if len < 8 {
+        if !nul_terminated && in_exec_code {
+            return false;
+        }
+        if unusual > 0 {
+            return false;
+        }
+        let clean = alnum
+            + spaces
+            + bytes
+                .iter()
+                .filter(|&&b| matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
+                .count();
+        if clean * 4 < len * 3 {
+            return false;
+        }
+        if letters < 3 && !(bytes[0] == b'.' && letters >= 2) && digits * 2 < len {
+            return false;
+        }
+        // Reject short opcode-like tokens inside exec sections that contain trailing/leading junk punct
+        if in_exec_code && (bytes[0] == b' ' || bytes[len - 1] == b' ') {
+            return false;
+        }
+        return true;
+    }
+
+    // len >= 8
+    let plausible = alnum + spaces + common_punct;
+    if plausible * 10 < len * 7 {
+        return false;
+    }
+    if alnum * 10 < len * 4 {
+        return false;
+    }
+    // Unusual punctuation cap: stricter for shorter strings, relaxed for long prose/usage text.
+    if len < 20 {
+        if unusual > 0 {
+            return false;
+        }
+    } else if unusual * 100 > len * 10 {
+        return false;
+    }
+    // Reject x86-64 register-spill / prologue artifacts without spaces or common delimiters
+    // (e.g., "AUATUWVSH" or "AWAVAUATUWVSH") and mixed-case random opcode bursts in exec regions.
+    if in_exec_code {
+        let has_delim = spaces > 0
+            || bytes
+                .iter()
+                .any(|&b| matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'(' | b'=' | b','));
+        if !has_delim && (8..=16).contains(&len) && bytes.iter().all(|b| b.is_ascii_uppercase()) {
+            let vowels = bytes
+                .iter()
+                .filter(|&&b| matches!(b, b'A' | b'E' | b'I' | b'O' | b'U'))
+                .count();
+            // Real short uppercase identifiers aren't dominated by save-reg prefixes ending in H
+            if (bytes.starts_with(b"AUAT")
+                || bytes.starts_with(b"AWAV")
+                || bytes.starts_with(b"ATUW"))
+                || vowels == 0
+            {
+                return false;
+            }
+        }
+        if max_same_run >= len && len >= 8 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn recover_strings_from_ranges_filtered(
+    ranges: &[(u64, Vec<u8>)],
+    exec_ranges: &[(u64, u64)],
+) -> (Vec<(u64, String)>, usize) {
     let mut out = Vec::new();
+    let mut filtered = 0usize;
+    let in_exec = |va: u64| exec_ranges.iter().any(|&(s, e)| va >= s && va < e);
+
     for (base, bytes) in ranges {
         let mut start = None;
         for (i, &b) in bytes.iter().enumerate() {
@@ -1362,18 +1561,36 @@ pub(super) fn recover_strings_from_ranges(ranges: &[(u64, Vec<u8>)]) -> Vec<(u64
                 && let Some(s) = start.take()
                 && i - s >= 4
             {
-                let text = String::from_utf8_lossy(&bytes[s..i]).into_owned();
-                out.push((base.wrapping_add(s as u64), text));
+                let va = base.wrapping_add(s as u64);
+                let nul_term = b == 0;
+                let slice = &bytes[s..i];
+                if is_plausible_recovered_string(slice, nul_term, in_exec(va)) {
+                    let text = String::from_utf8_lossy(slice).into_owned();
+                    out.push((va, text));
+                } else {
+                    filtered += 1;
+                }
             }
         }
         if let Some(s) = start
             && bytes.len() - s >= 4
         {
-            let text = String::from_utf8_lossy(&bytes[s..]).into_owned();
-            out.push((base.wrapping_add(s as u64), text));
+            let va = base.wrapping_add(s as u64);
+            let slice = &bytes[s..];
+            if is_plausible_recovered_string(slice, false, in_exec(va)) {
+                let text = String::from_utf8_lossy(slice).into_owned();
+                out.push((va, text));
+            } else {
+                filtered += 1;
+            }
         }
     }
-    out
+    (out, filtered)
+}
+
+#[allow(dead_code)]
+pub(super) fn recover_strings_from_ranges(ranges: &[(u64, Vec<u8>)]) -> Vec<(u64, String)> {
+    recover_strings_from_ranges_filtered(ranges, &[]).0
 }
 
 pub(super) fn mask_size(val: u64, size: u16) -> u64 {

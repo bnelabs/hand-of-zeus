@@ -1461,7 +1461,8 @@ impl ZirEmulator {
             _ => self.get_reg(self.return_register_name()),
         };
         let written_ranges = self.extract_written_ranges();
-        let mut recovered_strings = recover_strings_from_ranges(&written_ranges);
+        let (mut recovered_strings, mut filtered_noise_count) =
+            recover_strings_from_ranges_filtered(&written_ranges, &self.exec_code_ranges);
         if self.include_stack_strings {
             let mut stack_ranges: Vec<(u64, Vec<u8>)> = Vec::new();
             for (addr, byte) in self.ram_overlay.written_addrs_in_range(self.stack_window()) {
@@ -1473,7 +1474,10 @@ impl ZirEmulator {
                     stack_ranges.push((addr, vec![byte]));
                 }
             }
-            for (addr, s) in recover_strings_from_ranges(&stack_ranges) {
+            let (stack_strs, stack_filtered) =
+                recover_strings_from_ranges_filtered(&stack_ranges, &[]);
+            filtered_noise_count += stack_filtered;
+            for (addr, s) in stack_strs {
                 if s.len() >= 6 && !recovered_strings.iter().any(|(_, existing)| existing == &s) {
                     recovered_strings.push((addr, s));
                 }
@@ -1511,6 +1515,7 @@ impl ZirEmulator {
                 .or_else(|| self.mmio_engine.as_ref().map(|e| e.write_log.clone()))
                 .unwrap_or_default(),
             recovered_strings,
+            filtered_noise_count,
             wasi_stdout: if self.wasi_stdout.is_empty() {
                 None
             } else {

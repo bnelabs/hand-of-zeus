@@ -296,53 +296,60 @@ impl ZirEmulator {
                     || (self.ram_overlay.contains_key(address)
                         && !self.ram_overlay.is_written(address)));
 
-            let entry = self
-                .code_read_pages
-                .entry(page)
-                .or_insert_with(|| CodeReadPage {
-                    first_pc: reader_pc,
-                    bitmap: Box::new([0u64; 64]),
-                    distinct_count: 0,
-                    min_off: off as u16,
-                    max_off: off as u16,
-                    detection_idx: None,
-                });
-            if (entry.bitmap[word] & bit) == 0 {
-                entry.bitmap[word] |= bit;
-                entry.distinct_count += 1;
-                let off_u16 = off as u16;
-                if off_u16 < entry.min_off {
-                    entry.min_off = off_u16;
-                }
-                if off_u16 > entry.max_off {
-                    entry.max_off = off_u16;
-                }
-            }
-            let distinct_count = entry.distinct_count;
-            let first_pc = entry.first_pc;
-            let min_addr = page.saturating_add(u64::from(entry.min_off));
-            let max_addr = page.saturating_add(u64::from(entry.max_off).saturating_add(1));
+            // During W^X unpacking, normal decompression and merged-section (`.text`+`.data`)
+            // reads are NOT anti-tamper checks when no shadow-clean overlay or code patch exists.
+            let should_check_anti_tamper =
+                shadow_hit || self.shadow_clean_addrs.contains(&address) || !self.track_wx_unpack;
 
-            if distinct_count >= 8 || shadow_hit {
-                if let Some(idx) = entry.detection_idx {
-                    let det = &mut self.anti_tamper_detections[idx];
-                    det.range_start = det.range_start.min(min_addr);
-                    det.range_end = det.range_end.max(max_addr);
-                    det.bytes_read = distinct_count;
-                    if shadow_hit {
-                        det.shadow_bytes_served = det.shadow_bytes_served.saturating_add(1);
+            if should_check_anti_tamper {
+                let entry = self
+                    .code_read_pages
+                    .entry(page)
+                    .or_insert_with(|| CodeReadPage {
+                        first_pc: reader_pc,
+                        bitmap: Box::new([0u64; 64]),
+                        distinct_count: 0,
+                        min_off: off as u16,
+                        max_off: off as u16,
+                        detection_idx: None,
+                    });
+                if (entry.bitmap[word] & bit) == 0 {
+                    entry.bitmap[word] |= bit;
+                    entry.distinct_count += 1;
+                    let off_u16 = off as u16;
+                    if off_u16 < entry.min_off {
+                        entry.min_off = off_u16;
                     }
-                } else {
-                    let idx = self.anti_tamper_detections.len();
-                    entry.detection_idx = Some(idx);
-                    self.anti_tamper_detections
-                        .push(crate::unpack::AntiTamperDetection {
-                            pc: first_pc,
-                            range_start: min_addr,
-                            range_end: max_addr,
-                            bytes_read: distinct_count,
-                            shadow_bytes_served: u64::from(shadow_hit),
-                        });
+                    if off_u16 > entry.max_off {
+                        entry.max_off = off_u16;
+                    }
+                }
+                let distinct_count = entry.distinct_count;
+                let first_pc = entry.first_pc;
+                let min_addr = page.saturating_add(u64::from(entry.min_off));
+                let max_addr = page.saturating_add(u64::from(entry.max_off).saturating_add(1));
+
+                if distinct_count >= 8 || shadow_hit {
+                    if let Some(idx) = entry.detection_idx {
+                        let det = &mut self.anti_tamper_detections[idx];
+                        det.range_start = det.range_start.min(min_addr);
+                        det.range_end = det.range_end.max(max_addr);
+                        det.bytes_read = distinct_count;
+                        if shadow_hit {
+                            det.shadow_bytes_served = det.shadow_bytes_served.saturating_add(1);
+                        }
+                    } else {
+                        let idx = self.anti_tamper_detections.len();
+                        entry.detection_idx = Some(idx);
+                        self.anti_tamper_detections
+                            .push(crate::unpack::AntiTamperDetection {
+                                pc: first_pc,
+                                range_start: min_addr,
+                                range_end: max_addr,
+                                bytes_read: distinct_count,
+                                shadow_bytes_served: u64::from(shadow_hit),
+                            });
+                    }
                 }
             }
 
@@ -1470,6 +1477,87 @@ impl ZirEmulator {
         }
         let va = self.next_synth_export_va;
         self.next_synth_export_va = self.next_synth_export_va.wrapping_add(0x10);
+        // Model well-known CRT global data exports (e.g. `_acmdln`, `_fmode`, `_environ`)
+        // as real RW pointers instead of a `0xC3` code byte so CRT startup code does not
+        // dereference `0xC3` during post-OEP initialization.
+        let is_crt_lib = lib_lower == "msvcrt.dll"
+            || lib_lower == "ucrtbase.dll"
+            || lib_lower.starts_with("api-ms-win-crt-")
+            || lib_lower.starts_with("msvcr");
+        if is_crt_lib
+            && matches!(
+                symbol,
+                "_acmdln"
+                    | "_wcmdln"
+                    | "_fmode"
+                    | "_commode"
+                    | "_environ"
+                    | "_wenviron"
+                    | "__argc"
+                    | "__argv"
+                    | "__wargv"
+                    | "__initenv"
+                    | "_iob"
+                    | "_adjust_fdiv"
+            )
+        {
+            let data_va = self.win_heap_cursor;
+            self.win_heap_cursor = self.win_heap_cursor.saturating_add(0x100);
+            let lo = data_va & !0xFFF;
+            let hi = self.win_heap_cursor.next_multiple_of(0x1000);
+            if !self
+                .win_extra_rw
+                .iter()
+                .any(|r| r.start <= data_va && r.end >= data_va + 0x100)
+            {
+                self.win_extra_rw.push(lo..hi);
+            }
+            let str_va = data_va + 0x40;
+            let ptr_arr_va = data_va + 0x20;
+            match symbol {
+                "_acmdln" => {
+                    self.seed_memory(str_va, b"app.exe\0");
+                    self.seed_memory(data_va, &str_va.to_le_bytes());
+                }
+                "_wcmdln" => {
+                    let wide: Vec<u8> = "app.exe\0"
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .collect();
+                    self.seed_memory(str_va, &wide);
+                    self.seed_memory(data_va, &str_va.to_le_bytes());
+                }
+                "__argc" => {
+                    self.seed_memory(data_va, &1u32.to_le_bytes());
+                }
+                "__argv" => {
+                    self.seed_memory(str_va, b"app.exe\0");
+                    self.seed_memory(ptr_arr_va, &str_va.to_le_bytes());
+                    self.seed_memory(ptr_arr_va + 8, &0u64.to_le_bytes());
+                    self.seed_memory(data_va, &ptr_arr_va.to_le_bytes());
+                }
+                "__wargv" => {
+                    let wide: Vec<u8> = "app.exe\0"
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .collect();
+                    self.seed_memory(str_va, &wide);
+                    self.seed_memory(ptr_arr_va, &str_va.to_le_bytes());
+                    self.seed_memory(ptr_arr_va + 8, &0u64.to_le_bytes());
+                    self.seed_memory(data_va, &ptr_arr_va.to_le_bytes());
+                }
+                "_environ" | "_wenviron" | "__initenv" => {
+                    self.seed_memory(ptr_arr_va, &0u64.to_le_bytes());
+                    self.seed_memory(data_va, &ptr_arr_va.to_le_bytes());
+                }
+                _ => {
+                    self.seed_memory(data_va, &[0u8; 0x60]);
+                }
+            }
+            self.synthetic_win_exports
+                .insert(data_va, (lib_lower, symbol.to_owned()));
+            return data_va;
+        }
         self.synthetic_ro_ram.insert(va, 0xC3); // ret
         self.synthetic_win_exports
             .insert(va, (lib_lower.clone(), symbol.to_owned()));
@@ -1514,6 +1602,19 @@ impl ZirEmulator {
                 "EncodePointer" | "RtlEncodePointer" => Some(windows_seh::Import::EncodePointer),
                 "DecodePointer" | "RtlDecodePointer" => Some(windows_seh::Import::DecodePointer),
                 "ExitProcess" => Some(windows_seh::Import::ExitProcess),
+                _ => None,
+            };
+            if let Some(m) = model {
+                self.synthetic_win_models.insert(va, m);
+            }
+        } else if is_crt_lib {
+            let model = match symbol {
+                "malloc" => Some(windows_seh::Import::CrtMalloc),
+                "calloc" => Some(windows_seh::Import::CrtCalloc),
+                "free" => Some(windows_seh::Import::CrtFree),
+                "memcpy" | "memmove" => Some(windows_seh::Import::CrtMemcpy),
+                "memset" => Some(windows_seh::Import::CrtMemset),
+                "strlen" => Some(windows_seh::Import::CrtStrlen),
                 _ => None,
             };
             if let Some(m) = model {
@@ -1713,6 +1814,78 @@ impl ZirEmulator {
             windows_seh::Import::EncodePointer | windows_seh::Import::DecodePointer => {
                 Some(self.get_reg("rcx") ^ 0x5A5A_5A5A_5A5A_5A5A)
             }
+            windows_seh::Import::CrtMalloc => {
+                let size = self.get_reg("rcx").clamp(16, 4 * 1024 * 1024);
+                let aligned = size.next_multiple_of(16);
+                let addr = self.win_heap_cursor;
+                let end = addr.saturating_add(aligned);
+                self.win_heap_cursor = end;
+                if !self
+                    .win_extra_rw
+                    .iter()
+                    .any(|r| r.start <= addr && r.end >= end)
+                {
+                    let lo = addr & !0xFFF;
+                    let hi = end.next_multiple_of(0x1000);
+                    self.win_extra_rw.push(lo..hi);
+                }
+                Some(addr)
+            }
+            windows_seh::Import::CrtCalloc => {
+                let total = self
+                    .get_reg("rcx")
+                    .saturating_mul(self.get_reg("rdx"))
+                    .clamp(16, 4 * 1024 * 1024);
+                let aligned = total.next_multiple_of(16);
+                let addr = self.win_heap_cursor;
+                let end = addr.saturating_add(aligned);
+                self.win_heap_cursor = end;
+                if !self
+                    .win_extra_rw
+                    .iter()
+                    .any(|r| r.start <= addr && r.end >= end)
+                {
+                    let lo = addr & !0xFFF;
+                    let hi = end.next_multiple_of(0x1000);
+                    self.win_extra_rw.push(lo..hi);
+                }
+                for off in 0..aligned.min(0x10000) {
+                    self.ram_overlay.insert_written(addr + off, 0);
+                }
+                Some(addr)
+            }
+            windows_seh::Import::CrtFree => Some(0),
+            windows_seh::Import::CrtMemcpy => {
+                let dst = self.get_reg("rcx");
+                let src = self.get_reg("rdx");
+                let len = self.get_reg("r8").min(0x10000) as usize;
+                if dst != 0 && src != 0 && len > 0 {
+                    let buf = self.read_memory(src, len);
+                    self.write_memory(dst, &buf);
+                }
+                Some(dst)
+            }
+            windows_seh::Import::CrtMemset => {
+                let dst = self.get_reg("rcx");
+                let val = (self.get_reg("rdx") & 0xFF) as u8;
+                let len = self.get_reg("r8").min(0x10000) as usize;
+                if dst != 0 && len > 0 {
+                    let buf = vec![val; len];
+                    self.write_memory(dst, &buf);
+                }
+                Some(dst)
+            }
+            windows_seh::Import::CrtStrlen => {
+                let ptr = self.get_reg("rcx");
+                if ptr == 0 {
+                    return Some(0);
+                }
+                let mut n = 0u64;
+                while n < 0x10000 && self.read_byte(ptr.wrapping_add(n)) != 0 {
+                    n += 1;
+                }
+                Some(n)
+            }
             _ => None,
         }
     }
@@ -1739,7 +1912,10 @@ impl ZirEmulator {
         self.win_extra_rw.push(teb_lo..teb_hi);
         self.win_extra_rw.push(peb..peb + 0x2000);
         self.win_extra_rw.push(k32_base..k32_base + 0x2000);
-        self.win_extra_rw.push(0x7FF7_2000_0000..0x7FF7_2001_0000);
+        self.win_extra_rw.push(0x7FF7_2000_0000..0x7FF7_2020_0000);
+        // Synthetic ProcessHeap header: Flags (+0x70) = HEAP_GROWABLE (2), ForceFlags (+0x74) = 0.
+        self.seed_memory(0x7FF7_2000_0070, &2u32.to_le_bytes());
+        self.seed_memory(0x7FF7_2000_0074, &0u32.to_le_bytes());
 
         let image_base = analysis.layout.image_base.unwrap_or(0x1_4000_0000);
         let entry_va = analysis.layout.entry.unwrap_or(image_base);

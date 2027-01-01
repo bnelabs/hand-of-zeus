@@ -54,7 +54,7 @@ This document states **Hand of Zeus (`HoZ`)**'s current limits plainly: unsuppor
 ## 5. Optional Features, Live Debugging & Sync
 
 - **YARA-X (`--features yara`):** Off by default. Default builds use built-in literal matching (`memchr::memmem`); custom rule text requires `--features yara`.
-- **Live debugging (`zeus-stub`):** User-mode process attach (`ptrace`/Mach/Win32) and GDB RSP; does not attach to live kernels.
+- **Live debugging (`zeus-stub`):** User-mode process attach (`ptrace`/Mach/Win32) and GDB RSP; on Linux, `PTRACE_O_TRACECLONE` tracks spawned `pthread` worker threads across breakpoints and `qfThreadInfo`/`T<tid>` queries. Does not attach to live kernels.
 - **Hypervisor & KDNet scope:** The hypervisor harness targets Apple Silicon EL2 snippets only; KDNet framing is tested over UDP loopback, not live Windows kernel hardware.
 - **`zeus-sync` transport:** Encrypted by default (`ZENC` P-256 ECDH + AES-256-GCM) without X.509 CA pinning (`--insecure-plaintext` is opt-in). Put TLS termination in front of it on untrusted networks.
 
@@ -76,7 +76,8 @@ This document states **Hand of Zeus (`HoZ`)**'s current limits plainly: unsuppor
 
 ## 7. Binary Footprint & Payloads
 
-- **Release sizes (`v0.6.0-rc.1`):** `zeus-headless` (`--no-default-features`) is **`38,298,576 B` (`36.52 MiB`)**, `zeus-sync` is **`972,648 B`**, and `zeus-stub` is **`855,296 B`**. Large signature and type packs remain external; compact import- and content-scoped type shards (`378,605 B` compressed) are embedded directly.
+- **Release sizes (`v0.6.0-rc.1` working build):** `zeus-headless` (`--no-default-features`) is **`38,980,656 B` (`37.17 MiB`)**, `zeus-sync` is **`972,648 B`**, `zeus-stub` is **`896,928 B`**, and `zeus` is **`52,337,560 B` (`49.91 MiB`)**. Large signature and type packs remain external; compact import- and content-scoped type shards (`378,605 B` compressed) are embedded directly.
+- **IoT & Wasm safety boundaries:** IoT/SquashFS extraction rejects absolute, rooted, drive-prefixed, and root-escaping symlinks while keeping safe intra-rootfs links, logging each rejection in `warnings`/`rejected_symlinks`. WebAssembly export/certification supports SIMD128 via C11 helpers and `wasmi` SIMD.
 - **MCP payload modes (`zeus_decompile_ssa`):** Defaults to `provenance_mode = "compact"`. Use `"full"` for detailed per-line diagnostics, or `"summary"` / `"none"` for joined `"code"` strings.
 - **Whole-binary C11 export:** Streaming keeps memory bounded, but whole-binary exports can still write large C source trees. Use `--function VA` to limit output to specific call closures.
 

@@ -282,7 +282,9 @@ pub(crate) fn run_deobf(
                 .ok_or_else(|| format!("No recognized function at 0x{addr:X}."))?
                 .clone();
 
-            let deobf_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let timeout_ms = args.timeout_ms.unwrap_or(5_000).clamp(10, 60_000);
+            let deobf_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
             let solver = build_solver_config(args.smt_solver.as_deref(), args.max_steps);
             let cfg = DeobfConfig {
                 enable_mba: args.enable_mba.unwrap_or(true),
@@ -575,7 +577,9 @@ pub(crate) fn run_deobf(
                 .iter()
                 .map(parse_reg_map)
                 .collect::<Result<Vec<_>, _>>()?;
-            let deobf_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let timeout_ms = args.timeout_ms.unwrap_or(5_000).clamp(10, 60_000);
+            let deobf_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
             let solver = build_solver_config(args.smt_solver.as_deref(), args.max_steps);
             let cfg = DeobfConfig {
                 enable_mba: args.enable_mba.unwrap_or(true),

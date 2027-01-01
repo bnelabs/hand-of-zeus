@@ -374,7 +374,13 @@ pub fn devirtualize_from_traces_layered(
     let vpc_reg = vm_structure.vpc_register.as_deref();
     let mut sliced_traces = Vec::with_capacity(traces.len());
     for trace in traces {
-        sliced_traces.push(shadow_slice_trace_with_options(
+        if deobf_cfg
+            .deadline
+            .is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            return Err("devirt timed out before completion (deadline exceeded).".into());
+        }
+        sliced_traces.push(shadow_slice_trace_with_options_and_deadline(
             analysis,
             &func,
             trace,
@@ -382,6 +388,7 @@ pub fn devirtualize_from_traces_layered(
             vpc_reg,
             &[],
             max_l > 1,
+            deobf_cfg.deadline,
         )?);
     }
 
@@ -678,6 +685,12 @@ fn devirtualize_nested_from_slices(
     let mut converged = false;
 
     while layer_reports.len() < max_layers {
+        if deobf_cfg
+            .deadline
+            .is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            return Err("devirt timed out before completion (deadline exceeded).".into());
+        }
         let call_targets = collect_call_targets_in_zir(&current_zir);
         let next_callee = call_targets
             .into_iter()
@@ -845,6 +858,7 @@ fn devirtualize_nested_from_slices(
                         arch,
                         endian,
                         space.clone(),
+                        deobf_cfg.deadline,
                     ) {
                         inner_traces.push(tr);
                         inner_sliced.push(sl);
@@ -1392,6 +1406,12 @@ fn explore_and_devirtualize_internal(
     let max_evals = cap.saturating_mul(6).max(16);
 
     while let Some(regs) = worklist.pop_front() {
+        if deobf_cfg
+            .deadline
+            .is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            return Err("devirt timed out before completion (deadline exceeded).".into());
+        }
         if traces.len() >= cap || eval_count >= max_evals {
             break;
         }
@@ -1404,7 +1424,7 @@ fn explore_and_devirtualize_internal(
         let tid = format!("concolic_0x{function_addr:X}_{eval_count}");
         let (trace, _) =
             record_function_trace(analysis, function_addr, &tid, &regs, initial_mem, 100_000)?;
-        let sliced = shadow_slice_trace_with_options(
+        let sliced = shadow_slice_trace_with_options_and_deadline(
             analysis,
             &func,
             &trace,
@@ -1412,6 +1432,7 @@ fn explore_and_devirtualize_internal(
             None,
             initial_mem,
             max_l > 1,
+            deobf_cfg.deadline,
         )?;
         let sig: Vec<(u64, bool)> = sliced.branches.iter().map(|b| (b.pc, b.taken)).collect();
         if !seen_sigs.insert(sig) {
@@ -1528,6 +1549,29 @@ fn pack_ram_overlay_chunks(ram: &BTreeMap<u64, u8>) -> Vec<(u64, Vec<u8>)> {
     chunks
 }
 
+#[allow(clippy::too_many_arguments)]
+fn shadow_slice_trace_with_options_and_deadline(
+    analysis: &Analysis,
+    func: &ZirFunction,
+    trace: &ExecutionTrace,
+    tainted_regs: &[String],
+    vpc_reg: Option<&str>,
+    initial_mem: &[(u64, Vec<u8>)],
+    layered_mode: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<SlicedTrace, String> {
+    shadow_slice_trace_with_options_inner(
+        analysis,
+        func,
+        trace,
+        tainted_regs,
+        vpc_reg,
+        initial_mem,
+        layered_mode,
+        deadline,
+    )
+}
+
 fn shadow_slice_trace_with_options(
     analysis: &Analysis,
     func: &ZirFunction,
@@ -1536,6 +1580,29 @@ fn shadow_slice_trace_with_options(
     vpc_reg: Option<&str>,
     initial_mem: &[(u64, Vec<u8>)],
     layered_mode: bool,
+) -> Result<SlicedTrace, String> {
+    shadow_slice_trace_with_options_inner(
+        analysis,
+        func,
+        trace,
+        tainted_regs,
+        vpc_reg,
+        initial_mem,
+        layered_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shadow_slice_trace_with_options_inner(
+    analysis: &Analysis,
+    func: &ZirFunction,
+    trace: &ExecutionTrace,
+    tainted_regs: &[String],
+    vpc_reg: Option<&str>,
+    initial_mem: &[(u64, Vec<u8>)],
+    layered_mode: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<SlicedTrace, String> {
     let arch = analysis.layout.architecture;
     let endian = analysis.layout.endian;
@@ -1559,6 +1626,7 @@ fn shadow_slice_trace_with_options(
         arch,
         endian,
         space,
+        deadline,
     )
 }
 
@@ -1580,6 +1648,7 @@ fn shadow_slice_func_with_session(
     arch: Architecture,
     endian: zeus_core::arch::Endian,
     space: AddressSpace,
+    deadline: Option<std::time::Instant>,
 ) -> Result<SlicedTrace, String> {
     let mut emu = ZirEmulator::new(arch, endian)
         .with_address_space(space.clone())
@@ -1669,6 +1738,9 @@ fn shadow_slice_func_with_session(
     let abi_regs = default_abi_input_regs(arch, format_str);
 
     while steps < 100_000 {
+        if steps.is_multiple_of(64) && deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err("devirt timed out before completion (deadline exceeded).".into());
+        }
         let (insn, block_succs) = {
             let Some(block) = dbg_sess.func().blocks.get(block_id) else {
                 break;
@@ -4555,6 +4627,31 @@ mod tests {
                 .iter()
                 .flat_map(|b| &b.insns)
                 .all(|i| i.op != Op::Store)
+        );
+    }
+
+    #[test]
+    fn devirt_enforces_expired_deadline_immediately() {
+        let code: &[u8] = &[0x89, 0xF8, 0xC3]; // mov eax, edi; ret
+        let analysis = Analysis::analyze(
+            std::sync::Arc::from(code),
+            None,
+            Some(zeus_core::arch::RawOptions {
+                architecture: Architecture::X86_64,
+                base: 0x1000,
+                endian: None,
+            }),
+        )
+        .unwrap();
+        let cfg = DeobfConfig {
+            deadline: Some(std::time::Instant::now() - std::time::Duration::from_millis(1)),
+            ..DeobfConfig::default()
+        };
+        let err = explore_and_devirtualize_layered(&analysis, 0x1000, &[], &[], None, &cfg, 4, 2)
+            .expect_err("expired deadline must abort devirt immediately");
+        assert!(
+            err.contains("deadline exceeded"),
+            "got unexpected err: {err}"
         );
     }
 }

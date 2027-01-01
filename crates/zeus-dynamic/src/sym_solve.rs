@@ -271,6 +271,172 @@ fn conjoin(preds: &[BvPred]) -> BvPred {
     iter.fold(first, |acc, p| BvPred::And(Box::new(acc), Box::new(p)))
 }
 
+fn fold_concrete_bv(expr: BvExpr) -> BvExpr {
+    if let Some((v, w)) = eval_concrete_bv(&expr) {
+        BvExpr::c(v, w)
+    } else {
+        expr
+    }
+}
+
+fn eval_concrete_bv(expr: &BvExpr) -> Option<(u64, u8)> {
+    match expr {
+        BvExpr::Const { value, width } => Some((*value & bv_mask(*width), *width)),
+        BvExpr::Var { .. } => None,
+        BvExpr::Neg(a) => {
+            let (v, w) = eval_concrete_bv(a)?;
+            Some((v.wrapping_neg() & bv_mask(w), w))
+        }
+        BvExpr::Not(a) => {
+            let (v, w) = eval_concrete_bv(a)?;
+            Some(((!v) & bv_mask(w), w))
+        }
+        BvExpr::ZExt { expr, to_width } => {
+            let (v, w) = eval_concrete_bv(expr)?;
+            Some((v & bv_mask(w) & bv_mask(*to_width), *to_width))
+        }
+        BvExpr::SExt { expr, to_width } => {
+            let (v, w) = eval_concrete_bv(expr)?;
+            let sv = if w >= 64 {
+                v as i64
+            } else {
+                let sh = 64 - u32::from(w);
+                ((v << sh) as i64) >> sh
+            };
+            Some(((sv as u64) & bv_mask(*to_width), *to_width))
+        }
+        BvExpr::Trunc { expr, to_width } => {
+            let (v, _) = eval_concrete_bv(expr)?;
+            Some((v & bv_mask(*to_width), *to_width))
+        }
+        BvExpr::Add(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            Some((va.wrapping_add(vb) & bv_mask(wa), wa))
+        }
+        BvExpr::Sub(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            Some((va.wrapping_sub(vb) & bv_mask(wa), wa))
+        }
+        BvExpr::Mul(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            Some((va.wrapping_mul(vb) & bv_mask(wa), wa))
+        }
+        BvExpr::And(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            Some(((va & vb) & bv_mask(wa), wa))
+        }
+        BvExpr::Or(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            Some(((va | vb) & bv_mask(wa), wa))
+        }
+        BvExpr::Xor(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            Some(((va ^ vb) & bv_mask(wa), wa))
+        }
+        BvExpr::Shl(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            let res = if vb >= u64::from(wa) {
+                0
+            } else {
+                va.wrapping_shl(vb as u32)
+            };
+            Some((res & bv_mask(wa), wa))
+        }
+        BvExpr::LShr(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            let res = if vb >= u64::from(wa) {
+                0
+            } else {
+                va.wrapping_shr(vb as u32)
+            };
+            Some((res & bv_mask(wa), wa))
+        }
+        BvExpr::AShr(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            let sa = if wa >= 64 {
+                va as i64
+            } else {
+                let sh = 64 - u32::from(wa);
+                ((va << sh) as i64) >> sh
+            };
+            let sh = vb.min(63) as u32;
+            Some((((sa >> sh) as u64) & bv_mask(wa), wa))
+        }
+        BvExpr::UDiv(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            Some((va.checked_div(vb).unwrap_or(0) & bv_mask(wa), wa))
+        }
+        BvExpr::URem(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, _) = eval_concrete_bv(b)?;
+            Some((va.checked_rem(vb).unwrap_or(0) & bv_mask(wa), wa))
+        }
+        BvExpr::Ite {
+            cond,
+            then_e,
+            else_e,
+        } => {
+            let c = eval_concrete_pred(cond)?;
+            if c {
+                eval_concrete_bv(then_e)
+            } else {
+                eval_concrete_bv(else_e)
+            }
+        }
+    }
+}
+
+fn eval_concrete_pred(pred: &BvPred) -> Option<bool> {
+    match pred {
+        BvPred::Bool(b) => Some(*b),
+        BvPred::Not(p) => Some(!eval_concrete_pred(p)?),
+        BvPred::And(a, b) => Some(eval_concrete_pred(a)? && eval_concrete_pred(b)?),
+        BvPred::Or(a, b) => Some(eval_concrete_pred(a)? || eval_concrete_pred(b)?),
+        BvPred::Eq(a, b) => Some(eval_concrete_bv(a)?.0 == eval_concrete_bv(b)?.0),
+        BvPred::Ne(a, b) => Some(eval_concrete_bv(a)?.0 != eval_concrete_bv(b)?.0),
+        BvPred::ULt(a, b) => Some(eval_concrete_bv(a)?.0 < eval_concrete_bv(b)?.0),
+        BvPred::ULe(a, b) => Some(eval_concrete_bv(a)?.0 <= eval_concrete_bv(b)?.0),
+        BvPred::SLt(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, wb) = eval_concrete_bv(b)?;
+            let w = wa.max(wb);
+            let s = |v: u64, bits: u8| {
+                if bits >= 64 {
+                    v as i64
+                } else {
+                    let sh = 64 - u32::from(bits);
+                    ((v << sh) as i64) >> sh
+                }
+            };
+            Some(s(va, w) < s(vb, w))
+        }
+        BvPred::SLe(a, b) => {
+            let (va, wa) = eval_concrete_bv(a)?;
+            let (vb, wb) = eval_concrete_bv(b)?;
+            let w = wa.max(wb);
+            let s = |v: u64, bits: u8| {
+                if bits >= 64 {
+                    v as i64
+                } else {
+                    let sh = 64 - u32::from(bits);
+                    ((v << sh) as i64) >> sh
+                }
+            };
+            Some(s(va, w) <= s(vb, w))
+        }
+    }
+}
+
 fn verify_candidate_on_original(
     analysis: &Analysis,
     orig_zir: &ZirFunction,
@@ -374,13 +540,14 @@ pub fn solve_function_target(
         .iter()
         .map(|b| (b.start_address, b.id))
         .collect();
+    let max_visits = 16usize;
 
     while let Some(mut frame) = stack.pop() {
         if paths_explored >= max_paths || frame.depth > max_depth {
             continue;
         }
         let vc = frame.visits.entry(frame.bid).or_default();
-        if *vc >= 4 {
+        if *vc >= max_visits {
             continue;
         }
         *vc += 1;
@@ -394,8 +561,10 @@ pub fn solve_function_target(
         });
 
         let mut returned_expr: Option<BvExpr> = None;
+        let mut saw_return = false;
         let mut branch_cond: Option<(BvPred, usize, usize)> = None;
         let mut uncond_next: Option<usize> = None;
+        let phi_entry_vals = frame.state.vals.clone();
 
         for insn in &block.insns {
             if target_address == Some(insn.address) {
@@ -405,9 +574,17 @@ pub fn solve_function_target(
                 Op::Phi => {
                     if let (Some(out), Some(pi)) = (&insn.output, pred_idx)
                         && let Some(inp) = insn.inputs.get(pi)
-                        && let Some(e) = lookup_bv(inp, &frame.state, &mut input_names, arch)
                     {
-                        frame.state.vals.insert(ssa_key(out), e);
+                        let phi_state = SymState {
+                            vals: phi_entry_vals.clone(),
+                            stack: frame.state.stack.clone(),
+                            flags: frame.state.flags.clone(),
+                            conds: frame.state.conds.clone(),
+                            constraints: Vec::new(),
+                        };
+                        if let Some(e) = lookup_bv(inp, &phi_state, &mut input_names, arch) {
+                            frame.state.vals.insert(ssa_key(out), e);
+                        }
                     }
                 }
                 Op::Copy | Op::ZExt | Op::Trunc => {
@@ -415,7 +592,10 @@ pub fn solve_function_target(
                         && let Some(e) = lookup_bv(a, &frame.state, &mut input_names, arch)
                     {
                         let w = (out.size.clamp(1, 8) as u8) * 8;
-                        frame.state.vals.insert(ssa_key(out), fit_bv(e, w));
+                        frame
+                            .state
+                            .vals
+                            .insert(ssa_key(out), fold_concrete_bv(fit_bv(e, w)));
                     }
                 }
                 Op::SExt => {
@@ -480,7 +660,40 @@ pub fn solve_function_target(
                             Op::URem => BvExpr::URem(Box::new(la), Box::new(lb)),
                             _ => unreachable!(),
                         };
+                        let r = fold_concrete_bv(r);
                         frame.state.vals.insert(ssa_key(out), r);
+                    }
+                }
+                Op::InsertBits => {
+                    if let (Some(out), Some(old), Some(val), Some(pos)) = (
+                        &insn.output,
+                        insn.inputs.first(),
+                        insn.inputs.get(1),
+                        insn.inputs.get(2),
+                    ) && let Some(e_old) = lookup_bv(old, &frame.state, &mut input_names, arch)
+                        && let Some(e_val) = lookup_bv(val, &frame.state, &mut input_names, arch)
+                        && pos.space == Space::Constant
+                    {
+                        let w = (out.size.clamp(1, 8) as u8) * 8;
+                        let vw = (val.size.clamp(1, 8) as u8) * 8;
+                        let shift = pos.offset & 63;
+                        let slice_mask = bv_mask(vw);
+                        let clear_mask = !(slice_mask.wrapping_shl(shift as u32)) & bv_mask(w);
+                        let old_w = fit_bv(e_old, w);
+                        let val_w = BvExpr::And(
+                            Box::new(fit_bv(e_val, w)),
+                            Box::new(BvExpr::c(slice_mask, w)),
+                        );
+                        let shifted = if shift == 0 {
+                            val_w
+                        } else {
+                            BvExpr::Shl(Box::new(val_w), Box::new(BvExpr::c(shift, w)))
+                        };
+                        let cleared =
+                            BvExpr::And(Box::new(old_w), Box::new(BvExpr::c(clear_mask, w)));
+                        let merged =
+                            fold_concrete_bv(BvExpr::Or(Box::new(cleared), Box::new(shifted)));
+                        frame.state.vals.insert(ssa_key(out), merged);
                     }
                 }
                 Op::Eq | Op::Ne | Op::ULt | Op::ULe | Op::SLt | Op::SLe => {
@@ -622,6 +835,7 @@ pub fn solve_function_target(
                     }
                 }
                 Op::Return => {
+                    saw_return = true;
                     if let Some(rv) = insn.inputs.first() {
                         returned_expr = lookup_bv(rv, &frame.state, &mut input_names, arch);
                     }
@@ -658,6 +872,13 @@ pub fn solve_function_target(
             }
         }
 
+        if !saw_return
+            && branch_cond.is_none()
+            && uncond_next.is_none()
+            && block.successors.len() == 1
+        {
+            uncond_next = block.successors.first().copied();
+        }
         // Check if this path satisfies the goal!
         let goal_ready = match (target_address, expected_return) {
             (Some(_), None) => hit_target,
@@ -720,24 +941,35 @@ pub fn solve_function_target(
         }
 
         if let Some((p, tb, fb)) = branch_cond {
-            let mut st_f = frame.state.clone();
-            st_f.constraints.push(BvPred::Not(Box::new(p.clone())));
-            stack.push(Frame {
-                bid: fb,
-                pred_bid: Some(frame.bid),
-                depth: frame.depth + 1,
-                visits: frame.visits.clone(),
-                state: st_f,
-            });
-            let mut st_t = frame.state;
-            st_t.constraints.push(p);
-            stack.push(Frame {
-                bid: tb,
-                pred_bid: Some(frame.bid),
-                depth: frame.depth + 1,
-                visits: frame.visits,
-                state: st_t,
-            });
+            if let Some(concrete) = eval_concrete_pred(&p) {
+                let nb = if concrete { tb } else { fb };
+                stack.push(Frame {
+                    bid: nb,
+                    pred_bid: Some(frame.bid),
+                    depth: frame.depth + 1,
+                    visits: frame.visits,
+                    state: frame.state,
+                });
+            } else {
+                let mut st_f = frame.state.clone();
+                st_f.constraints.push(BvPred::Not(Box::new(p.clone())));
+                stack.push(Frame {
+                    bid: fb,
+                    pred_bid: Some(frame.bid),
+                    depth: frame.depth + 1,
+                    visits: frame.visits.clone(),
+                    state: st_f,
+                });
+                let mut st_t = frame.state;
+                st_t.constraints.push(p);
+                stack.push(Frame {
+                    bid: tb,
+                    pred_bid: Some(frame.bid),
+                    depth: frame.depth + 1,
+                    visits: frame.visits,
+                    state: st_t,
+                });
+            }
         } else if let Some(nb) = uncond_next {
             stack.push(Frame {
                 bid: nb,
@@ -762,4 +994,24 @@ pub fn solve_function_target(
             "No verified satisfying input found within {paths_explored} explored path(s) (max_paths={max_paths}, max_depth={max_depth})."
         )),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concrete_bv_and_pred_fold_loop_counters() {
+        let expr = BvExpr::Add(
+            Box::new(BvExpr::c(0x9e37_79b9, 32)),
+            Box::new(BvExpr::c(4, 32)),
+        );
+        assert_eq!(eval_concrete_bv(&expr), Some((0x9e37_79bd, 32)));
+        let eq = BvPred::Eq(expr.clone(), BvExpr::c(0x9e37_79bd, 32));
+        assert_eq!(eval_concrete_pred(&eq), Some(true));
+        let ne = BvPred::Ne(expr, BvExpr::c(0x9e37_79bd, 32));
+        assert_eq!(eval_concrete_pred(&ne), Some(false));
+        let sym = BvPred::Eq(BvExpr::Var { id: 0, width: 32 }, BvExpr::c(1, 32));
+        assert_eq!(eval_concrete_pred(&sym), None);
+    }
 }

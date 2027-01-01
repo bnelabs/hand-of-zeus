@@ -95,13 +95,72 @@ fn call_arg_regs(arch: Architecture) -> &'static [&'static str] {
     }
 }
 
+fn parse_taint_source_va(loc: &str) -> Option<(u64, Option<&str>)> {
+    let trimmed = loc.trim();
+    let (addr_s, reg_s) = match trimmed.split_once(':') {
+        Some((a, r)) => (a.trim(), Some(r.trim()).filter(|s| !s.is_empty())),
+        None => (trimmed, None),
+    };
+    let hex = addr_s
+        .strip_prefix("0x")
+        .or_else(|| addr_s.strip_prefix("0X"))?;
+    let va = u64::from_str_radix(hex, 16).ok()?;
+    Some((va, reg_s))
+}
+
 /// Propagate taint labels to fixed point across a lifted `ZirFunction`.
 pub fn analyze_taint(func: &ZirFunction, sources: &[TaintSource]) -> TaintReport {
     let arch = func.architecture;
     let mut taint: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut addr_sources: BTreeMap<u64, Vec<(Option<String>, String)>> = BTreeMap::new();
     for src in sources {
-        let key = canonical_reg(arch, &src.location);
-        taint.entry(key).or_default().insert(src.label.clone());
+        if let Some((va, reg_opt)) = parse_taint_source_va(&src.location) {
+            addr_sources
+                .entry(va)
+                .or_default()
+                .push((reg_opt.map(|r| canonical_reg(arch, r)), src.label.clone()));
+            if let Some(r) = reg_opt {
+                let _ = r;
+            } else {
+                taint
+                    .entry(format!("0x{va:x}"))
+                    .or_default()
+                    .insert(src.label.clone());
+            }
+        } else {
+            let key = canonical_reg(arch, &src.location);
+            taint.entry(key).or_default().insert(src.label.clone());
+        }
+    }
+
+    // Seed instruction-address taint sources onto the outputs/written vars of matching ZIR insns.
+    if !addr_sources.is_empty() {
+        for block in &func.blocks {
+            for insn in &block.insns {
+                if let Some(entries) = addr_sources.get(&insn.address) {
+                    for (reg_opt, label) in entries {
+                        if let Some(reg_name) = reg_opt {
+                            taint
+                                .entry(reg_name.clone())
+                                .or_default()
+                                .insert(label.clone());
+                        } else {
+                            if let Some(out) = &insn.output
+                                && let Some(key) = var_key(arch, out)
+                            {
+                                taint.entry(key).or_default().insert(label.clone());
+                            }
+                            if insn.op == Op::Store
+                                && let Some(dst) = insn.inputs.first()
+                                && let Some(key) = var_key(arch, dst)
+                            {
+                                taint.entry(key).or_default().insert(label.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Fixed-point propagation over the CFG (bounded by 16 rounds for loops)
@@ -648,6 +707,62 @@ mod tests {
             report.opaque_predicates.iter().any(|p| p.always_taken),
             "expected always-taken opaque predicate, got {:?}",
             report
+        );
+    }
+
+    #[test]
+    fn taint_propagates_from_instruction_address_source_to_call_arg_sink() {
+        use zeus_ir::{VarNode, ZirBlock, ZirFunction, ZirInsn};
+        let func = ZirFunction {
+            name: "va_src_test".into(),
+            architecture: Architecture::X86_64,
+            entry: 0,
+            is_ssa: false,
+            blocks: vec![ZirBlock {
+                id: 0,
+                start_address: 0x1000,
+                predecessors: vec![],
+                successors: vec![],
+                insns: vec![
+                    ZirInsn {
+                        address: 0x1000,
+                        op: Op::Copy,
+                        output: Some(VarNode::reg("rdx", 8)),
+                        inputs: vec![VarNode::reg("rsi", 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1004,
+                        op: Op::Call,
+                        output: Some(VarNode::reg("rax", 8)),
+                        inputs: vec![VarNode::constant(0x2000, 8)],
+                        note: None,
+                    },
+                    ZirInsn {
+                        address: 0x1009,
+                        op: Op::Return,
+                        output: None,
+                        inputs: vec![],
+                        note: None,
+                    },
+                ],
+            }],
+        };
+        let report = analyze_taint(
+            &func,
+            &[TaintSource {
+                location: "0x1000".into(),
+                label: "req_len".into(),
+            }],
+        );
+        assert!(
+            report.sink_hits.iter().any(|h| {
+                h.address == 0x1004
+                    && h.kind == TaintSinkKind::CallArgument
+                    && h.labels.iter().any(|l| l == "req_len")
+            }),
+            "expected VA-seeded taint to reach CallArgument sink, got {:?}",
+            report.sink_hits
         );
     }
 }

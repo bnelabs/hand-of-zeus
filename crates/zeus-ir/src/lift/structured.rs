@@ -5992,34 +5992,72 @@ fn lift_armv7_structured(
                 OpKind::Imm { value: bw, .. },
             ) = (&s.operands[0], &s.operands[2], &s.operands[3])
             {
-                let src = eval_op_kind(arch, addr, seq, &s.operands[1], None, w, frame, out);
-                let lsb = (*lsb as u64) & 31;
-                let width = (*bw as u64).clamp(1, 32);
-                let mask = if width >= 64 {
-                    u64::MAX
+                let dst_v = reg_varnode(arch, dst);
+                let dst_size = dst_v.size.max(1);
+                let reg_bits = u64::from(dst_size) * 8;
+                let src = eval_op_kind(arch, addr, seq, &s.operands[1], None, dst_size, frame, out);
+                let lsb = (*lsb as u64).min(reg_bits - 1);
+                let width = (*bw as u64).clamp(1, reg_bits - lsb);
+                if mnem == "sbfx" {
+                    let shl_amt = reg_bits - (lsb + width);
+                    let ashr_amt = reg_bits - width;
+                    let left = if shl_amt > 0 {
+                        let t = next_temp(addr, seq, dst_size);
+                        out.push(ZirInsn {
+                            address: addr,
+                            op: Op::Shl,
+                            output: Some(t.clone()),
+                            inputs: vec![src, VarNode::constant(shl_amt, dst_size)],
+                            note: None,
+                        });
+                        t
+                    } else {
+                        src
+                    };
+                    if ashr_amt > 0 {
+                        out.push(ZirInsn {
+                            address: addr,
+                            op: Op::AShr,
+                            output: Some(dst_v),
+                            inputs: vec![left, VarNode::constant(ashr_amt, dst_size)],
+                            note: None,
+                        });
+                    } else {
+                        out.push(ZirInsn {
+                            address: addr,
+                            op: Op::Copy,
+                            output: Some(dst_v),
+                            inputs: vec![left],
+                            note: None,
+                        });
+                    }
                 } else {
-                    (1u64 << width) - 1
-                };
-                let shifted = if lsb > 0 {
-                    let t = next_temp(addr, seq, w);
+                    let mask = if width >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << width) - 1
+                    };
+                    let shifted = if lsb > 0 {
+                        let t = next_temp(addr, seq, dst_size);
+                        out.push(ZirInsn {
+                            address: addr,
+                            op: Op::LShr,
+                            output: Some(t.clone()),
+                            inputs: vec![src, VarNode::constant(lsb, dst_size)],
+                            note: None,
+                        });
+                        t
+                    } else {
+                        src
+                    };
                     out.push(ZirInsn {
                         address: addr,
-                        op: if mnem == "sbfx" { Op::AShr } else { Op::LShr },
-                        output: Some(t.clone()),
-                        inputs: vec![src, VarNode::constant(lsb, w)],
+                        op: Op::And,
+                        output: Some(dst_v),
+                        inputs: vec![shifted, VarNode::constant(mask, dst_size)],
                         note: None,
                     });
-                    t
-                } else {
-                    src
-                };
-                out.push(ZirInsn {
-                    address: addr,
-                    op: Op::And,
-                    output: Some(reg_varnode(arch, dst)),
-                    inputs: vec![shifted, VarNode::constant(mask, w)],
-                    note: None,
-                });
+                }
                 return true;
             }
         }

@@ -328,9 +328,12 @@ fn build_structured_armv7(
                     is_pc_relative: base.number() == 15 || data_target.is_some(),
                 }));
             }
-            Operand::RegDerefPostindexOffset(base, off, add, wb) => {
+            Operand::RegDerefPostindexOffset(base, off, add, _wb) => {
                 let disp = if add { i64::from(off) } else { -i64::from(off) };
-                if wb {
+                // Post-indexed `[Rn], #+/-imm` always writes back `Rn` in ARM/Thumb-2,
+                // even when the decoder sets the `wb` flag to `false`.
+                let has_wb = off != 0;
+                if has_wb {
                     prefixes.writeback = true;
                     prefixes.post_index = true;
                 }
@@ -342,7 +345,7 @@ fn build_structured_armv7(
                     disp: 0,
                     seg: None,
                     bits: mem_bits,
-                    writeback_disp: wb.then_some(disp),
+                    writeback_disp: has_wb.then_some(disp),
                     is_post_index: true,
                     is_pc_relative: false,
                 }));
@@ -1880,5 +1883,66 @@ mod thumb_vfp_tests {
             assert_eq!(row.flow, Flow::Linear);
         }
         assert!(vfp::decode(0xeeb0, 0x0a60, 0x1002).is_some()); // VMOV register form is distinct from an immediate.
+    }
+
+    #[test]
+    fn thumb2_post_index_offset_always_sets_writeback_disp() {
+        // f852 3b04: ldr.w r3, [r2], #4
+        let ldr_pos = decode_one(
+            Architecture::Thumb,
+            Endian::Little,
+            &[0x52, 0xf8, 0x04, 0x3b],
+            0x100,
+        )
+        .unwrap();
+        let structured_pos = ldr_pos.structured.as_ref().unwrap();
+        assert_eq!(ldr_pos.mnemonic, "ldr.w");
+        assert!(structured_pos.prefixes.writeback);
+        assert!(structured_pos.prefixes.post_index);
+        match &structured_pos.operands[1] {
+            OpKind::Mem(m) => {
+                assert!(m.is_post_index);
+                assert_eq!(m.writeback_disp, Some(4));
+            }
+            other => panic!("expected Mem operand, got {other:?}"),
+        }
+
+        // f852 3904: ldr.w r3, [r2], #-4
+        let ldr_neg = decode_one(
+            Architecture::Thumb,
+            Endian::Little,
+            &[0x52, 0xf8, 0x04, 0x39],
+            0x100,
+        )
+        .unwrap();
+        let structured_neg = ldr_neg.structured.as_ref().unwrap();
+        assert!(structured_neg.prefixes.writeback);
+        assert!(structured_neg.prefixes.post_index);
+        match &structured_neg.operands[1] {
+            OpKind::Mem(m) => {
+                assert!(m.is_post_index);
+                assert_eq!(m.writeback_disp, Some(-4));
+            }
+            other => panic!("expected Mem operand, got {other:?}"),
+        }
+
+        // f840 3b04: str.w r3, [r0], #4
+        let str_pos = decode_one(
+            Architecture::Thumb,
+            Endian::Little,
+            &[0x40, 0xf8, 0x04, 0x3b],
+            0x100,
+        )
+        .unwrap();
+        let structured_str = str_pos.structured.as_ref().unwrap();
+        assert!(structured_str.prefixes.writeback);
+        assert!(structured_str.prefixes.post_index);
+        match &structured_str.operands[1] {
+            OpKind::Mem(m) => {
+                assert!(m.is_post_index);
+                assert_eq!(m.writeback_disp, Some(4));
+            }
+            other => panic!("expected Mem operand, got {other:?}"),
+        }
     }
 }

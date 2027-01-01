@@ -1785,3 +1785,102 @@ fn arm64_rcpc2_ldapur_and_stlur_lift_without_opaque() {
     assert_eq!(rel_count, 1, "expected 1 StoreRelease op in {lifted:?}");
     assert_eq!(sext_count, 2, "expected 2 SExt ops in {lifted:?}");
 }
+
+#[test]
+fn thumb_sbfx_sign_extends_both_text_and_structured_paths() {
+    use zeus_arch::structured::{MemOp, OpKind, PrefixFlags, RegOp, StructuredInsn};
+
+    // Text-based lifter path (bitfield_cond.rs)
+    for (addr, ops, expect_shl, expect_ashr) in [
+        (0x1000, "r1, r3, #0, #1", Some(31u64), 31u64),
+        (0x1004, "r0, r0, #4, #8", Some(20u64), 24u64),
+        (0x1008, "r2, r1, #24, #8", None, 24u64),
+    ] {
+        let insn = mk_insn(addr, "sbfx", ops, Flow::Linear);
+        let zir = lift_blocks("sbfx_txt", Architecture::Thumb, &[(addr, &[insn], vec![])]);
+        let insns = &zir.blocks[0].insns;
+        let shl = insns.iter().find(|i| i.op == Op::Shl);
+        match expect_shl {
+            Some(amt) => {
+                let s = shl.expect("expected Op::Shl for sbfx");
+                assert_eq!(s.inputs[1].offset, amt);
+            }
+            None => assert!(shl.is_none(), "unexpected Op::Shl for lsb+width==32"),
+        }
+        let ashr = insns
+            .iter()
+            .find(|i| i.op == Op::AShr)
+            .expect("expected Op::AShr for sbfx");
+        assert_eq!(ashr.inputs[1].offset, expect_ashr);
+        assert!(
+            !insns.iter().any(|i| i.op == Op::And),
+            "sbfx must sign-extend instead of masking with Op::And"
+        );
+    }
+
+    // Structured lifter path (structured.rs)
+    let mut s_insn = mk_insn(0x2000, "sbfx", "r1, r3, #0, #1", Flow::Linear);
+    s_insn.structured = Some(StructuredInsn {
+        opcode: "sbfx".into(),
+        prefixes: PrefixFlags::default(),
+        operands: vec![
+            OpKind::Reg(RegOp::new("r1", 1, 32)),
+            OpKind::Reg(RegOp::new("r3", 3, 32)),
+            OpKind::Imm {
+                value: 0,
+                bits: 32,
+                signed: false,
+            },
+            OpKind::Imm {
+                value: 1,
+                bits: 32,
+                signed: false,
+            },
+        ],
+    });
+    let zir_s = lift_blocks(
+        "sbfx_str",
+        Architecture::Thumb,
+        &[(0x2000, &[s_insn], vec![])],
+    );
+    let insns_s = &zir_s.blocks[0].insns;
+    assert_eq!(
+        insns_s.iter().find(|i| i.op == Op::Shl).unwrap().inputs[1].offset,
+        31
+    );
+    assert_eq!(
+        insns_s.iter().find(|i| i.op == Op::AShr).unwrap().inputs[1].offset,
+        31
+    );
+    assert!(!insns_s.iter().any(|i| i.op == Op::And));
+
+    // Also verify structured post-index load emits writeback to r2
+    let mut ldr = mk_insn(0x3000, "ldr.w", "r3, [r2], #4", Flow::Linear);
+    ldr.structured = Some(StructuredInsn {
+        opcode: "ldr".into(),
+        prefixes: PrefixFlags::default(),
+        operands: vec![
+            OpKind::Reg(RegOp::new("r3", 3, 32)),
+            OpKind::Mem(MemOp {
+                base: Some(RegOp::new("r2", 2, 32)),
+                index: None,
+                scale: 1,
+                index_shift: None,
+                disp: 0,
+                seg: None,
+                bits: 32,
+                writeback_disp: Some(4),
+                is_post_index: true,
+                is_pc_relative: false,
+            }),
+        ],
+    });
+    let zir_l = lift_blocks("post_idx", Architecture::Thumb, &[(0x3000, &[ldr], vec![])]);
+    assert!(
+        zir_l.blocks[0].insns.iter().any(|i| i.op == Op::Add
+            && i.output.as_ref().and_then(|v| v.name.as_deref()) == Some("r2")
+            && i.inputs[1].offset == 4),
+        "expected r2 = r2 + 4 post-index writeback: {:?}",
+        zir_l.blocks[0].insns
+    );
+}

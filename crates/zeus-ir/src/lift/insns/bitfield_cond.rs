@@ -16,34 +16,71 @@ pub(super) fn try_lift(
     match mnem {
         "ubfx" | "sbfx" if ops.len() >= 4 => {
             let dst = parse_atom(arch, ops[0]);
+            let dst_size = dst.size.max(1);
             let src = parse_atom(arch, ops[1]);
-            let lsb = immediate(ops[2]).unwrap_or(0);
-            let width = immediate(ops[3]).unwrap_or(1).clamp(1, 64);
-            let mask = if width >= 64 {
-                u64::MAX
+            let reg_bits = u64::from(dst_size) * 8;
+            let lsb = immediate(ops[2]).unwrap_or(0).min(reg_bits - 1);
+            let width = immediate(ops[3]).unwrap_or(1).clamp(1, reg_bits - lsb);
+            if mnem == "sbfx" {
+                let shl_amt = reg_bits - (lsb + width);
+                let ashr_amt = reg_bits - width;
+                let left = if shl_amt > 0 {
+                    let t = next_temp(addr, seq, dst_size);
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::Shl,
+                        output: Some(t.clone()),
+                        inputs: vec![src, VarNode::constant(shl_amt, dst_size)],
+                        note: None,
+                    });
+                    t
+                } else {
+                    src
+                };
+                if ashr_amt > 0 {
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::AShr,
+                        output: Some(dst),
+                        inputs: vec![left, VarNode::constant(ashr_amt, dst_size)],
+                        note: None,
+                    });
+                } else {
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::Copy,
+                        output: Some(dst),
+                        inputs: vec![left],
+                        note: None,
+                    });
+                }
             } else {
-                (1u64 << width) - 1
-            };
-            let shifted = if lsb > 0 {
-                let t = next_temp(addr, seq, dst.size);
+                let mask = if width >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                };
+                let shifted = if lsb > 0 {
+                    let t = next_temp(addr, seq, dst.size);
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::LShr,
+                        output: Some(t.clone()),
+                        inputs: vec![src, VarNode::constant(lsb, w)],
+                        note: None,
+                    });
+                    t
+                } else {
+                    src
+                };
                 out.push(ZirInsn {
                     address: addr,
-                    op: if mnem == "sbfx" { Op::AShr } else { Op::LShr },
-                    output: Some(t.clone()),
-                    inputs: vec![src, VarNode::constant(lsb, w)],
+                    op: Op::And,
+                    output: Some(dst),
+                    inputs: vec![shifted, VarNode::constant(mask, w)],
                     note: None,
                 });
-                t
-            } else {
-                src
-            };
-            out.push(ZirInsn {
-                address: addr,
-                op: Op::And,
-                output: Some(dst),
-                inputs: vec![shifted, VarNode::constant(mask, w)],
-                note: None,
-            });
+            }
         }
         "bfi" | "bfxil" | "bfm" if ops.len() >= 4 => {
             let dst = parse_atom(arch, ops[0]);

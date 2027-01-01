@@ -2372,6 +2372,328 @@ pub(super) fn x86_mnem(
         return true;
     }
 
+    // SSE4.1 / AVX2 lane extract: `pextrb/w/d/q`, `vpextrb/w/d/q` (both GPR and memory dst)
+    if matches!(name, "pextrb" | "pextrw" | "pextrd" | "pextrq") && operands.len() == 3 {
+        let elem_bytes: u8 = match name {
+            "pextrb" => 1,
+            "pextrw" => 2,
+            "pextrd" => 4,
+            _ => 8,
+        };
+        let Some(src_vec) = register(operands[1]) else {
+            return false;
+        };
+        let Some(raw_imm) = immediate(operands[2]) else {
+            return false;
+        };
+        let max_lanes = (src_vec.size.max(16) / u16::from(elem_bytes)) as u64;
+        let lane = (raw_imm & max_lanes.saturating_sub(1)) as u8;
+        let elem_tmp = next_temp(address, seq, u16::from(elem_bytes));
+        out.push(ZirInsn {
+            address,
+            op: Op::Vector(VectorOp::Extract {
+                lane,
+                bytes: elem_bytes,
+            }),
+            output: Some(elem_tmp.clone()),
+            inputs: vec![src_vec],
+            note: None,
+        });
+        if operands[0].contains('[') {
+            let (ptr, _) = mem_expr_ir(
+                arch,
+                address,
+                seq,
+                operands[0],
+                instruction.data_target,
+                frame,
+                out,
+            );
+            out.push(ZirInsn {
+                address,
+                op: Op::Store,
+                output: None,
+                inputs: vec![ptr, elem_tmp],
+                note: None,
+            });
+        } else {
+            let dst = parse_atom(arch, operands[0]);
+            if dst.size > u16::from(elem_bytes) {
+                out.push(ZirInsn {
+                    address,
+                    op: Op::ZExt,
+                    output: Some(dst),
+                    inputs: vec![elem_tmp],
+                    note: None,
+                });
+            } else if dst.size < u16::from(elem_bytes) {
+                out.push(ZirInsn {
+                    address,
+                    op: Op::Trunc,
+                    output: Some(dst),
+                    inputs: vec![elem_tmp],
+                    note: None,
+                });
+            } else {
+                out.push(ZirInsn {
+                    address,
+                    op: Op::Copy,
+                    output: Some(dst),
+                    inputs: vec![elem_tmp],
+                    note: None,
+                });
+            }
+        }
+        return true;
+    }
+
+    // SSE4.1 / AVX2 lane insert: `pinsrb/w/d/q`, `vpinsrb/w/d/q`
+    if matches!(name, "pinsrb" | "pinsrw" | "pinsrd" | "pinsrq")
+        && ((vex && operands.len() == 4) || (!vex && operands.len() == 3))
+    {
+        let elem_bytes: u8 = match name {
+            "pinsrb" => 1,
+            "pinsrw" => 2,
+            "pinsrd" => 4,
+            _ => 8,
+        };
+        let (dst_op, base_op, src_op, imm_op) = if vex {
+            (operands[0], operands[1], operands[2], operands[3])
+        } else {
+            (operands[0], operands[0], operands[1], operands[2])
+        };
+        let (Some(dst), Some(base), Some(raw_imm)) =
+            (register(dst_op), register(base_op), immediate(imm_op))
+        else {
+            return false;
+        };
+        let max_lanes = (dst.size.max(16) / u16::from(elem_bytes)) as u64;
+        let lane = (raw_imm & max_lanes.saturating_sub(1)) as u8;
+        let val = if src_op.contains('[') {
+            let (ptr, _) = mem_expr_ir(
+                arch,
+                address,
+                seq,
+                src_op,
+                instruction.data_target,
+                frame,
+                out,
+            );
+            let loaded = next_temp(address, seq, u16::from(elem_bytes));
+            out.push(ZirInsn {
+                address,
+                op: Op::Load,
+                output: Some(loaded.clone()),
+                inputs: vec![ptr],
+                note: None,
+            });
+            loaded
+        } else {
+            let atom = parse_atom(arch, src_op);
+            if atom.size > u16::from(elem_bytes) {
+                let trunc = next_temp(address, seq, u16::from(elem_bytes));
+                out.push(ZirInsn {
+                    address,
+                    op: Op::Trunc,
+                    output: Some(trunc.clone()),
+                    inputs: vec![atom],
+                    note: None,
+                });
+                trunc
+            } else {
+                atom
+            }
+        };
+        out.push(ZirInsn {
+            address,
+            op: Op::Vector(VectorOp::Insert {
+                lane,
+                bytes: elem_bytes,
+            }),
+            output: Some(dst),
+            inputs: vec![base, val],
+            note: None,
+        });
+        return true;
+    }
+
+    // AVX / AVX2 128-bit lane extract: `vextracti128`, `vextractf128` (both reg and mem dst)
+    if vex && matches!(name, "extracti128" | "extractf128") && operands.len() == 3 {
+        let Some(src_vec) = register(operands[1]) else {
+            return false;
+        };
+        let Some(raw_imm) = immediate(operands[2]) else {
+            return false;
+        };
+        let half = (raw_imm & 1) as u8;
+        let lo = next_temp(address, seq, 8);
+        let hi = next_temp(address, seq, 8);
+        out.push(ZirInsn {
+            address,
+            op: Op::Vector(VectorOp::Extract {
+                lane: half * 2,
+                bytes: 8,
+            }),
+            output: Some(lo.clone()),
+            inputs: vec![src_vec.clone()],
+            note: None,
+        });
+        out.push(ZirInsn {
+            address,
+            op: Op::Vector(VectorOp::Extract {
+                lane: half * 2 + 1,
+                bytes: 8,
+            }),
+            output: Some(hi.clone()),
+            inputs: vec![src_vec],
+            note: None,
+        });
+        if operands[0].contains('[') {
+            let (ptr, _) = mem_expr_ir(
+                arch,
+                address,
+                seq,
+                operands[0],
+                instruction.data_target,
+                frame,
+                out,
+            );
+            let ptr_hi = next_temp(address, seq, ptr.size);
+            out.push(ZirInsn {
+                address,
+                op: Op::Add,
+                output: Some(ptr_hi.clone()),
+                inputs: vec![ptr.clone(), VarNode::constant(8, ptr.size)],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address,
+                op: Op::Store,
+                output: None,
+                inputs: vec![ptr, lo],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address,
+                op: Op::Store,
+                output: None,
+                inputs: vec![ptr_hi, hi],
+                note: None,
+            });
+        } else {
+            let Some(dst_vec) = register(operands[0]) else {
+                return false;
+            };
+            let t0 = next_temp(address, seq, 16);
+            out.push(ZirInsn {
+                address,
+                op: Op::Vector(VectorOp::Insert { lane: 0, bytes: 8 }),
+                output: Some(t0.clone()),
+                inputs: vec![VarNode::constant(0, 16), lo],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address,
+                op: Op::Vector(VectorOp::Insert { lane: 1, bytes: 8 }),
+                output: Some(dst_vec),
+                inputs: vec![t0, hi],
+                note: None,
+            });
+        }
+        return true;
+    }
+
+    // AVX / AVX2 128-bit lane insert: `vinserti128`, `vinsertf128`
+    if vex && matches!(name, "inserti128" | "insertf128") && operands.len() == 4 {
+        let (Some(dst_vec), Some(base_vec), Some(raw_imm)) = (
+            register(operands[0]),
+            register(operands[1]),
+            immediate(operands[3]),
+        ) else {
+            return false;
+        };
+        let half = (raw_imm & 1) as u8;
+        let (lo, hi) = if operands[2].contains('[') {
+            let (ptr, _) = mem_expr_ir(
+                arch,
+                address,
+                seq,
+                operands[2],
+                instruction.data_target,
+                frame,
+                out,
+            );
+            let ptr_hi = next_temp(address, seq, ptr.size);
+            out.push(ZirInsn {
+                address,
+                op: Op::Add,
+                output: Some(ptr_hi.clone()),
+                inputs: vec![ptr.clone(), VarNode::constant(8, ptr.size)],
+                note: None,
+            });
+            let l = next_temp(address, seq, 8);
+            let h = next_temp(address, seq, 8);
+            out.push(ZirInsn {
+                address,
+                op: Op::Load,
+                output: Some(l.clone()),
+                inputs: vec![ptr],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address,
+                op: Op::Load,
+                output: Some(h.clone()),
+                inputs: vec![ptr_hi],
+                note: None,
+            });
+            (l, h)
+        } else {
+            let Some(src_vec) = register(operands[2]) else {
+                return false;
+            };
+            let l = next_temp(address, seq, 8);
+            let h = next_temp(address, seq, 8);
+            out.push(ZirInsn {
+                address,
+                op: Op::Vector(VectorOp::Extract { lane: 0, bytes: 8 }),
+                output: Some(l.clone()),
+                inputs: vec![src_vec.clone()],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address,
+                op: Op::Vector(VectorOp::Extract { lane: 1, bytes: 8 }),
+                output: Some(h.clone()),
+                inputs: vec![src_vec],
+                note: None,
+            });
+            (l, h)
+        };
+        let t0 = next_temp(address, seq, dst_vec.size);
+        out.push(ZirInsn {
+            address,
+            op: Op::Vector(VectorOp::Insert {
+                lane: half * 2,
+                bytes: 8,
+            }),
+            output: Some(t0.clone()),
+            inputs: vec![base_vec, lo],
+            note: None,
+        });
+        out.push(ZirInsn {
+            address,
+            op: Op::Vector(VectorOp::Insert {
+                lane: half * 2 + 1,
+                bytes: 8,
+            }),
+            output: Some(dst_vec),
+            inputs: vec![t0, hi],
+            note: None,
+        });
+        return true;
+    }
+
     // Permutes: `vpermq/d/ps/pd`
     if vex && matches!(name, "permq" | "permpd" | "permd" | "permps") && operands.len() == 3 {
         let elem_bytes = if matches!(name, "permq" | "permpd") {

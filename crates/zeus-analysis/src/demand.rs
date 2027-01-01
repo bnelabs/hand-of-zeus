@@ -141,7 +141,7 @@ pub(crate) fn decode_body_with_options(
         }
         false
     };
-    let segment_end_offset = |addr: u64| -> usize {
+    let segment_end_offset = |addr: u64, cold_seeds: &BTreeSet<u64>| -> usize {
         let seg_end = if (function.start..function.end).contains(&addr) {
             function.end
         } else if let Some((s, e)) = cur_pe_seg.get()
@@ -152,6 +152,10 @@ pub(crate) fn decode_body_with_options(
             && let Some(&end) = layout.unwind_ends.get(&seg)
         {
             end
+        } else if cold_seeds.contains(&addr) {
+            section
+                .address
+                .saturating_add((sec_bytes.len() / unit) as u64)
         } else {
             function.end
         };
@@ -160,8 +164,11 @@ pub(crate) fn decode_body_with_options(
             .saturating_mul(unit as u64)
             .min(sec_bytes.len() as u64) as usize
     };
-    let is_valid_code_addr = |addr: u64, probe: &mut Option<Decoder>| -> bool {
-        if !can_branch_to(addr) {
+    let is_valid_code_addr = |addr: u64,
+                              probe: &mut Option<Decoder>,
+                              cold_seeds: &BTreeSet<u64>|
+     -> bool {
+        if !can_branch_to(addr) && !cold_seeds.contains(&addr) {
             return false;
         }
         let arch = layout.architecture_at(addr);
@@ -169,7 +176,7 @@ pub(crate) fn decode_body_with_options(
             return false;
         }
         let off = (addr - section.address) as usize * unit;
-        let seg_end = segment_end_offset(addr);
+        let seg_end = segment_end_offset(addr, cold_seeds);
         let Some(tail) = sec_bytes.get(off..seg_end) else {
             return false;
         };
@@ -191,7 +198,8 @@ pub(crate) fn decode_body_with_options(
     let resolve_ind = |row: &Instruction,
                        trace_opt: Option<&[u64]>,
                        decoded: &BTreeMap<u64, Instruction>,
-                       probe_decoder: &mut Option<Decoder>|
+                       probe_decoder: &mut Option<Decoder>,
+                       cold_seeds: &BTreeSet<u64>|
      -> Vec<u64> {
         let arch_at_addr = layout.architecture_at(row.address);
         let addr_window = || {
@@ -214,13 +222,13 @@ pub(crate) fn decode_body_with_options(
                 }
             }
             crate::analysis::resolve_indirect_jump_targets(&prior, row, layout, payload, |addr| {
-                is_valid_code_addr(addr, probe_decoder)
+                is_valid_code_addr(addr, probe_decoder, cold_seeds)
             })
         } else {
             let w = addr_window();
             let t =
                 crate::analysis::resolve_indirect_jump_targets(&w, row, layout, payload, |addr| {
-                    is_valid_code_addr(addr, probe_decoder)
+                    is_valid_code_addr(addr, probe_decoder, cold_seeds)
                 });
             fallback_prior = Some(w);
             t
@@ -229,7 +237,7 @@ pub(crate) fn decode_body_with_options(
             let w = addr_window();
             targets =
                 crate::analysis::resolve_indirect_jump_targets(&w, row, layout, payload, |addr| {
-                    is_valid_code_addr(addr, probe_decoder)
+                    is_valid_code_addr(addr, probe_decoder, cold_seeds)
                 });
             fallback_prior = Some(w);
         }
@@ -251,7 +259,7 @@ pub(crate) fn decode_body_with_options(
                         layout,
                         payload,
                         &extra_tables,
-                        |addr| is_valid_code_addr(addr, probe_decoder),
+                        |addr| is_valid_code_addr(addr, probe_decoder, cold_seeds),
                     );
                 }
             }
@@ -273,7 +281,63 @@ pub(crate) fn decode_body_with_options(
                         payload,
                         &[],
                         &pic_bases,
-                        |addr| is_valid_code_addr(addr, probe_decoder),
+                        |addr| is_valid_code_addr(addr, probe_decoder, cold_seeds),
+                    );
+                }
+            }
+        } else if targets.is_empty()
+            && matches!(
+                arch_at_addr,
+                Architecture::Arm64 | Architecture::RiscV64 | Architecture::RiscV32
+            )
+        {
+            let win = fallback_prior.as_deref().unwrap_or(&prior);
+            let base_regs = crate::analysis::hoisted_jump_table_base_regs(win, row);
+            if !base_regs.is_empty() {
+                let mut pages: std::collections::HashMap<String, u64> =
+                    std::collections::HashMap::new();
+                let mut extra_tables = Vec::new();
+                for inst in decoded.values() {
+                    let ops = zeus_arch::decode::split_operands(&inst.operands);
+                    match (inst.mnemonic.as_str(), ops.as_slice()) {
+                        ("adrp", [dst, _]) | ("auipc", [dst, _]) => {
+                            if let Some(t) = inst.data_target {
+                                pages.insert((*dst).to_owned(), t);
+                            }
+                        }
+                        ("adr", [dst, _]) => {
+                            if let Some(t) = inst.data_target
+                                && base_regs.iter().any(|r| r == *dst)
+                                && layout.file_offset(t).is_some()
+                            {
+                                extra_tables.push(t);
+                            }
+                        }
+                        ("add" | "addi", [dst, src, off]) => {
+                            let val = inst.data_target.or_else(|| {
+                                pages.get(*src).and_then(|page| {
+                                    zeus_arch::decode::signed_immediate(off)
+                                        .map(|d| page.wrapping_add_signed(d))
+                                })
+                            });
+                            if let Some(t) = val
+                                && base_regs.iter().any(|r| r == *dst)
+                                && layout.file_offset(t).is_some()
+                            {
+                                extra_tables.push(t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !extra_tables.is_empty() {
+                    targets = crate::analysis::resolve_indirect_jump_targets_with_extra(
+                        win,
+                        row,
+                        layout,
+                        payload,
+                        &extra_tables,
+                        |addr| is_valid_code_addr(addr, probe_decoder, cold_seeds),
                     );
                 }
             }
@@ -293,7 +357,7 @@ pub(crate) fn decode_body_with_options(
                     break;
                 }
                 let offset = (address - section.address) as usize * unit;
-                let seg_end = segment_end_offset(address);
+                let seg_end = segment_end_offset(address, &cold_seeds);
                 let Some(tail) = sec_bytes.get(offset..seg_end) else {
                     break;
                 };
@@ -379,9 +443,18 @@ pub(crate) fn decode_body_with_options(
                             | Architecture::X86_64
                             | Architecture::Arm64
                             | Architecture::Arm
+                            | Architecture::Thumb
+                            | Architecture::RiscV32
+                            | Architecture::RiscV64
                     )
                 {
-                    let targets = resolve_ind(&row, Some(&trace), &decoded, &mut probe_decoder);
+                    let targets = resolve_ind(
+                        &row,
+                        Some(&trace),
+                        &decoded,
+                        &mut probe_decoder,
+                        &cold_seeds,
+                    );
                     if targets.is_empty() {
                         unresolved_indirects.insert(address);
                     } else {
@@ -405,7 +478,6 @@ pub(crate) fn decode_body_with_options(
                     } else if matches!(flow, Flow::Conditional | Flow::Jump)
                         && !is_pe
                         && layout.contains_file_address(section, target)
-                        && cold_target_ok.is_some_and(|ok| ok(target))
                     {
                         let owned_cold = layout
                             .cold_fragment_parent(target)
@@ -413,7 +485,8 @@ pub(crate) fn decode_body_with_options(
                             || layout
                                 .cold_fragment_candidate(target)
                                 .is_some_and(|(_, _, p)| p == function.start);
-                        if (flow == Flow::Conditional || owned_cold)
+                        if (owned_cold || cold_target_ok.is_some_and(|ok| ok(target)))
+                            && (flow == Flow::Conditional || owned_cold)
                             && cold_seeds.len() < if owned_cold { 32 } else { 8 }
                         {
                             cold_seeds.insert(target);
@@ -423,7 +496,8 @@ pub(crate) fn decode_body_with_options(
                 if delay_slots == 1 && matches!(flow, Flow::Conditional | Flow::Jump | Flow::Return)
                 {
                     let slot_off = (next - section.address) as usize * unit;
-                    if let Some(slot_tail) = sec_bytes.get(slot_off..segment_end_offset(next))
+                    if let Some(slot_tail) =
+                        sec_bytes.get(slot_off..segment_end_offset(next, &cold_seeds))
                         && let Some(slot) = decoder
                             .decode_one(slot_tail, next)
                             .filter(|s| s.size > 0 && usize::from(s.size) <= slot_tail.len())
@@ -454,7 +528,7 @@ pub(crate) fn decode_body_with_options(
         let mut next_unresolved = BTreeSet::new();
         for ind_addr in unresolved_indirects {
             if let Some(row) = decoded.get(&ind_addr) {
-                let targets = resolve_ind(row, None, &decoded, &mut probe_decoder);
+                let targets = resolve_ind(row, None, &decoded, &mut probe_decoder, &cold_seeds);
                 if targets.is_empty() {
                     next_unresolved.insert(ind_addr);
                 } else {

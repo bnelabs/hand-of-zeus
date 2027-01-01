@@ -1808,9 +1808,8 @@ fn lift_x86_structured(
         "shl" | "sal" => Some((crate::x86::FlagOperation::ShiftLeft, Op::Shl, true)),
         "shr" => Some((crate::x86::FlagOperation::ShiftRight, Op::LShr, true)),
         "sar" => Some((crate::x86::FlagOperation::ShiftArithmetic, Op::AShr, true)),
-        "comiss" | "comisd" | "ucomiss" | "ucomisd" => {
-            Some((crate::x86::FlagOperation::FloatCompare, Op::FCmp, false))
-        }
+        "comiss" | "comisd" | "ucomiss" | "ucomisd" | "vcomiss" | "vcomisd" | "vucomiss"
+        | "vucomisd" => Some((crate::x86::FlagOperation::FloatCompare, Op::FCmp, false)),
         _ => None,
     } && !s.operands.is_empty()
     {
@@ -2256,14 +2255,21 @@ fn lift_x86_structured(
             return true;
         }
         "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd"
+        | "vaddss" | "vaddsd" | "vsubss" | "vsubsd" | "vmulss" | "vmulsd" | "vdivss" | "vdivsd"
+        | "minss" | "minsd" | "vminss" | "vminsd" | "maxss" | "maxsd" | "vmaxss" | "vmaxsd"
             if s.operands.len() >= 2 =>
         {
-            let fp_bytes = if mnem.ends_with("ss") { 4 } else { 8 };
-            let fop = match &mnem[..3] {
-                "add" => Op::FAdd,
-                "sub" => Op::FSub,
-                "mul" => Op::FMul,
-                _ => Op::FDiv,
+            let base = mnem.strip_prefix('v').unwrap_or(mnem);
+            let is_vex3 = mnem.starts_with('v') && s.operands.len() >= 3;
+            let fp_bytes = if base.ends_with("ss") { 4 } else { 8 };
+            let fop = if base.starts_with("add") {
+                Op::FAdd
+            } else if base.starts_with("sub") {
+                Op::FSub
+            } else if base.starts_with("mul") {
+                Op::FMul
+            } else {
+                Op::FDiv
             };
             let eval_fp = |op_kind: &OpKind, out: &mut Vec<ZirInsn>, seq: &mut u64| match op_kind {
                 OpKind::Reg(r) if r.bytes() > fp_bytes => VarNode::reg(&r.name, fp_bytes),
@@ -2281,21 +2287,101 @@ fn lift_x86_structured(
                     fit_width(addr, seq, v, fp_bytes, false, out)
                 }
             };
-            let lhs = eval_fp(&s.operands[0], out, seq);
-            let rhs = eval_fp(&s.operands[1], out, seq);
+            let (lhs_op, rhs_op) = if is_vex3 {
+                (&s.operands[1], &s.operands[2])
+            } else {
+                (&s.operands[0], &s.operands[1])
+            };
+            let lhs = eval_fp(lhs_op, out, seq);
+            let rhs = eval_fp(rhs_op, out, seq);
+            if let OpKind::Reg(r) = &s.operands[0] {
+                if base.starts_with("min") || base.starts_with("max") {
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::CallOther,
+                        output: Some(VarNode::reg(&r.name, fp_bytes)),
+                        inputs: vec![lhs, rhs],
+                        note: Some(format!("pcodeop:x86_{base}")),
+                    });
+                } else {
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: fop,
+                        output: Some(VarNode::reg(&r.name, fp_bytes)),
+                        inputs: vec![lhs, rhs],
+                        note: None,
+                    });
+                }
+                return true;
+            }
+        }
+        "sqrtss" | "sqrtsd" | "vsqrtss" | "vsqrtsd" if s.operands.len() >= 2 => {
+            let base = mnem.strip_prefix('v').unwrap_or(mnem);
+            let fp_bytes = if base.ends_with("ss") { 4 } else { 8 };
+            let src_op = if mnem.starts_with('v') && s.operands.len() >= 3 {
+                &s.operands[2]
+            } else {
+                &s.operands[1]
+            };
+            let src = match src_op {
+                OpKind::Reg(r) if r.bytes() > fp_bytes => VarNode::reg(&r.name, fp_bytes),
+                other => {
+                    let v = eval_op_kind(
+                        arch,
+                        addr,
+                        seq,
+                        other,
+                        insn.data_target,
+                        fp_bytes,
+                        frame,
+                        out,
+                    );
+                    fit_width(addr, seq, v, fp_bytes, false, out)
+                }
+            };
             if let OpKind::Reg(r) = &s.operands[0] {
                 out.push(ZirInsn {
                     address: addr,
-                    op: fop,
+                    op: Op::CallOther,
                     output: Some(VarNode::reg(&r.name, fp_bytes)),
-                    inputs: vec![lhs, rhs],
-                    note: None,
+                    inputs: vec![src],
+                    note: Some("pcodeop:fsqrt".into()),
                 });
                 return true;
             }
         }
-        "movss" | "movsd" if s.operands.len() >= 2 => {
-            let fp_bytes = if mnem == "movss" { 4 } else { 8 };
+        "movss" | "movsd" | "vmovss" | "vmovsd" if s.operands.len() >= 2 => {
+            let base = mnem.strip_prefix('v').unwrap_or(mnem);
+            let fp_bytes = if base == "movss" { 4 } else { 8 };
+            if mnem.starts_with('v')
+                && s.operands.len() >= 3
+                && let OpKind::Reg(dst) = &s.operands[0]
+            {
+                let sv = match &s.operands[2] {
+                    OpKind::Reg(src) if src.bytes() > fp_bytes => VarNode::reg(&src.name, fp_bytes),
+                    other => {
+                        let v = eval_op_kind(
+                            arch,
+                            addr,
+                            seq,
+                            other,
+                            insn.data_target,
+                            fp_bytes,
+                            frame,
+                            out,
+                        );
+                        fit_width(addr, seq, v, fp_bytes, false, out)
+                    }
+                };
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Copy,
+                    output: Some(VarNode::reg(&dst.name, fp_bytes)),
+                    inputs: vec![sv],
+                    note: None,
+                });
+                return true;
+            }
             if matches!(s.operands[0], OpKind::Mem(_)) {
                 let val = match &s.operands[1] {
                     OpKind::Reg(r) if r.bytes() > fp_bytes => VarNode::reg(&r.name, fp_bytes),
@@ -2367,20 +2453,62 @@ fn lift_x86_structured(
             }
         }
         "cvtsi2ss" | "cvtsi2sd" | "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si"
+        | "vcvtsi2ss" | "vcvtsi2sd" | "vcvttss2si" | "vcvttsd2si" | "vcvtss2si" | "vcvtsd2si"
+        | "cvtss2sd" | "cvtsd2ss" | "vcvtss2sd" | "vcvtsd2ss"
             if s.operands.len() >= 2 =>
         {
-            let to_float = mnem.starts_with("cvtsi2");
-            let fp_bytes = if mnem.ends_with("ss") || mnem.contains("ss2") {
+            let base = mnem.strip_prefix('v').unwrap_or(mnem);
+            let is_f2f = matches!(base, "cvtss2sd" | "cvtsd2ss");
+            let to_float = base.starts_with("cvtsi2");
+            let src_op = if mnem.starts_with('v') && s.operands.len() >= 3 {
+                &s.operands[2]
+            } else {
+                &s.operands[1]
+            };
+            if is_f2f {
+                let (src_bytes, dst_bytes) = if base == "cvtss2sd" {
+                    (4u16, 8u16)
+                } else {
+                    (8u16, 4u16)
+                };
+                let src = match src_op {
+                    OpKind::Reg(r) if r.bytes() > src_bytes => VarNode::reg(&r.name, src_bytes),
+                    other => {
+                        let v = eval_op_kind(
+                            arch,
+                            addr,
+                            seq,
+                            other,
+                            insn.data_target,
+                            src_bytes,
+                            frame,
+                            out,
+                        );
+                        fit_width(addr, seq, v, src_bytes, false, out)
+                    }
+                };
+                if let OpKind::Reg(r) = &s.operands[0] {
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::CallOther,
+                        output: Some(VarNode::reg(&r.name, dst_bytes)),
+                        inputs: vec![src],
+                        note: Some("pcodeop:float2float".into()),
+                    });
+                    return true;
+                }
+            }
+            let fp_bytes = if base.ends_with("ss") || base.contains("ss2") {
                 4
             } else {
                 8
             };
             let src_bytes = if to_float {
-                mem_op_bytes(&s.operands[1], w)
+                mem_op_bytes(src_op, w)
             } else {
                 fp_bytes
             };
-            let src = match &s.operands[1] {
+            let src = match src_op {
                 OpKind::Reg(r) if !to_float && r.bytes() > fp_bytes => {
                     VarNode::reg(&r.name, fp_bytes)
                 }
@@ -2897,6 +3025,265 @@ fn lift_x86_structured(
         return true;
     }
 
+    // BMI1 / BMI2 instructions: bzhi, blsi, blsr, blsmsk, shlx, shrx, sarx, rorx, bextr, pext, pdep, mulx
+    if mnem == "bzhi" && s.operands.len() >= 3 {
+        let width = mem_op_bytes(&s.operands[0], w);
+        let bits = u64::from(width) * 8;
+        let all_ones = if width >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let src = eval_op_kind(
+            arch,
+            addr,
+            seq,
+            &s.operands[1],
+            insn.data_target,
+            width,
+            frame,
+            out,
+        );
+        let raw_idx = eval_op_kind(arch, addr, seq, &s.operands[2], None, width, frame, out);
+        let idx8 = next_temp(addr, seq, width);
+        out.push(ZirInsn {
+            address: addr,
+            op: Op::And,
+            output: Some(idx8.clone()),
+            inputs: vec![raw_idx, VarNode::constant(0xff, width)],
+            note: None,
+        });
+        let in_range = next_temp(addr, seq, 1);
+        out.push(ZirInsn {
+            address: addr,
+            op: Op::ULt,
+            output: Some(in_range.clone()),
+            inputs: vec![idx8.clone(), VarNode::constant(bits, width)],
+            note: None,
+        });
+        let shifted = next_temp(addr, seq, width);
+        out.push(ZirInsn {
+            address: addr,
+            op: Op::Shl,
+            output: Some(shifted.clone()),
+            inputs: vec![VarNode::constant(1, width), idx8],
+            note: None,
+        });
+        let low_mask = next_temp(addr, seq, width);
+        out.push(ZirInsn {
+            address: addr,
+            op: Op::Sub,
+            output: Some(low_mask.clone()),
+            inputs: vec![shifted, VarNode::constant(1, width)],
+            note: None,
+        });
+        let mask = next_temp(addr, seq, width);
+        out.push(ZirInsn {
+            address: addr,
+            op: Op::Select,
+            output: Some(mask.clone()),
+            inputs: vec![in_range, low_mask, VarNode::constant(all_ones, width)],
+            note: None,
+        });
+        let res = next_temp(addr, seq, width);
+        out.push(ZirInsn {
+            address: addr,
+            op: Op::And,
+            output: Some(res.clone()),
+            inputs: vec![src, mask],
+            note: None,
+        });
+        write_op_kind(
+            arch,
+            addr,
+            seq,
+            &s.operands[0],
+            insn.data_target,
+            frame,
+            res,
+            None,
+            out,
+        );
+        return true;
+    }
+    if matches!(mnem, "blsi" | "blsr" | "blsmsk") && s.operands.len() >= 2 {
+        let width = mem_op_bytes(&s.operands[0], w);
+        let src = eval_op_kind(
+            arch,
+            addr,
+            seq,
+            &s.operands[1],
+            insn.data_target,
+            width,
+            frame,
+            out,
+        );
+        let rhs = next_temp(addr, seq, width);
+        if mnem == "blsi" {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Sub,
+                output: Some(rhs.clone()),
+                inputs: vec![VarNode::constant(0, width), src.clone()],
+                note: None,
+            });
+        } else {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Sub,
+                output: Some(rhs.clone()),
+                inputs: vec![src.clone(), VarNode::constant(1, width)],
+                note: None,
+            });
+        }
+        let res = next_temp(addr, seq, width);
+        out.push(ZirInsn {
+            address: addr,
+            op: if mnem == "blsmsk" { Op::Xor } else { Op::And },
+            output: Some(res.clone()),
+            inputs: vec![src, rhs],
+            note: None,
+        });
+        write_op_kind(
+            arch,
+            addr,
+            seq,
+            &s.operands[0],
+            insn.data_target,
+            frame,
+            res,
+            None,
+            out,
+        );
+        return true;
+    }
+    if matches!(mnem, "shlx" | "shrx" | "sarx" | "rorx") && s.operands.len() >= 3 {
+        let width = mem_op_bytes(&s.operands[0], w);
+        let cnt_mask = if width >= 8 { 63u64 } else { 31u64 };
+        let src = eval_op_kind(
+            arch,
+            addr,
+            seq,
+            &s.operands[1],
+            insn.data_target,
+            width,
+            frame,
+            out,
+        );
+        let raw_cnt = eval_op_kind(arch, addr, seq, &s.operands[2], None, width, frame, out);
+        let cnt = next_temp(addr, seq, width);
+        out.push(ZirInsn {
+            address: addr,
+            op: Op::And,
+            output: Some(cnt.clone()),
+            inputs: vec![raw_cnt, VarNode::constant(cnt_mask, width)],
+            note: None,
+        });
+        let res = next_temp(addr, seq, width);
+        if mnem == "rorx" {
+            let bits = u64::from(width) * 8;
+            let inv = next_temp(addr, seq, width);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Sub,
+                output: Some(inv.clone()),
+                inputs: vec![VarNode::constant(bits, width), cnt.clone()],
+                note: None,
+            });
+            let lo = next_temp(addr, seq, width);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::LShr,
+                output: Some(lo.clone()),
+                inputs: vec![src.clone(), cnt],
+                note: None,
+            });
+            let hi = next_temp(addr, seq, width);
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Shl,
+                output: Some(hi.clone()),
+                inputs: vec![src, inv],
+                note: None,
+            });
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Or,
+                output: Some(res.clone()),
+                inputs: vec![lo, hi],
+                note: None,
+            });
+        } else {
+            let op = match mnem {
+                "shlx" => Op::Shl,
+                "shrx" => Op::LShr,
+                _ => Op::AShr,
+            };
+            out.push(ZirInsn {
+                address: addr,
+                op,
+                output: Some(res.clone()),
+                inputs: vec![src, cnt],
+                note: None,
+            });
+        }
+        write_op_kind(
+            arch,
+            addr,
+            seq,
+            &s.operands[0],
+            insn.data_target,
+            frame,
+            res,
+            None,
+            out,
+        );
+        return true;
+    }
+    if matches!(mnem, "bextr" | "pext" | "pdep") && s.operands.len() >= 3 {
+        let width = mem_op_bytes(&s.operands[0], w);
+        let src = eval_op_kind(
+            arch,
+            addr,
+            seq,
+            &s.operands[1],
+            insn.data_target,
+            width,
+            frame,
+            out,
+        );
+        let ctrl = eval_op_kind(
+            arch,
+            addr,
+            seq,
+            &s.operands[2],
+            insn.data_target,
+            width,
+            frame,
+            out,
+        );
+        let res = next_temp(addr, seq, width);
+        out.push(ZirInsn {
+            address: addr,
+            op: Op::CallOther,
+            output: Some(res.clone()),
+            inputs: vec![src, ctrl],
+            note: Some(format!("pcodeop:x86_{mnem}")),
+        });
+        write_op_kind(
+            arch,
+            addr,
+            seq,
+            &s.operands[0],
+            insn.data_target,
+            frame,
+            res,
+            None,
+            out,
+        );
+        return true;
+    }
+
     // Double-precision shifts: `shld dst, src, count` / `shrd dst, src, count`
     if matches!(mnem, "shld" | "shrd") && s.operands.len() >= 3 {
         let is_left = mnem == "shld";
@@ -3153,6 +3540,61 @@ fn lift_arm64_structured(
             inputs: vec![],
             note: (mnem != "nop").then(|| mnem.to_owned()),
         });
+        return true;
+    }
+    if mnem == "mrs" && s.operands.len() >= 2 {
+        let sys = match &s.operands[1] {
+            OpKind::Special(name) => name.to_ascii_lowercase(),
+            _ => insn
+                .operands
+                .split(',')
+                .nth(1)
+                .map(|t| t.trim().to_ascii_lowercase())
+                .unwrap_or_default(),
+        };
+        let dst = match &s.operands[0] {
+            OpKind::Reg(r) if !r.is_zero() => reg_varnode(Architecture::Arm64, r),
+            _ => return true,
+        };
+        if matches!(
+            sys.as_str(),
+            "cntvct_el0" | "cntpct_el0" | "s3_3_c14_c0_2" | "s3_3_c14_c0_1"
+        ) {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(dst),
+                inputs: vec![],
+                note: Some("pcodeop:arm64_cntvct".into()),
+            });
+        } else if matches!(sys.as_str(), "cntfrq_el0" | "s3_3_c14_c0_0") {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::CallOther,
+                output: Some(dst),
+                inputs: vec![],
+                note: Some("pcodeop:arm64_cntfrq".into()),
+            });
+        } else if matches!(
+            sys.as_str(),
+            "tpidr_el0" | "tpidrro_el0" | "s3_3_c13_c0_2" | "s3_3_c13_c0_3"
+        ) {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Copy,
+                output: Some(dst),
+                inputs: vec![VarNode::reg("tpidr_el0", 8)],
+                note: None,
+            });
+        } else {
+            out.push(ZirInsn {
+                address: addr,
+                op: Op::Copy,
+                output: Some(dst),
+                inputs: vec![VarNode::reg(format!("sysreg_{sys}"), 8)],
+                note: None,
+            });
+        }
         return true;
     }
     if mnem == "udf" {
@@ -4157,7 +4599,8 @@ fn lift_arm64_structured(
                 }
             }
         }
-        "clz" | "cls" | "fabs" | "fneg" | "fcvt" | "scvtf" | "ucvtf" | "fcvtzs" | "fcvtzu"
+        "clz" | "cls" | "fabs" | "fneg" | "fcvt" | "frintm" | "frintp" | "frintz" | "frinta"
+        | "frintn" | "frinti" | "frintx" | "scvtf" | "ucvtf" | "fcvtzs" | "fcvtzu"
             if s.operands.len() >= 2 =>
         {
             if let OpKind::Reg(dst) = &s.operands[0] {
@@ -4184,6 +4627,12 @@ fn lift_arm64_structured(
                     "clz" => (Op::CallOther, Some("pcodeop:arm64_clz".to_owned())),
                     "cls" => (Op::CallOther, Some("pcodeop:arm64_cls".to_owned())),
                     "fabs" => (Op::CallOther, Some("pcodeop:fabs".to_owned())),
+                    "frintm" => (Op::CallOther, Some("pcodeop:floor".to_owned())),
+                    "frintp" => (Op::CallOther, Some("pcodeop:ceil".to_owned())),
+                    "frintz" => (Op::CallOther, Some("pcodeop:trunc".to_owned())),
+                    "frinta" | "frintn" | "frinti" | "frintx" => {
+                        (Op::CallOther, Some("pcodeop:round".to_owned()))
+                    }
                     "fneg" => (Op::Neg, None),
                     "fcvt" => (Op::CallOther, Some("pcodeop:float2float".to_owned())),
                     "scvtf" => (Op::IntToFloat, None),

@@ -69,7 +69,19 @@ fn decode_riscv_c_extra(low: u16, isa: Isa, address: u64) -> Option<Instruction>
         0b00 => {
             let uimm_b = ((low >> 6) & 1) | (((low >> 5) & 1) << 1);
             let uimm_h = ((low >> 5) & 1) << 1;
+            let uimm_d = (((low >> 10) & 7) << 3) | (((low >> 5) & 3) << 6);
+            let uimm_w =
+                (((low >> 10) & 7) << 3) | (((low >> 6) & 1) << 2) | (((low >> 5) & 1) << 6);
+            let fr2 = freg(8 + usize::from((low >> 2) & 7));
             match funct6 {
+                0b001_000..=0b001_111 => Some(mk("fld", format!("{fr2}, {uimm_d}({r1})"))),
+                0b101_000..=0b101_111 => Some(mk("fsd", format!("{fr2}, {uimm_d}({r1})"))),
+                0b011_000..=0b011_111 if matches!(isa, Isa::Rv32) => {
+                    Some(mk("flw", format!("{fr2}, {uimm_w}({r1})")))
+                }
+                0b111_000..=0b111_111 if matches!(isa, Isa::Rv32) => {
+                    Some(mk("fsw", format!("{fr2}, {uimm_w}({r1})")))
+                }
                 0b100_000 => Some(mk("lbu", format!("{r2}, {uimm_b}({r1})"))),
                 0b100_001 => {
                     let mnem = if ((low >> 6) & 1) == 0 { "lhu" } else { "lh" };
@@ -78,6 +90,36 @@ fn decode_riscv_c_extra(low: u16, isa: Isa, address: u64) -> Option<Instruction>
                 0b100_010 => Some(mk("sb", format!("{r2}, {uimm_b}({r1})"))),
                 0b100_011 if ((low >> 6) & 1) == 0 => {
                     Some(mk("sh", format!("{r2}, {uimm_h}({r1})")))
+                }
+                _ => None,
+            }
+        }
+        0b10 => {
+            let funct3 = low >> 13;
+            let rs2_idx = usize::from((low >> 2) & 0x1f);
+            let rd_idx = usize::from((low >> 7) & 0x1f);
+            match funct3 {
+                0b001 => {
+                    // c.fldsp rd, uimm(sp): uimm[5|4:3|8:6]
+                    let uimm = (((low >> 12) & 1) << 5)
+                        | (((low >> 5) & 3) << 3)
+                        | (((low >> 2) & 7) << 6);
+                    Some(mk("fld", format!("{}, {uimm}(sp)", freg(rd_idx))))
+                }
+                0b101 => {
+                    // c.fsdsp rs2, uimm(sp): uimm[5:3|8:6]
+                    let uimm = (((low >> 10) & 7) << 3) | (((low >> 7) & 7) << 6);
+                    Some(mk("fsd", format!("{}, {uimm}(sp)", freg(rs2_idx))))
+                }
+                0b011 if matches!(isa, Isa::Rv32) => {
+                    let uimm = (((low >> 12) & 1) << 5)
+                        | (((low >> 4) & 7) << 2)
+                        | (((low >> 2) & 3) << 6);
+                    Some(mk("flw", format!("{}, {uimm}(sp)", freg(rd_idx))))
+                }
+                0b111 if matches!(isa, Isa::Rv32) => {
+                    let uimm = (((low >> 9) & 0xf) << 2) | (((low >> 7) & 3) << 6);
+                    Some(mk("fsw", format!("{}, {uimm}(sp)", freg(rs2_idx))))
                 }
                 _ => None,
             }
@@ -1793,5 +1835,32 @@ mod tests {
         assert!(decode_one(Architecture::RiscV32, &0x9f71_u16.to_le_bytes(), 0x1000).is_none());
         // c.sh with bit6 == 1 is reserved.
         assert!(decode_one(Architecture::RiscV64, &0x8dc8_u16.to_le_bytes(), 0x1000).is_none());
+    }
+
+    #[test]
+    fn riscv_compressed_fp_loads_and_stores_decode_accurately() {
+        // c.fsdsp fs0, 72(sp): 0xa4a2
+        let fsdsp = decode_one(Architecture::RiscV64, &0xa4a2_u16.to_le_bytes(), 0x25cea).unwrap();
+        assert_eq!(fsdsp.size, 2);
+        assert_eq!(fsdsp.mnemonic, "fsd");
+        assert_eq!(fsdsp.operands, "fs0, 72(sp)");
+
+        // c.fldsp fs0, 72(sp): 0x2426 (uimm[5]=0, uimm[4:3]=1 -> 8, uimm[8:6]=1 -> 64, rd=8 -> fs0)
+        let fldsp = decode_one(Architecture::RiscV64, &0x2426_u16.to_le_bytes(), 0x25cf0).unwrap();
+        assert_eq!(fldsp.size, 2);
+        assert_eq!(fldsp.mnemonic, "fld");
+        assert_eq!(fldsp.operands, "fs0, 72(sp)");
+
+        // c.fsd fs0, 8(s0): 0xa400
+        let fsd = decode_one(Architecture::RiscV64, &0xa400_u16.to_le_bytes(), 0x25cf2).unwrap();
+        assert_eq!(fsd.size, 2);
+        assert_eq!(fsd.mnemonic, "fsd");
+        assert_eq!(fsd.operands, "fs0, 8(s0)");
+
+        // c.fld fs0, 8(s0): 0x2400
+        let fld = decode_one(Architecture::RiscV64, &0x2400_u16.to_le_bytes(), 0x25cf4).unwrap();
+        assert_eq!(fld.size, 2);
+        assert_eq!(fld.mnemonic, "fld");
+        assert_eq!(fld.operands, "fs0, 8(s0)");
     }
 }

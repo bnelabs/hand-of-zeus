@@ -1531,6 +1531,76 @@ fn try_lift_riscv_ext(
             });
             return true;
         }
+        "bset" | "bseti" | "bclr" | "bclri" | "binv" | "binvi" | "bext" | "bexti"
+            if ops.len() >= 3 =>
+        {
+            let dst = parse_atom(arch, ops[0]);
+            let rs1 = parse_atom(arch, ops[1]);
+            let raw_shamt = parse_atom(arch, ops[2]);
+            let shamt_mask = if w == 8 { 63u64 } else { 31u64 };
+            let shamt = if raw_shamt.space == Space::Constant {
+                VarNode::constant(raw_shamt.offset & shamt_mask, w)
+            } else {
+                let t = next_temp(addr, seq, w);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::And,
+                    output: Some(t.clone()),
+                    inputs: vec![raw_shamt, VarNode::constant(shamt_mask, w)],
+                    note: None,
+                });
+                t
+            };
+            if mnem.starts_with("bext") {
+                let shifted = next_temp(addr, seq, w);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::LShr,
+                    output: Some(shifted.clone()),
+                    inputs: vec![rs1, shamt],
+                    note: None,
+                });
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::And,
+                    output: Some(dst),
+                    inputs: vec![shifted, VarNode::constant(1, w)],
+                    note: None,
+                });
+            } else {
+                let bit = next_temp(addr, seq, w);
+                out.push(ZirInsn {
+                    address: addr,
+                    op: Op::Shl,
+                    output: Some(bit.clone()),
+                    inputs: vec![VarNode::constant(1, w), shamt],
+                    note: None,
+                });
+                let (op, mask) = if mnem.starts_with("bset") {
+                    (Op::Or, bit)
+                } else if mnem.starts_with("binv") {
+                    (Op::Xor, bit)
+                } else {
+                    let inv = next_temp(addr, seq, w);
+                    out.push(ZirInsn {
+                        address: addr,
+                        op: Op::Not,
+                        output: Some(inv.clone()),
+                        inputs: vec![bit],
+                        note: None,
+                    });
+                    (Op::And, inv)
+                };
+                out.push(ZirInsn {
+                    address: addr,
+                    op,
+                    output: Some(dst),
+                    inputs: vec![rs1, mask],
+                    note: None,
+                });
+            }
+            return true;
+        }
         "sh1add" | "sh2add" | "sh3add" | "add.uw" | "sh1add.uw" | "sh2add.uw" | "sh3add.uw"
             if ops.len() >= 3 =>
         {

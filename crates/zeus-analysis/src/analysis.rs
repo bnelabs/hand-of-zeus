@@ -3549,9 +3549,9 @@ impl Analysis {
         self.layout
             .section(target)
             .is_some_and(|s| s.executable && !s.name.starts_with(".plt"))
-            && self
-                .display_name(target)
-                .is_none_or(|n| n.ends_with(".cold") || n.contains(".cold."))
+            && self.display_name(target).is_none_or(|n| {
+                n.ends_with(".cold") || n.contains(".cold.") || n.starts_with("sub_")
+            })
     }
 
     fn is_cold_noreturn_target(&self, target: u64) -> bool {
@@ -6721,29 +6721,101 @@ fn arm64_compact_switch(
         }
         None
     }
-    let [prefix @ .., load, add] = setup else {
-        return None;
+    let (load, add, is_signed_ext, shift_bits) = match setup {
+        [_, load, add] if add.mnemonic == "add" => (load, add, false, 2u64),
+        [prefix @ .., load, adr_or_add, add]
+            if add.mnemonic == "add" && adr_or_add.mnemonic == "adr" =>
+        {
+            let _ = prefix;
+            (load, add, false, 2u64)
+        }
+        [.., load, add] if add.mnemonic == "add" => (load, add, false, 2u64),
+        _ => return None,
     };
-    if add.mnemonic != "add" {
-        return None;
-    }
+    let (prefix, adr_opt): (&[Instruction], Option<&Instruction>) = match setup {
+        [prefix @ .., load_i, adr_i, add_i]
+            if std::ptr::eq(load_i, load)
+                && std::ptr::eq(add_i, add)
+                && adr_i.mnemonic == "adr" =>
+        {
+            (prefix, Some(adr_i))
+        }
+        [prefix @ .., load_i, add_i] if std::ptr::eq(load_i, load) && std::ptr::eq(add_i, add) => {
+            (prefix, None)
+        }
+        _ => return None,
+    };
+    let _ = (is_signed_ext, shift_bits);
     let add_operands = zeus_arch::decode::split_operands(&add.operands);
     let [destination, label, displacement, shift] = add_operands.as_slice() else {
         return None;
     };
-    if *destination != branch.operands.trim() || immediate(shift.strip_prefix("lsl")?)? != 2 {
+    if *destination != branch.operands.trim() {
+        return None;
+    }
+    let shift_low = shift.trim().to_ascii_lowercase();
+    let (signed_disp, shift_amt) = if let Some(rest) = shift_low.strip_prefix("lsl") {
+        (false, immediate(rest)?)
+    } else if let Some(rest) = shift_low.strip_prefix("sxtb") {
+        (
+            true,
+            if rest.trim().is_empty() {
+                0
+            } else {
+                immediate(rest)?
+            },
+        )
+    } else if let Some(rest) = shift_low.strip_prefix("sxth") {
+        (
+            true,
+            if rest.trim().is_empty() {
+                0
+            } else {
+                immediate(rest)?
+            },
+        )
+    } else if let Some(rest) = shift_low.strip_prefix("uxtb") {
+        (
+            false,
+            if rest.trim().is_empty() {
+                0
+            } else {
+                immediate(rest)?
+            },
+        )
+    } else {
+        let rest = shift_low.strip_prefix("uxth")?;
+        (
+            false,
+            if rest.trim().is_empty() {
+                0
+            } else {
+                immediate(rest)?
+            },
+        )
+    };
+    if shift_amt != 2 {
         return None;
     }
     let load_operands = zeus_arch::decode::split_operands(&load.operands);
     let [loaded, memory] = load_operands.as_slice() else {
         return None;
     };
-    if loaded.strip_prefix('w')? != displacement.strip_prefix('x')? {
+    if loaded.strip_prefix('w')?
+        != displacement
+            .strip_prefix('x')
+            .or_else(|| displacement.strip_prefix('w'))?
+    {
         return None;
     }
     let memory = zeus_arch::decode::split_operands(memory.strip_prefix('[')?.strip_suffix(']')?);
     let (base, selector, width) = match (load.mnemonic.as_str(), memory.as_slice()) {
         ("ldrb", [base, selector]) => (*base, *selector, 1),
+        ("ldrb", [base, selector, ext])
+            if matches!(ext.trim().to_ascii_lowercase().as_str(), "uxtw" | "sxtw") =>
+        {
+            (*base, *selector, 1)
+        }
         ("ldrh", [base, selector, shift]) if immediate(shift.strip_prefix("lsl")?)? == 1 => {
             (*base, *selector, 2)
         }
@@ -6756,8 +6828,10 @@ fn arm64_compact_switch(
     let mut guard = None;
     for i in (0..prefix.len()).rev() {
         let row = &prefix[i];
-        if matches!(row.mnemonic.as_str(), "b.hi" | "b.hs")
-            && i > 0
+        if matches!(
+            row.mnemonic.as_str(),
+            "b.hi" | "b.hs" | "b.ls" | "b.lo" | "b.cc" | "b.cs"
+        ) && i > 0
             && prefix[i - 1].mnemonic == "cmp"
             && let Some((register, bound)) = prefix[i - 1].operands.split_once(',')
             && register
@@ -6767,7 +6841,7 @@ fn arm64_compact_switch(
                 == Some(sel_num.as_str())
             && let Some(bound) = immediate(bound)
         {
-            let entries = if row.mnemonic == "b.hi" {
+            let entries = if matches!(row.mnemonic.as_str(), "b.hi" | "b.ls") {
                 bound.checked_add(1)?
             } else {
                 bound
@@ -6797,7 +6871,16 @@ fn arm64_compact_switch(
     }
     let guard = guard?;
     let table = address(prefix, base, 4)?;
-    let code = address(prefix, label, 4)?;
+    let code = if let Some(adr_i) = adr_opt
+        && zeus_arch::decode::split_operands(&adr_i.operands)
+            .first()
+            .copied()
+            == Some(label)
+    {
+        adr_i.data_target.or_else(|| address(prefix, label, 4))?
+    } else {
+        address(prefix, label, 4)?
+    };
     let data_section = layout.section(table)?;
     if data_section.writable
         || !data_section.contains_file_address(table.checked_add(guard * width - 1)?)
@@ -6810,15 +6893,28 @@ fn arm64_compact_switch(
         .get(start..end)?
         .chunks_exact(width as usize)
         .map(|bytes| {
-            let displacement = match bytes {
-                [byte] => u64::from(*byte),
-                &[a, b] => u64::from(match layout.endian {
-                    binary::Endian::Little => u16::from_le_bytes([a, b]),
-                    binary::Endian::Big => u16::from_be_bytes([a, b]),
-                }),
+            let displacement: i64 = match bytes {
+                [byte] => {
+                    if signed_disp {
+                        i64::from(*byte as i8)
+                    } else {
+                        i64::from(*byte)
+                    }
+                }
+                &[a, b] => {
+                    let raw = match layout.endian {
+                        binary::Endian::Little => u16::from_le_bytes([a, b]),
+                        binary::Endian::Big => u16::from_be_bytes([a, b]),
+                    };
+                    if signed_disp {
+                        i64::from(raw as i16)
+                    } else {
+                        i64::from(raw)
+                    }
+                }
                 _ => return None,
             };
-            code.checked_add(displacement * 4)
+            Some(code.wrapping_add_signed(displacement.wrapping_mul(4)))
         })
         .collect()
 }
@@ -7034,7 +7130,25 @@ pub(crate) fn hoisted_jump_table_base_regs(
                 | "esi"
                 | "edi"
                 | "ebp"
-        )
+                | "sl"
+                | "fp"
+                | "ip"
+        ) || r
+            .strip_prefix(['x', 'w'])
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| n <= 30)
+            || r.strip_prefix('r')
+                .and_then(|n| n.parse::<u8>().ok())
+                .is_some_and(|n| n <= 12)
+            || r.strip_prefix('s')
+                .and_then(|n| n.parse::<u8>().ok())
+                .is_some_and(|n| n <= 11)
+            || r.strip_prefix('a')
+                .and_then(|n| n.parse::<u8>().ok())
+                .is_some_and(|n| n <= 7)
+            || r.strip_prefix('t')
+                .and_then(|n| n.parse::<u8>().ok())
+                .is_some_and(|n| n <= 6)
     };
     let mut push_reg = |r: &str| {
         if is_gp(r) && !regs.iter().any(|existing| existing == r) {
@@ -7043,10 +7157,14 @@ pub(crate) fn hoisted_jump_table_base_regs(
     };
     let tail_start = prior.len().saturating_sub(6);
     for insn in prior[tail_start..].iter().rev() {
-        if insn.mnemonic == "add"
-            && let Some((_, rhs)) = insn.operands.split_once(',')
-        {
-            push_reg(rhs.trim());
+        if matches!(
+            insn.mnemonic.as_str(),
+            "add" | "sh1add" | "sh2add" | "sh3add" | "add.uw"
+        ) {
+            let ops = zeus_arch::decode::split_operands(&insn.operands);
+            for src in ops.iter().skip(1) {
+                push_reg(src.trim());
+            }
         }
         if let (Some(l), Some(r)) = (insn.operands.find('['), insn.operands.rfind(']'))
             && l < r
@@ -7060,7 +7178,22 @@ pub(crate) fn hoisted_jump_table_base_regs(
             }
         }
     }
-    let _ = branch;
+    if let (Some(l), Some(r)) = (branch.operands.find('['), branch.operands.rfind(']'))
+        && l < r
+    {
+        let inner = &branch.operands[l + 1..r];
+        for term in inner.split(['+', '-', ',']) {
+            let t = term.trim();
+            if !t.contains('*') {
+                push_reg(t);
+            }
+        }
+    } else if !branch.operands.trim().is_empty() {
+        let breg = branch.operands.trim();
+        if !regs.iter().any(|existing| existing == breg) {
+            regs.push(breg.to_owned());
+        }
+    }
     regs
 }
 
@@ -7163,6 +7296,8 @@ pub(crate) fn resolve_indirect_jump_targets_with_pic(
     let mut table_candidates: Vec<u64> = extra_tables.to_vec();
     let mut adr_bases: Vec<u64> = Vec::new();
     let mut arm64_pages: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut rv_imms: HashMap<String, u64> = HashMap::new();
+    let mut rv_pages: HashMap<String, (u64, u64)> = HashMap::new();
     let pic_bases = if arch == Architecture::X86 {
         let mut merged = extra_pic_bases.clone();
         for (reg, got) in collect_x86_pic_bases(history, layout, payload) {
@@ -7299,6 +7434,69 @@ pub(crate) fn resolve_indirect_jump_targets_with_pic(
                 }
             }
         }
+        if matches!(arch, Architecture::RiscV32 | Architecture::RiscV64) {
+            let ops = zeus_arch::decode::split_operands(&prev.operands);
+            match (prev.mnemonic.as_str(), ops.as_slice()) {
+                ("li" | "c.li", [dst, imm_s]) => {
+                    if let Some(imm) = immediate(imm_s) {
+                        rv_imms.insert((*dst).to_owned(), imm);
+                    }
+                }
+                ("addi" | "c.addi", [dst, src, imm_s]) if *src == "zero" || *src == "x0" => {
+                    if let Some(imm) = zeus_arch::decode::signed_immediate(imm_s) {
+                        rv_imms.insert((*dst).to_owned(), imm as u64);
+                    }
+                }
+                ("auipc", [dst, imm_s]) => {
+                    let page = prev.data_target.or_else(|| {
+                        zeus_arch::decode::signed_immediate(imm_s)
+                            .map(|d| prev.address.wrapping_add_signed(d.wrapping_shl(12)))
+                    });
+                    if let Some(addr) = page {
+                        rv_pages.insert((*dst).to_owned(), (addr, prev.address));
+                    }
+                }
+                ("addi", [dst, src, imm_s]) => {
+                    let resolved = prev.data_target.or_else(|| {
+                        let &(page, origin) = rv_pages.get(*src)?;
+                        if prev.address.saturating_sub(origin) > 48 {
+                            return None;
+                        }
+                        let off = zeus_arch::decode::signed_immediate(imm_s)?;
+                        Some(page.wrapping_add_signed(off))
+                    });
+                    if let Some(addr) = resolved
+                        && layout.file_offset(addr).is_some()
+                    {
+                        table_candidates.push(addr);
+                        if !adr_bases.contains(&addr) {
+                            adr_bases.push(addr);
+                        }
+                        if *dst != *src {
+                            rv_pages.insert((*dst).to_owned(), (addr, prev.address));
+                        }
+                    }
+                }
+                ("bltu" | "bgeu" | "bleu" | "bgtu", [lhs, rhs, _]) => {
+                    let imm = rv_imms
+                        .get(*lhs)
+                        .copied()
+                        .or_else(|| rv_imms.get(*rhs).copied());
+                    if let Some(v) = imm
+                        && (1..=2047).contains(&v)
+                    {
+                        let entries = match prev.mnemonic.as_str() {
+                            "bltu" | "bgeu" => v as usize + 1,
+                            "bleu" | "bgtu" => v as usize + 1,
+                            _ => v as usize + 1,
+                        };
+                        cmp_bound = Some(entries);
+                        last_bound_idx = Some(hidx);
+                    }
+                }
+                _ => {}
+            }
+        }
         if prev.flow == Flow::Linear
             && let Some(addr) = parse_operand_addr(prev)
         {
@@ -7347,8 +7545,13 @@ pub(crate) fn resolve_indirect_jump_targets_with_pic(
     let table_load_start = last_bound_idx
         .map(|i| i + 1)
         .unwrap_or_else(|| history.len().saturating_sub(6));
+    let is_rv = matches!(arch, Architecture::RiscV32 | Architecture::RiscV64);
     for prev in &history[table_load_start..] {
         let ops = prev.operands.as_str();
+        if is_rv && prev.mnemonic == "lw" {
+            has_word_table_load = true;
+            continue;
+        }
         let is_indexed_mem = ops.contains('[')
             && (ops.contains('+')
                 || ops.contains('*')
@@ -7474,7 +7677,7 @@ pub(crate) fn resolve_indirect_jump_targets_with_pic(
         }
     }
 
-    let max_entries = bound.unwrap_or(64).clamp(2, 2048);
+    let max_entries = bound.unwrap_or(256).clamp(2, 2048);
     let min_entries = bound.unwrap_or(2);
     for table_addr in table_candidates.into_iter().rev() {
         let Some(base_off) = layout
@@ -7501,7 +7704,13 @@ pub(crate) fn resolve_indirect_jump_targets_with_pic(
             let candidate = if ptr_bytes == 8 {
                 read_u64(off)
             } else {
-                read_u32(off).map(u64::from)
+                read_u32(off).and_then(|v| {
+                    if arch == Architecture::Thumb {
+                        (v & 1 == 1).then_some(u64::from(v & !1))
+                    } else {
+                        Some(u64::from(v))
+                    }
+                })
             };
             if let Some(target) = candidate.filter(|&t| is_valid_case_target(t)) {
                 abs_targets.push(target);
@@ -10764,5 +10973,144 @@ mod tests {
             Some((0x1F40, 0x1F60, 0x2000))
         );
         assert_eq!(analysis.layout.cold_fragment_parent(0x1F60), None);
+    }
+
+    #[test]
+    fn arm64_signed_byte_compact_switch_with_adr_and_b_ls_recovers_all_targets() {
+        // Real GCC 15 AArch64 compact switch pattern:
+        //   0x1000: cmp w0, #3
+        //   0x1004: b.ls 0x1010
+        //   0x1008: mov w0, #-1
+        //   0x100c: ret
+        //   0x1010: adrp x3, 0x2000
+        //   0x1014: add x3, x3, #0x10
+        //   0x1018: ldrb w3, [x3, w0, uxtw]
+        //   0x101c: adr x0, 0x1028
+        //   0x1020: add x3, x0, w3, sxtb #2
+        //   0x1024: br x3
+        let mut image = vec![0u8; 0x3000];
+        let tbl_off = 0x2010usize;
+        image[tbl_off] = 0; // -> 0x1028 + 0
+        image[tbl_off + 1] = 2; // -> 0x1028 + 8
+        image[tbl_off + 2] = 0xfe; // -2 -> 0x1028 - 8
+        image[tbl_off + 3] = 4; // -> 0x1028 + 16
+        let mut layout = Layout::new("ELF", Architecture::Arm64, Endian::Little, 64);
+        layout.slice = 0..image.len();
+        layout.sections.push(Section {
+            group: "ELF".into(),
+            name: ".text".into(),
+            address: 0x1000,
+            size: 0x1000,
+            offset: 0x1000,
+            file_size: 0x1000,
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        layout.sections.push(Section {
+            group: "ELF".into(),
+            name: ".rodata".into(),
+            address: 0x2000,
+            size: 0x1000,
+            offset: 0x2000,
+            file_size: 0x1000,
+            executable: false,
+            writable: false,
+            data: None,
+        });
+        let mk = |address, mnemonic: &str, operands: &str, flow, data_target| Instruction {
+            address,
+            size: 4,
+            mnemonic: mnemonic.into(),
+            operands: operands.into(),
+            flow,
+            target: None,
+            data_target,
+            delay_slots: 0,
+            packet_flags: 0,
+            sleigh: None,
+            structured: None,
+        };
+        let setup = vec![
+            mk(0x1000, "cmp", "w0, #0x3", Flow::Linear, None),
+            mk(0x1004, "b.ls", "#0x1010", Flow::Conditional, None),
+            mk(0x1008, "mov", "w0, #-0x1", Flow::Linear, None),
+            mk(0x100c, "ret", "", Flow::Return, None),
+            mk(0x1010, "adrp", "x3, #0x2000", Flow::Linear, Some(0x2000)),
+            mk(0x1014, "add", "x3, x3, #0x10", Flow::Linear, None),
+            mk(0x1018, "ldrb", "w3, [x3, w0, uxtw]", Flow::Linear, None),
+            mk(0x101c, "adr", "x0, #0x1028", Flow::Linear, Some(0x1028)),
+            mk(0x1020, "add", "x3, x0, w3, sxtb #2", Flow::Linear, None),
+        ];
+        let branch = mk(0x1024, "br", "x3", Flow::Jump, None);
+        let targets = resolve_indirect_jump_targets(&setup, &branch, &layout, &image, |_| true);
+        assert_eq!(targets, vec![0x1028, 0x1030, 0x1020, 0x1038]);
+    }
+
+    #[test]
+    fn riscv_pic_rel32_jump_table_and_hoisted_base_regs_recover_targets() {
+        let mut image = vec![0u8; 0x3000];
+        let tbl_va = 0x2000u64;
+        for (i, tgt) in [0x1020i32, 0x1030, 0x1040].into_iter().enumerate() {
+            let rel = (tgt as i64 - tbl_va as i64) as i32;
+            image[0x2000 + i * 4..0x2004 + i * 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        let mut layout = Layout::new("ELF", Architecture::RiscV64, Endian::Little, 64);
+        layout.slice = 0..image.len();
+        layout.sections.push(Section {
+            group: "ELF".into(),
+            name: ".text".into(),
+            address: 0x1000,
+            size: 0x1000,
+            offset: 0x1000,
+            file_size: 0x1000,
+            executable: true,
+            writable: false,
+            data: None,
+        });
+        layout.sections.push(Section {
+            group: "ELF".into(),
+            name: ".rodata".into(),
+            address: 0x2000,
+            size: 0x1000,
+            offset: 0x2000,
+            file_size: 0x1000,
+            executable: false,
+            writable: false,
+            data: None,
+        });
+        let mk = |address, mnemonic: &str, operands: &str, flow, data_target| Instruction {
+            address,
+            size: 4,
+            mnemonic: mnemonic.into(),
+            operands: operands.into(),
+            flow,
+            target: None,
+            data_target,
+            delay_slots: 0,
+            packet_flags: 0,
+            sleigh: None,
+            structured: None,
+        };
+        let setup = vec![
+            mk(0x1000, "li", "a5, 2", Flow::Linear, None),
+            mk(0x1004, "bltu", "a5, a0, 0x1080", Flow::Conditional, None),
+            mk(0x1008, "auipc", "a4, 0x1", Flow::Linear, Some(0x2008)),
+            mk(0x100c, "addi", "a4, a4, -8", Flow::Linear, Some(0x2000)),
+            mk(0x1010, "sh2add", "a0, a0, a4", Flow::Linear, None),
+            mk(0x1014, "lw", "a5, 0(a0)", Flow::Linear, None),
+            mk(0x1018, "add", "a5, a5, a4", Flow::Linear, None),
+        ];
+        let branch = mk(0x101c, "c.jr", "zero, 0(a5)", Flow::Jump, None);
+        let targets = resolve_indirect_jump_targets(&setup, &branch, &layout, &image, |a| {
+            matches!(a, 0x1020 | 0x1030 | 0x1040)
+        });
+        assert_eq!(targets, vec![0x1020, 0x1030, 0x1040]);
+
+        let hoisted = hoisted_jump_table_base_regs(
+            &[mk(0x1010, "sh3add", "a5, a4, s2", Flow::Linear, None)],
+            &branch,
+        );
+        assert!(hoisted.contains(&"s2".to_owned()), "got {hoisted:?}");
     }
 }

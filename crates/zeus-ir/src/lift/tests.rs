@@ -2005,3 +2005,141 @@ fn thumb_structured_pop_w_pc_lifts_as_load_and_return() {
         "pop.w {{pc}} must emit Return: {insns:?}"
     );
 }
+
+#[test]
+fn x86_v3_bmi2_avx2_and_arm64_tpidr_and_riscv_binvi_lift_without_opaque() {
+    use zeus_arch::structured::{MemOp, OpKind, PrefixFlags, RegOp, StructuredInsn};
+
+    // 1. x86-64-v3: bzhi, vmovsd (3-op), vpextrb (reg + mem), vextracti128
+    let mut bzhi = mk_insn(0x1000, "bzhi", "eax, eax, ecx", Flow::Linear);
+    bzhi.structured = Some(StructuredInsn {
+        opcode: "bzhi".into(),
+        prefixes: PrefixFlags::default(),
+        operands: vec![
+            OpKind::Reg(RegOp::new("eax", 0, 32)),
+            OpKind::Reg(RegOp::new("eax", 0, 32)),
+            OpKind::Reg(RegOp::new("ecx", 1, 32)),
+        ],
+    });
+    let mut vmovsd = mk_insn(0x1005, "vmovsd", "xmm0, xmm1, xmm2", Flow::Linear);
+    vmovsd.structured = Some(StructuredInsn {
+        opcode: "vmovsd".into(),
+        prefixes: PrefixFlags::default(),
+        operands: vec![
+            OpKind::Reg(RegOp::new("xmm0", 0, 128)),
+            OpKind::Reg(RegOp::new("xmm1", 1, 128)),
+            OpKind::Reg(RegOp::new("xmm2", 2, 128)),
+        ],
+    });
+    let mut vpextrb_reg = mk_insn(0x100a, "vpextrb", "eax, xmm0, 2", Flow::Linear);
+    vpextrb_reg.structured = Some(StructuredInsn {
+        opcode: "vpextrb".into(),
+        prefixes: PrefixFlags::default(),
+        operands: vec![
+            OpKind::Reg(RegOp::new("eax", 0, 32)),
+            OpKind::Reg(RegOp::new("xmm0", 0, 128)),
+            OpKind::Imm {
+                value: 2,
+                bits: 8,
+                signed: false,
+            },
+        ],
+    });
+    let mut vpextrb_mem = mk_insn(
+        0x1010,
+        "vpextrb",
+        "byte ptr [rax + 0x10], xmm2, 1",
+        Flow::Linear,
+    );
+    vpextrb_mem.structured = Some(StructuredInsn {
+        opcode: "vpextrb".into(),
+        prefixes: PrefixFlags::default(),
+        operands: vec![
+            OpKind::Mem(MemOp {
+                base: Some(RegOp::new("rax", 0, 64)),
+                index: None,
+                scale: 1,
+                index_shift: None,
+                disp: 0x10,
+                bits: 8,
+                seg: None,
+                writeback_disp: None,
+                is_post_index: false,
+                is_pc_relative: false,
+            }),
+            OpKind::Reg(RegOp::new("xmm2", 2, 128)),
+            OpKind::Imm {
+                value: 1,
+                bits: 8,
+                signed: false,
+            },
+        ],
+    });
+    let vextract = mk_insn(0x1016, "vextracti128", "xmm0, ymm1, 1", Flow::Linear);
+    let x86_zir = lift_blocks(
+        "h4_x86_v3",
+        Architecture::X86_64,
+        &[(
+            0x1000,
+            &[bzhi, vmovsd, vpextrb_reg, vpextrb_mem, vextract],
+            vec![],
+        )],
+    );
+    let ops = &x86_zir.blocks[0].insns;
+    assert!(
+        ops.iter()
+            .all(|i| i.op != Op::Opaque && i.op != Op::Unimplemented),
+        "unexpected opaque/unimplemented in x86-64-v3 lift: {ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|i| i.address == 0x1000 && i.op == Op::Select),
+        "bzhi should mask with bounds select: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|i| i.address == 0x1010 && i.op == Op::Store),
+        "vpextrb mem dst should emit Store: {ops:?}"
+    );
+
+    // 2. AArch64: mrs x1, tpidr_el0
+    let mut mrs = mk_insn(0x2000, "mrs", "x1, tpidr_el0", Flow::Linear);
+    mrs.structured = Some(StructuredInsn {
+        opcode: "mrs".into(),
+        prefixes: PrefixFlags::default(),
+        operands: vec![
+            OpKind::Reg(RegOp::new("x1", 1, 64)),
+            OpKind::Special("tpidr_el0".into()),
+        ],
+    });
+    let aa_zir = lift_blocks(
+        "h4_aa64_mrs",
+        Architecture::Arm64,
+        &[(0x2000, &[mrs], vec![])],
+    );
+    assert!(
+        aa_zir.blocks[0].insns.iter().any(|i| {
+            i.op == Op::Copy
+                && i.inputs.first().and_then(|v| v.name.as_deref()) == Some("tpidr_el0")
+        }),
+        "mrs x1, tpidr_el0 should copy from tpidr_el0: {:?}",
+        aa_zir.blocks[0].insns
+    );
+
+    // 3. RISC-V Zbs: binvi a0, a1, 5
+    let binvi = mk_insn(0x3000, "binvi", "a0, a1, 5", Flow::Linear);
+    let rv_zir = lift_blocks(
+        "h4_rv_zbs",
+        Architecture::RiscV64,
+        &[(0x3000, &[binvi], vec![])],
+    );
+    assert!(
+        rv_zir.blocks[0].insns.iter().all(|i| i.op != Op::Opaque),
+        "binvi must not lift to Opaque: {:?}",
+        rv_zir.blocks[0].insns
+    );
+    assert!(
+        rv_zir.blocks[0].insns.iter().any(|i| i.op == Op::Xor),
+        "binvi should emit Xor: {:?}",
+        rv_zir.blocks[0].insns
+    );
+}

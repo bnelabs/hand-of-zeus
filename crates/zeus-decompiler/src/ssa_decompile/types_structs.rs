@@ -3032,6 +3032,7 @@ pub(super) fn is_unmapped_live_in_reg_ident(name: &str) -> bool {
         "fs_base"
             | "gs_base"
             | "tp"
+            | "tpidr_el0"
             | "st0"
             | "st1"
             | "st2"

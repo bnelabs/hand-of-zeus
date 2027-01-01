@@ -1038,9 +1038,11 @@ pub(super) fn is_fp_reg_offset(arch: Architecture, offset: u64) -> bool {
     names.iter().any(|n| VarNode::reg(*n, 8).offset == offset)
 }
 
-/// `%fs`/`%gs` base registers materialise to a synthetic TLS block.
+/// `%fs`/`%gs`/`tpidr_el0` base registers materialise to a synthetic TLS block.
 pub(super) fn is_tls_base_reg_offset(offset: u64) -> bool {
-    VarNode::reg("fs_base", 8).offset == offset || VarNode::reg("gs_base", 8).offset == offset
+    VarNode::reg("fs_base", 8).offset == offset
+        || VarNode::reg("gs_base", 8).offset == offset
+        || VarNode::reg("tpidr_el0", 8).offset == offset
 }
 
 pub(super) fn build_param_init_map(

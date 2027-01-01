@@ -11453,7 +11453,7 @@ pub fn decompile_ssa_with_options(
                 seen_decl.insert(ident.clone());
                 let is_unresolved_live_reg =
                     is_unmapped_live_in_reg_ident_for_arch(ident, zir.architecture)
-                        && !matches!(ident.as_str(), "fs_base" | "gs_base" | "tp");
+                        && !matches!(ident.as_str(), "fs_base" | "gs_base" | "tp" | "tpidr_el0");
                 if is_simd_reg_ident(ident) {
                     if is_unresolved_live_reg {
                         unresolved_live_simd_regs.push(ident.clone());

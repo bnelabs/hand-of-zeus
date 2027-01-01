@@ -8,6 +8,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.5.9] - 2027-01-01
+
+Major hardening release for user-mode adversarial reverse engineering: automated string decryptor emulation and hardware/runtime crypto detection, bounded symbolic input solving verified on original IR, Windows and Linux anti-debug API virtualization, generalized looping and nested VM devirtualization with held-out equivalence checks, CFF Phi-copy soundness fixes, accurate unpacking telemetry, and direct patched-binary export (`zeus_patch action="export"`).
+
+### Added
+- **Automated string decryptor emulation & crypto detection (`zeus-analysis`, `zeus-dynamic`, `zeus-agent`, `plugins/crypto-hunter`):** Added `zeus_deobf action="decrypt_strings"` to score candidate decryptor functions, recover callsite arguments through bounded micro-emulation, and return decrypted strings with callsite and decryptor provenance. Added hardware crypto instruction scanning (`AES-NI`, `SHA-NI`, `ARMv8` AES/SHA) alongside masked byte signatures in `zeus_signatures`, runtime memory detection for generated AES forward/inverse S-boxes and RC4 S-box permutations on `EmuResult`, and `read_disasm` capability to the signed `crypto-hunter` plugin.
+- **Bounded symbolic input solver (`zeus-ir`, `zeus-dynamic`, `zeus-agent`):** Added `zeus_deobf action="solve"` supporting direct `<= 64`-bit bitvector predicate solving (with Newton-Raphson modular inverses and rotate inversion) and bounded single-function target-path solving (`target_address` / `expected_return`, `max_depth`). Every candidate input is re-verified against the original un-deobfuscated function in `ZirEmulator` so unverified paths are never reported as solutions.
+- **Windows & Linux anti-debug virtualization (`zeus-dynamic`, `plugins/anti-debug-hunter`):** Virtualized Windows `CheckRemoteDebuggerPresent`, `NtQueryInformationProcess`, `NtSetInformationThread`, `OutputDebugString`, and monotonic `GetTickCount`/`GetTickCount64`/`QueryPerformanceCounter` checks alongside Linux `ptrace(PTRACE_TRACEME)` dual-call semantics, `/proc/self/status` `TracerPid:\t0`, `clock_gettime`, `gettimeofday`, and `fopen`/`fgets`/`fread`/`fclose`. Updated and re-signed `anti-debug-hunter`.
+- **Linux `mmap` unpacking & CRT loader stubs (`zeus-dynamic`):** Added Linux x86-64 `mmap`, `mprotect`, and `munmap` syscall handling for multi-stage self-unpackers, plus read-write Win32 CRT data-export stubs (`_acmdln`, `_wcmdln`, `_fmode`, `_commode`, `_environ`) and common heap/memory helpers (`malloc`, `calloc`, `free`, `memcpy`, `memset`, `strlen`) with a dedicated virtual heap reservation.
+- **Patched binary export (`zeus-agent`):** Added `zeus_patch action="export"` (`output_path`) backed by `export_patched_source`, refreshing Windows PE CheckSums and Mach-O ad-hoc `LC_CODE_SIGNATURE` page hashes while preserving Unix executable permissions. Verified end-to-end on a stripped iterated-SHA-256 ELF64 decision branch patch.
+
+### Changed
+- **Generalized virtual loop CFG recovery & held-out verification (`zeus-dynamic`, `zeus-agent`):** Upgraded `try_build_virtual_loop_cfg` to handle stride-grouped (`1..=4`) repeating loop-header branch groups (such as paired `cmov*` updates), ordered-subsequence matching for exiting iterations where dead loop-carried updates were sliced away, optional pre-loop zero-trip guards, and 2-way post-loop exit branch diamonds with fresh temp renumbering. Added `EquivalenceCheck::is_held_out` and separated `training_checks` from `held_out_checks` in `zeus_deobf action="devirt"`.
+- **Clear, scoped capability documentation (`docs/LIMITS.md`, wiki, docstrings):** Aligned module docstrings in `zeus-dynamic/src/devirt.rs` and `zeus-ir/src/deobf.rs` with verified capabilities, added Section 6 in `docs/LIMITS.md` stating the deterministic user-mode single-threaded scope explicitly, and documented `decrypt_strings`, `solve`, `export`, and hardware/runtime crypto scanning in the wiki (`43` base MCP tools, `44` with `--output-dir`).
+- **Release footprint:** `zeus-headless` (`--no-default-features`) is `38,278,096 B` (`36.50 MiB`), `zeus-sync` is `972,632 B`, `zeus-stub` is `704,920 B`, and `zeus` is `51,454,360 B`. Workspace suite: `1236 passed; 0 failed; 1 ignored`.
+
+### Fixed
+- **Unpacker entropy, anti-tamper calibration, & string noise filtering (`zeus-dynamic`, `zeus-agent`):** Computed `pre_unpack_entropy` from file-backed sections rather than zero-raw-size virtual buffers (UPX PE32: `0.0` -> `7.9238`), grounded `post_unpack_entropy` at the recovered OEP, gated anti-tamper warnings to avoid clean-unpack false positives (`616` -> `0` on `upx.exe`), and filtered opcode-garbage recovered strings while keeping real strings (`37,790` -> `4,382`, `33,410` noise entries filtered).
+- **Patched code execution under `shadow_clean_read` (`zeus-dynamic`):** Checked `has_code_patch_in_range` in `interproc.rs` function caching so `apply_code_patch` executes patched instructions while `shadow_clean_read` serves pristine original bytes to integrity checks.
+- **CFF target Phi-copy soundness & MBA width extraction (`zeus-ir`):** Captured `backbone_block -> target_id` Phi copies before `eliminate_phis` in `apply_unflatten_plan` and emitted parallel copies in rewired feeders, fixing silent value drops on Clang 21 binary-search CFF dispatchers. Hardened modular `Trunc` recursion, sound `ZExt` width masking, intra-block stack-slot forwarding, and displacement constant resolution (depth `6 -> 16`).
+
+---
+
 ## [0.5.8] - 2026-12-30
 
 Differential verification sandbox hardening for modern glibc, strict low-virtual-address PIE memory bounds and `.rodata` symbolization, honest faulted-block coverage reporting, and ZIR-mode byte-array binding for external data symbols.

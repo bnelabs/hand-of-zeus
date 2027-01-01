@@ -413,6 +413,7 @@ pub fn lift_exception_driven_cfg(
             devirt_return: dev_res.return_value,
             matched,
             unlifted_steps: unlifted,
+            is_held_out: false,
         });
     }
 
@@ -453,6 +454,7 @@ pub fn lift_exception_driven_cfg(
             devirt_return: dev_res.return_value,
             matched,
             unlifted_steps: unlifted,
+            is_held_out: true,
         });
     }
 

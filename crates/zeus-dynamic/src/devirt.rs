@@ -81,6 +81,8 @@ pub struct EquivalenceCheck {
     pub devirt_return: u64,
     pub matched: bool,
     pub unlifted_steps: u64,
+    #[serde(default)]
+    pub is_held_out: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1223,6 +1225,7 @@ fn verify_devirt_equivalence(
             devirt_return: res.return_value,
             matched,
             unlifted_steps: res.unlifted_steps,
+            is_held_out: false,
         });
     }
 
@@ -1284,6 +1287,7 @@ fn verify_devirt_equivalence(
             devirt_return: dev_res.return_value,
             matched,
             unlifted_steps: unlifted,
+            is_held_out: true,
         });
     }
 
@@ -2607,6 +2611,14 @@ fn eval_concrete_temp(
 
 /// Attempt to fold repeated VM loop iterations into a genuine cyclic guarded `do-while`
 /// `ZirFunction` CFG with named loop-carried state Phi registers (`__vm_loop_*`).
+///
+/// Supports:
+/// - Repeating loop-header branch groups of stride `1..=4` (e.g. multiple `cmov*` updates
+///   guarded by the same condition in compiled VMs).
+/// - Optional dead-update pruning on the final exiting iteration (matched as an ordered
+///   subsequence of the continuing iteration body).
+/// - Optional pre-loop zero-trip guard branching to an early-exit trace.
+/// - Optional 2-way post-loop exit branch diamond when traces observe both post-loop outcomes.
 fn try_build_virtual_loop_cfg(
     name: &str,
     arch: Architecture,
@@ -2617,76 +2629,137 @@ fn try_build_virtual_loop_cfg(
         return None;
     }
 
-    // Locate a contiguous repeating loop header `(pc, vpc_val)` with >= 2 continue iterations + 1 exit
-    let mut best_run: Option<(usize, usize, bool)> = None;
+    // Locate a contiguous repeating loop header group of stride `1..=4` with >= 2 continue
+    // iterations followed by a matching exit group where the first branch flips direction.
+    let mut best_run: Option<(usize, usize, usize, bool)> = None;
     let brs = &main_trace.branches;
-    let mut i = 0usize;
-    while i < brs.len() {
-        let key_pc = brs[i].pc;
-        let key_vpc = brs[i].vpc_val;
-        let cont_taken = brs[i].taken;
-        let mut j = i + 1;
-        while j < brs.len()
-            && brs[j].pc == key_pc
-            && brs[j].vpc_val == key_vpc
-            && brs[j].taken == cont_taken
-        {
-            j += 1;
-        }
-        if j < brs.len()
-            && brs[j].pc == key_pc
-            && brs[j].vpc_val == key_vpc
-            && brs[j].taken != cont_taken
-        {
-            let run_len = (j - i) + 1;
-            if run_len >= 3 && best_run.as_ref().is_none_or(|&(_, blen, _)| run_len > blen) {
-                best_run = Some((i, run_len, cont_taken));
+    for stride in 1..=4usize {
+        let mut i = 0usize;
+        while i + stride * 2 < brs.len() {
+            let cont_taken = brs[i].taken;
+            let same_shape = |a: usize, b: usize| -> bool {
+                (0..stride).all(|s| {
+                    brs[a + s].pc == brs[b + s].pc && brs[a + s].vpc_val == brs[b + s].vpc_val
+                })
+            };
+            let same_dirs = |a: usize, b: usize| -> bool {
+                (0..stride).all(|s| brs[a + s].taken == brs[b + s].taken)
+            };
+            let mut k = 1usize;
+            while i + (k + 1) * stride <= brs.len()
+                && same_shape(i, i + k * stride)
+                && same_dirs(i, i + k * stride)
+            {
+                k += 1;
             }
-            i = j + 1;
-        } else {
-            i = j;
+            if k >= 2
+                && i + (k + 1) * stride <= brs.len()
+                && same_shape(i, i + k * stride)
+                && brs[i + k * stride].taken != cont_taken
+            {
+                let total_groups = k + 1;
+                if best_run.as_ref().is_none_or(|&(_, btot, bstride, _)| {
+                    total_groups > btot || (total_groups == btot && stride < bstride)
+                }) {
+                    best_run = Some((i, total_groups, stride, cont_taken));
+                }
+                i += (k + 1) * stride;
+            } else {
+                i += 1;
+            }
         }
     }
-    let (start_b, run_len, cont_taken) = best_run?;
-    let exit_b = start_b + run_len - 1;
+    let (start_b, run_len, stride, cont_taken) = best_run?;
+    let exit_b = start_b + (run_len - 1) * stride;
     let total_iters = run_len - 1;
+
+    // Optional pre-loop guard (e.g. zero-trip `cnt == 0` guard) observed taking the opposite
+    // direction in another trace.
+    let pre_guard_idx: Option<usize> = (0..start_b).find(|&g| {
+        traces.iter().any(|t| {
+            t.branches.get(g).is_some_and(|tb| {
+                tb.pc == brs[g].pc && tb.vpc_val == brs[g].vpc_val && tb.taken != brs[g].taken
+            })
+        })
+    });
 
     for peel in [0usize, 1usize] {
         if peel >= total_iters || (total_iters - peel) < 2 {
             continue;
         }
-        let hdr_b = start_b + peel;
+        let hdr_b = start_b + peel * stride;
         let num_matched = total_iters - peel;
-        let slices: Vec<&[ZirInsn]> = (0..num_matched)
+        let all_slices: Vec<&[ZirInsn]> = (0..num_matched)
             .map(|m| {
-                let s = brs[hdr_b + m].emitted_idx;
-                let e = brs[hdr_b + m + 1].emitted_idx;
+                let s = brs[hdr_b + m * stride].emitted_idx;
+                let e = brs[hdr_b + (m + 1) * stride].emitted_idx;
                 &main_trace.insns[s..e]
             })
             .collect();
-        let body_len = slices[0].len();
-        if body_len == 0 || slices.iter().any(|sl| sl.len() != body_len) {
+        let body_len = all_slices[0].len();
+        if body_len == 0 {
             continue;
         }
 
-        let mut op_match = true;
-        for sl in &slices[1..] {
-            for (a, b) in slices[0].iter().zip(sl.iter()) {
-                if a.op != b.op
-                    || a.inputs.len() != b.inputs.len()
-                    || a.output.is_some() != b.output.is_some()
-                {
-                    op_match = false;
+        // Check whether all iterations have identical shape, or whether only the final exiting
+        // iteration dropped dead loop-carried updates (e.g. `cnt -= 1` pruned by backward slicing).
+        let shapes_equal = |a: &[ZirInsn], b: &[ZirInsn]| -> bool {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(x, y)| {
+                    x.op == y.op
+                        && x.inputs.len() == y.inputs.len()
+                        && x.output.is_some() == y.output.is_some()
+                })
+        };
+        let exact_last = shapes_equal(all_slices[0], all_slices[num_matched - 1]);
+        let core_len = if exact_last {
+            num_matched
+        } else {
+            if num_matched < 3 {
+                continue;
+            }
+            num_matched - 1
+        };
+        let slices = &all_slices[..core_len];
+        if slices[1..].iter().any(|sl| !shapes_equal(slices[0], sl)) {
+            continue;
+        }
+
+        // For a shortened exiting slice, map each exiting instruction index to its matching
+        // position in `slices[0]` as an ordered subsequence (matching op, arity, address).
+        let last_slice = all_slices[num_matched - 1];
+        let last_to_body_pos: Option<Vec<usize>> = if exact_last {
+            Some((0..body_len).collect())
+        } else {
+            let mut mapping = Vec::with_capacity(last_slice.len());
+            let mut bp = 0usize;
+            let mut ok = true;
+            for li in last_slice {
+                let mut found = None;
+                while bp < body_len {
+                    let bi = &slices[0][bp];
+                    bp += 1;
+                    if bi.op == li.op
+                        && bi.address == li.address
+                        && bi.inputs.len() == li.inputs.len()
+                        && bi.output.is_some() == li.output.is_some()
+                    {
+                        found = Some(bp - 1);
+                        break;
+                    }
+                }
+                if let Some(pos) = found {
+                    mapping.push(pos);
+                } else {
+                    ok = false;
                     break;
                 }
             }
-            if !op_match {
-                break;
-            }
-        }
-        if !op_match {
+            if ok { Some(mapping) } else { None }
+        };
+        let Some(last_pos_map) = last_to_body_pos else {
             continue;
-        }
+        };
 
         let iter_def_maps: Vec<BTreeMap<u64, usize>> = slices
             .iter()
@@ -2840,9 +2913,12 @@ fn try_build_virtual_loop_cfg(
             continue;
         }
 
-        // Locate the canonical condition temp computed inside `slices[m]` for `br[hdr_b + m + 1].cond`
-        let cond_pos = if brs[hdr_b + 1].cond.space == Space::Temp {
-            iter_def_maps[0].get(&brs[hdr_b + 1].cond.offset).copied()
+        // Locate the canonical condition temp computed inside `slices[m]` for
+        // `br[hdr_b + (m + 1) * stride].cond`.
+        let cond_pos = if brs[hdr_b + stride].cond.space == Space::Temp {
+            iter_def_maps[0]
+                .get(&brs[hdr_b + stride].cond.offset)
+                .copied()
         } else {
             None
         };
@@ -2850,7 +2926,7 @@ fn try_build_virtual_loop_cfg(
             continue;
         };
         let cond_consistent = (1..slices.len()).all(|m| {
-            let bc = &brs[hdr_b + m + 1].cond;
+            let bc = &brs[hdr_b + (m + 1) * stride].cond;
             bc.space == Space::Temp && iter_def_maps[m].get(&bc.offset) == Some(&cond_idx)
         });
         if !cond_consistent {
@@ -2858,18 +2934,34 @@ fn try_build_virtual_loop_cfg(
         }
         let cond_var = local_temps[cond_idx].clone();
 
-        // Check return value & post_insns: remap `last_slice` outputs via `loop_var`
-        let last_def_map = &iter_def_maps[slices.len() - 1];
-        let mut last_temp_to_lvar: BTreeMap<u64, VarNode> = BTreeMap::new();
+        // Build `last_temp_to_lvar` mapping temps from the exiting iteration (and carried step
+        // positions) back to their loop-carried registers.
+        let mut step_pos_to_lvar: BTreeMap<usize, VarNode> = BTreeMap::new();
         for (desc, lvar) in &state_map {
-            if let StateDesc::Carried { step_pos, .. } = desc
-                && let Some(out) = &slices[slices.len() - 1][*step_pos].output
-                && out.space == Space::Temp
-            {
-                last_temp_to_lvar.insert(out.offset, lvar.clone());
+            if let StateDesc::Carried { step_pos, .. } = desc {
+                step_pos_to_lvar.insert(*step_pos, lvar.clone());
             }
         }
-        let post_start = brs[exit_b].emitted_idx;
+        let mut last_def_map: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut last_temp_to_lvar: BTreeMap<u64, VarNode> = BTreeMap::new();
+        for (li, &bpos) in last_slice.iter().zip(last_pos_map.iter()) {
+            if let Some(out) = &li.output
+                && out.space == Space::Temp
+            {
+                last_def_map.insert(out.offset, bpos);
+                if let Some(lvar) = step_pos_to_lvar.get(&bpos) {
+                    last_temp_to_lvar.insert(out.offset, lvar.clone());
+                }
+            }
+        }
+        // Also collect the exact `(address, op)` of each carried `step_pos` so we can remap
+        // post-loop branch tails from shorter exiting traces (e.g. 1-iteration traces).
+        let carried_sigs: Vec<(u64, Op, VarNode)> = step_pos_to_lvar
+            .iter()
+            .map(|(&sp, lv)| (slices[0][sp].address, slices[0][sp].op, lv.clone()))
+            .collect();
+
+        let post_start = brs[exit_b + stride - 1].emitted_idx;
         let remap_post_var = |v: &VarNode| -> Option<VarNode> {
             if v.space == Space::Temp && last_def_map.contains_key(&v.offset) {
                 last_temp_to_lvar.get(&v.offset).cloned()
@@ -2877,43 +2969,184 @@ fn try_build_virtual_loop_cfg(
                 Some(v.clone())
             }
         };
-        let mut remapped_post: Vec<ZirInsn> = Vec::new();
-        let mut post_ok = true;
-        for insn in &main_trace.insns[post_start..] {
-            let mut ni = insn.clone();
-            for inp in &mut ni.inputs {
-                if let Some(rv) = remap_post_var(inp) {
-                    *inp = rv;
-                } else {
-                    post_ok = false;
-                    break;
-                }
-            }
-            if !post_ok {
-                break;
-            }
-            remapped_post.push(ni);
-        }
-        let Some(remapped_ret) = remap_post_var(&main_trace.ret_var) else {
-            continue;
-        };
-        if !post_ok {
-            continue;
-        }
 
-        // Guarded do-while CFG:
-        //   pre (checks br[start_b]) -> [if peel>0: prolog (iter_0, checks br[hdr_b]) | early]
-        //     -> loop_body (runs full body_template, updates state vars, checks cond_var back to body or exit)
-        //     -> loop_exit (remapped_post + Copy ret + Return)
-        let mut blocks: Vec<ZirBlock> = Vec::new();
-        let mut pre_insns = main_trace.insns[..brs[start_b].emitted_idx].to_vec();
+        // Check if there is a post-loop conditional branch after `exit_b + stride - 1` whose
+        // opposite direction appears in another trace.
+        let post_br_idx = (exit_b + stride..brs.len()).find(|&pb| {
+            traces.iter().any(|t| {
+                t.branches.iter().any(|tb| {
+                    tb.pc == brs[pb].pc
+                        && tb.vpc_val == brs[pb].vpc_val
+                        && tb.taken != brs[pb].taken
+                })
+            })
+        });
+
         let ret_reg = VarNode::reg(ret_reg_for_arch(arch), main_trace.ret_var.size);
-
+        let pre_addr = 0x10_0000_u64;
+        let pre_guard_early_addr = 0x10_0080_u64;
         let prolog_addr = 0x10_0100_u64;
         let early_addr = 0x10_0200_u64;
         let body_addr = 0x10_0400_u64;
         let exit_addr = 0x10_0500_u64;
+        let exit_then_addr = 0x10_0600_u64;
+        let exit_else_addr = 0x10_0700_u64;
 
+        struct ExitBranchInfo {
+            cond: VarNode,
+            then_tail: Vec<ZirInsn>,
+            then_ret: VarNode,
+            else_tail: Vec<ZirInsn>,
+            else_ret: VarNode,
+        }
+        let mut exit_prefix: Vec<ZirInsn> = Vec::new();
+        let mut exit_branch_info: Option<ExitBranchInfo> = None;
+        let mut post_ok = true;
+
+        if let Some(pb) = post_br_idx {
+            let pbr = &brs[pb];
+            // Prefix before the post-loop branch
+            for insn in &main_trace.insns[post_start..pbr.emitted_idx] {
+                let mut ni = insn.clone();
+                for inp in &mut ni.inputs {
+                    if let Some(rv) = remap_post_var(inp) {
+                        *inp = rv;
+                    } else {
+                        post_ok = false;
+                        break;
+                    }
+                }
+                if !post_ok {
+                    break;
+                }
+                exit_prefix.push(ni);
+            }
+            let Some(remapped_pcond) = remap_post_var(&pbr.cond) else {
+                continue;
+            };
+            // Taken/main tail
+            let mut main_tail = Vec::new();
+            for insn in &main_trace.insns[pbr.emitted_idx..] {
+                let mut ni = insn.clone();
+                for inp in &mut ni.inputs {
+                    if let Some(rv) = remap_post_var(inp) {
+                        *inp = rv;
+                    } else {
+                        post_ok = false;
+                        break;
+                    }
+                }
+                if !post_ok {
+                    break;
+                }
+                main_tail.push(ni);
+            }
+            let Some(main_ret) = remap_post_var(&main_trace.ret_var) else {
+                continue;
+            };
+
+            // Find an alternative trace taking the opposite outcome at the same post-loop PC.
+            let alt_pair = traces.iter().find_map(|t| {
+                let ab = t.branches.iter().rev().find(|tb| {
+                    tb.pc == pbr.pc && tb.vpc_val == pbr.vpc_val && tb.taken != pbr.taken
+                })?;
+                // Map temps defined in `t` before `ab.emitted_idx` matching carried `(address, op)`
+                // (most recent definition wins) to their `__vm_loop_*` registers.
+                let mut alt_map: BTreeMap<u64, VarNode> = BTreeMap::new();
+                for ti in &t.insns[..ab.emitted_idx] {
+                    if let Some(out) = &ti.output
+                        && out.space == Space::Temp
+                        && let Some((_, _, lv)) = carried_sigs
+                            .iter()
+                            .find(|(a, o, _)| *a == ti.address && *o == ti.op)
+                    {
+                        alt_map.insert(out.offset, lv.clone());
+                    }
+                }
+                let mut alt_temp_renumber: BTreeMap<u64, VarNode> = BTreeMap::new();
+                let mut alt_tail: Vec<ZirInsn> =
+                    Vec::with_capacity(t.insns[ab.emitted_idx..].len());
+                for ti in &t.insns[ab.emitted_idx..] {
+                    let mut ni = ti.clone();
+                    for inp in &mut ni.inputs {
+                        if inp.space == Space::Temp {
+                            if let Some(rv) = alt_temp_renumber.get(&inp.offset) {
+                                *inp = rv.clone();
+                            } else if let Some(lv) = alt_map.get(&inp.offset) {
+                                *inp = lv.clone();
+                            }
+                        }
+                    }
+                    if let Some(out) = &ni.output
+                        && out.space == Space::Temp
+                    {
+                        next_synth_temp += 1;
+                        let fresh = VarNode::temp(next_synth_temp, out.size);
+                        alt_temp_renumber.insert(out.offset, fresh.clone());
+                        ni.output = Some(fresh);
+                    }
+                    alt_tail.push(ni);
+                }
+                let alt_ret = if t.ret_var.space == Space::Temp {
+                    alt_temp_renumber
+                        .get(&t.ret_var.offset)
+                        .or_else(|| alt_map.get(&t.ret_var.offset))
+                        .cloned()
+                        .unwrap_or_else(|| t.ret_var.clone())
+                } else {
+                    t.ret_var.clone()
+                };
+                Some((alt_tail, alt_ret))
+            });
+            let Some((alt_tail, alt_ret)) = alt_pair else {
+                continue;
+            };
+            let (then_tail, then_ret, else_tail, else_ret) = if pbr.taken {
+                (main_tail, main_ret, alt_tail, alt_ret)
+            } else {
+                (alt_tail, alt_ret, main_tail, main_ret)
+            };
+            exit_branch_info = Some(ExitBranchInfo {
+                cond: remapped_pcond,
+                then_tail,
+                then_ret,
+                else_tail,
+                else_ret,
+            });
+        } else {
+            for insn in &main_trace.insns[post_start..] {
+                let mut ni = insn.clone();
+                for inp in &mut ni.inputs {
+                    if let Some(rv) = remap_post_var(inp) {
+                        *inp = rv;
+                    } else {
+                        post_ok = false;
+                        break;
+                    }
+                }
+                if !post_ok {
+                    break;
+                }
+                exit_prefix.push(ni);
+            }
+        }
+        if !post_ok {
+            continue;
+        }
+        let remapped_ret_single = if exit_branch_info.is_none() {
+            match remap_post_var(&main_trace.ret_var) {
+                Some(r) => Some(r),
+                None => continue,
+            }
+        } else {
+            None
+        };
+
+        // Guarded do-while CFG:
+        //   [optional pre_guard] -> pre -> [if peel>0: prolog | early]
+        //     -> loop_body (runs full body_template, updates state vars, checks cond_var)
+        //     -> loop_exit (remapped post + optional 2-way exit diamond)
+        let mut blocks: Vec<ZirBlock> = Vec::new();
         let emit_state_init = |insns: &mut Vec<ZirInsn>, addr: u64| {
             for (desc, lvar) in &state_map {
                 let init_node = match desc {
@@ -2930,8 +3163,92 @@ fn try_build_virtual_loop_cfg(
             }
         };
 
+        let mut loop_pre_id: usize = 0;
+        let mut entry_preds: Vec<usize> = Vec::new();
+
+        if let Some(pg) = pre_guard_idx
+            && peel == 0
+        {
+            let pg_br = &brs[pg];
+            let pg_early_trace = traces.iter().find(|t| {
+                t.branches.get(pg).is_some_and(|tb| {
+                    tb.pc == pg_br.pc && tb.vpc_val == pg_br.vpc_val && tb.taken != pg_br.taken
+                })
+            });
+            let pg_early_tail = pg_early_trace
+                .map(|et| et.insns[et.branches[pg].emitted_idx..].to_vec())
+                .unwrap_or_default();
+            let pg_early_ret = pg_early_trace
+                .map(|et| et.ret_var.clone())
+                .unwrap_or_else(|| VarNode::constant(0, main_trace.ret_var.size));
+
+            let guard_id = 0usize;
+            let guard_early_id = 1usize;
+            let pre_id = 2usize;
+            loop_pre_id = pre_id;
+            entry_preds.push(guard_id);
+
+            let mut g_insns = main_trace.insns[..pg_br.emitted_idx].to_vec();
+            let go_pre_on_true = pg_br.taken;
+            g_insns.push(ZirInsn {
+                address: pg_br.pc,
+                op: Op::CBranch,
+                output: None,
+                inputs: vec![
+                    pg_br.cond.clone(),
+                    VarNode::constant(
+                        if go_pre_on_true {
+                            prolog_addr
+                        } else {
+                            pre_guard_early_addr
+                        },
+                        8,
+                    ),
+                ],
+                note: Some("devirt_pre_loop_guard".into()),
+            });
+            blocks.push(ZirBlock {
+                id: guard_id,
+                start_address: pre_addr,
+                insns: g_insns,
+                predecessors: Vec::new(),
+                successors: if go_pre_on_true {
+                    vec![guard_early_id, pre_id]
+                } else {
+                    vec![pre_id, guard_early_id]
+                },
+            });
+
+            let mut ge_insns = pg_early_tail;
+            if pg_early_ret != ret_reg {
+                ge_insns.push(ZirInsn {
+                    address: pre_guard_early_addr,
+                    op: Op::Copy,
+                    output: Some(ret_reg.clone()),
+                    inputs: vec![pg_early_ret],
+                    note: None,
+                });
+            }
+            ge_insns.push(ZirInsn {
+                address: pre_guard_early_addr,
+                op: Op::Return,
+                output: None,
+                inputs: vec![ret_reg.clone()],
+                note: None,
+            });
+            blocks.push(ZirBlock {
+                id: guard_early_id,
+                start_address: pre_guard_early_addr,
+                insns: ge_insns,
+                predecessors: vec![guard_id],
+                successors: Vec::new(),
+            });
+        }
+
         let body_id: usize;
         let exit_id: usize;
+        let body_pre_pred: usize;
+        let exit_pre_pred: usize;
         if peel > 0 {
             let early_trace = traces.iter().find(|t| {
                 t.branches
@@ -2945,12 +3262,15 @@ fn try_build_virtual_loop_cfg(
                 .map(|et| et.ret_var.clone())
                 .unwrap_or_else(|| VarNode::constant(0, main_trace.ret_var.size));
 
-            let pre_id = 0usize;
-            let prolog_id = 1usize;
-            let early_id = 2usize;
-            body_id = 3usize;
-            exit_id = 4usize;
+            let pre_id = blocks.len();
+            let prolog_id = pre_id + 1;
+            let early_id = pre_id + 2;
+            body_id = pre_id + 3;
+            exit_id = pre_id + 4;
+            body_pre_pred = prolog_id;
+            exit_pre_pred = prolog_id;
 
+            let mut pre_insns = main_trace.insns[..brs[start_b].emitted_idx].to_vec();
             pre_insns.push(ZirInsn {
                 address: brs[start_b].pc,
                 op: Op::CBranch,
@@ -2963,9 +3283,9 @@ fn try_build_virtual_loop_cfg(
             });
             blocks.push(ZirBlock {
                 id: pre_id,
-                start_address: 0x10_0000,
+                start_address: pre_addr,
                 insns: pre_insns,
-                predecessors: Vec::new(),
+                predecessors: entry_preds,
                 successors: if cont_taken {
                     vec![early_id, prolog_id]
                 } else {
@@ -3023,11 +3343,16 @@ fn try_build_virtual_loop_cfg(
                 successors: Vec::new(),
             });
         } else {
-            let pre_id = 0usize;
-            body_id = 1usize;
-            exit_id = 2usize;
+            let pre_id = loop_pre_id;
+            body_id = pre_id + 1;
+            exit_id = pre_id + 2;
+            body_pre_pred = pre_id;
+            exit_pre_pred = pre_id;
 
-            emit_state_init(&mut pre_insns, 0x10_0000);
+            let pre_slice_start = pre_guard_idx.map_or(0, |pg| brs[pg].emitted_idx);
+            let mut pre_insns =
+                main_trace.insns[pre_slice_start..brs[start_b].emitted_idx].to_vec();
+            emit_state_init(&mut pre_insns, prolog_addr);
             pre_insns.push(ZirInsn {
                 address: brs[start_b].pc,
                 op: Op::CBranch,
@@ -3040,9 +3365,13 @@ fn try_build_virtual_loop_cfg(
             });
             blocks.push(ZirBlock {
                 id: pre_id,
-                start_address: 0x10_0000,
+                start_address: if pre_guard_idx.is_some() {
+                    prolog_addr
+                } else {
+                    pre_addr
+                },
                 insns: pre_insns,
-                predecessors: Vec::new(),
+                predecessors: entry_preds,
                 successors: if cont_taken {
                     vec![exit_id, body_id]
                 } else {
@@ -3105,11 +3434,7 @@ fn try_build_virtual_loop_cfg(
             id: body_id,
             start_address: body_addr,
             insns: body_insns,
-            predecessors: if peel > 0 {
-                vec![1, body_id]
-            } else {
-                vec![0, body_id]
-            },
+            predecessors: vec![body_pre_pred, body_id],
             successors: if cont_taken {
                 vec![exit_id, body_id]
             } else {
@@ -3117,34 +3442,106 @@ fn try_build_virtual_loop_cfg(
             },
         });
 
-        // Exit block (receives both guarded fallthrough and loop exit)
-        if remapped_ret != ret_reg {
-            remapped_post.push(ZirInsn {
+        // Exit block (receives both guarded fallthrough and loop exit), optionally branching
+        // into a 2-way post-loop diamond.
+        if let Some(ExitBranchInfo {
+            cond: pcond,
+            mut then_tail,
+            then_ret,
+            mut else_tail,
+            else_ret,
+        }) = exit_branch_info
+        {
+            let then_id = exit_id + 1;
+            let else_id = exit_id + 2;
+            exit_prefix.push(ZirInsn {
                 address: exit_addr,
-                op: Op::Copy,
-                output: Some(ret_reg.clone()),
-                inputs: vec![remapped_ret],
+                op: Op::CBranch,
+                output: None,
+                inputs: vec![pcond, VarNode::constant(exit_then_addr, 8)],
+                note: Some("devirt_post_loop_branch".into()),
+            });
+            blocks.push(ZirBlock {
+                id: exit_id,
+                start_address: exit_addr,
+                insns: exit_prefix,
+                predecessors: vec![exit_pre_pred, body_id],
+                successors: vec![else_id, then_id],
+            });
+
+            if then_ret != ret_reg {
+                then_tail.push(ZirInsn {
+                    address: exit_then_addr,
+                    op: Op::Copy,
+                    output: Some(ret_reg.clone()),
+                    inputs: vec![then_ret],
+                    note: None,
+                });
+            }
+            then_tail.push(ZirInsn {
+                address: exit_then_addr,
+                op: Op::Return,
+                output: None,
+                inputs: vec![ret_reg.clone()],
                 note: None,
             });
+            blocks.push(ZirBlock {
+                id: then_id,
+                start_address: exit_then_addr,
+                insns: then_tail,
+                predecessors: vec![exit_id],
+                successors: Vec::new(),
+            });
+
+            if else_ret != ret_reg {
+                else_tail.push(ZirInsn {
+                    address: exit_else_addr,
+                    op: Op::Copy,
+                    output: Some(ret_reg.clone()),
+                    inputs: vec![else_ret],
+                    note: None,
+                });
+            }
+            else_tail.push(ZirInsn {
+                address: exit_else_addr,
+                op: Op::Return,
+                output: None,
+                inputs: vec![ret_reg],
+                note: None,
+            });
+            blocks.push(ZirBlock {
+                id: else_id,
+                start_address: exit_else_addr,
+                insns: else_tail,
+                predecessors: vec![exit_id],
+                successors: Vec::new(),
+            });
+        } else {
+            let remapped_ret = remapped_ret_single.unwrap();
+            if remapped_ret != ret_reg {
+                exit_prefix.push(ZirInsn {
+                    address: exit_addr,
+                    op: Op::Copy,
+                    output: Some(ret_reg.clone()),
+                    inputs: vec![remapped_ret],
+                    note: None,
+                });
+            }
+            exit_prefix.push(ZirInsn {
+                address: exit_addr,
+                op: Op::Return,
+                output: None,
+                inputs: vec![ret_reg],
+                note: None,
+            });
+            blocks.push(ZirBlock {
+                id: exit_id,
+                start_address: exit_addr,
+                insns: exit_prefix,
+                predecessors: vec![exit_pre_pred, body_id],
+                successors: Vec::new(),
+            });
         }
-        remapped_post.push(ZirInsn {
-            address: exit_addr,
-            op: Op::Return,
-            output: None,
-            inputs: vec![ret_reg],
-            note: None,
-        });
-        blocks.push(ZirBlock {
-            id: exit_id,
-            start_address: exit_addr,
-            insns: remapped_post,
-            predecessors: if peel > 0 {
-                vec![1, body_id]
-            } else {
-                vec![0, body_id]
-            },
-            successors: Vec::new(),
-        });
 
         return Some(ZirFunction {
             name: format!("{name}_devirt"),

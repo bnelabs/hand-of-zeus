@@ -739,6 +739,16 @@ pub(crate) fn run_deobf(
                 .sum();
             let total_unlifted = total_trace_unlifted.max(equiv_unlifted);
 
+            let training_checks: Vec<_> = devirt_res
+                .equivalence_checks
+                .iter()
+                .filter(|c| !c.is_held_out)
+                .collect();
+            let held_out_checks: Vec<_> = devirt_res
+                .equivalence_checks
+                .iter()
+                .filter(|c| c.is_held_out)
+                .collect();
             let mut response = json!({
                 "action": "devirt",
                 "address": format!("0x{addr:X}"),
@@ -757,6 +767,8 @@ pub(crate) fn run_deobf(
                 "deobf_report": devirt_res.deobf_report,
                 "signature": decomp.signature,
                 "lines": lines,
+                "training_checks": training_checks,
+                "held_out_checks": held_out_checks,
                 "equivalence_checks": devirt_res.equivalence_checks,
                 "all_equivalent": devirt_res.all_equivalent,
                 "unlifted_steps": total_unlifted,

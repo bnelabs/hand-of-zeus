@@ -10,9 +10,11 @@ Hand of Zeus combines symbolic/algebraic deobfuscation, a bounded ZIR emulator a
 |---|---|
 | **MBA simplification** (`mba_simplify`) | Algebraic rules, truth-table/GF(2) ANF synthesis, permutation-polynomial inversion (`mod 2^w`), coupled mixed-shift solving, automatic `.rodata` S-box extraction, and bounded CEGIS |
 | **Bitvector SMT proving** (`prove`) | Bounded `<= 64`-bit CDCL bitvector solver, with optional delegation to an external `z3` binary (`smt_solver`) |
-| **OLLVM & exception CFG lifting** (`deobfuscate`, `lift_exceptions`) | Recovers CFGs from CFF/BCF/indirect tables, inlines lifted SEH/VEH/POSIX handler ZIR, virtualizes common anti-debug reads, and strips mutated handler junk |
-| **VM devirtualization** (`devirt`) | Peels nested VM layers (`max_layers`), follows computed-goto threaded dispatch, prunes dead context stores, and rebuilds virtual CFGs |
-| **W^X unpacker & PE rebuild** (`unpack`) | Runs multi-stage W^X stubs in `ZirEmulator` with shadow-clean-read, traces IAT thunks, supports PE64/PE32 header expansion and on-disk `.idata2` import rebuild, emits Win64 `UNWIND_INFO`/`.reloc2`, and expands tight-header Mach-O binaries |
+| **Bounded symbolic input solving** (`solve`) | Solves direct bitvector predicates or bounded single-function target paths (`target_address` / `expected_return`, `max_depth`), concretely re-verifying every candidate input against the original function in `ZirEmulator` |
+| **Automated string decryption** (`decrypt_strings`) | Scores candidate decryptor functions, recovers callsite arguments via micro-emulation (`max_candidates`, `max_callsites`), returns provenance, and flags runtime-generated AES/RC4 S-boxes alongside hardware crypto detection in `zeus_signatures` |
+| **CFF, BCF, MBA & exception CFG lifting** (`deobfuscate`, `lift_exceptions`) | Recovers CFGs from CFF/BCF/indirect tables with Phi copy preservation, inlines lifted SEH/VEH/POSIX handler ZIR, virtualizes common Windows/Linux anti-debug checks, honors patched code under `shadow_clean_read`, and strips mutated handler junk |
+| **VM devirtualization** (`devirt`) | Peels nested VM layers (`max_layers`), follows computed-goto threaded dispatch, folds rolling-key looping VMs, prunes dead context stores, rebuilds virtual CFGs, and reports `training_checks` separately from `held_out_checks` |
+| **W^X unpacker & PE rebuild** (`unpack`) | Runs multi-stage W^X stubs in `ZirEmulator` (including Win32 CRT data stubs and Linux `mmap`/`mprotect`/`munmap`) with shadow-clean-read, file-backed entropy metrics, noise-filtered string recovery, IAT thunk tracing, PE64/PE32 `.idata2` rebuild, Win64 `UNWIND_INFO`/`.reloc2`, and tight-header Mach-O expansion |
 
 Pass `"deobfuscate": true` (and optional `"smt_solver": "/path/to/z3"`) to `zeus_decompile_ssa` to inspect simplified output without altering the input file.
 

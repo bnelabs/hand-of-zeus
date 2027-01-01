@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Trace-Guided VM Devirtualization Pipeline (VMProtect / Themida / Denuvo-style VMs).
+//! Trace-Guided VM Devirtualization Pipeline for bytecode-interpreted and threaded-dispatch VMs.
 //!
 //! Pipeline:
 //! 1. Automatic VM structure detection (dispatcher PCs, handler jump targets, `vPC` & `vSP`)

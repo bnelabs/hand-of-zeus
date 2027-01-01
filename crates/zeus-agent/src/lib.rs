@@ -2695,16 +2695,17 @@ fn tools_list_full(can_save: bool) -> Vec<Value> {
         ),
         tool(
             "zeus_patch",
-            "Assemble, NOP, hex-patch, toggle, remove, or preview binary patches in memory.",
+            "Assemble, NOP, hex-patch, toggle, remove, preview, or export binary patches (with PE checksum and Mach-O ad-hoc signature refresh).",
             json!({
-                "action": {"enum": ["list", "assemble", "nop", "hex", "toggle", "remove", "preview"]},
+                "action": {"enum": ["list", "assemble", "nop", "hex", "toggle", "remove", "preview", "export"]},
                 "location": location,
                 "file_offset": {"type": "integer", "minimum": 0},
                 "assembly": {"type": "string"},
                 "hex": {"type": "string"},
                 "id": {"type": "integer", "minimum": 1},
                 "enabled": {"type": "boolean"},
-                "description": {"type": "string"}
+                "description": {"type": "string"},
+                "output_path": {"type": "string"}
             }),
             &["action"],
             false,

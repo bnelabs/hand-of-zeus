@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Automated MLIR/SSA OLLVM & Tigress Deobfuscation Passes.
+//! Automated SSA Deobfuscation Passes (MBA, opaque predicates, CFF, and indirect tables).
 //!
 //! Passes:
 //! 1. Width-aware MBA simplification (`mba::simplify_mba_in_function`)

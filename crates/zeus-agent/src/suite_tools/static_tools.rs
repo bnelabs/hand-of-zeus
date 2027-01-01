@@ -497,6 +497,8 @@ pub(crate) struct PatchArgs {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub output_path: Option<String>,
 }
 
 pub(crate) fn run_patch(
@@ -612,8 +614,38 @@ pub(crate) fn run_patch(
                 "report": report
             }))
         }
+        "export" => {
+            let out_str = args
+                .output_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Provide `output_path` when action is 'export'.")?;
+            let out_path = Path::new(out_str);
+            let report = export_patched_source(out_path, original_bytes, patches)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Some(ref src_path) = document.path
+                    && let Ok(src_meta) = std::fs::metadata(src_path)
+                {
+                    let mode = src_meta.permissions().mode();
+                    if mode & 0o111 != 0 {
+                        let _ = std::fs::set_permissions(
+                            out_path,
+                            std::fs::Permissions::from_mode(mode),
+                        );
+                    }
+                }
+            }
+            Ok(json!({
+                "action": "export",
+                "output_path": out_path.display().to_string(),
+                "report": report
+            }))
+        }
         other => Err(format!(
-            "Unknown patch action '{other}'. Use 'list', 'assemble', 'nop', 'hex', 'toggle', 'remove', or 'preview'."
+            "Unknown patch action '{other}'. Use 'list', 'assemble', 'nop', 'hex', 'toggle', 'remove', 'preview', or 'export'."
         )),
     }
 }

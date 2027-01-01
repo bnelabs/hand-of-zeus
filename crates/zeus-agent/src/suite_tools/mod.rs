@@ -52,7 +52,7 @@ mod prelude {
         chi_square, decompile_dtb_to_dts, extract_recursive, triage_bytes,
     };
     pub(super) use zeus_formats::{
-        patch_export::preview_patched_source,
+        patch_export::{export_patched_source, preview_patched_source},
         rebuild::{RebuildOptions, rebuild_unpacked_binary_with_options},
         swift_demangle::{SwiftParamType, parse_swift_symbol},
     };

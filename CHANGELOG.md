@@ -8,6 +8,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.6.0-rc.2] - 2027-01-02
+
+Release candidate addressing 23 reported issues (`#51`–`#73`) across RISC-V/WebAssembly/ARMv7/x86-64-v3/AArch64 lifting and decompilation, C++/Rust ABI recovery and demangling, `certify` C11 codegen and pointer/destructor comparisons, dynamic analysis (`devirt`, `taint`, `unpack`, `solve`), IoT SquashFS symlink sanitization, Linux multi-thread `ptrace` debugging in `zeus-stub`, and QEMU `target.xml` register descriptions.
+
+### Added
+- **WebAssembly SIMD128 helpers & `wasmi` SIMD (`zeus-decompiler`, `zeus-agent`, `#52`, `#70`):** Added C11 SIMD128 runtime helpers for `export-c` and enabled `wasmi` `features = ["simd"]` so SIMD128 modules compile cleanly inside the `wasmi` oracle. Unsupported SIMD128 lowering in `certify`'s scalar C11 harness is reported honestly as `unchecked` (`wasm_simd_unsupported_in_certify_c_harness`).
+- **Expanded multi-ISA lifting (`zeus-arch`, `zeus-ir`, `#69`):** Added x86-64-v3 BMI1/BMI2, scalar AVX FP (`vmovss`/`vmovsd` and arithmetic/compare/convert), SSE4.1/AVX2 `pextr*`/`pinsr*`, and `vextracti128`/`vinserti128`/`vextractf128`/`vinsertf128`; AArch64 `mrs` (`cntvct_el0`, `cntfrq_el0`, `tpidr_el0`/`tpidrro_el0`, `sysreg_*`) and `frint*`; RV32C/RV64C compressed FP loads/stores; and RISC-V `Zbs` (`bset`/`bclr`/`binv`/`bext`).
+- **C++ Itanium/Rust symbol demangling (`zeus-agent`, `#71`):** Demangled Itanium C++ (`_Z*`) and Rust symbol names (including `@plt` suffixes) across `sweep` and `decompile_ssa` output.
+- **Portable C11 bit-count helpers (`zeus-agent`, `#56`):** Added strict ISO C11 `lzcount`, `tzcount`, and `popcount` helpers in `C_CAND_PREAMBLE`.
+- **Linux multi-thread `ptrace` support (`zeus-stub`, `#65`):** Enabled `PTRACE_O_TRACECLONE` with per-thread all-stop state, `SIGSTOP` accounting for clone/`tgkill` races, per-TID register read/write, `qfThreadInfo`/`T<tid>`/`qC`/`qOffsets` RSP handlers, and full child/worker reaping.
+
+### Changed
+- **Release footprint:** `zeus-headless` (`--no-default-features`) is `38,980,656 B` (`37.17 MiB`), `zeus-sync` is `972,648 B`, `zeus-stub` is `896,928 B`, and `zeus` is `52,337,560 B` (`49.91 MiB`). Workspace suite: `1274 passed; 0 failed; 1 ignored` (`67` test suites).
+- **Honest `certify` destructor & TLS pointer checks (`zeus-agent`, `#67`):** Void C++ destructors (`_Z*D0Ev`/`D1Ev`/`D2Ev`, `::~`) compare observable memory hash and trap parity without stale caller-saved `rax`; ASLR TLS pointer returns are tagged `unchecked` (`aslr_pointer_return`) when only pointer bases differ.
+- **Documentation alignment (`docs/LIMITS.md`):** Updated release binary sizes and documented Linux `PTRACE_O_TRACECLONE`, IoT symlink traversal rejection, and Wasm SIMD128 scope.
+
+### Fixed
+- **RISC-V `c.lui` shift (`zeus-arch`, `#51`):** Fixed `c.lui` immediate shifting from 24 bits to 12 bits (`libstbi_riscv64.so` `stbi__bitreverse16` agrees `20/20` under `qemu_riscv64`).
+- **WebAssembly `f64` typing & `br_table` wrapping (`zeus-ir`, `zeus-decompiler`, `zeus-agent`, `#53`, `#57`):** Preserved `double` typing across `f64` ops, `reinterpret`, and `trunc_sat`; fixed wrapped `u32` `br_table` dispatch offsets; and honestly reported `wasm_fuel_exhausted` on `wasmi` `OutOfFuel` edge vectors.
+- **Rust `&dyn Trait` fat-pointer slots (`zeus-ir`, `zeus-decompiler`, `#54`):** Preserved distinct fat-pointer stack slots and call arguments instead of collapsing fields onto a single slot.
+- **ARMv7 Thumb-2 discovery, Cortex-M7 ELF & `zeus_emulate` honesty (`zeus-arch`, `zeus-analysis`, `zeus-decompiler`, `zeus-dynamic`, `#55`, `#62`, `#63`):** Enabled full discovery for `Arm`/`Thumb` ELFs `<= 1 MiB` on sweep, decoded 4-byte Thumb-2 NEON instructions linearly, fixed `pop.w {pc}` and `fcmp` folds, emitted `arm_*` helper names and Cortex-M MMIO labels, and validated Thumb entry decoding in `zeus_emulate`.
+- **`certify` 32-bit `armhf` `-Wint-conversion` (`zeus-decompiler`, `#56`):** Wrapped unary `*ident` dereferences on non-pointer scalar locals (including after scalar C casts) in `*(uint8_t *)(uintptr_t)ident` (`libstbi_armhf.so` `compile_failed: 2 -> 0`).
+- **Dynamic suite: `devirt`, `taint`, `unpack`, `solve` (`zeus-dynamic`, `zeus-agent`, `#58`, `#59`, `#60`, `#61`):** Honored caller `timeout_ms` inside `devirt` and shadow slicing; supported instruction-VA and `VA:reg` taint source seeding in `analyze_taint`; verified `mmap`+`mprotect` W^X self-unpacking without `SIGSEGV`; and added `Op::InsertBits`, parallel `Phi` snapshots, concrete BV/predicate folding, and single-successor fallthrough handling in `sym_solve` (raising per-block visit limit `4 -> 16`).
+- **IoT/SquashFS symlink traversal sanitization (`zeus-firmware`, `#64`):** Rejected absolute, rooted, drive-prefixed, NUL, and root-escaping symlinks during extraction, recorded `warnings`/`rejected_symlinks` in `IotUnpackReport`, guarded against dangling symlinks with `symlink_metadata()`, and refused to overwrite existing symlinks with regular files.
+- **QEMU `target.xml` register descriptions (`zeus-stub`, `#66`):** Advertised `qXfer:features:read+`, expanded `<xi:include href="..."/>` annexes recursively (with DTD parsing enabled), and matched `rip`/`eip`/`pc`/`r15` case-insensitively across `aarch64`, `riscv64`, and 32-bit `armhf`.
+- **C++ LSDA/RTTI, PIC jump tables & SysV `xmm0` params (`zeus-formats`, `zeus-analysis`, `zeus-ir`, `zeus-decompiler`, `#68`, `#72`, `#73`):** Recovered `.gcc_except_table` LSDA / `.cold` landing pads and extern GOT globals, handled GCC `-fPIC` relative jump tables with cold defaults and compact AArch64/RISC-V switches, raised `abs_targets` cap `64 -> 256`, and inferred SysV `xmm0` FP parameters.
+
+---
+
 ## [0.6.0-rc.1] - 2027-01-01
 
 Release candidate fixing Linux live `ptrace` debugging, Thumb-2 signed bitfield extraction and post-indexed load writeback, honest deobfuscation equivalence reporting and bounded deadlines, VM devirtualization lookup-table masking and sub-register width preservation, strict ISO C11 recursion/array-decay casts and RISC-V Vector (`rvv_*`) runtime helpers for `certify`, tail-call traversal in `zeus_call_path`, and ratified RISC-V `Zcb` compressed instruction decoding and lifting.

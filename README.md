@@ -20,7 +20,7 @@ The codebase does not depend on external disassembly engines. It is designed for
 
 ## Download & Install
 
-Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, **Windows (`x86_64`, `arm64`)**, and **FreeBSD (`amd64`)** are attached to the `v0.5.9` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (mirrored on [GitLab](https://gitlab.com/bnelabs/hand-of-zeus/-/releases/v0.5.9)) along with `SHA256SUMS.txt` (with `v0.6.0-rc.1` available as a pre-release).
+Prebuilt packages for **Linux (`x86_64`, `aarch64`)**, **macOS (`arm64`, `x86_64`)**, **Windows (`x86_64`, `arm64`)**, and **FreeBSD (`amd64`)** are attached to the `v0.5.9` [GitHub Release](https://github.com/bnelabs/hand-of-zeus/releases/latest) (mirrored on [GitLab](https://gitlab.com/bnelabs/hand-of-zeus/-/releases/v0.5.9)) along with `SHA256SUMS.txt` (with `v0.6.0-rc.2` available as a pre-release).
 
 | Platform | Architectures | Artifacts |
 |---|---|---|
@@ -35,7 +35,7 @@ Verify downloaded packages with `sha256sum -c SHA256SUMS.txt`. Installed copies 
 
 ---
 
-## Scope & Limits (`v0.6.0-rc.1`)
+## Scope & Limits (`v0.6.0-rc.2`)
 
 See [docs/LIMITS.md](docs/LIMITS.md) for full architecture tiers and boundaries.
 
@@ -50,7 +50,7 @@ See [docs/LIMITS.md](docs/LIMITS.md) for full architecture tiers and boundaries.
 - **Decompiler output:** Complex or large functions may retain extra casts, `goto` statements, conservative struct layouts, or unresolved indirect calls. Functions that hit per-function budgets or unmodeled instructions are marked `partial`.
 - **Embedded and WebAssembly coverage:** Some runtime dispatch tables stay typed function-pointer calls. WebAssembly exports using ambient host imports, `externref`, or `>2`-value multivalue shims remain `unchecked`. Thin built-in `.slaspec` definitions (`8051`, `s390x`, `SPARC`, `SuperH`) require external `.sla` files for full instruction coverage.
 - **Verification scope:** Host execution in `zeus certify` targets Linux `ET_DYN`/PIE ELFs (`--unsafe-host-exec`). Cross-ISA `ARM32`/`Thumb-2`/`MIPS` verification requires QEMU user-mode binaries on the host. Windows PE DLLs use the built-in ZIR emulator only.
-- **Binary size:** `zeus-headless` (`--no-default-features`) is `36.52 MiB` (`38,298,576 B`), with signature and type packs kept external.
+- **Binary size:** `zeus-headless` (`--no-default-features`) is `37.17 MiB` (`38,980,656 B`), with signature and type packs kept external.
 
 ---
 

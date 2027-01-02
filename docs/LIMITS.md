@@ -76,7 +76,7 @@ This document states **Hand of Zeus (`HoZ`)**'s current limits plainly: unsuppor
 
 ## 7. Binary Footprint & Payloads
 
-- **Release sizes (`v0.6.0-rc.1` working build):** `zeus-headless` (`--no-default-features`) is **`38,980,656 B` (`37.17 MiB`)**, `zeus-sync` is **`972,648 B`**, `zeus-stub` is **`896,928 B`**, and `zeus` is **`52,337,560 B` (`49.91 MiB`)**. Large signature and type packs remain external; compact import- and content-scoped type shards (`378,605 B` compressed) are embedded directly.
+- **Release sizes (`v0.6.0-rc.2`):** `zeus-headless` (`--no-default-features`) is **`38,980,656 B` (`37.17 MiB`)**, `zeus-sync` is **`972,648 B`**, `zeus-stub` is **`896,928 B`**, and `zeus` is **`52,337,560 B` (`49.91 MiB`)**. Large signature and type packs remain external; compact import- and content-scoped type shards (`378,605 B` compressed) are embedded directly.
 - **IoT & Wasm safety boundaries:** IoT/SquashFS extraction rejects absolute, rooted, drive-prefixed, and root-escaping symlinks while keeping safe intra-rootfs links, logging each rejection in `warnings`/`rejected_symlinks`. WebAssembly export/certification supports SIMD128 via C11 helpers and `wasmi` SIMD.
 - **MCP payload modes (`zeus_decompile_ssa`):** Defaults to `provenance_mode = "compact"`. Use `"full"` for detailed per-line diagnostics, or `"summary"` / `"none"` for joined `"code"` strings.
 - **Whole-binary C11 export:** Streaming keeps memory bounded, but whole-binary exports can still write large C source trees. Use `--function VA` to limit output to specific call closures.
